@@ -72,6 +72,12 @@ static CALLBACK_AFTER_READ_UNCACHED: TestCallback = TestCallback::new();
 
 /// Requirements for a handle owner that backs a [`PagedObjectHandle`].
 pub trait PagerOwner: LocalHandleOwner {
+    /// Whether `PagedObjectHandle` owns and updates object timestamps (`crtime`, `mtime`,
+    /// `ctime`) on writes, truncates, and attribute flushes. Set to `false` for owners whose
+    /// timestamps are managed externally (for example, `FxRemoteVolume`, where the remote
+    /// client is the sole writer of `mtime` and `ctime`).
+    const MANAGE_TIMESTAMPS: bool = true;
+
     fn pager(&self) -> &Pager;
     fn report_pager_clean(&self, byte_count: u64);
 }
@@ -143,6 +149,10 @@ struct Inner {
 
     /// Stores whether the file needs to be shrunk or trimmed during the next flush.
     pending_shrink: PendingShrink,
+
+    /// True if the VMO stream size grew beyond the on-disk size (or grew past a pending
+    /// shrink) and must be flushed even if there are no dirty pages or dirty timestamps.
+    dirty_size: bool,
 
     /// This bit is set at the top of enable_verity(). Once this bit is set, all future calls to
     /// mark_dirty(), truncate(), and allocate() will fail. This ensures that the contents and size
@@ -243,6 +253,7 @@ impl Inner {
             dirty_pages: DirtyPages { reserved: 0, unreserved: 0 },
             spare: 0,
             pending_shrink: PendingShrink::None,
+            dirty_size: false,
             read_only,
             flushing: false,
         })
@@ -309,13 +320,13 @@ impl Inner {
 
     fn needs_flush(&self) -> bool {
         // There should be no need to call `was_file_modified_since_last_call` because we check
-        // `dirty_pages` here and there shouldn't be anything to flush if `dirty_pages` is zero
-        // and `mtime` does not need flushing (truncating a file can leave `dirty_pages` as
-        // zero but it will always update `mtime`).
+        // `dirty_pages`, `pending_shrink`, and `dirty_size` here (growing truncates set
+        // `dirty_size` even when `O::MANAGE_TIMESTAMPS` is false).
         self.dirty_crtime.needs_flush()
             || self.dirty_mtime.needs_flush()
             || self.dirty_pages.total() > 0
             || self.pending_shrink != PendingShrink::None
+            || self.dirty_size
             || self.flushing
     }
 }
@@ -837,15 +848,17 @@ impl<O: PagerOwner> PagedObjectHandle<O> {
         if let Some(content_size) = content_size {
             self.handle.txn_update_size(transaction, content_size).await?;
         }
-        let attributes = fio::MutableNodeAttributes {
-            creation_time: crtime.map(|t| t.as_nanos()),
-            modification_time: mtime.map(|t| t.as_nanos()),
-            ..Default::default()
-        };
-        self.handle
-            .update_attributes(transaction, Some(&attributes), ctime)
-            .await
-            .context("update_attributes failed")?;
+        if crtime.is_some() || mtime.is_some() || ctime.is_some() {
+            let attributes = fio::MutableNodeAttributes {
+                creation_time: crtime.map(|t| t.as_nanos()),
+                modification_time: mtime.map(|t| t.as_nanos()),
+                ..Default::default()
+            };
+            self.handle
+                .update_attributes(transaction, Some(&attributes), ctime)
+                .await
+                .context("update_attributes failed")?;
+        }
         Ok(())
     }
 
@@ -857,6 +870,9 @@ impl<O: PagerOwner> PagedObjectHandle<O> {
         crtime: Option<Timestamp>,
         mtime: Option<Timestamp>,
     ) -> Result<(), Error> {
+        if content_size == previous_content_size && crtime.is_none() && mtime.is_none() {
+            return Ok(());
+        }
         let mut transaction = self.new_transaction(None).await?;
         self.add_metadata_to_transaction(
             &mut transaction,
@@ -1031,11 +1047,15 @@ impl<O: PagerOwner> PagedObjectHandle<O> {
         // managed properly regardless of any future early returns or future cancellation.
         let (mtime, crtime, (dirty_pages, reservation)) = {
             let mut inner = self.inner.lock();
-            (
-                inner.dirty_mtime.begin_flush(self.was_file_modified_since_last_call()?),
-                inner.dirty_crtime.begin_flush(false),
-                inner.take(self.allocator(), self.store().store_object_id(), page_size),
-            )
+            let (mtime, crtime) = if O::MANAGE_TIMESTAMPS {
+                (
+                    inner.dirty_mtime.begin_flush(self.was_file_modified_since_last_call()?),
+                    inner.dirty_crtime.begin_flush(false),
+                )
+            } else {
+                (None, None)
+            };
+            (mtime, crtime, inner.take(self.allocator(), self.store().store_object_id(), page_size))
         };
         let flush_state = FlushState::new(reservation, dirty_pages, flush_type);
         let mut flush_state_wrapper = scopeguard::guard(flush_state, |flush_state| {
@@ -1086,7 +1106,9 @@ impl<O: PagerOwner> PagedObjectHandle<O> {
                 return Ok(());
             }
             self.flush_metadata(content_size, previous_content_size, crtime, mtime).await?;
-            self.inner.lock().end_flush();
+            let mut inner = self.inner.lock();
+            inner.end_flush();
+            inner.dirty_size = false;
             Ok(())
         } else {
             self.flush_data(
@@ -1098,7 +1120,17 @@ impl<O: PagerOwner> PagedObjectHandle<O> {
                 flush_batches,
                 page_size,
             )
-            .await
+            .await?;
+            let current_size = self.handle.get_size();
+            if current_size < content_size {
+                if flush_type != FlushType::Background {
+                    self.flush_metadata(content_size, current_size, None, None).await?;
+                    self.inner.lock().dirty_size = false;
+                }
+            } else {
+                self.inner.lock().dirty_size = false;
+            }
+            Ok(())
         }
     }
 
@@ -1133,27 +1165,31 @@ impl<O: PagerOwner> PagedObjectHandle<O> {
 
         let needs_trim = self.handle.shrink(&mut transaction, new_size).await?.0;
 
-        let (mtime, crtime) = {
-            let mut inner = self.inner.lock();
-            (
-                inner.dirty_mtime.begin_flush(self.was_file_modified_since_last_call()?),
-                inner.dirty_crtime.begin_flush(false),
-            )
-        };
+        if O::MANAGE_TIMESTAMPS {
+            let (mtime, crtime) = {
+                let mut inner = self.inner.lock();
+                (
+                    inner.dirty_mtime.begin_flush(self.was_file_modified_since_last_call()?),
+                    inner.dirty_crtime.begin_flush(false),
+                )
+            };
 
-        let attributes = fio::MutableNodeAttributes {
-            creation_time: crtime.map(|t| t.as_nanos()),
-            modification_time: mtime.map(|t| t.as_nanos()),
-            ..Default::default()
-        };
-        // Shrinking the file should also update `change_time` (it'd be the same value as the
-        // modification time).
-        self.handle
-            .update_attributes(&mut transaction, Some(&attributes), mtime)
-            .await
-            .context("update_attributes failed")?;
+            let attributes = fio::MutableNodeAttributes {
+                creation_time: crtime.map(|t| t.as_nanos()),
+                modification_time: mtime.map(|t| t.as_nanos()),
+                ..Default::default()
+            };
+            // Shrinking the file should also update `change_time` (it'd be the same value as the
+            // modification time).
+            self.handle
+                .update_attributes(&mut transaction, Some(&attributes), mtime)
+                .await
+                .context("update_attributes failed")?;
+        }
         transaction.commit().await.context("Failed to commit transaction")?;
-        self.inner.lock().end_flush();
+        if O::MANAGE_TIMESTAMPS {
+            self.inner.lock().end_flush();
+        }
 
         Ok(needs_trim)
     }
@@ -1194,16 +1230,24 @@ impl<O: PagerOwner> PagedObjectHandle<O> {
             inner.pending_shrink = match inner.pending_shrink {
                 PendingShrink::None => PendingShrink::ShrinkTo(new_size),
                 PendingShrink::ShrinkTo(size) => {
+                    if new_size > size {
+                        inner.dirty_size = true;
+                    }
                     PendingShrink::ShrinkTo(std::cmp::min(size, new_size))
                 }
                 PendingShrink::NeedsTrim => PendingShrink::ShrinkTo(new_size),
             }
+        } else if new_size > previous_content_size || inner.pending_shrink != PendingShrink::None {
+            inner.dirty_size = true;
         }
 
-        // Not all paths through the resize method above cause the modification time in the kernel
-        // to be set (e.g. if only the stream size is changed), so force an mtime update here.
-        let _ = self.was_file_modified_since_last_call()?;
-        inner.dirty_mtime = DirtyTimestamp::Some(Timestamp::now());
+        if O::MANAGE_TIMESTAMPS {
+            // Not all paths through the resize method above cause the modification time in the
+            // kernel to be set (e.g. if only the stream size is changed), so force an mtime update
+            // here.
+            let _ = self.was_file_modified_since_last_call()?;
+            inner.dirty_mtime = DirtyTimestamp::Some(Timestamp::now());
+        }
 
         // There may be reservations for dirty pages that are no longer relevant but the locations
         // of the pages is not tracked so they are assumed to still be dirty. This will get
@@ -1215,6 +1259,7 @@ impl<O: PagerOwner> PagedObjectHandle<O> {
         &self,
         attributes: &fio::MutableNodeAttributes,
     ) -> Result<(), Error> {
+        const { assert!(O::MANAGE_TIMESTAMPS) };
         let empty_attributes = fio::MutableNodeAttributes { ..Default::default() };
         if *attributes == empty_attributes {
             return Ok(());
@@ -1277,6 +1322,7 @@ impl<O: PagerOwner> PagedObjectHandle<O> {
     }
 
     pub async fn get_properties(&self) -> Result<ObjectProperties, Error> {
+        const { assert!(O::MANAGE_TIMESTAMPS) };
         // We must extract information from `inner` *before* we try and retrieve the properties from
         // the handle to avoid a window where we might see old properties.  When we flush, we update
         // the handle and *then* remove the properties from `inner`.

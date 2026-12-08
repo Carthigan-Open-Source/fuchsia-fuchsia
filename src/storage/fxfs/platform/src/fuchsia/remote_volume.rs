@@ -1404,6 +1404,8 @@ impl HandleOwner for FxRemoteVolume {
 }
 
 impl PagerOwner for FxRemoteVolume {
+    const MANAGE_TIMESTAMPS: bool = false;
+
     fn pager(&self) -> &Pager {
         &self.pager
     }
@@ -3477,5 +3479,265 @@ mod tests {
         }
 
         env.close_and_fsck().await;
+    }
+
+    #[fuchsia::test(threads = 4)]
+    async fn test_remote_vmo_operations_preserve_timestamps() {
+        let crtime = Timestamp::from_nanos(1_000_000);
+        let mtime = Timestamp::from_nanos(2_000_000);
+        let ctime = Timestamp::from_nanos(3_000_000);
+
+        async fn create_file_with_timestamps(
+            store: &Arc<ObjectStore>,
+            root_dir: &Directory<ObjectStore>,
+            name: &str,
+            initial: &[u8],
+            crtime: Timestamp,
+            mtime: Timestamp,
+            ctime: Timestamp,
+        ) -> u64 {
+            let store_id = store.store_object_id();
+            let mut txn = store
+                .new_transaction(
+                    lock_keys![LockKey::object(store_id, root_dir.object_id())],
+                    Options::default(),
+                )
+                .await
+                .unwrap();
+            let handle = root_dir.create_child_file(&mut txn, name).await.unwrap();
+            let oid = handle.object_id();
+            txn.commit().await.unwrap();
+
+            if !initial.is_empty() {
+                let mut buf = handle.allocate_buffer(initial.len()).await;
+                buf.as_mut_ptr_slice().copy_from_slice(initial);
+                handle.write_or_append(Some(0), buf.as_ref()).await.unwrap();
+            }
+            drop(handle);
+
+            let mut txn = store
+                .new_transaction(lock_keys![LockKey::object(store_id, oid)], Options::default())
+                .await
+                .unwrap();
+            let attrs = fio::MutableNodeAttributes {
+                creation_time: Some(crtime.as_nanos()),
+                modification_time: Some(mtime.as_nanos()),
+                ..Default::default()
+            };
+            store.update_attributes(&mut txn, oid, Some(&attrs), Some(ctime)).await.unwrap();
+            txn.commit().await.unwrap();
+            oid
+        }
+
+        async fn assert_timestamps(
+            store: &Arc<ObjectStore>,
+            oid: u64,
+            crtime: Timestamp,
+            mtime: Timestamp,
+            ctime: Timestamp,
+        ) {
+            let value = store.tree().find_value(&ObjectKey::object(oid)).await.unwrap().unwrap();
+            match value {
+                ObjectValue::Object { attributes, .. } => {
+                    assert_eq!(attributes.creation_time, crtime, "crtime changed for oid {oid}");
+                    assert_eq!(attributes.modification_time, mtime, "mtime changed for oid {oid}");
+                    assert_eq!(attributes.change_time, ctime, "ctime changed for oid {oid}");
+                }
+                other => panic!("unexpected object value for {oid}: {other:?}"),
+            }
+        }
+
+        let env = StatelessTestEnv::new().await;
+
+        let file_a = create_file_with_timestamps(
+            &env.store,
+            &env.root_dir,
+            "ts_a",
+            &[0x11; 50],
+            crtime,
+            mtime,
+            ctime,
+        )
+        .await;
+        let file_dirty_unflushed = create_file_with_timestamps(
+            &env.store,
+            &env.root_dir,
+            "ts_dirty_unflushed",
+            &[0x22; 50],
+            crtime,
+            mtime,
+            ctime,
+        )
+        .await;
+        let file_clean_grow = create_file_with_timestamps(
+            &env.store,
+            &env.root_dir,
+            "ts_clean_grow",
+            &[0x33; 50],
+            crtime,
+            mtime,
+            ctime,
+        )
+        .await;
+        let file_verity = create_file_with_timestamps(
+            &env.store,
+            &env.root_dir,
+            "ts_verity",
+            &[0x44; 4096],
+            crtime,
+            mtime,
+            ctime,
+        )
+        .await;
+
+        // 1. Stream write + Sync must flush data without updating timestamps.
+        env.write_file_bytes(file_a, &[0xaa; 50]).await;
+        wait_until(|| async { env.remote_vol.node_cache.is_dirty_retained(file_a) }).await;
+        env.sync(file_a).await.unwrap();
+        assert_timestamps(&env.store, file_a, crtime, mtime, ctime).await;
+        {
+            let h = ObjectStore::open_object(&env.store, file_a, HandleOptions::default())
+                .await
+                .unwrap();
+            assert_eq!(h.get_size(), 50);
+            assert_eq!(&*h.read_bytes(0..50).await.unwrap(), &[0xaa; 50][..]);
+        }
+
+        // 2. Growing Truncate within a clean page sets `dirty_size` and persists size on Sync
+        //    without touching timestamps.
+        env.proxy.truncate(file_a, 100).await.unwrap().unwrap();
+        wait_until(|| async { env.remote_vol.node_cache.is_dirty_retained(file_a) }).await;
+        env.sync(file_a).await.unwrap();
+        assert!(!env.remote_vol.node_cache.contains_key(file_a));
+        assert_timestamps(&env.store, file_a, crtime, mtime, ctime).await;
+        {
+            let h = ObjectStore::open_object(&env.store, file_a, HandleOptions::default())
+                .await
+                .unwrap();
+            assert_eq!(h.get_size(), 100);
+            let mut expected = vec![0xaa; 50];
+            expected.resize(100, 0);
+            assert_eq!(&*h.read_bytes(0..100).await.unwrap(), &expected[..]);
+        }
+
+        // 3. Shrinking Truncate + Sync preserves timestamps.
+        env.proxy.truncate(file_a, 40).await.unwrap().unwrap();
+        env.sync(file_a).await.unwrap();
+        assert_timestamps(&env.store, file_a, crtime, mtime, ctime).await;
+        {
+            let h = ObjectStore::open_object(&env.store, file_a, HandleOptions::default())
+                .await
+                .unwrap();
+            assert_eq!(h.get_size(), 40);
+            assert_eq!(&*h.read_bytes(0..40).await.unwrap(), &[0xaa; 40][..]);
+        }
+
+        // 4. Shrink-then-grow still below on-disk size (40 -> 10 -> 25) + Sync preserves size & ts.
+        env.proxy.truncate(file_a, 10).await.unwrap().unwrap();
+        env.proxy.truncate(file_a, 25).await.unwrap().unwrap();
+        env.sync(file_a).await.unwrap();
+        assert_timestamps(&env.store, file_a, crtime, mtime, ctime).await;
+        {
+            let h = ObjectStore::open_object(&env.store, file_a, HandleOptions::default())
+                .await
+                .unwrap();
+            assert_eq!(h.get_size(), 25);
+            let mut expected = vec![0xaa; 10];
+            expected.resize(25, 0);
+            assert_eq!(&*h.read_bytes(0..25).await.unwrap(), &expected[..]);
+        }
+
+        // 5. Shrink-then-grow above on-disk size (25 -> 10 -> 60) + Sync preserves size & ts.
+        env.proxy.truncate(file_a, 10).await.unwrap().unwrap();
+        env.proxy.truncate(file_a, 60).await.unwrap().unwrap();
+        env.sync(file_a).await.unwrap();
+        assert_timestamps(&env.store, file_a, crtime, mtime, ctime).await;
+        {
+            let h = ObjectStore::open_object(&env.store, file_a, HandleOptions::default())
+                .await
+                .unwrap();
+            assert_eq!(h.get_size(), 60);
+            let mut expected = vec![0xaa; 10];
+            expected.resize(60, 0);
+            assert_eq!(&*h.read_bytes(0..60).await.unwrap(), &expected[..]);
+        }
+
+        // 6. Dirty page 0 + clean growing Truncate past page boundary (5000) + Sync flushes both
+        //    data and trailing size without updating timestamps.
+        env.write_file_bytes(file_a, &[0xcc; 60]).await;
+        env.proxy.truncate(file_a, 5000).await.unwrap().unwrap();
+        env.sync(file_a).await.unwrap();
+        assert!(!env.remote_vol.node_cache.contains_key(file_a));
+        assert_timestamps(&env.store, file_a, crtime, mtime, ctime).await;
+        {
+            let h = ObjectStore::open_object(&env.store, file_a, HandleOptions::default())
+                .await
+                .unwrap();
+            assert_eq!(h.get_size(), 5000);
+            let mut expected = vec![0xcc; 60];
+            expected.resize(5000, 0);
+            assert_eq!(&*h.read_bytes(0..5000).await.unwrap(), &expected[..]);
+        }
+
+        // 7. Allocate + Sync preserves timestamps.
+        env.proxy.allocate(file_a, 0, 8192, fio::AllocateMode::empty()).await.unwrap().unwrap();
+        env.sync(file_a).await.unwrap();
+        assert_timestamps(&env.store, file_a, crtime, mtime, ctime).await;
+        {
+            let h = ObjectStore::open_object(&env.store, file_a, HandleOptions::default())
+                .await
+                .unwrap();
+            assert_eq!(h.get_size(), 8192);
+        }
+
+        // 8. EnableVerity + Sync preserves timestamps.
+        let verity_opts = fio::VerificationOptions {
+            hash_algorithm: Some(fio::HashAlgorithm::Sha256),
+            salt: Some(vec![0x11; 8]),
+            ..Default::default()
+        };
+        env.proxy.enable_verity(file_verity, &verity_opts).await.unwrap().unwrap();
+        env.sync(file_verity).await.unwrap();
+        assert_timestamps(&env.store, file_verity, crtime, mtime, ctime).await;
+
+        // 9. Drop dirty VMO and clean growing Truncate without explicit Sync, then Close() ->
+        //    reopen and verify sizes, contents, timestamps, and fsck.
+        env.write_file_bytes(file_dirty_unflushed, &[0xdd; 60]).await;
+        wait_until(|| async { env.remote_vol.node_cache.is_dirty_retained(file_dirty_unflushed) })
+            .await;
+        env.proxy.truncate(file_clean_grow, 120).await.unwrap().unwrap();
+        wait_until(|| async { env.remote_vol.node_cache.is_dirty_retained(file_clean_grow) }).await;
+
+        let (device, store_id, _) = env.close_and_take_device().await;
+        device.reopen(false);
+        let fs = new_test_fs_builder().open(device).await.expect("reopen failed");
+        let store = {
+            let root_vol = root_volume(fs.clone()).await.unwrap();
+            root_vol.volume("remote_test_vol", StoreOptions::default()).await.unwrap()
+        };
+        for oid in [file_a, file_dirty_unflushed, file_clean_grow, file_verity] {
+            assert_timestamps(&store, oid, crtime, mtime, ctime).await;
+        }
+        {
+            let h =
+                ObjectStore::open_object(&store, file_dirty_unflushed, HandleOptions::default())
+                    .await
+                    .unwrap();
+            assert_eq!(h.get_size(), 60);
+            assert_eq!(&*h.read_bytes(0..60).await.unwrap(), &[0xdd; 60][..]);
+        }
+        {
+            let h = ObjectStore::open_object(&store, file_clean_grow, HandleOptions::default())
+                .await
+                .unwrap();
+            assert_eq!(h.get_size(), 120);
+            let mut expected = vec![0x33; 50];
+            expected.resize(120, 0);
+            assert_eq!(&*h.read_bytes(0..120).await.unwrap(), &expected[..]);
+        }
+        drop(store);
+        fsck::fsck(fs.clone()).await.expect("fsck failed");
+        fsck::fsck_volume(&fs, store_id, None).await.expect("fsck_volume failed");
+        fs.close().await.unwrap();
     }
 }
