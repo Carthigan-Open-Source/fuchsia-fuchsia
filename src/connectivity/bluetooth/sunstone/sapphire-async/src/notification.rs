@@ -38,6 +38,12 @@ pub struct Notification<Mtx> {
     state: Mutex<Mtx, NotificationState>,
 }
 
+// SAFETY: Notification can be shared across threads if the mutex can be synced across threads.
+// This is because the waiter list has Send-like semantics where values are properly owned
+unsafe impl<Mtx: RawMutex + Sync> Sync for Notification<Mtx> {}
+// SAFETY: Notification owns the underlying data fully
+unsafe impl<Mtx: RawMutex + Send> Send for Notification<Mtx> {}
+
 struct NotificationState {
     wakers: WaiterList,
 }
