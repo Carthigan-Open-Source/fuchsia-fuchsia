@@ -4,6 +4,7 @@
 
 //! Board-specific Rust paver library for Iris.
 
+pub mod boot_manager;
 pub mod devinfo;
 pub mod partition;
 pub mod ufs;

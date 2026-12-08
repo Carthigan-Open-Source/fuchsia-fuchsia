@@ -14,6 +14,7 @@ package(default_applicable_licenses = ["//:license"])
 rustc_library(
     name = "paver-iris",
     srcs = [
+        "src/boot_manager.rs",
         "src/devinfo.rs",
         "src/lib.rs",
         "src/partition.rs",
@@ -23,6 +24,9 @@ rustc_library(
         "//build/config/rust:bootfs",
     ],
     edition = "2024",
+    proc_macro_deps = [
+        "//third_party/rust_crates/vendor:async-trait",
+    ],
     target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
         "//sdk/fidl/fuchsia.hardware.ufs:fuchsia.hardware.ufs_rust",
@@ -32,6 +36,7 @@ rustc_library(
         "//src/lib/fidl/rust/fidl",
         "//src/lib/fuchsia-component",
         "//src/lib/fuchsia-fs",
+        "//third_party/rust_crates/vendor:futures",
         "//third_party/rust_crates/vendor:log",
         "//third_party/rust_crates/vendor:zerocopy",
     ],
@@ -49,7 +54,6 @@ rustc_test(
         "//src/lib/fuchsia",
         "//src/lib/fuchsia-async",
         "//src/storage/lib/block_client/rust:fake-block-client",
-        "//third_party/rust_crates/vendor:futures",
     ],
 )
 
