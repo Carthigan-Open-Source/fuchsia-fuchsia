@@ -46,11 +46,6 @@ impl LogView {
         self.entries.is_empty()
     }
 
-    /// Returns the raw, unwrapped log entries in insertion order.
-    pub fn entries(&self) -> &[String] {
-        &self.entries
-    }
-
     /// Appends a log entry.
     pub fn push(&mut self, entry: String) {
         self.entries.push(entry);
@@ -68,6 +63,22 @@ impl LogView {
     /// Resumes auto-tailing at the newest wrapped lines.
     pub fn scroll_to_bottom(&mut self) {
         self.scroll_offset = None;
+    }
+
+    /// Returns up to `max_lines` of the newest wrapped lines without changing scroll position.
+    pub fn tail_lines(
+        &self,
+        face: &FontFace,
+        font_size: f32,
+        max_width: f32,
+        max_lines: usize,
+    ) -> Vec<String> {
+        let mut lines: Vec<String> = lines_before(&self.entries, face, font_size, max_width, None)
+            .take(max_lines)
+            .map(|(_, line)| line)
+            .collect();
+        lines.reverse();
+        lines
     }
 
     /// Returns `(show_status, content_lines, max_offset, tail_reversed)` for the viewport,
@@ -304,6 +315,9 @@ mod tests {
         let window = view.visible_window(font, 25.0, 1000.0, 5);
         assert_eq!(window.status.as_deref(), Some("Entries 9-12/14"));
         assert_eq!(window.lines, &["line 9", "line 10", "line 11", "line 12"]);
+
+        assert_eq!(view.tail_lines(font, 25.0, 1000.0, 2), &["line 13", "line 14 updated"]);
+        assert!(view.tail_lines(font, 25.0, 1000.0, 0).is_empty());
     }
 
     #[fuchsia::test]
@@ -325,6 +339,7 @@ mod tests {
         let window = multi.visible_window(font, 25.0, 1000.0, 4);
         assert_eq!(window.status.as_deref(), Some("Entries 1-2/2"));
         assert_eq!(window.lines, &["b", "c", "d"]);
+        assert_eq!(multi.tail_lines(font, 25.0, 1000.0, 3), &["c", "d", "e"]);
 
         view.replace_last("short".to_string());
         let window = view.visible_window(font, 25.0, 180.0, 10);

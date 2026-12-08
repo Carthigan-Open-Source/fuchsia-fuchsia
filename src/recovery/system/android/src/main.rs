@@ -9,7 +9,8 @@ use carnelian::color::Color;
 use carnelian::drawing::{DisplayRotation, FontFace};
 use carnelian::render::rive::load_rive;
 use carnelian::scene::facets::{
-    RiveFacet, TextFacetOptions, TextHorizontalAlignment, TextVerticalAlignment,
+    FacetId, RiveFacet, SetTextMessage, TextFacetOptions, TextHorizontalAlignment,
+    TextVerticalAlignment,
 };
 use carnelian::scene::layout::{
     CrossAxisAlignment, Flex, FlexOptions, MainAxisAlignment, MainAxisSize,
@@ -58,6 +59,8 @@ const MENU_COLOR: Color = Color { r: 0, g: 106, b: 157, a: 255 };
 const MENU_ACTIVE_BG_COLOR: Color = Color { r: 0, g: 156, b: 100, a: 255 };
 const MENU_SELECTED_COLOR: Color = Color::white();
 const LOG_COLOR: Color = Color { r: 196, g: 196, b: 196, a: 255 };
+// Minimum vertical gap between the menu block and the bottom-aligned log tail.
+const MENU_LOG_GAP: f32 = 20.0;
 const LOG_BOTTOM_MARGIN: f32 = 10.0;
 const SIDELOAD_FAILED_WARNING: &str = "WARNING: Previous installation has failed.";
 const SIDELOAD_TIMEOUT: zx::MonotonicDuration = zx::MonotonicDuration::from_minutes(5);
@@ -567,11 +570,11 @@ impl RecoveryViewAssistant {
         text: &str,
         text_size: f32,
         color: Color,
-        max_width: Option<f32>,
-    ) {
+    ) -> FacetId {
+        let mut facet = None;
         builder.group().row().max_size().cross_align(CrossAxisAlignment::Start).contents(
             |builder| {
-                builder.text(
+                facet = Some(builder.text(
                     face.clone(),
                     text,
                     text_size,
@@ -579,12 +582,12 @@ impl RecoveryViewAssistant {
                     TextFacetOptions {
                         color,
                         horizontal_alignment: TextHorizontalAlignment::Left,
-                        max_width,
                         ..TextFacetOptions::default()
                     },
-                );
+                ));
             },
         );
+        facet.expect("text facet created")
     }
 
     fn build_message_scene(&self, view_context: &ViewAssistantContext, message: &str) -> Scene {
@@ -633,7 +636,6 @@ impl RecoveryViewAssistant {
                         &visible_text,
                         layout.text_size,
                         LOG_COLOR,
-                        None,
                     );
                 }
                 if let Some(status) = &status {
@@ -643,7 +645,6 @@ impl RecoveryViewAssistant {
                         status,
                         layout.text_size,
                         HEADER_COLOR,
-                        None,
                     );
                 }
                 builder.space(size2(size.width, layout.bottom_margin));
@@ -657,13 +658,14 @@ impl RecoveryViewAssistant {
         let text_size = TEXT_FONT_SIZE * scale;
         let bottom_margin = self.bottom_margin(scale);
         let in_fastboot = self.in_fastboot();
+        let has_logs = !self.logs.is_empty();
+        let mut menu_end = None;
+        let mut log_facet = None;
+
         let mut builder = SceneBuilder::new().background_color(BG_COLOR).round_scene_corners(true);
 
-        let main_align = if !self.logs.is_empty() {
-            MainAxisAlignment::SpaceBetween
-        } else {
-            MainAxisAlignment::Start
-        };
+        let main_align =
+            if has_logs { MainAxisAlignment::SpaceBetween } else { MainAxisAlignment::Start };
         builder.group().column().max_size().main_align(main_align).contents(|builder| {
             builder.group().column().min_size().main_align(MainAxisAlignment::Start).contents(
                 |builder| {
@@ -806,30 +808,49 @@ impl RecoveryViewAssistant {
                                 });
                             }
                         });
+                    if has_logs {
+                        menu_end = Some(builder.space(Size::zero()));
+                    }
                 },
             );
 
-            if !self.logs.is_empty() {
+            if has_logs {
                 builder
                     .group()
                     .column()
                     .min_size()
                     .cross_align(CrossAxisAlignment::Start)
                     .contents(|builder| {
-                        Self::add_text_row(
+                        log_facet = Some(Self::add_text_row(
                             builder,
                             &self.font_face,
-                            &self.logs.entries().join("\n"),
+                            "",
                             text_size,
                             LOG_COLOR,
-                            Some(size.width),
-                        );
+                        ));
                         builder.space(size2(size.width, bottom_margin));
                     });
             }
         });
 
-        builder.build()
+        let mut scene = builder.build();
+        if let (Some(menu_end), Some(log_facet)) = (menu_end, log_facet) {
+            scene.layout(size);
+            let menu_bottom = scene.get_facet_location(&menu_end).y;
+            let remaining_height =
+                (size.height - menu_bottom - MENU_LOG_GAP * scale - bottom_margin).max(0.0);
+            let line_height = self.line_height(text_size);
+            let max_lines = if line_height > 0.0 {
+                (remaining_height / line_height).floor() as usize
+            } else {
+                0
+            };
+            let tail = self.logs.tail_lines(&self.font_face, text_size, size.width, max_lines);
+            if !tail.is_empty() {
+                scene.send_message(&log_facet, Box::new(SetTextMessage { text: tail.join("\n") }));
+            }
+        }
+        scene
     }
 }
 
@@ -1329,4 +1350,63 @@ fn main() -> Result<(), Error> {
             Ok::<AppAssistantPtr, Error>(assistant)
         })
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[fuchsia::test]
+    fn test_build_menu_scene_truncates_logs_to_fit() {
+        let mut assistant = RecoveryViewAssistant::new(
+            ViewKey::default(),
+            AppSender::new_for_testing_purposes_only(),
+            false,
+            0,
+            Arc::new(Mutex::new(None)),
+            vfs::pseudo_directory! {},
+            vfs::pseudo_directory! {},
+            None,
+            None,
+            Rc::new(Cell::new(usb::UsbMode::Recovery)),
+            mpsc::unbounded().0,
+        )
+        .unwrap();
+        let menu = Menu::new(menu::MAIN_MENU);
+        let mut context = ViewAssistantContext::new_for_testing();
+        context.size = size2(800.0, 600.0);
+
+        for i in 0..100 {
+            assistant.logs.push(format!("log line {i}"));
+        }
+        let mut scene = assistant.build_menu_scene(&context, &menu);
+        scene.layout(context.size);
+        let bounds = scene.all_facet_bounds();
+        // The last three facets are `menu_end`, `log_facet`, and the `bottom_margin` spacer.
+        let (menu_end, log_bounds, bottom_spacer) =
+            (bounds[bounds.len() - 3], bounds[bounds.len() - 2], bounds[bounds.len() - 1]);
+        assert!(log_bounds.size.height > 0.0, "expected visible log tail, got {log_bounds:?}");
+        assert!(
+            log_bounds.min_y() >= menu_end.max_y() + MENU_LOG_GAP,
+            "log tail {log_bounds:?} overlaps menu ending at {}",
+            menu_end.max_y()
+        );
+        let line_height = assistant.line_height(TEXT_FONT_SIZE);
+        assert!(
+            log_bounds.min_y() - (menu_end.max_y() + MENU_LOG_GAP) < line_height + 0.01,
+            "log tail {log_bounds:?} left more than one line ({line_height}) unused below {}",
+            menu_end.max_y() + MENU_LOG_GAP
+        );
+        assert!(
+            log_bounds.max_y() <= bottom_spacer.min_y() + 0.01,
+            "log tail {log_bounds:?} overflows bottom spacer {bottom_spacer:?}"
+        );
+
+        // When the viewport is too short for even one log line, the log facet stays empty.
+        context.size = size2(800.0, menu_end.max_y() + MENU_LOG_GAP + LOG_BOTTOM_MARGIN);
+        let mut tight_scene = assistant.build_menu_scene(&context, &menu);
+        tight_scene.layout(context.size);
+        let tight_bounds = tight_scene.all_facet_bounds();
+        assert_eq!(tight_bounds[tight_bounds.len() - 2].size.height, 0.0);
+    }
 }
