@@ -2,17 +2,21 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+import dataclasses
 import datetime
 import json
 import os
 import subprocess
-import typing
-from dataclasses import dataclass
+from collections.abc import Sequence
+from typing import Self
 
 import args
 from dataparse import dataparse
 
-_FFX_GLOBAL_VALUE_FLAGS = frozenset(
+FX_GLOBAL_VALUE_FLAGS = frozenset(
+    {"--dir", "-t", "--target", "--enable", "--disable", "--invoker"}
+)
+FFX_GLOBAL_VALUE_FLAGS = frozenset(
     {
         "-c",
         "--config",
@@ -31,26 +35,51 @@ _FFX_GLOBAL_VALUE_FLAGS = frozenset(
         "--log-output",
     }
 )
+_DIRECT_HOST_TOOLS = frozenset({"dldist", "test_list_tool"})
 
 
-def _extract_ffx_subcommand(ffx_args: typing.Sequence[str]) -> str | None:
-    """Extract the top-level ffx subcommand from ffx arguments, skipping global flags."""
-    skip_next = False
-    for arg in ffx_args:
-        if skip_next:
-            skip_next = False
-            continue
-        if arg in _FFX_GLOBAL_VALUE_FLAGS:
-            skip_next = True
-        elif arg.startswith("-"):
-            continue
+def _parse_ffx_global_args(
+    ffx_args: Sequence[str],
+) -> tuple[str | None, bool]:
+    """Return (subcommand, has_target) from global ffx flags before the subcommand."""
+    has_target = False
+    i = 0
+    while i < len(ffx_args):
+        arg = ffx_args[i]
+        if arg == "--" or not arg.startswith("-"):
+            return (None if arg == "--" else arg, has_target)
+        key, eq, _ = arg.partition("=")
+        if key in ("-t", "--target"):
+            has_target = True
+        if key in FFX_GLOBAL_VALUE_FLAGS and not eq:
+            i += 2
         else:
-            return arg
-    return None
+            i += 1
+    return (None, has_target)
+
+
+def _has_explicit_target(fx_args: Sequence[str]) -> bool:
+    """Return True if global fx or ffx flags already specify -t or --target."""
+    i = 0
+    while i < len(fx_args):
+        arg = fx_args[i]
+        if arg == "--" or not arg.startswith("-"):
+            if arg == "ffx":
+                _, ffx_has_target = _parse_ffx_global_args(fx_args[i + 1 :])
+                return ffx_has_target
+            return False
+        key, eq, _ = arg.partition("=")
+        if key in ("-t", "--target"):
+            return True
+        if key in FX_GLOBAL_VALUE_FLAGS and not eq:
+            i += 2
+        else:
+            i += 1
+    return False
 
 
 def _resolve_direct_ffx_path(
-    out_dir: str, ffx_args: typing.Sequence[str]
+    out_dir: str, ffx_args: Sequence[str]
 ) -> str | None:
     """Return the path to the built ffx binary if it and any required subtool exist on disk."""
     if not out_dir:
@@ -60,25 +89,27 @@ def _resolve_direct_ffx_path(
     if not (os.path.isfile(ffx_path) and os.access(ffx_path, os.X_OK)):
         return None
 
-    subcommand = _extract_ffx_subcommand(ffx_args)
+    subcommand, _ = _parse_ffx_global_args(ffx_args)
     if subcommand:
         subtool_name = f"ffx-{subcommand}"
         subtool_path = os.path.join(out_dir, "host-tools", subtool_name)
-        if not os.path.isfile(subtool_path):
+        if not (
+            os.path.isfile(subtool_path) and os.access(subtool_path, os.X_OK)
+        ):
             # If the subtool binary does not exist on disk, check whether it is an
             # external subtool in ffx_tools.json that `fx ffx` would build on the fly.
             ffx_tools_path = os.path.join(out_dir, "ffx_tools.json")
             if os.path.isfile(ffx_tools_path):
                 try:
-                    with open(ffx_tools_path) as f:
+                    with open(ffx_tools_path, encoding="utf-8") as f:
                         tools = json.load(f)
-                    if any(
-                        isinstance(entry, dict)
-                        and entry.get("name") == subtool_name
-                        for entry in tools
-                    ):
-                        return None
-                except (OSError, json.JSONDecodeError):
+                except (OSError, ValueError):
+                    return None
+                if not isinstance(tools, list) or any(
+                    isinstance(entry, dict)
+                    and entry.get("name") == subtool_name
+                    for entry in tools
+                ):
                     return None
 
     return ffx_path
@@ -99,7 +130,7 @@ class EnvironmentError(Exception):
 
 
 @dataparse
-@dataclass
+@dataclasses.dataclass
 class ExecutionEnvironment:
     """Contains the parsed environment for this invocation of fx test.
 
@@ -136,10 +167,10 @@ class ExecutionEnvironment:
 
     @classmethod
     def initialize_from_args(
-        cls: typing.Type[typing.Self],
+        cls,
         flags: args.Flags,
         create_log_file: bool = True,
-    ) -> typing.Self:
+    ) -> Self:
         """Initialize an execution environment from the given flags.
 
         Args:
@@ -176,10 +207,18 @@ class ExecutionEnvironment:
                 raise EnvironmentError(
                     f"Expected file .fx-build-dir at {build_dir_file}"
                 )
-            with open(build_dir_file) as f:
-                out_dir = os.path.join(
-                    os.path.abspath(fuchsia_dir), f.readline().strip()
+            try:
+                with open(build_dir_file, encoding="utf-8-sig") as f:
+                    configured_dir = f.readline().strip()
+            except (OSError, UnicodeDecodeError) as e:
+                raise EnvironmentError(
+                    f"Failed to read {build_dir_file}: {e}"
+                ) from e
+            if not configured_dir:
+                raise EnvironmentError(
+                    f"Expected build directory path in {build_dir_file}"
                 )
+            out_dir = os.path.join(os.path.abspath(fuchsia_dir), configured_dir)
         if not os.path.isdir(out_dir):
             raise EnvironmentError(
                 f"Expected directory at {out_dir}. Ensure you have set up your build directory correctly using 'fx set'."
@@ -196,11 +235,11 @@ class ExecutionEnvironment:
             # This looks heavy but we're just snagging a config value out of the
             # caller's config. No special subprocess wrapper since this is the
             # one place we *want* to leak the caller's config into our context.
-            ffx_config_args = [
+            ffx_config_args = (
                 "config",
                 "get",
                 "connectivity.usb_socket_path",
-            ]
+            )
             if direct_ffx := _resolve_direct_ffx_path(out_dir, ffx_config_args):
                 cmd = [direct_ffx, *ffx_config_args]
             else:
@@ -211,26 +250,32 @@ class ExecutionEnvironment:
                     "ffx",
                     *ffx_config_args,
                 ]
-            env = os.environ
             if (
-                "XDG_RUNTIME_DIR" not in env
-                and "FUCHSIA_XDG_RUNTIME_DIR_FROM_FX" in env
+                "XDG_RUNTIME_DIR" not in os.environ
+                and "FUCHSIA_XDG_RUNTIME_DIR_FROM_FX" in os.environ
             ):
-                env["XDG_RUNTIME_DIR"] = env["FUCHSIA_XDG_RUNTIME_DIR_FROM_FX"]
+                cmd_env = os.environ | {
+                    "XDG_RUNTIME_DIR": os.environ[
+                        "FUCHSIA_XDG_RUNTIME_DIR_FROM_FX"
+                    ]
+                }
+            else:
+                cmd_env = dict(os.environ)
             try:
-                result = subprocess.run(
+                completed = subprocess.run(
                     cmd,
                     text=True,
+                    errors="replace",
                     stderr=subprocess.PIPE,
                     stdout=subprocess.PIPE,
-                    env=env,
+                    env=cmd_env,
+                    timeout=10,
                 )
-                if result.returncode == 0:
-                    got = result.stdout.replace('"', "").strip()
+                if completed.returncode == 0:
+                    got = completed.stdout.replace('"', "").strip()
                     if got:
                         usb_socket_path = got
-            except Exception:
-                # TODO(512908834): Log something and/or narrow the exception class.
+            except (OSError, subprocess.SubprocessError):
                 pass
 
         # Either disable logging, log to the given path, or format
@@ -261,10 +306,10 @@ class ExecutionEnvironment:
         package_repositories_file = os.path.join(
             out_dir, "package-repositories.json"
         )
-        for expected_file in [
+        for expected_file in (
             tests_json_file,
             disabled_ctf_tests_file,
-        ]:
+        ):
             if not os.path.isfile(expected_file):
                 raise EnvironmentError(f"Expected a file at {expected_file}")
         return cls(
@@ -313,21 +358,31 @@ class ExecutionEnvironment:
         if self.log_file and not self.log_to_stdout():
             return self.log_file
 
-        matching = [
-            name
-            for name in os.listdir(self.out_dir)
-            if name.startswith("fxtest-") and name.endswith(".json.gz")
-        ]
+        try:
+            entries = os.listdir(self.out_dir)
+        except OSError as e:
+            raise EnvironmentError(
+                f"No log files found in {self.out_dir}: {e}"
+            ) from e
 
-        matching.sort()
-        if not matching:
+        latest_log = max(
+            (
+                name
+                for name in entries
+                if name.startswith("fxtest-")
+                and name.endswith(".json.gz")
+                and os.path.isfile(os.path.join(self.out_dir, name))
+            ),
+            default=None,
+        )
+        if latest_log is None:
             raise EnvironmentError(f"No log files found in {self.out_dir}")
-        return os.path.join(self.out_dir, matching[-1])
+        return os.path.join(self.out_dir, latest_log)
 
     def log_to_stdout(self) -> bool:
         return self.log_file == args.LOG_TO_STDOUT_OPTION
 
-    def fx_cmd_line(self, *args: str) -> list[str]:
+    def fx_cmd_line(self, *cmd_args: str) -> list[str]:
         """Format the given arguments into a command line for `fx`.
 
         When invoking `ffx` (or known host tools like `dldist` and
@@ -338,35 +393,33 @@ class ExecutionEnvironment:
         Returns:
             list[str]: The full command line to use.
         """
-        if args and args[0] == "ffx":
-            ffx_args = args[1:]
+        if cmd_args and cmd_args[0] == "ffx":
+            ffx_args = cmd_args[1:]
             if direct_ffx := _resolve_direct_ffx_path(self.out_dir, ffx_args):
                 cmd = [direct_ffx]
-                if (target := os.environ.get("FUCHSIA_NODENAME")) and {
-                    "-t",
-                    "--target",
-                }.isdisjoint(args):
+                if (
+                    target := os.environ.get("FUCHSIA_NODENAME")
+                ) and not _has_explicit_target(cmd_args):
                     cmd.extend(["-t", target])
                 return cmd + list(ffx_args)
-        elif args and args[0] in ("dldist", "test_list_tool"):
+        elif cmd_args and cmd_args[0] in _DIRECT_HOST_TOOLS:
             if direct_tool := _resolve_direct_host_tool_path(
-                self.out_dir, args[0]
+                self.out_dir, cmd_args[0]
             ):
-                return [direct_tool] + list(args[1:])
+                return [direct_tool] + list(cmd_args[1:])
 
         cmd = ["fx", "--dir", self.out_dir]
-        if (target := os.environ.get("FUCHSIA_NODENAME")) and {
-            "-t",
-            "--target",
-        }.isdisjoint(args):
+        if (
+            target := os.environ.get("FUCHSIA_NODENAME")
+        ) and not _has_explicit_target(cmd_args):
             cmd.extend(["-t", target])
-        return cmd + list(args)
+        return cmd + list(cmd_args)
 
     def __hash__(self) -> int:
         return hash(self.fuchsia_dir)
 
 
-@dataclass
+@dataclasses.dataclass(frozen=True)
 class DeviceEnvironment:
     """Environment for connecting to a Fuchsia Device"""
 
