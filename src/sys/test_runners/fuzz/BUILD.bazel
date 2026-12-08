@@ -8,6 +8,7 @@ load(
     "fx_component",
     "fx_component_manifest",
 )
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 load(
     "//build/bazel/rules/packages:fx_packaged_binary.bzl",
     "fx_packaged_binary",
@@ -35,6 +36,7 @@ rustc_binary(
         "src/main.rs",
     ],
     binary_name = "fuzz_test_runner",
+    crate_name = "fuzz_test_runner",
     edition = "2024",
     proc_macro_deps = ["//third_party/rust_crates/vendor:async-trait"],
     deps = [
@@ -87,4 +89,14 @@ fx_component(
     name = "fuzz-starnix-test-runner-component",
     compiled_manifest = ":fuzz-starnix-test-runner-component-manifest",
     deps = [":bin_packaged_bin"],
+)
+
+fx_package(
+    name = "fuzz-test-runner",
+    components = [
+        ":fuzz-starnix-test-runner-component",
+        ":fuzz-test-runner-component",
+    ],
+    package_repository_name = "fuchsia.com",
+    visibility = ["//bundles/assembly:__subpackages__"],
 )

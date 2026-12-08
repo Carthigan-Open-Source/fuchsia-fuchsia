@@ -3174,7 +3174,7 @@ assembly_input_bundle(
         "//src/sys/test_runners/elf:elf-test-ambient-exec-runner",
         "//src/sys/test_runners/elf:elf-test-create-raw-processes-runner",
         "//src/sys/test_runners/elf:elf-test-create-raw-processes-ambient-exec-runner",
-        "//bundles/assembly/bazel_inputs/src/sys/test_runners/fuzz:fuzz-test-runner",
+        "//src/sys/test_runners/fuzz:fuzz-test-runner",
         "//bundles/assembly/bazel_inputs/src/sys/test_runners/gtest:gtest-runner",
         "//bundles/assembly/bazel_inputs/src/sys/test_runners/gtest:zxtest-runner",
         "//src/sys/test_runners/gunit:gunit-runner",
