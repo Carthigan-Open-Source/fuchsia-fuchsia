@@ -2,20 +2,38 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <lib/async/cpp/task.h>
 #include <lib/driver/compat/cpp/banjo_server.h>
 #include <lib/driver/compat/cpp/device_server.h>
 #include <lib/driver/testing/cpp/driver_test.h>
 #include <lib/fake-bti/bti.h>
+#include <lib/fit/defer.h>
+#include <lib/fit/function.h>
+#include <lib/sync/cpp/completion.h>
+#include <lib/zx/clock.h>
+#include <lib/zx/result.h>
 #include <lib/zx/time.h>
 #include <zircon/assert.h>
+#include <zircon/compiler.h>
 
 #include <algorithm>
 #include <array>
-#include <latch>
+#include <compare>
+#include <iterator>
 #include <memory>
+#include <mutex>
+#include <numeric>
+#include <optional>
+#include <ostream>
+#include <queue>
+#include <set>
+#include <string>
+#include <type_traits>
+#include <unordered_set>
+#include <utility>
+#include <vector>
 
 #include <fbl/auto_lock.h>
-#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 #include "netdevice_migration.h"
@@ -27,6 +45,38 @@ namespace netdev = fuchsia_hardware_network_driver;
 namespace {
 constexpr size_t kMaxBufferSize = netdevice_migration::NetdeviceMigration::kMaxBufferSize;
 constexpr size_t kVmoSize = 2 * kMaxBufferSize;
+
+// Thread-safe countdown supporting bounded waits and failure on over-decrement.
+class BoundedCountdown {
+ public:
+  explicit BoundedCountdown(size_t expected) : remaining_(expected) {
+    if (expected == 0) {
+      done_.Signal();
+    }
+  }
+
+  void CountDown() {
+    bool should_signal = false;
+    {
+      std::scoped_lock lock(mutex_);
+      if (remaining_ == 0) {
+        ADD_FAILURE() << "BoundedCountdown decremented past zero";
+        return;
+      }
+      should_signal = (--remaining_ == 0);
+    }
+    if (should_signal) {
+      done_.Signal();
+    }
+  }
+
+  [[nodiscard]] zx_status_t Wait(zx::time deadline) { return done_.Wait(deadline); }
+
+ private:
+  std::mutex mutex_;
+  size_t remaining_ __TA_GUARDED(mutex_);
+  libsync::Completion done_;
+};
 }  // namespace
 
 namespace netdevice_migration {
@@ -81,18 +131,25 @@ constexpr uint32_t kFifoDepth = netdevice_migration::NetdeviceMigration::kFifoDe
 // Include arbitrary bytes to exercise fuchsia.hardware.ethernet API contract.
 constexpr size_t kNetbufSz = sizeof(ethernet_netbuf_t) + 40;
 
-class MockNetworkDeviceIfc : public fdf::WireServer<netdev::NetworkDeviceIfc> {
+class FakeNetworkDeviceIfc : public fdf::WireServer<netdev::NetworkDeviceIfc> {
  public:
-  ~MockNetworkDeviceIfc() override {
+  using AddPortHandler = fit::function<void(netdev::wire::NetworkDeviceIfcAddPortRequest*,
+                                            fdf::Arena&, AddPortCompleter::Sync&)>;
+  using PortStatusChangedHandler =
+      fit::function<void(netdev::wire::NetworkDeviceIfcPortStatusChangedRequest*)>;
+  using CompleteRxHandler = fit::function<void(netdev::wire::NetworkDeviceIfcCompleteRxRequest*)>;
+  using CompleteTxHandler = fit::function<void(netdev::wire::NetworkDeviceIfcCompleteTxRequest*)>;
+
+  ~FakeNetworkDeviceIfc() override {
     ZX_ASSERT_MSG(dispatcher_->get() == nullptr,
-                  "MockNetworkDeviceIfc::Shutdown() must be called before destruction");
+                  "FakeNetworkDeviceIfc::Shutdown() must be called before destruction");
   }
 
   fdf::ClientEnd<netdev::NetworkDeviceIfc> Serve() {
     ZX_ASSERT_MSG(dispatcher_->get() == nullptr,
-                  "MockNetworkDeviceIfc::Serve() must not be called again before Shutdown()");
+                  "FakeNetworkDeviceIfc::Serve() must not be called again before Shutdown()");
     fdf_testing::DriverRuntime* runtime = fdf_testing::DriverRuntime::GetInstance();
-    ZX_ASSERT_MSG(runtime != nullptr, "DriverRuntime must be active to serve mock");
+    ZX_ASSERT_MSG(runtime != nullptr, "DriverRuntime must be active to serve fake");
     dispatcher_ = runtime->StartBackgroundDispatcher();
 
     auto [client, server] = fdf::Endpoints<netdev::NetworkDeviceIfc>::Create();
@@ -104,59 +161,375 @@ class MockNetworkDeviceIfc : public fdf::WireServer<netdev::NetworkDeviceIfc> {
     if (fdf_dispatcher_t* dispatcher = dispatcher_->get(); dispatcher != nullptr) {
       dispatcher_ = {};
       fdf_testing::DriverRuntime* runtime = fdf_testing::DriverRuntime::GetInstance();
-      ZX_ASSERT_MSG(runtime != nullptr, "DriverRuntime must be active to shut down mock");
+      ZX_ASSERT_MSG(runtime != nullptr, "DriverRuntime must be active to shut down fake");
       runtime->ShutdownBackgroundDispatcher(dispatcher, [] {});
     }
   }
 
-  MOCK_METHOD(void, PortStatusChanged,
-              (netdev::wire::NetworkDeviceIfcPortStatusChangedRequest * request, fdf::Arena& arena,
-               PortStatusChangedCompleter::Sync& completer),
-              (override));
-  MOCK_METHOD(void, AddPort,
-              (netdev::wire::NetworkDeviceIfcAddPortRequest * request, fdf::Arena& arena,
-               AddPortCompleter::Sync& completer),
-              (override));
-  MOCK_METHOD(void, RemovePort,
-              (netdev::wire::NetworkDeviceIfcRemovePortRequest * request, fdf::Arena& arena,
-               RemovePortCompleter::Sync& completer),
-              (override));
-  MOCK_METHOD(void, CompleteRx,
-              (netdev::wire::NetworkDeviceIfcCompleteRxRequest * request, fdf::Arena& arena,
-               CompleteRxCompleter::Sync& completer),
-              (override));
-  MOCK_METHOD(void, CompleteTx,
-              (netdev::wire::NetworkDeviceIfcCompleteTxRequest * request, fdf::Arena& arena,
-               CompleteTxCompleter::Sync& completer),
-              (override));
-  MOCK_METHOD(void, DelegateRxLease,
-              (netdev::wire::NetworkDeviceIfcDelegateRxLeaseRequest * request, fdf::Arena& arena,
-               DelegateRxLeaseCompleter::Sync& completer),
-              (override));
-  MOCK_METHOD(void, UpdateRxBufferParams,
-              (netdev::wire::NetworkDeviceIfcUpdateRxBufferParamsRequest * request,
-               fdf::Arena& arena, UpdateRxBufferParamsCompleter::Sync& completer),
-              (override));
-  MOCK_METHOD(void, RequestRxSpace,
-              (netdev::wire::NetworkDeviceIfcRequestRxSpaceRequest * request, fdf::Arena& arena,
-               RequestRxSpaceCompleter::Sync& completer),
-              (override));
+  // Flushes already-queued tasks and at most one already-armed channel dispatch
+  // on the fake's dispatcher (and confirms any prior handler re-armed its wait).
+  [[nodiscard]] zx_status_t SyncDispatcher(zx::time deadline) {
+    if (dispatcher_->get() == nullptr) {
+      return ZX_OK;
+    }
+    auto synced = std::make_shared<libsync::Completion>();
+    if (zx_status_t status =
+            async::PostTask(dispatcher_->async_dispatcher(), [synced] { synced->Signal(); });
+        status != ZX_OK) {
+      return status;
+    }
+    return synced->Wait(deadline);
+  }
+
+  // Drains queued tasks and pending channel dispatches on the fake's dispatcher
+  // after the peer has stopped sending.
+  [[nodiscard]] zx_status_t DrainDispatcher(zx::time deadline) {
+    if (dispatcher_->get() == nullptr) {
+      return ZX_OK;
+    }
+    auto sample_on_dispatcher = [&] -> zx::result<size_t> {
+      struct State {
+        libsync::Completion done;
+        size_t calls = 0;
+      };
+      auto state = std::make_shared<State>();
+      if (zx_status_t status = async::PostTask(dispatcher_->async_dispatcher(),
+                                               [this, state] {
+                                                 state->calls = total_calls();
+                                                 state->done.Signal();
+                                               });
+          status != ZX_OK) {
+        return zx::error(status);
+      }
+      if (zx_status_t status = state->done.Wait(deadline); status != ZX_OK) {
+        return zx::error(status);
+      }
+      return zx::ok(state->calls);
+    };
+
+    zx::result<size_t> prev = sample_on_dispatcher();
+    if (prev.is_error()) {
+      return prev.status_value();
+    }
+    for (;;) {
+      zx::result<size_t> cur = sample_on_dispatcher();
+      if (cur.is_error()) {
+        return cur.status_value();
+      }
+      if (*cur == *prev) {
+        return ZX_OK;
+      }
+      if (zx::clock::get_monotonic() >= deadline) {
+        return ZX_ERR_TIMED_OUT;
+      }
+      prev = cur;
+    }
+  }
+
+  void PortStatusChanged(netdev::wire::NetworkDeviceIfcPortStatusChangedRequest* request,
+                         fdf::Arena& arena, PortStatusChangedCompleter::Sync& completer) override {
+    std::scoped_lock lock(lock_);
+    ++total_calls_;
+    ++port_status_changed_calls_;
+    if (!port_status_changed_handler_) {
+      ADD_FAILURE() << "Unexpected NetworkDeviceIfc::PortStatusChanged call";
+      return;
+    }
+    port_status_changed_handler_(request);
+  }
+
+  void AddPort(netdev::wire::NetworkDeviceIfcAddPortRequest* request, fdf::Arena& arena,
+               AddPortCompleter::Sync& completer) override {
+    std::scoped_lock lock(lock_);
+    ++total_calls_;
+    ++add_port_calls_;
+    if (!add_port_handler_) {
+      ADD_FAILURE() << "Unexpected NetworkDeviceIfc::AddPort call";
+      completer.buffer(arena).Reply(ZX_ERR_BAD_STATE);
+      return;
+    }
+    add_port_handler_(request, arena, completer);
+  }
+
+  void RemovePort(netdev::wire::NetworkDeviceIfcRemovePortRequest* request, fdf::Arena& arena,
+                  RemovePortCompleter::Sync& completer) override {
+    std::scoped_lock lock(lock_);
+    ++total_calls_;
+    ADD_FAILURE() << "Unexpected NetworkDeviceIfc::RemovePort call";
+  }
+
+  void CompleteRx(netdev::wire::NetworkDeviceIfcCompleteRxRequest* request, fdf::Arena& arena,
+                  CompleteRxCompleter::Sync& completer) override {
+    std::scoped_lock lock(lock_);
+    ++total_calls_;
+    ++complete_rx_calls_;
+    if (!complete_rx_handler_) {
+      ADD_FAILURE() << "Unexpected NetworkDeviceIfc::CompleteRx call";
+      return;
+    }
+    complete_rx_handler_(request);
+  }
+
+  void CompleteTx(netdev::wire::NetworkDeviceIfcCompleteTxRequest* request, fdf::Arena& arena,
+                  CompleteTxCompleter::Sync& completer) override {
+    std::scoped_lock lock(lock_);
+    ++total_calls_;
+    ++complete_tx_calls_;
+    if (!complete_tx_handler_) {
+      ADD_FAILURE() << "Unexpected NetworkDeviceIfc::CompleteTx call";
+      return;
+    }
+    complete_tx_handler_(request);
+  }
+
+  void DelegateRxLease(netdev::wire::NetworkDeviceIfcDelegateRxLeaseRequest* request,
+                       fdf::Arena& arena, DelegateRxLeaseCompleter::Sync& completer) override {
+    std::scoped_lock lock(lock_);
+    ++total_calls_;
+    ADD_FAILURE() << "Unexpected NetworkDeviceIfc::DelegateRxLease call";
+  }
+
+  void UpdateRxBufferParams(netdev::wire::NetworkDeviceIfcUpdateRxBufferParamsRequest* request,
+                            fdf::Arena& arena,
+                            UpdateRxBufferParamsCompleter::Sync& completer) override {
+    std::scoped_lock lock(lock_);
+    ++total_calls_;
+    ADD_FAILURE() << "Unexpected NetworkDeviceIfc::UpdateRxBufferParams call";
+    completer.buffer(arena).ReplyError(ZX_ERR_BAD_STATE);
+  }
+
+  void RequestRxSpace(netdev::wire::NetworkDeviceIfcRequestRxSpaceRequest* request,
+                      fdf::Arena& arena, RequestRxSpaceCompleter::Sync& completer) override {
+    std::scoped_lock lock(lock_);
+    ++total_calls_;
+    ADD_FAILURE() << "Unexpected NetworkDeviceIfc::RequestRxSpace call";
+  }
+
+  void SetAddPortHandler(AddPortHandler handler) {
+    std::scoped_lock lock(lock_);
+    add_port_handler_ = std::move(handler);
+  }
+
+  void SetPortStatusChangedHandler(PortStatusChangedHandler handler) {
+    std::scoped_lock lock(lock_);
+    port_status_changed_handler_ = std::move(handler);
+  }
+
+  void SetCompleteRxHandler(CompleteRxHandler handler) {
+    std::scoped_lock lock(lock_);
+    complete_rx_handler_ = std::move(handler);
+  }
+
+  void SetCompleteTxHandler(CompleteTxHandler handler) {
+    std::scoped_lock lock(lock_);
+    complete_tx_handler_ = std::move(handler);
+  }
+
+  void ClearHandlers() {
+    std::scoped_lock lock(lock_);
+    add_port_handler_ = nullptr;
+    port_status_changed_handler_ = nullptr;
+    complete_rx_handler_ = nullptr;
+    complete_tx_handler_ = nullptr;
+  }
+
+  size_t total_calls() const {
+    std::scoped_lock lock(lock_);
+    return total_calls_;
+  }
+  size_t add_port_calls() const {
+    std::scoped_lock lock(lock_);
+    return add_port_calls_;
+  }
+  size_t port_status_changed_calls() const {
+    std::scoped_lock lock(lock_);
+    return port_status_changed_calls_;
+  }
+  size_t complete_rx_calls() const {
+    std::scoped_lock lock(lock_);
+    return complete_rx_calls_;
+  }
+  size_t complete_tx_calls() const {
+    std::scoped_lock lock(lock_);
+    return complete_tx_calls_;
+  }
 
  private:
   fdf::UnownedSynchronizedDispatcher dispatcher_;
+  // Held across handler invocations so Set*Handler(nullptr) and ClearHandlers()
+  // synchronize with in-flight calls; handlers must not re-enter this fake.
+  mutable std::mutex lock_;
+  size_t total_calls_ __TA_GUARDED(lock_) = 0;
+  size_t add_port_calls_ __TA_GUARDED(lock_) = 0;
+  size_t port_status_changed_calls_ __TA_GUARDED(lock_) = 0;
+  size_t complete_rx_calls_ __TA_GUARDED(lock_) = 0;
+  size_t complete_tx_calls_ __TA_GUARDED(lock_) = 0;
+  AddPortHandler add_port_handler_ __TA_GUARDED(lock_);
+  PortStatusChangedHandler port_status_changed_handler_ __TA_GUARDED(lock_);
+  CompleteRxHandler complete_rx_handler_ __TA_GUARDED(lock_);
+  CompleteTxHandler complete_tx_handler_ __TA_GUARDED(lock_);
 };
 
-class MockEthernetImpl : public ddk::EthernetImplProtocol<MockEthernetImpl> {
+struct SetParamCall {
+  uint32_t param = 0;
+  int32_t value = 0;
+  std::optional<std::vector<uint8_t>> data;
+
+  auto operator<=>(const SetParamCall&) const = default;
+};
+
+void PrintTo(const SetParamCall& call, std::ostream* os) {
+  *os << "SetParamCall{.param=" << call.param << ", .value=" << call.value << ", .data=";
+  if (!call.data.has_value()) {
+    *os << "nullopt";
+  } else {
+    *os << "vec[" << call.data->size() << "]{";
+    for (uint8_t byte : *call.data) {
+      *os << fxl::StringPrintf("%02x", byte);
+    }
+    *os << "}";
+  }
+  *os << "}";
+}
+
+class FakeEthernetImpl : public ddk::EthernetImplProtocol<FakeEthernetImpl> {
  public:
-  MOCK_METHOD(zx_status_t, EthernetImplQuery, (uint32_t options, ethernet_info_t* out_info));
-  MOCK_METHOD(void, EthernetImplStop, ());
-  MOCK_METHOD(zx_status_t, EthernetImplStart, (const ethernet_ifc_protocol_t* ifc));
-  MOCK_METHOD(void, EthernetImplQueueTx,
-              (uint32_t options, ethernet_netbuf_t* netbuf,
-               ethernet_impl_queue_tx_callback callback, void* cookie));
-  MOCK_METHOD(zx_status_t, EthernetImplSetParam,
-              (uint32_t param, int32_t value, const uint8_t* data_buffer, size_t data_size));
-  MOCK_METHOD(void, EthernetImplGetBti, (zx::bti * out_bti));
+  using GetBtiHandler = fit::function<void(zx::bti*)>;
+  using StartHandler = fit::function<zx_status_t(const ethernet_ifc_protocol_t*)>;
+  using QueueTxHandler =
+      fit::function<void(uint32_t, ethernet_netbuf_t*, ethernet_impl_queue_tx_callback, void*)>;
+  using SetParamHandler = fit::function<zx_status_t(uint32_t, int32_t, const uint8_t*, size_t)>;
+
+  zx_status_t EthernetImplQuery(uint32_t options, ethernet_info_t* out_info) {
+    std::scoped_lock lock(lock_);
+    ++query_calls_;
+    EXPECT_EQ(options, 0u);
+    if (out_info == nullptr || !info_.has_value()) {
+      ADD_FAILURE() << "Unexpected EthernetImplQuery call";
+      return ZX_ERR_BAD_STATE;
+    }
+    *out_info = *info_;
+    return ZX_OK;
+  }
+
+  void EthernetImplStop() {
+    std::scoped_lock lock(lock_);
+    ++stop_calls_;
+  }
+
+  zx_status_t EthernetImplStart(const ethernet_ifc_protocol_t* ifc) {
+    std::scoped_lock lock(lock_);
+    ++start_calls_;
+    if (!start_handler_) {
+      ADD_FAILURE() << "Unexpected EthernetImplStart call";
+      return ZX_ERR_BAD_STATE;
+    }
+    return start_handler_(ifc);
+  }
+
+  void EthernetImplQueueTx(uint32_t options, ethernet_netbuf_t* netbuf,
+                           ethernet_impl_queue_tx_callback callback, void* cookie) {
+    std::scoped_lock lock(lock_);
+    ++queue_tx_calls_;
+    if (!queue_tx_handler_) {
+      ADD_FAILURE() << "Unexpected EthernetImplQueueTx call";
+      if (callback != nullptr && netbuf != nullptr) {
+        callback(cookie, ZX_ERR_BAD_STATE, netbuf);
+      }
+      return;
+    }
+    queue_tx_handler_(options, netbuf, callback, cookie);
+  }
+
+  zx_status_t EthernetImplSetParam(uint32_t param, int32_t value, const uint8_t* data_buffer,
+                                   size_t data_size) {
+    std::scoped_lock lock(lock_);
+    SetParamCall call{
+        .param = param,
+        .value = value,
+    };
+    if (data_buffer != nullptr) {
+      call.data.emplace(data_buffer, data_buffer + data_size);
+    } else {
+      EXPECT_EQ(data_size, 0u);
+    }
+    set_param_calls_.push_back(std::move(call));
+    if (!set_param_handler_) {
+      ADD_FAILURE() << "Unexpected EthernetImplSetParam call (param=" << param << ")";
+      return ZX_ERR_NOT_SUPPORTED;
+    }
+    return set_param_handler_(param, value, data_buffer, data_size);
+  }
+
+  void EthernetImplGetBti(zx::bti* out_bti) {
+    std::scoped_lock lock(lock_);
+    ++get_bti_calls_;
+    if (out_bti == nullptr || !get_bti_handler_) {
+      ADD_FAILURE() << (out_bti == nullptr ? "EthernetImplGetBti called with null out_bti"
+                                           : "Unexpected EthernetImplGetBti call");
+      return;
+    }
+    get_bti_handler_(out_bti);
+  }
+
+  void SetInfo(ethernet_info_t info) {
+    std::scoped_lock lock(lock_);
+    info_ = info;
+  }
+
+  void SetGetBtiHandler(GetBtiHandler handler) {
+    std::scoped_lock lock(lock_);
+    get_bti_handler_ = std::move(handler);
+  }
+
+  void SetStartHandler(StartHandler handler) {
+    std::scoped_lock lock(lock_);
+    start_handler_ = std::move(handler);
+  }
+
+  void SetQueueTxHandler(QueueTxHandler handler) {
+    std::scoped_lock lock(lock_);
+    queue_tx_handler_ = std::move(handler);
+  }
+
+  void SetSetParamHandler(SetParamHandler handler) {
+    std::scoped_lock lock(lock_);
+    set_param_handler_ = std::move(handler);
+  }
+
+  void ClearHandlers() {
+    std::scoped_lock lock(lock_);
+    get_bti_handler_ = nullptr;
+    start_handler_ = nullptr;
+    queue_tx_handler_ = nullptr;
+    set_param_handler_ = nullptr;
+  }
+
+  size_t query_calls() const {
+    std::scoped_lock lock(lock_);
+    return query_calls_;
+  }
+  size_t stop_calls() const {
+    std::scoped_lock lock(lock_);
+    return stop_calls_;
+  }
+  size_t start_calls() const {
+    std::scoped_lock lock(lock_);
+    return start_calls_;
+  }
+  size_t queue_tx_calls() const {
+    std::scoped_lock lock(lock_);
+    return queue_tx_calls_;
+  }
+  size_t get_bti_calls() const {
+    std::scoped_lock lock(lock_);
+    return get_bti_calls_;
+  }
+
+  std::vector<SetParamCall> TakeSetParamCalls() {
+    std::scoped_lock lock(lock_);
+    return std::exchange(set_param_calls_, {});
+  }
 
   compat::DeviceServer::BanjoConfig GetBanjoConfig() {
     compat::DeviceServer::BanjoConfig banjo_config;
@@ -165,13 +538,30 @@ class MockEthernetImpl : public ddk::EthernetImplProtocol<MockEthernetImpl> {
   }
 
  private:
+  // Held across handler and QueueTx callback invocations so
+  // Set*Handler(nullptr) and ClearHandlers() synchronize with in-flight calls;
+  // handlers must not re-enter this fake (calling Set*Handler(), *_calls(), or
+  // TakeSetParamCalls()).
+  mutable std::mutex lock_;
+  std::optional<ethernet_info_t> info_ __TA_GUARDED(lock_);
+  size_t query_calls_ __TA_GUARDED(lock_) = 0;
+  size_t stop_calls_ __TA_GUARDED(lock_) = 0;
+  size_t start_calls_ __TA_GUARDED(lock_) = 0;
+  size_t queue_tx_calls_ __TA_GUARDED(lock_) = 0;
+  size_t get_bti_calls_ __TA_GUARDED(lock_) = 0;
+  GetBtiHandler get_bti_handler_ __TA_GUARDED(lock_);
+  StartHandler start_handler_ __TA_GUARDED(lock_);
+  QueueTxHandler queue_tx_handler_ __TA_GUARDED(lock_);
+  SetParamHandler set_param_handler_ __TA_GUARDED(lock_);
+  std::vector<SetParamCall> set_param_calls_ __TA_GUARDED(lock_);
+
   compat::BanjoServer banjo_server_{ZX_PROTOCOL_ETHERNET_IMPL, this, &ethernet_impl_protocol_ops_};
 };
 
 class NetdeviceMigrationTestEnvironment : public fdf_testing::Environment {
  public:
   zx::result<> Serve(fdf::OutgoingDirectory& to_driver_vfs) override {
-    device_server_.Initialize(component::kDefaultInstance, {}, mock_ethernet_.GetBanjoConfig());
+    device_server_.Initialize(component::kDefaultInstance, {}, fake_ethernet_.GetBanjoConfig());
     if (zx_status_t status =
             device_server_.Serve(fdf::Dispatcher::GetCurrent()->async_dispatcher(), &to_driver_vfs);
         status != ZX_OK) {
@@ -180,11 +570,11 @@ class NetdeviceMigrationTestEnvironment : public fdf_testing::Environment {
     return zx::ok();
   }
 
-  MockEthernetImpl& MockEthernet() { return mock_ethernet_; }
+  FakeEthernetImpl& FakeEthernet() { return fake_ethernet_; }
 
  private:
   compat::DeviceServer device_server_;
-  MockEthernetImpl mock_ethernet_;
+  FakeEthernetImpl fake_ethernet_;
 };
 
 class TestConfig final {
@@ -195,9 +585,14 @@ class TestConfig final {
 
 class NetdeviceMigrationTest : public ::testing::Test {
  protected:
+  static constexpr zx::duration kWaitTimeout = zx::sec(30);
+
   void TearDown() override {
+    fake_network_device_ifc_.ClearHandlers();
+    RunWithFakeEthernet([](FakeEthernetImpl& fake_ethernet) { fake_ethernet.ClearHandlers(); });
     StopDriver();
-    mock_network_device_ifc_.Shutdown();
+    EXPECT_OK(fake_network_device_ifc_.DrainDispatcher(zx::deadline_after(kWaitTimeout)));
+    fake_network_device_ifc_.Shutdown();
   }
 
   zx::result<> StartDriver() {
@@ -241,36 +636,42 @@ class NetdeviceMigrationTest : public ::testing::Test {
   }
 
   void SetUpWithFeatures(uint32_t features) {
-    RunWithMockEthernet([&](MockEthernetImpl& mock_ethernet) {
-      EXPECT_CALL(mock_ethernet, EthernetImplQuery(0, testing::_))
-          .WillOnce([features](uint32_t options, ethernet_info_t* out_info) -> zx_status_t {
-            *out_info = {
-                .features = features,
-                .mtu = ETH_MTU_SIZE,
-                .mac = {0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF},
-                .netbuf_size = kNetbufSz,
-            };
-            return ZX_OK;
-          });
+    RunWithFakeEthernet([&](FakeEthernetImpl& fake_ethernet) {
+      fake_ethernet.SetInfo({
+          .features = features,
+          .mtu = ETH_MTU_SIZE,
+          .mac = {0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF},
+          .netbuf_size = kNetbufSz,
+      });
     });
     ASSERT_OK(StartDriver().status_value());
+    RunWithFakeEthernet(
+        [](FakeEthernetImpl& fake_ethernet) { EXPECT_EQ(fake_ethernet.query_calls(), 1u); });
 
-    ConnectToNetDevice();
+    ASSERT_NO_FATAL_FAILURE(ConnectToNetDevice());
 
-    EXPECT_CALL(mock_network_device_ifc_, AddPort)
-        .Times(1)
-        .WillOnce([this](netdev::wire::NetworkDeviceIfcAddPortRequest* request, fdf::Arena& arena,
-                         MockNetworkDeviceIfc::AddPortCompleter::Sync& completer) {
+    fit::deferred_callback clear_add_port = ScopedNetworkDeviceHandler(
+        &FakeNetworkDeviceIfc::SetAddPortHandler,
+        [this](netdev::wire::NetworkDeviceIfcAddPortRequest* request, fdf::Arena& arena,
+               FakeNetworkDeviceIfc::AddPortCompleter::Sync& completer) {
           EXPECT_EQ(request->id, netdevice_migration::NetdeviceMigration::kPortId);
+          if (port_client_.is_valid() || !request->port.is_valid()) {
+            ADD_FAILURE() << "Unexpected or invalid AddPort request";
+            completer.buffer(arena).Reply(ZX_ERR_BAD_STATE);
+            return;
+          }
           port_client_.Bind(std::move(request->port));
           completer.buffer(arena).Reply(ZX_OK);
         });
 
     fdf::Arena arena(0u);
     fdf::WireUnownedResult result =
-        netdevice_client_.buffer(arena)->Init(mock_network_device_ifc_.Serve());
+        netdevice_client_.buffer(arena)->Init(fake_network_device_ifc_.Serve());
     ASSERT_OK(result.status());
     ASSERT_OK(result->s);
+    clear_add_port.call();
+    ASSERT_EQ(fake_network_device_ifc_.add_port_calls(), 1u);
+    ASSERT_TRUE(port_client_.is_valid());
   }
 
   // Perform all the steps necessary to trigger a call to EthernetImpl::Start
@@ -305,6 +706,64 @@ class NetdeviceMigrationTest : public ::testing::Test {
     ASSERT_OK(result->s);
   }
 
+  static bool CheckTxNetbuf(uint32_t options, const ethernet_netbuf_t* netbuf,
+                            const uint8_t* data_buffer, size_t data_size, bool expect_phys,
+                            ethernet_impl_queue_tx_callback callback) {
+    EXPECT_EQ(options, 0u);
+    if (netbuf == nullptr || callback == nullptr) {
+      ADD_FAILURE() << "EthernetImplQueueTx called with null netbuf or callback";
+      return false;
+    }
+    EXPECT_EQ(netbuf->data_buffer, data_buffer);
+    EXPECT_EQ(netbuf->data_size, data_size);
+    EXPECT_EQ(netbuf->flags, 0u);
+    EXPECT_EQ(netbuf->reserved, 0);
+    if (expect_phys) {
+      EXPECT_NE(netbuf->phys, 0ul);
+    } else {
+      EXPECT_EQ(netbuf->phys, 0ul);
+    }
+    return true;
+  }
+
+  template <typename Handler>
+  [[nodiscard]] fit::deferred_callback ScopedNetworkDeviceHandler(
+      void (FakeNetworkDeviceIfc::*setter)(Handler), std::type_identity_t<Handler> handler) {
+    (fake_network_device_ifc_.*setter)(std::move(handler));
+    return fit::defer_callback([this, setter] { (fake_network_device_ifc_.*setter)(nullptr); });
+  }
+
+  template <typename Handler>
+  [[nodiscard]] fit::deferred_callback ScopedEthernetHandler(
+      void (FakeEthernetImpl::*setter)(Handler), std::type_identity_t<Handler> handler) {
+    RunWithFakeEthernet(
+        [&](FakeEthernetImpl& fake_ethernet) { (fake_ethernet.*setter)(std::move(handler)); });
+    return fit::defer_callback([this, setter] {
+      RunWithFakeEthernet(
+          [setter](FakeEthernetImpl& fake_ethernet) { (fake_ethernet.*setter)(nullptr); });
+    });
+  }
+
+  [[nodiscard]] fit::deferred_callback ExpectOnlinePortStatusChanged(
+      libsync::Completion& completion) {
+    return ScopedNetworkDeviceHandler(
+        &FakeNetworkDeviceIfc::SetPortStatusChangedHandler,
+        [&completion](netdev::wire::NetworkDeviceIfcPortStatusChangedRequest* request) {
+          EXPECT_EQ(request->id, netdevice_migration::NetdeviceMigration::kPortId);
+          EXPECT_TRUE(request->new_status.has_flags());
+          if (request->new_status.has_flags()) {
+            EXPECT_EQ(request->new_status.flags(),
+                      fuchsia_hardware_network::wire::StatusFlags::kOnline);
+          }
+          EXPECT_TRUE(request->new_status.has_mtu());
+          if (request->new_status.has_mtu()) {
+            EXPECT_EQ(request->new_status.mtu(), ETH_MTU_SIZE);
+          }
+          EXPECT_FALSE(request->wake_lease.is_valid());
+          completion.Signal();
+        });
+  }
+
   // Use a helper method rather than a parameterized test so that we can leverage test fixtures for
   // alternate SetUp() implementations (parameterized tests can only use one test fixture).
   void QueueTx(bool has_phys) {
@@ -324,41 +783,37 @@ class NetdeviceMigrationTest : public ::testing::Test {
     netdev::wire::TxBuffer buf = {
         .id = kBufId,
         .data = fidl::VectorView<netdev::wire::BufferRegion>::FromExternal(&region, 1)};
-    RunWithMockEthernet([&](MockEthernetImpl& mock_ethernet) {
-      EXPECT_CALL(
-          mock_ethernet,
-          EthernetImplQueueTx(0,
-                              testing::Pointee(testing::FieldsAre(
-                                  testing::A<const uint8_t*>(), region.length,
-                                  testing::A<zx_paddr_t>(), static_cast<short>(0u), 0)),
-                              testing::An<ethernet_impl_queue_tx_callback>(), testing::A<void*>()))
-          .WillOnce([has_phys, vmo_start](uint32_t options, ethernet_netbuf_t* netbuf,
-                                          ethernet_impl_queue_tx_callback callback, void* cookie) {
-            ASSERT_EQ(netbuf->data_buffer, vmo_start);
-            ASSERT_EQ(netbuf->data_size, ETH_MTU_SIZE);
-            if (has_phys) {
-              ASSERT_NE(netbuf->phys, 0ul);
-            } else {
-              ASSERT_EQ(netbuf->phys, 0ul);
-            }
-            callback(cookie, ZX_OK, netbuf);
-          });
-    });
-    libsync::Completion completed_tx;
-    EXPECT_CALL(MockNetworkDevice(), CompleteTx)
-        .Times(1)
-        .WillOnce([&](netdev::wire::NetworkDeviceIfcCompleteTxRequest* request, fdf::Arena& arena,
-                      MockNetworkDeviceIfc::CompleteTxCompleter::Sync& completer) {
-          EXPECT_EQ(request->tx.size(), 1u);
-          EXPECT_EQ(request->tx[0].id, kBufId);
-          EXPECT_EQ(request->tx[0].status, ZX_OK);
-          completed_tx.Signal();
+    fit::deferred_callback clear_handler = ScopedEthernetHandler(
+        &FakeEthernetImpl::SetQueueTxHandler,
+        [has_phys, vmo_start, length = region.length](uint32_t options, ethernet_netbuf_t* netbuf,
+                                                      ethernet_impl_queue_tx_callback callback,
+                                                      void* cookie) {
+          if (!CheckTxNetbuf(options, netbuf, vmo_start, length, has_phys, callback)) {
+            return;
+          }
+          callback(cookie, ZX_OK, netbuf);
         });
+    libsync::Completion completed_tx;
+    fit::deferred_callback clear_complete_tx =
+        ScopedNetworkDeviceHandler(&FakeNetworkDeviceIfc::SetCompleteTxHandler,
+                                   [&](netdev::wire::NetworkDeviceIfcCompleteTxRequest* request) {
+                                     EXPECT_EQ(request->tx.size(), 1u);
+                                     if (!request->tx.empty()) {
+                                       EXPECT_EQ(request->tx[0].id, kBufId);
+                                       EXPECT_EQ(request->tx[0].status, ZX_OK);
+                                     }
+                                     completed_tx.Signal();
+                                   });
     fdf::Arena arena(0u);
-    EXPECT_TRUE(netdevice_client_.buffer(arena)
-                    ->QueueTx(fidl::VectorView<netdev::wire::TxBuffer>::FromExternal(&buf, 1))
-                    .ok());
-    completed_tx.Wait();
+    ASSERT_OK(netdevice_client_.buffer(arena)
+                  ->QueueTx(fidl::VectorView<netdev::wire::TxBuffer>::FromExternal(&buf, 1))
+                  .status());
+    ASSERT_OK(completed_tx.Wait(zx::deadline_after(kWaitTimeout)));
+    clear_complete_tx.call();
+    clear_handler.call();
+    EXPECT_EQ(FakeNetworkDevice().complete_tx_calls(), 1u);
+    RunWithFakeEthernet(
+        [](FakeEthernetImpl& fake_ethernet) { EXPECT_EQ(fake_ethernet.queue_tx_calls(), 1u); });
   }
 
   enum class QueueRxBehavior : uint8_t {
@@ -380,23 +835,19 @@ class NetdeviceMigrationTest : public ::testing::Test {
       return std::ranges::find(expectations, expectation) != expectations.end();
     };
 
-    auto ethernet_impl_start_done = std::make_shared<libsync::Completion>();
+    libsync::Completion ethernet_impl_start_done;
+    fit::deferred_callback clear_start_handler;
     if (!queued_rx_space_ && has_expectation(QueueRxBehavior::kExpectEthernetStart)) {
       // The call to Ethernet.Start is deferred to the first call to QueueRxSpace to ensure there
       // are receive buffers available as soon as Start is called. After the first call it is not
       // expected to be called again.
-      RunWithMockEthernet([&](MockEthernetImpl& mock_ethernet) {
-        EXPECT_CALL(mock_ethernet, EthernetImplStart)
-            .WillOnce([this, ethernet_impl_start_done](const ethernet_ifc_protocol_t* ifc) {
-              ethernet_ifc_client_ = ddk::EthernetIfcProtocolClient(ifc);
-              ethernet_impl_start_done->Signal();
-              return ZX_OK;
-            });
-      });
+      clear_start_handler = ScopedEthernetHandler(
+          &FakeEthernetImpl::SetStartHandler, [&](const ethernet_ifc_protocol_t* ifc) {
+            ethernet_ifc_client_ = ddk::EthernetIfcProtocolClient(ifc);
+            ethernet_impl_start_done.Signal();
+            return ZX_OK;
+          });
       queued_rx_space_ = true;
-    } else {
-      // Not actually done but any wait on this completion should immediately succeed.
-      ethernet_impl_start_done->Signal();
     }
     size_t rx_space_before = 0;
     if (has_expectation(QueueRxBehavior::kExpectQueueSuccess)) {
@@ -425,7 +876,13 @@ class NetdeviceMigrationTest : public ::testing::Test {
       ASSERT_EQ(rx_space, rx_space_before + buffers_count)
           << "Never reached expected amount of rx space";
     }
-    ASSERT_OK(ethernet_impl_start_done->Wait(zx::deadline_after(zx::sec(10))));
+    if (clear_start_handler) {
+      ASSERT_OK(ethernet_impl_start_done.Wait(zx::deadline_after(kWaitTimeout)));
+      clear_start_handler.call();
+      ASSERT_TRUE(ethernet_ifc_client_.is_valid());
+      RunWithFakeEthernet(
+          [](FakeEthernetImpl& fake_ethernet) { EXPECT_EQ(fake_ethernet.start_calls(), 1u); });
+    }
   }
 
   void RunWithDriver(fit::callback<void(netdevice_migration::NetdeviceMigration&)> callback) {
@@ -438,9 +895,9 @@ class NetdeviceMigrationTest : public ::testing::Test {
       callback(helper);
     });
   }
-  void RunWithMockEthernet(fit::callback<void(MockEthernetImpl&)> callback) {
+  void RunWithFakeEthernet(fit::callback<void(FakeEthernetImpl&)> callback) {
     driver_test_.RunInEnvironmentTypeContext(
-        [&](NetdeviceMigrationTestEnvironment& env) { callback(env.MockEthernet()); });
+        [&](NetdeviceMigrationTestEnvironment& env) { callback(env.FakeEthernet()); });
   }
 
   fdf::WireSyncClient<netdev::NetworkDeviceImpl>& NetDeviceClient() { return netdevice_client_; }
@@ -455,9 +912,7 @@ class NetdeviceMigrationTest : public ::testing::Test {
     return fdf::WireSyncClient<netdev::MacAddr>(std::move(mac->mac_ifc));
   }
 
-  testing::StrictMock<MockNetworkDeviceIfc>& MockNetworkDevice() {
-    return mock_network_device_ifc_;
-  }
+  FakeNetworkDeviceIfc& FakeNetworkDevice() { return fake_network_device_ifc_; }
 
  private:
   bool IsDriverRunning() {
@@ -469,7 +924,7 @@ class NetdeviceMigrationTest : public ::testing::Test {
 
   fdf_testing::BackgroundDriverTest<TestConfig> driver_test_;
 
-  testing::StrictMock<MockNetworkDeviceIfc> mock_network_device_ifc_;
+  FakeNetworkDeviceIfc fake_network_device_ifc_;
   fdf::WireSyncClient<netdev::NetworkDeviceImpl> netdevice_client_;
   fdf::WireSyncClient<netdev::NetworkPort> port_client_;
   ddk::EthernetIfcProtocolClient ethernet_ifc_client_;
@@ -480,29 +935,29 @@ class NetdeviceMigrationTest : public ::testing::Test {
 class NetdeviceMigrationDefaultSetupTest : public NetdeviceMigrationTest {
  protected:
   void SetUp() override {
-    NetdeviceMigrationTest::SetUp();
-    SetUpWithFeatures(0);
+    ASSERT_NO_FATAL_FAILURE(NetdeviceMigrationTest::SetUp());
+    ASSERT_NO_FATAL_FAILURE(SetUpWithFeatures(0));
   }
 };
 
 class NetdeviceMigrationEthernetDmaSetupTest : public NetdeviceMigrationTest {
  protected:
   void SetUp() override {
-    RunWithMockEthernet([&](MockEthernetImpl& mock_ethernet) {
-      EXPECT_CALL(mock_ethernet, EthernetImplGetBti(testing::_))
-          .WillOnce([](zx::bti* out_bti) -> zx_status_t {
-            return fake_bti_create(out_bti->reset_and_get_address());
-          });
-    });
-    SetUpWithFeatures(ETHERNET_FEATURE_DMA);
+    fit::deferred_callback clear_bti_handler = ScopedEthernetHandler(
+        &FakeEthernetImpl::SetGetBtiHandler,
+        [](zx::bti* out_bti) { EXPECT_OK(fake_bti_create(out_bti->reset_and_get_address())); });
+    ASSERT_NO_FATAL_FAILURE(SetUpWithFeatures(ETHERNET_FEATURE_DMA));
+    clear_bti_handler.call();
+    RunWithFakeEthernet(
+        [](FakeEthernetImpl& fake_ethernet) { EXPECT_EQ(fake_ethernet.get_bti_calls(), 1u); });
   }
 };
 
 class NetdeviceMigrationEthernetSetupTest : public NetdeviceMigrationDefaultSetupTest {
  protected:
   void SetUp() override {
-    NetdeviceMigrationDefaultSetupTest::SetUp();
-    StartEthernet();
+    ASSERT_NO_FATAL_FAILURE(NetdeviceMigrationDefaultSetupTest::SetUp());
+    ASSERT_NO_FATAL_FAILURE(StartEthernet());
   }
 };
 
@@ -545,7 +1000,7 @@ class PortClassSetupTest : public NetdeviceMigrationTest,
 
 TEST_P(PortClassSetupTest, PortClassTest) {
   const PortClassTestCase test_case = GetParam();
-  SetUpWithFeatures(test_case.features);
+  ASSERT_NO_FATAL_FAILURE(SetUpWithFeatures(test_case.features));
   RunWithHelper([&](netdevice_migration::NetdeviceMigrationTestHelper& helper) {
     const fuchsia_hardware_network::PortBaseInfo port_info = helper.PortInfo();
     ASSERT_EQ(test_case.expected_port_class, port_info.port_class());
@@ -596,16 +1051,24 @@ TEST_F(NetdeviceMigrationDefaultSetupTest, NetworkDeviceImplStartStop) {
           .name = "stop",
       },
   };
+  RunWithFakeEthernet(
+      [](FakeEthernetImpl& fake_ethernet) { EXPECT_EQ(fake_ethernet.stop_calls(), 0u); });
   for (const auto& step : kTestSteps) {
     SCOPED_TRACE(step.name);
+    size_t stop_calls_before = 0;
+    RunWithFakeEthernet(
+        [&](FakeEthernetImpl& fake_ethernet) { stop_calls_before = fake_ethernet.stop_calls(); });
     if (step.start_status.has_value()) {
       ASSERT_NO_FATAL_FAILURE(NetdevImplStart(step.start_status.value()));
-    } else {
-      RunWithMockEthernet([&](MockEthernetImpl& mock_ethernet) {
-        EXPECT_CALL(mock_ethernet, EthernetImplStop()).Times(1);
+      RunWithFakeEthernet([&](FakeEthernetImpl& fake_ethernet) {
+        EXPECT_EQ(fake_ethernet.stop_calls(), stop_calls_before);
       });
+    } else {
       fdf::Arena arena(0u);
       ASSERT_OK(NetDeviceClient().buffer(arena)->Stop().status());
+      RunWithFakeEthernet([&](FakeEthernetImpl& fake_ethernet) {
+        EXPECT_EQ(fake_ethernet.stop_calls(), stop_calls_before + 1);
+      });
     }
     RunWithHelper([&](netdevice_migration::NetdeviceMigrationTestHelper& helper) {
       EXPECT_EQ(helper.IsTxStarted(), step.device_started);
@@ -623,21 +1086,12 @@ TEST_F(NetdeviceMigrationEthernetSetupTest, EthernetIfcStatus) {
   EXPECT_EQ(result->status.flags(), fuchsia_hardware_network::wire::StatusFlags{});
 
   libsync::Completion port_status_changed;
-  EXPECT_CALL(MockNetworkDevice(),
-              PortStatusChanged(
-                  testing::Pointee(testing::FieldsAre(
-                      netdevice_migration::NetdeviceMigration::kPortId,
-                      testing::AllOf(
-                          testing::Property(&fuchsia_hardware_network::wire::PortStatus::flags,
-                                            fuchsia_hardware_network::wire::StatusFlags::kOnline),
-                          testing::Property(&fuchsia_hardware_network::wire::PortStatus::mtu,
-                                            ETH_MTU_SIZE)),
-                      testing::Property(&zx::eventpair::is_valid, false))),
-                  testing::_, testing::_))
-      .WillOnce([&] { port_status_changed.Signal(); });
+  fit::deferred_callback clear_port_status = ExpectOnlinePortStatusChanged(port_status_changed);
 
   EthernetIfcClient().Status(ETHERNET_STATUS_ONLINE);
-  port_status_changed.Wait();
+  ASSERT_OK(port_status_changed.Wait(zx::deadline_after(kWaitTimeout)));
+  clear_port_status.call();
+  EXPECT_EQ(FakeNetworkDevice().port_status_changed_calls(), 1u);
 
   result = PortClient().buffer(arena)->GetStatus();
   ASSERT_OK(result.status());
@@ -647,38 +1101,30 @@ TEST_F(NetdeviceMigrationEthernetSetupTest, EthernetIfcStatus) {
 
 TEST_F(NetdeviceMigrationDefaultSetupTest, EthernetIfcStatusCalledFromEthernetImplStart) {
   libsync::Completion eth_started;
-  RunWithMockEthernet([&](MockEthernetImpl& mock_ethernet) {
-    EXPECT_CALL(mock_ethernet, EthernetImplStart)
-        .WillOnce([&](const ethernet_ifc_protocol_t* proto) -> zx_status_t {
-          auto client = ddk::EthernetIfcProtocolClient(proto);
-          client.Status(ETHERNET_STATUS_ONLINE);
-          eth_started.Signal();
-          return ZX_OK;
-        });
-  });
+  fit::deferred_callback clear_start_handler = ScopedEthernetHandler(
+      &FakeEthernetImpl::SetStartHandler, [&](const ethernet_ifc_protocol_t* proto) -> zx_status_t {
+        auto client = ddk::EthernetIfcProtocolClient(proto);
+        client.Status(ETHERNET_STATUS_ONLINE);
+        eth_started.Signal();
+        return ZX_OK;
+      });
   libsync::Completion port_status_changed;
-  EXPECT_CALL(MockNetworkDevice(),
-              PortStatusChanged(
-                  testing::Pointee(testing::FieldsAre(
-                      netdevice_migration::NetdeviceMigration::kPortId,
-                      testing::AllOf(
-                          testing::Property(&fuchsia_hardware_network::wire::PortStatus::flags,
-                                            fuchsia_hardware_network::wire::StatusFlags::kOnline),
-                          testing::Property(&fuchsia_hardware_network::wire::PortStatus::mtu,
-                                            ETH_MTU_SIZE)),
-                      testing::Property(&zx::eventpair::is_valid, false))),
-                  testing::_, testing::_))
-      .WillOnce([&] { port_status_changed.Signal(); });
+  fit::deferred_callback clear_port_status = ExpectOnlinePortStatusChanged(port_status_changed);
 
   ASSERT_NO_FATAL_FAILURE(NetdevImplPrepareVmo(kVmoId));
   ASSERT_NO_FATAL_FAILURE(NetdevImplStart(ZX_OK));
   // We don't need to provide any buffers. Just calling QueueRxSpace will trigger Ethernet start.
   // Provide an empty list of expectations so that the QueueRxSpace method doesn't overwrite our
-  // expectation above.
+  // start handler above.
   ASSERT_NO_FATAL_FAILURE(QueueRxSpace({}, 0, {}));
 
-  eth_started.Wait();
-  port_status_changed.Wait();
+  ASSERT_OK(eth_started.Wait(zx::deadline_after(kWaitTimeout)));
+  clear_start_handler.call();
+  ASSERT_OK(port_status_changed.Wait(zx::deadline_after(kWaitTimeout)));
+  clear_port_status.call();
+  EXPECT_EQ(FakeNetworkDevice().port_status_changed_calls(), 1u);
+  RunWithFakeEthernet(
+      [](FakeEthernetImpl& fake_ethernet) { EXPECT_EQ(fake_ethernet.start_calls(), 1u); });
 
   fdf::Arena arena(0u);
   fdf::WireUnownedResult result = PortClient().buffer(arena)->GetStatus();
@@ -725,31 +1171,28 @@ TEST_F(NetdeviceMigrationEthernetDmaSetupTest, NetworkDeviceImplPrepareReleaseVm
 }
 
 TEST_F(NetdeviceMigrationTest, NetworkDeviceDoesNotGetBtiIfEthDoesNotSupportDma) {
-  RunWithMockEthernet([&](MockEthernetImpl& mock_ethernet) {
-    EXPECT_CALL(mock_ethernet, EthernetImplQuery(0, testing::_))
-        .WillOnce([](uint32_t options, ethernet_info_t* out_info) -> zx_status_t {
-          *out_info = {
-              .features = 0,
-              .netbuf_size = sizeof(ethernet_netbuf_t),
-          };
-          return ZX_OK;
-        });
-    EXPECT_CALL(mock_ethernet, EthernetImplGetBti(testing::_)).Times(0);
+  RunWithFakeEthernet([](FakeEthernetImpl& fake_ethernet) {
+    fake_ethernet.SetInfo({
+        .features = 0,
+        .netbuf_size = sizeof(ethernet_netbuf_t),
+    });
   });
   ASSERT_OK(StartDriver().status_value());
+  RunWithFakeEthernet([](FakeEthernetImpl& fake_ethernet) {
+    EXPECT_EQ(fake_ethernet.query_calls(), 1u);
+    EXPECT_EQ(fake_ethernet.get_bti_calls(), 0u);
+  });
 }
 
 TEST_F(NetdeviceMigrationTest, InvalidNetbufSzRemovesDriver) {
-  RunWithMockEthernet([&](MockEthernetImpl& mock_ethernet) {
-    EXPECT_CALL(mock_ethernet, EthernetImplQuery(0, testing::_))
-        .WillOnce([](uint32_t options, ethernet_info_t* out_info) -> zx_status_t {
-          *out_info = {
-              .netbuf_size = sizeof(ethernet_netbuf_t) / 2,
-          };
-          return ZX_OK;
-        });
+  RunWithFakeEthernet([](FakeEthernetImpl& fake_ethernet) {
+    fake_ethernet.SetInfo({
+        .netbuf_size = sizeof(ethernet_netbuf_t) / 2,
+    });
   });
   EXPECT_EQ(StartDriver().status_value(), ZX_ERR_NOT_SUPPORTED);
+  RunWithFakeEthernet(
+      [](FakeEthernetImpl& fake_ethernet) { EXPECT_EQ(fake_ethernet.query_calls(), 1u); });
 }
 
 TEST_F(NetdeviceMigrationDefaultSetupTest, ObservesNetbufSz) {
@@ -786,19 +1229,20 @@ TEST_F(NetdeviceMigrationDefaultSetupTest, NetworkDeviceImplQueueRxSpace) {
       },
   };
   // An unstarted netdevice will immediately return queued buffers.
-  std::latch completed_rx(std::size(spaces));
-  EXPECT_CALL(
-      MockNetworkDevice(),
-      CompleteRx(testing::Pointee(testing::Field(
-                     &netdev::wire::NetworkDeviceIfcCompleteRxRequest::rx, testing::SizeIs(1))),
-                 testing::_, testing::_))
-      .Times(std::size(spaces))
-      .WillRepeatedly([&] { completed_rx.count_down(); });
+  BoundedCountdown completed_rx(std::size(spaces));
+  fit::deferred_callback clear_complete_rx =
+      ScopedNetworkDeviceHandler(&FakeNetworkDeviceIfc::SetCompleteRxHandler,
+                                 [&](netdev::wire::NetworkDeviceIfcCompleteRxRequest* request) {
+                                   EXPECT_EQ(request->rx.size(), 1u);
+                                   completed_rx.CountDown();
+                                 });
 
   // Do not expect anything from QueueRxSpace here, it shouldn't do anything other than returns the
   // buffers before Start is called.
   ASSERT_NO_FATAL_FAILURE(QueueRxSpace(spaces, std::size(spaces), {}));
-  completed_rx.wait();
+  ASSERT_OK(completed_rx.Wait(zx::deadline_after(kWaitTimeout)));
+  clear_complete_rx.call();
+  EXPECT_EQ(FakeNetworkDevice().complete_rx_calls(), std::size(spaces));
 
   ASSERT_NO_FATAL_FAILURE(NetdevImplStart(ZX_OK));
   RunWithHelper([&](netdevice_migration::NetdeviceMigrationTestHelper& helper) {
@@ -832,8 +1276,8 @@ TEST_P(QueueRxSpaceFailedPreconditionTest, RemovesDriver) {
   };
   AssertDriverIsRunning();
   ASSERT_NO_FATAL_FAILURE(NetdevImplStart(ZX_OK));
-  // CompleteRx will not be called so set no call expectations. Also don't set any expectations for
-  // the QueueRxSpace helper method since nothing should be called when the input is not valid.
+  // CompleteRx will not be called so do not set a CompleteRx handler. Also don't set expectations
+  // in QueueRxSpace since nothing should be called when the input is not valid.
   ASSERT_NO_FATAL_FAILURE(QueueRxSpace(spaces, std::size(spaces), {}));
   WaitUntilDriverIsNotRunning();
 }
@@ -867,24 +1311,30 @@ TEST_F(NetdeviceMigrationDefaultSetupTest, EthernetIfcRecv) {
   ASSERT_NO_FATAL_FAILURE(QueueRxSpace(spaces, std::size(spaces)));
   constexpr uint8_t rcvd[] = {0, 1, 2, 3, 4, 5, 6, 7};
   libsync::Completion completed_rx;
-  EXPECT_CALL(MockNetworkDevice(), CompleteRx)
-      .WillOnce([&](netdev::wire::NetworkDeviceIfcCompleteRxRequest* request, fdf::Arena& arena,
-                    MockNetworkDeviceIfc::CompleteRxCompleter::Sync& completer) {
-        ASSERT_EQ(request->rx.size(), std::size(spaces));
-        EXPECT_EQ(request->rx[0].meta.port, netdevice_migration::NetdeviceMigration::kPortId);
-        EXPECT_EQ(request->rx[0].meta.flags,
-                  static_cast<uint32_t>(fuchsia_hardware_network::wire::RxFlags{}));
-        EXPECT_EQ(request->rx[0].meta.frame_type,
-                  fuchsia_hardware_network::wire::FrameType::kEthernet);
-        EXPECT_EQ(request->rx[0].data.size(), 1u);
-        EXPECT_EQ(request->rx[0].data[0].id, kSpaceId);
-        EXPECT_EQ(request->rx[0].data[0].offset, 0u);
-        EXPECT_EQ(request->rx[0].data[0].length, std::size(rcvd));
+  fit::deferred_callback clear_complete_rx = ScopedNetworkDeviceHandler(
+      &FakeNetworkDeviceIfc::SetCompleteRxHandler,
+      [&](netdev::wire::NetworkDeviceIfcCompleteRxRequest* request) {
+        EXPECT_EQ(request->rx.size(), std::size(spaces));
+        if (!request->rx.empty()) {
+          EXPECT_EQ(request->rx[0].meta.port, netdevice_migration::NetdeviceMigration::kPortId);
+          EXPECT_EQ(request->rx[0].meta.flags,
+                    static_cast<uint32_t>(fuchsia_hardware_network::wire::RxFlags{}));
+          EXPECT_EQ(request->rx[0].meta.frame_type,
+                    fuchsia_hardware_network::wire::FrameType::kEthernet);
+          EXPECT_EQ(request->rx[0].data.size(), 1u);
+          if (!request->rx[0].data.empty()) {
+            EXPECT_EQ(request->rx[0].data[0].id, kSpaceId);
+            EXPECT_EQ(request->rx[0].data[0].offset, 0u);
+            EXPECT_EQ(request->rx[0].data[0].length, std::size(rcvd));
+          }
+        }
         completed_rx.Signal();
       });
 
   EthernetIfcClient().Recv(rcvd, sizeof(rcvd), 0);
-  completed_rx.Wait();
+  ASSERT_OK(completed_rx.Wait(zx::deadline_after(kWaitTimeout)));
+  clear_complete_rx.call();
+  EXPECT_EQ(FakeNetworkDevice().complete_rx_calls(), 1u);
 
   RunWithHelper([&](netdevice_migration::NetdeviceMigrationTestHelper& helper) {
     helper.WithVmoStore<void>([&rcvd](auto& vmo_store) {
@@ -900,7 +1350,7 @@ TEST_F(NetdeviceMigrationDefaultSetupTest, EthernetIfcRecv) {
 
 TEST_F(NetdeviceMigrationEthernetSetupTest, EthernetIfcRecvNoBuffers) {
   constexpr uint8_t bytes[] = {0, 1, 2, 3, 4, 5, 6, 7};
-  // CompleteRx will not be called so do not set mock expectation.
+  // CompleteRx will not be called so do not set a handler.
   EthernetIfcClient().Recv(bytes, sizeof(bytes), 0);
 }
 
@@ -933,7 +1383,7 @@ TEST_P(RecvFailedPreconditionTest, RemovesDriver) {
   ASSERT_NO_FATAL_FAILURE(QueueRxSpace(spaces, std::size(spaces)));
   uint8_t bytes[input.buf_len];
   AssertDriverIsRunning();
-  // CompleteRx will not be called so do not set mock expectation.
+  // CompleteRx will not be called so do not set a handler.
   EthernetIfcClient().Recv(bytes, input.buf_len, 0);
   WaitUntilDriverIsNotRunning();
 }
@@ -1020,20 +1470,24 @@ TEST_P(FillTxQueueTest, Succeeds) {
   std::unordered_multiset<uint32_t> expected_tx_ids;
   std::mutex expectations_mutex;
 
-  // Use a latch to ensure that the test only continues after a certain number of CompleteTx calls.
-  std::latch all_transmissions_completed(input.tx_queue_calls * input.buffer_count);
-  EXPECT_CALL(MockNetworkDevice(), CompleteTx)
-      .WillRepeatedly([&](netdev::wire::NetworkDeviceIfcCompleteTxRequest* request,
-                          fdf::Arena& arena,
-                          MockNetworkDeviceIfc::CompleteTxCompleter::Sync& completer) {
-        ASSERT_EQ(request->tx.size(), 1u);
-        EXPECT_OK(request->tx[0].status);
-        std::scoped_lock lock(expectations_mutex);
-        auto expected_id = expected_tx_ids.find(request->tx[0].id);
-        ASSERT_NE(expected_id, expected_tx_ids.end());
-        expected_tx_ids.erase(expected_id);
-        all_transmissions_completed.count_down();
-      });
+  // Ensure that the test only continues after the expected number of CompleteTx calls.
+  BoundedCountdown all_transmissions_completed(static_cast<size_t>(input.tx_queue_calls) *
+                                               input.buffer_count);
+  fit::deferred_callback clear_complete_tx =
+      ScopedNetworkDeviceHandler(&FakeNetworkDeviceIfc::SetCompleteTxHandler,
+                                 [&](netdev::wire::NetworkDeviceIfcCompleteTxRequest* request) {
+                                   EXPECT_EQ(request->tx.size(), 1u);
+                                   if (!request->tx.empty()) {
+                                     EXPECT_OK(request->tx[0].status);
+                                     std::scoped_lock lock(expectations_mutex);
+                                     auto expected_id = expected_tx_ids.find(request->tx[0].id);
+                                     EXPECT_NE(expected_id, expected_tx_ids.end());
+                                     if (expected_id != expected_tx_ids.end()) {
+                                       expected_tx_ids.erase(expected_id);
+                                     }
+                                   }
+                                   all_transmissions_completed.CountDown();
+                                 });
 
   ASSERT_NO_FATAL_FAILURE(NetdevImplStart(ZX_OK));
   for (uint32_t call = 0; call < input.tx_queue_calls; ++call) {
@@ -1053,42 +1507,43 @@ TEST_P(FillTxQueueTest, Succeeds) {
       void* cookie;
     };
     std::vector<CallbackRecord> callbacks;
-    std::latch all_transmissions_queued(input.buffer_count);
-    RunWithMockEthernet([&](MockEthernetImpl& mock_ethernet) {
-      EXPECT_CALL(
-          mock_ethernet,
-          EthernetImplQueueTx(0,
-                              testing::Pointee(testing::FieldsAre(
-                                  testing::A<const uint8_t*>(), ETH_MTU_SIZE,
-                                  testing::A<zx_paddr_t>(), static_cast<short>(0u), 0)),
-                              testing::An<ethernet_impl_queue_tx_callback>(), testing::A<void*>()))
-          .WillRepeatedly([&](uint32_t options, ethernet_netbuf_t* netbuf,
-                              ethernet_impl_queue_tx_callback callback, void* cookie) {
-            EXPECT_EQ(netbuf->data_buffer, vmo_start);
-            EXPECT_EQ(netbuf->data_size, ETH_MTU_SIZE);
-            EXPECT_EQ(netbuf->phys, 0ul);
-            if (ool.enabled) {
-              callbacks.push_back({.netbuf = netbuf, .cb = callback, .cookie = cookie});
-            } else {
-              callback(cookie, ZX_OK, netbuf);
-            }
-            all_transmissions_queued.count_down();
-          });
-    });
+    BoundedCountdown all_transmissions_queued(input.buffer_count);
+    fit::deferred_callback clear_queue_tx_handler = ScopedEthernetHandler(
+        &FakeEthernetImpl::SetQueueTxHandler,
+        [&](uint32_t options, ethernet_netbuf_t* netbuf, ethernet_impl_queue_tx_callback callback,
+            void* cookie) {
+          if (!CheckTxNetbuf(options, netbuf, vmo_start, ETH_MTU_SIZE, false, callback)) {
+            return;
+          }
+          if (ool.enabled) {
+            callbacks.push_back({.netbuf = netbuf, .cb = callback, .cookie = cookie});
+          } else {
+            callback(cookie, ZX_OK, netbuf);
+          }
+          all_transmissions_queued.CountDown();
+        });
     fdf::Arena arena(0u);
     ASSERT_OK(NetDeviceClient()
                   .buffer(arena)
                   ->QueueTx(fidl::VectorView<netdev::wire::TxBuffer>::FromExternal(
                       buffers, input.buffer_count))
                   .status());
-    all_transmissions_queued.wait();
+    ASSERT_OK(all_transmissions_queued.Wait(zx::deadline_after(kWaitTimeout)));
+    clear_queue_tx_handler.call();
     if (ool.enabled) {
       for (CallbackRecord& callback : callbacks) {
         callback.cb(callback.cookie, ZX_OK, callback.netbuf);
       }
     }
   }
-  all_transmissions_completed.wait();
+  ASSERT_OK(all_transmissions_completed.Wait(zx::deadline_after(kWaitTimeout)));
+  clear_complete_tx.call();
+  EXPECT_EQ(FakeNetworkDevice().complete_tx_calls(),
+            static_cast<size_t>(input.tx_queue_calls) * input.buffer_count);
+  RunWithFakeEthernet([&](FakeEthernetImpl& fake_ethernet) {
+    EXPECT_EQ(fake_ethernet.queue_tx_calls(),
+              static_cast<size_t>(input.tx_queue_calls) * input.buffer_count);
+  });
   std::scoped_lock lock(expectations_mutex);
   EXPECT_TRUE(expected_tx_ids.empty());
 }
@@ -1125,26 +1580,24 @@ TEST_F(NetdeviceMigrationDefaultSetupTest, NetworkDeviceImplQueueTxNotStarted) {
   constexpr uint32_t kBufId = 42;
   netdev::wire::TxBuffer buf = {.id = kBufId};
   libsync::Completion completed_tx;
-  EXPECT_CALL(
-      MockNetworkDevice(),
-      CompleteTx(
-          testing::Field(&netdev::wire::NetworkDeviceIfcCompleteTxRequest::tx,
-                         testing::Property(
-                             &fidl::VectorView<::netdev::wire::TxResult>::get,
-                             testing::AllOf(testing::SizeIs(1),
-                                            testing::Property(
-                                                &std::span<netdev::wire::TxResult>::front,
-                                                testing::FieldsAre(kBufId, ZX_ERR_UNAVAILABLE))))),
-          testing::_, testing::_))
-
-      .Times(1)
-      .WillOnce([&] { completed_tx.Signal(); });
+  fit::deferred_callback clear_complete_tx =
+      ScopedNetworkDeviceHandler(&FakeNetworkDeviceIfc::SetCompleteTxHandler,
+                                 [&](netdev::wire::NetworkDeviceIfcCompleteTxRequest* request) {
+                                   EXPECT_EQ(request->tx.size(), 1u);
+                                   if (!request->tx.empty()) {
+                                     EXPECT_EQ(request->tx[0].id, kBufId);
+                                     EXPECT_STATUS(request->tx[0].status, ZX_ERR_UNAVAILABLE);
+                                   }
+                                   completed_tx.Signal();
+                                 });
   fdf::Arena arena(0u);
-  EXPECT_TRUE(NetDeviceClient()
-                  .buffer(arena)
-                  ->QueueTx(fidl::VectorView<netdev::wire::TxBuffer>::FromExternal(&buf, 1))
-                  .ok());
-  completed_tx.Wait();
+  ASSERT_OK(NetDeviceClient()
+                .buffer(arena)
+                ->QueueTx(fidl::VectorView<netdev::wire::TxBuffer>::FromExternal(&buf, 1))
+                .status());
+  ASSERT_OK(completed_tx.Wait(zx::deadline_after(kWaitTimeout)));
+  clear_complete_tx.call();
+  EXPECT_EQ(FakeNetworkDevice().complete_tx_calls(), 1u);
 }
 
 struct QueueTxFailedPreconditionInput {
@@ -1281,64 +1734,52 @@ TEST_F(NetdeviceMigrationDefaultSetupTest, InvalidMacMode) {
 }
 
 TEST_F(NetdeviceMigrationDefaultSetupTest, MacAddrSetMode) {
-  RunWithMockEthernet([&](MockEthernetImpl& mock_ethernet) {
-    EXPECT_CALL(mock_ethernet,
-                EthernetImplSetParam(ETHERNET_SETPARAM_MULTICAST_PROMISC, 0, nullptr, 0))
-        .WillOnce(
-            [](uint32_t p, int32_t v, const uint8_t* data, size_t data_len) { return ZX_OK; });
-    EXPECT_CALL(mock_ethernet, EthernetImplSetParam(ETHERNET_SETPARAM_PROMISC, 0, nullptr, 0))
-        .WillOnce(
-            [](uint32_t p, int32_t v, const uint8_t* data, size_t data_len) { return ZX_OK; });
-  });
+  fit::deferred_callback clear_handler =
+      ScopedEthernetHandler(&FakeEthernetImpl::SetSetParamHandler,
+                            [](uint32_t, int32_t, const uint8_t*, size_t) { return ZX_OK; });
   fdf::Arena arena(0u);
-  fidl::VectorView<fuchsia_net::wire::MacAddress> mac_filter(
-      arena, netdevice_migration::NetdeviceMigration::kMulticastFilterMax);
+  constexpr size_t kFilterCount = netdevice_migration::NetdeviceMigration::kMulticastFilterMax;
+  fidl::VectorView<fuchsia_net::wire::MacAddress> mac_filter(arena, kFilterCount);
+  std::vector<uint8_t> expected_macs;
+  expected_macs.reserve(kFilterCount * ETH_MAC_SIZE);
   for (size_t i = 0; i < mac_filter.size(); ++i) {
     // Fill up each mac address with {i, i + 1, i + 2, ...} to have some distinct test data.
     std::iota(std::begin(mac_filter[i].octets), std::end(mac_filter[i].octets), i);
+    expected_macs.insert(expected_macs.end(), mac_filter[i].octets.begin(),
+                         mac_filter[i].octets.end());
   }
-  auto mcast_macs_match = [&](const uint8_t* data) -> bool {
-    const uint8_t* addr = data;
-    for (auto& mac : mac_filter) {
-      if (std::memcmp(mac.octets.data(), addr, ETH_MAC_SIZE) != 0) {
-        return false;
-      }
-      addr += ETH_MAC_SIZE;
-    }
-    return true;
-  };
   using fuchsia_hardware_network::wire::MacFilterMode;
   fdf::WireSyncClient<netdev::MacAddr> mac_addr_client = CreateMacAddrClient();
-  RunWithMockEthernet([&](MockEthernetImpl& mock_ethernet) {
-    EXPECT_CALL(mock_ethernet,
-                EthernetImplSetParam(ETHERNET_SETPARAM_MULTICAST_FILTER,
-                                     netdevice_migration::NetdeviceMigration::kMulticastFilterMax,
-                                     testing::ResultOf(mcast_macs_match, true),
-                                     mac_filter.size() * ETH_MAC_SIZE))
-        .WillOnce(
-            [](uint32_t p, int32_t v, const uint8_t* data, size_t data_len) { return ZX_OK; });
-  });
+
+  auto take_calls = [&] {
+    std::vector<SetParamCall> calls;
+    RunWithFakeEthernet(
+        [&](FakeEthernetImpl& fake_ethernet) { calls = fake_ethernet.TakeSetParamCalls(); });
+    return std::multiset<SetParamCall>(std::make_move_iterator(calls.begin()),
+                                       std::make_move_iterator(calls.end()));
+  };
+
   ASSERT_OK(
       mac_addr_client.buffer(arena)->SetMode(MacFilterMode::kMulticastFilter, mac_filter).status());
+  EXPECT_EQ(take_calls(), (std::multiset<SetParamCall>{
+                              {.param = ETHERNET_SETPARAM_MULTICAST_PROMISC, .value = 0},
+                              {.param = ETHERNET_SETPARAM_PROMISC, .value = 0},
+                              {.param = ETHERNET_SETPARAM_MULTICAST_FILTER,
+                               .value = static_cast<int32_t>(kFilterCount),
+                               .data = expected_macs},
+                          }));
 
-  RunWithMockEthernet([&](MockEthernetImpl& mock_ethernet) {
-    EXPECT_CALL(mock_ethernet, EthernetImplSetParam(ETHERNET_SETPARAM_PROMISC, 0, nullptr, 0))
-        .WillOnce(
-            [](uint32_t p, int32_t v, const uint8_t* data, size_t data_len) { return ZX_OK; });
-    EXPECT_CALL(mock_ethernet,
-                EthernetImplSetParam(ETHERNET_SETPARAM_MULTICAST_PROMISC, 1, nullptr, 0))
-        .WillOnce(
-            [](uint32_t p, int32_t v, const uint8_t* data, size_t data_len) { return ZX_OK; });
-  });
   ASSERT_OK(
       mac_addr_client.buffer(arena)->SetMode(MacFilterMode::kMulticastPromiscuous, {}).status());
+  EXPECT_EQ(take_calls(), (std::multiset<SetParamCall>{
+                              {.param = ETHERNET_SETPARAM_PROMISC, .value = 0},
+                              {.param = ETHERNET_SETPARAM_MULTICAST_PROMISC, .value = 1},
+                          }));
 
-  RunWithMockEthernet([&](MockEthernetImpl& mock_ethernet) {
-    EXPECT_CALL(mock_ethernet, EthernetImplSetParam(ETHERNET_SETPARAM_PROMISC, 1, nullptr, 0))
-        .WillOnce(
-            [](uint32_t p, int32_t v, const uint8_t* data, size_t data_len) { return ZX_OK; });
-  });
   ASSERT_OK(mac_addr_client.buffer(arena)->SetMode(MacFilterMode::kPromiscuous, {}).status());
+  EXPECT_EQ(take_calls(), (std::multiset<SetParamCall>{
+                              {.param = ETHERNET_SETPARAM_PROMISC, .value = 1},
+                          }));
 }
 
 TEST_F(NetdeviceMigrationDefaultSetupTest, GetMac) {
@@ -1370,28 +1811,54 @@ TEST_F(NetdeviceMigrationDefaultSetupTest, ReturnsRxBuffersOnStop) {
     helper.WithRxSpaces<void>([](auto& rx_spaces) { EXPECT_TRUE(rx_spaces.empty()); });
   });
   ASSERT_NO_FATAL_FAILURE(QueueRxSpace(spaces, std::size(spaces)));
-  RunWithMockEthernet([&](MockEthernetImpl& mock_ethernet) {
-    EXPECT_CALL(mock_ethernet, EthernetImplStop()).Times(1);
-  });
+  RunWithFakeEthernet(
+      [](FakeEthernetImpl& fake_ethernet) { EXPECT_EQ(fake_ethernet.stop_calls(), 0u); });
   libsync::Completion completed_rx;
-  EXPECT_CALL(MockNetworkDevice(), CompleteRx)
-      .WillOnce([&](netdev::wire::NetworkDeviceIfcCompleteRxRequest* request, fdf::Arena& arena,
-                    MockNetworkDeviceIfc::CompleteRxCompleter::Sync& completer) {
-        ASSERT_EQ(request->rx.size(), 1u);
-        const netdev::wire::RxBuffer& buffer = request->rx[0];
-        ASSERT_EQ(buffer.data.size(), 1u);
-        const netdev::wire::RxBufferPart& part = buffer.data[0];
-        EXPECT_EQ(part.id, kBufId);
-        completed_rx.Signal();
-      });
+  fit::deferred_callback clear_complete_rx =
+      ScopedNetworkDeviceHandler(&FakeNetworkDeviceIfc::SetCompleteRxHandler,
+                                 [&](netdev::wire::NetworkDeviceIfcCompleteRxRequest* request) {
+                                   EXPECT_EQ(request->rx.size(), 1u);
+                                   if (!request->rx.empty()) {
+                                     const netdev::wire::RxBuffer& buffer = request->rx[0];
+                                     EXPECT_EQ(buffer.data.size(), 1u);
+                                     if (!buffer.data.empty()) {
+                                       const netdev::wire::RxBufferPart& part = buffer.data[0];
+                                       EXPECT_EQ(part.id, kBufId);
+                                     }
+                                   }
+                                   completed_rx.Signal();
+                                 });
   fdf::Arena arena(0u);
   ASSERT_OK(NetDeviceClient().buffer(arena)->Stop().status());
-  completed_rx.Wait();
+  ASSERT_OK(completed_rx.Wait(zx::deadline_after(kWaitTimeout)));
+  clear_complete_rx.call();
+  EXPECT_EQ(FakeNetworkDevice().complete_rx_calls(), 1u);
+  RunWithFakeEthernet(
+      [](FakeEthernetImpl& fake_ethernet) { EXPECT_EQ(fake_ethernet.stop_calls(), 1u); });
 }
 
 TEST_F(NetdeviceMigrationDefaultSetupTest, ReturnsTxBuffersOnStop) {
   ASSERT_NO_FATAL_FAILURE(NetdevImplPrepareVmo(kVmoId));
   ASSERT_NO_FATAL_FAILURE(NetdevImplStart(ZX_OK));
+  auto count_netbuf_pool = [&] {
+    size_t count = 0;
+    RunWithHelper([&](netdevice_migration::NetdeviceMigrationTestHelper& helper) {
+      helper.WithNetbufPool<void>([&](netdevice_migration::NetbufPool& netbuf_pool) {
+        std::vector<netdevice_migration::Netbuf> popped;
+        while (std::optional op = netbuf_pool.pop()) {
+          popped.push_back(std::move(*op));
+        }
+        count = popped.size();
+        for (netdevice_migration::Netbuf& op : popped) {
+          netbuf_pool.push(std::move(op));
+        }
+      });
+    });
+    return count;
+  };
+  const size_t initial_pool_count = count_netbuf_pool();
+  ASSERT_GT(initial_pool_count, 0u);
+
   constexpr uint32_t kBufId = 42;
   netdev::wire::BufferRegion region = {.vmo = kVmoId, .length = ETH_MTU_SIZE};
   netdev::wire::TxBuffer buf = {
@@ -1400,39 +1867,55 @@ TEST_F(NetdeviceMigrationDefaultSetupTest, ReturnsTxBuffersOnStop) {
   };
 
   fit::callback<void()> complete_tx_callback;
-  RunWithMockEthernet([&](MockEthernetImpl& mock_ethernet) {
-    EXPECT_CALL(mock_ethernet, EthernetImplQueueTx)
-        .WillOnce([&complete_tx_callback](uint32_t options, ethernet_netbuf_t* netbuf,
-                                          ethernet_impl_queue_tx_callback callback, void* cookie) {
-          complete_tx_callback = [callback, cookie, netbuf]() {
-            callback(cookie, ZX_ERR_CANCELED, netbuf);
-          };
-        });
-  });
+  fit::deferred_callback clear_queue_tx_handler = ScopedEthernetHandler(
+      &FakeEthernetImpl::SetQueueTxHandler,
+      [&complete_tx_callback](uint32_t options, ethernet_netbuf_t* netbuf,
+                              ethernet_impl_queue_tx_callback callback, void* cookie) {
+        if (netbuf == nullptr || callback == nullptr) {
+          ADD_FAILURE() << "EthernetImplQueueTx called with null netbuf or callback";
+          return;
+        }
+        complete_tx_callback = [callback, cookie, netbuf] {
+          callback(cookie, ZX_ERR_CANCELED, netbuf);
+        };
+      });
   fdf::Arena arena(0u);
   ASSERT_OK(NetDeviceClient()
                 .buffer(arena)
                 ->QueueTx(fidl::VectorView<netdev::wire::TxBuffer>::FromExternal(&buf, 1))
                 .status());
 
-  RunWithMockEthernet([&](MockEthernetImpl& mock_ethernet) {
-    EXPECT_CALL(mock_ethernet, EthernetImplStop()).Times(1);
-  });
+  RunWithFakeEthernet(
+      [](FakeEthernetImpl& fake_ethernet) { EXPECT_EQ(fake_ethernet.stop_calls(), 0u); });
   libsync::Completion completed_tx;
-  EXPECT_CALL(MockNetworkDevice(), CompleteTx)
-      .WillOnce([&](netdev::wire::NetworkDeviceIfcCompleteTxRequest* request, fdf::Arena& arena,
-                    MockNetworkDeviceIfc::CompleteTxCompleter::Sync& completer) {
-        ASSERT_EQ(request->tx.size(), 1u);
-        const netdev::wire::TxResult& result = request->tx[0];
-        EXPECT_EQ(result.id, kBufId);
-        EXPECT_STATUS(result.status, ZX_ERR_CANCELED);
-        completed_tx.Signal();
-      });
+  fit::deferred_callback clear_complete_tx =
+      ScopedNetworkDeviceHandler(&FakeNetworkDeviceIfc::SetCompleteTxHandler,
+                                 [&](netdev::wire::NetworkDeviceIfcCompleteTxRequest* request) {
+                                   EXPECT_EQ(request->tx.size(), 1u);
+                                   if (!request->tx.empty()) {
+                                     const netdev::wire::TxResult& result = request->tx[0];
+                                     EXPECT_EQ(result.id, kBufId);
+                                     EXPECT_STATUS(result.status, ZX_ERR_CANCELED);
+                                   }
+                                   completed_tx.Signal();
+                                 });
   ASSERT_OK(NetDeviceClient().buffer(arena)->Stop().status());
-  if (complete_tx_callback) {
-    complete_tx_callback();
-  }
-  completed_tx.Wait();
+  ASSERT_OK(completed_tx.Wait(zx::deadline_after(kWaitTimeout)));
+  clear_complete_tx.call();
+  EXPECT_EQ(FakeNetworkDevice().complete_tx_calls(), 1u);
+  clear_queue_tx_handler.call();
+  RunWithFakeEthernet([](FakeEthernetImpl& fake_ethernet) {
+    EXPECT_EQ(fake_ethernet.queue_tx_calls(), 1u);
+    EXPECT_EQ(fake_ethernet.stop_calls(), 1u);
+  });
+  EXPECT_EQ(count_netbuf_pool(), initial_pool_count - 1);
+  // Ensure the fake binding has re-armed its channel wait after the Stop CompleteTx.
+  ASSERT_OK(FakeNetworkDevice().SyncDispatcher(zx::deadline_after(kWaitTimeout)));
+  ASSERT_TRUE(complete_tx_callback);
+  complete_tx_callback();
+  EXPECT_EQ(count_netbuf_pool(), initial_pool_count);
+  ASSERT_OK(FakeNetworkDevice().SyncDispatcher(zx::deadline_after(kWaitTimeout)));
+  EXPECT_EQ(FakeNetworkDevice().complete_tx_calls(), 1u);
 }
 
 }  // namespace

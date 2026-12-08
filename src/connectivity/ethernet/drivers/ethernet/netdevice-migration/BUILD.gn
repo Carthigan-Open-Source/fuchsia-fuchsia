@@ -84,15 +84,19 @@ test("unit-tests") {
   deps = [
     ":netdevice-migration-bind",
     ":src",
+    "//sdk/lib/async:async-cpp",
     "//sdk/lib/driver/compat/cpp",
     "//sdk/lib/driver/testing/cpp",
+    "//sdk/lib/fit",
     "//src/devices/testing/fake-bti",
     "//src/lib/fxl",
     "//src/lib/fxl/test:gtest_main",
     "//src/lib/testing/predicates",
-    "//third_party/googletest:gmock",
     "//third_party/googletest:gtest",
+    "//zircon/system/public",
     "//zircon/system/ulib/fbl",
+    "//zircon/system/ulib/sync:sync-cpp",
+    "//zircon/system/ulib/zx",
   ]
 
   # TODO(https://fxbug.dev/42085293): delete the below and fix compiler warnings
