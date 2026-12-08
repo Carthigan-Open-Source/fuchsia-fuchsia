@@ -909,13 +909,14 @@ fn write_esp_content<TP: TimeProvider, OCC: OemCpConverter>(
 const COPY_BUF_SIZE: usize = 256 * 1024;
 const HOLE_BLOCK_SIZE: usize = 4096;
 
-// Compare word-sized 8-byte slices against `ZERO_CHUNK` (`size_of::<u64>()`, not a 4 KiB
-// buffer) so LLVM lowers the check to wide register/SIMD comparisons instead of a byte loop,
-// avoiding both heap allocation and `unsafe` alignment or `.unwrap()` panic sites.
+// Fold 64-byte chunks (`as_chunks::<64>()`) via bitwise OR so LLVM can emit branchless SIMD
+// comparisons (e.g. SSE2 on x86-64) per cache line with early exit on non-zero chunks, while
+// handling unaligned slices and arbitrary remainder lengths safely without heap allocation or
+// `unsafe`.
 fn is_all_zero(buf: &[u8]) -> bool {
-    const ZERO_CHUNK: [u8; std::mem::size_of::<u64>()] = [0u8; std::mem::size_of::<u64>()];
-    let mut chunks = buf.chunks_exact(ZERO_CHUNK.len());
-    chunks.all(|c| c == ZERO_CHUNK) && chunks.remainder().iter().all(|&b| b == 0)
+    let (chunks, rem) = buf.as_chunks::<64>();
+    chunks.iter().all(|c| c.iter().fold(0u8, |acc, &b| acc | b) == 0)
+        && rem.iter().fold(0u8, |acc, &b| acc | b) == 0
 }
 
 fn read_up_to_eof<R: Read>(mut reader: R, buf: &mut [u8]) -> std::io::Result<usize> {
@@ -2246,6 +2247,71 @@ mod tests {
             let mut got = vec![0u8; tiny_bytes.len()];
             disk.read_exact_at(&mut got, 512).unwrap();
             assert_eq!(&got, tiny_bytes);
+        }
+    }
+
+    #[test]
+    fn test_is_all_zero() {
+        let lengths = [0, 1, 7, 8, 63, 64, 65, 127, 128, 129, 4095, 4096, 4097];
+        for len in lengths {
+            let zeros = vec![0u8; len];
+            assert!(is_all_zero(&zeros), "expected all-zero slice of len {len} to be true");
+        }
+
+        // Unaligned sub-slices (`&buf[1..]`, `&buf[3..]`) with non-zero bytes in the skipped prefix.
+        let mut backing = vec![0u8; 4097 + 3];
+        for offset in [1usize, 3] {
+            backing[..offset].fill(0xFF);
+            assert!(
+                is_all_zero(&backing[offset..]),
+                "expected unaligned zero tail &backing[{offset}..] to be true"
+            );
+            for len in lengths {
+                assert!(
+                    is_all_zero(&backing[offset..offset + len]),
+                    "expected unaligned zero slice [{offset}..{}] to be true",
+                    offset + len
+                );
+            }
+            backing[..offset].fill(0);
+        }
+
+        // Single non-zero byte at start, 8B/64B chunk boundaries, middle, and remainder positions.
+        let buf_len = 4096 + 17;
+        let last_rem_idx = buf_len - 1;
+        for idx in [0, 1, 7, 63, 64, 128 + 3, 2048, last_rem_idx] {
+            for val in [0x01u8, 0x80u8] {
+                let mut buf = vec![0u8; buf_len];
+                buf[idx] = val;
+                assert!(
+                    !is_all_zero(&buf),
+                    "expected non-zero byte {val:#x} at index {idx} to return false"
+                );
+                if idx >= 1 {
+                    assert!(
+                        !is_all_zero(&buf[1..]),
+                        "expected non-zero byte {val:#x} at index {idx} in &buf[1..] to return false"
+                    );
+                }
+                if idx >= 3 {
+                    assert!(
+                        !is_all_zero(&buf[3..]),
+                        "expected non-zero byte {val:#x} at index {idx} in &buf[3..] to return false"
+                    );
+                }
+            }
+        }
+
+        // Remainder-only and unaligned remainder non-zero bytes across short and boundary lengths.
+        for len in [1, 7, 8, 63, 64, 65, 127, 128, 129, 4097] {
+            for idx in [0, len / 2, len - 1] {
+                let mut buf = vec![0u8; len];
+                buf[idx] = 0x55;
+                assert!(
+                    !is_all_zero(&buf),
+                    "len={len}: expected non-zero byte at {idx} to return false"
+                );
+            }
         }
     }
 
