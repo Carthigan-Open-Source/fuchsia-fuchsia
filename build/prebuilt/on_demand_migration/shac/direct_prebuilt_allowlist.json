@@ -95,7 +95,6 @@
     "build/toolchain/buildidtool.gni": 1,
     "build/toolchain/rbe.gni": 4,
     "build/toolchain/rbe_toolchain_vars.gni": 1,
-    "build/toolchain/verify_depfile.py": 2,
     "build/toolchain/zircon/clang.gni": 1,
     "build/toolchain/zircon/gcc.gni": 1,
     "build/tools/bazel2gn/sentinel_test.go": 1,

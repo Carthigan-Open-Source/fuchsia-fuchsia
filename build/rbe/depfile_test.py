@@ -71,11 +71,9 @@ class LexLineTests(unittest.TestCase):
     def test_line_continue(self) -> None:
         self._test_tokens([depfile.Token("\\", depfile.TokenType.LINECONTINUE)])
 
-    def test_escape_slash(self) -> None:
+    def test_escape_unknown(self) -> None:
         with self.assertRaises(ValueError):  # not handled yet
-            self._test_tokens(
-                [depfile.Token("\\\\", depfile.TokenType.ESCAPED)]
-            )
+            self._test_tokens([depfile.Token("\\t", depfile.TokenType.ESCAPED)])
 
     def test_path(self) -> None:
         for text in (
@@ -88,8 +86,26 @@ class LexLineTests(unittest.TestCase):
             "/x/y/z",
             "/f/g-h.ij",
             "/usr/include/c++/v1",
+            "/tmp/user@host/build~1,v2/a$$b",
+            "/tmp/dir\\ with\\ space/file\\#1.o",
+            "/tmp/backslash\\\\\\ space.o",
+            "\\ leading\\ space",
         ):
             self._test_tokens([depfile.Token(text, depfile.TokenType.PATH)])
+
+    def test_escape_and_unescape_path(self) -> None:
+        for raw, escaped in (
+            ("plain/path.o", "plain/path.o"),
+            (
+                "lib/with space/a$b#1:2.o",
+                "lib/with\\ space/a$$b\\#1\\:2.o",
+            ),
+            (" leading space", "\\ leading\\ space"),
+            ("dir\\ with\\ space.o", "dir\\\\\\ with\\\\\\ space.o"),
+            ("two\\\\ spaces.o", "two\\\\\\\\\\ spaces.o"),
+        ):
+            self.assertEqual(depfile.escape_path(raw), escaped)
+            self.assertEqual(depfile.unescape_path(escaped), raw)
 
     def test_dep(self) -> None:
         self._test_tokens(
@@ -384,6 +400,44 @@ class ParseLinesTestes(unittest.TestCase):
         self.assertEqual(deps[0].target_paths, [Path("a.out")])
         self.assertEqual(deps[0].deps_paths, [Path("cc.o"), Path("dd.i")])
         self.assertFalse(deps[0].is_phony)
+
+    def test_dep_with_unescaped_colon_and_continuation(self) -> None:
+        lines = (
+            "/tmp/out:1/a.out \\\n",
+            " /tmp/out:2/b.out: \\\n",
+            " /tmp/sandbox:1/foo:bar.o \\\n",
+            " /tmp/slash\\\\\\ space.o\n",
+            "/tmp/sandbox:1/foo:bar.o:\n",
+        )
+        deps = list(depfile.parse_lines(lines))
+        self.assertEqual(len(deps), 2)
+        self.assertSequenceEqual(
+            deps[0].target_paths,
+            (Path("/tmp/out:1/a.out"), Path("/tmp/out:2/b.out")),
+        )
+        self.assertSequenceEqual(
+            deps[0].deps_paths,
+            (
+                Path("/tmp/sandbox:1/foo:bar.o"),
+                Path("/tmp/slash\\\\\\ space.o"),
+            ),
+        )
+        self.assertSequenceEqual(
+            deps[1].target_paths, (Path("/tmp/sandbox:1/foo:bar.o"),)
+        )
+        self.assertSequenceEqual(deps[1].deps_paths, ())
+        self.assertTrue(deps[1].is_phony)
+        transformed = depfile.transform_paths(
+            "".join(lines), lambda s: s.replace("/tmp/", "rel/")
+        )
+        self.assertEqual(
+            transformed,
+            "rel/out:1/a.out \\\n"
+            " rel/out:2/b.out: \\\n"
+            " rel/sandbox:1/foo:bar.o \\\n"
+            " rel/slash\\\\\\ space.o\n"
+            "rel/sandbox:1/foo:bar.o:\n",
+        )
 
     def test_multiple_deps(self) -> None:
         deps = list(

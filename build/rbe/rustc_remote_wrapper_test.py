@@ -1491,6 +1491,139 @@ class RustRemoteActionPrepareTests(unittest.TestCase):
             new_deps = _read_file_contents(depfile_abspath)
             self.assertEqual(new_deps, "obj/foo.rlib: src/lib.rs\n")
 
+    def test_rewrite_remote_link_depfile(self) -> None:
+        compiler = Path("../tools/bin/rustc")
+        source = Path("../foo/src/main.rs")
+        output = Path("exe.unstripped/foo")
+        link_depfile_path = Path("foo.link.d")
+        with tempfile.TemporaryDirectory() as td:
+            exec_root = Path(td)
+            working_dir = exec_root / "build-here"
+            command = _strs(
+                [
+                    compiler,
+                    source,
+                    "-o",
+                    output,
+                    f"-Clink-arg=--dependency-file={link_depfile_path}",
+                ]
+            )
+            r = rustc_remote_wrapper.RustRemoteAction(
+                ["--canonicalize_working_dir=true", "--", *command],
+                env={},
+                exec_root=exec_root,
+                working_dir=working_dir,
+                auto_reproxy=False,
+            )
+
+            prepare_mocks = self.generate_prepare_mocks()
+            with contextlib.ExitStack() as stack:
+                for m in prepare_mocks:
+                    stack.enter_context(m)
+
+                with mock.patch.object(
+                    rustc_remote_wrapper.RustRemoteAction,
+                    "_remote_inputs",
+                    return_value=iter(()),
+                    autospec=True,
+                ):
+                    prepare_status = r.prepare()
+
+            self.assertEqual(prepare_status, 0)
+            self.assertIn(link_depfile_path, set(r._remote_output_files()))
+            remote_cwd = r.remote_action.remote_working_dir
+            link_depfile_abspath = working_dir / link_depfile_path
+            link_depfile_abspath.parent.mkdir(parents=True, exist_ok=True)
+            _write_file_contents(
+                link_depfile_abspath,
+                f"{remote_cwd}/exe.unstripped/foo: "
+                f"{remote_cwd}/gen/zircon/public/sysroot/lib/Scrt1.o "
+                "/tmp/user@host/rustcABCDEF/list "
+                "/tmp/dir\\ with\\ space/foo.rcgu.o\n",
+            )
+            with mock.patch.object(
+                remote_action, "msg", autospec=True
+            ) as mock_msg:
+                post_status = r._post_remote_success_action()
+            self.assertEqual(post_status, 0)
+            mock_msg.assert_not_called()
+            new_deps = _read_file_contents(link_depfile_abspath)
+            self.assertEqual(
+                new_deps,
+                "exe.unstripped/foo: gen/zircon/public/sysroot/lib/Scrt1.o "
+                "/tmp/user@host/rustcABCDEF/list "
+                "/tmp/dir\\ with\\ space/foo.rcgu.o\n",
+            )
+
+    def test_run_local_check_determinism_excludes_link_depfile(self) -> None:
+        exec_root = Path("/home/project")
+        working_dir = exec_root / "build-here"
+        compiler = Path("../tools/bin/rustc")
+        source = Path("../foo/src/main.rs")
+        output = Path("exe.unstripped/foo")
+        link_depfile_path = Path("foo.link.d")
+        command = _strs(
+            [
+                compiler,
+                source,
+                "-o",
+                output,
+                f"-Clink-arg=--dependency-file={link_depfile_path}",
+            ]
+        )
+        r = rustc_remote_wrapper.RustRemoteAction(
+            ["--local", "--check-determinism", "--", *command],
+            env={},
+            exec_root=exec_root,
+            working_dir=working_dir,
+            auto_reproxy=False,
+        )
+        prepare_mocks = self.generate_prepare_mocks()
+        with contextlib.ExitStack() as stack:
+            for m in prepare_mocks:
+                stack.enter_context(m)
+            stack.enter_context(
+                mock.patch.object(
+                    rustc_remote_wrapper.RustRemoteAction,
+                    "_remote_inputs",
+                    return_value=iter(()),
+                    autospec=True,
+                )
+            )
+            stack.enter_context(
+                mock.patch.object(
+                    remote_action.RemoteAction,
+                    "download_inputs",
+                    return_value={},
+                    autospec=True,
+                )
+            )
+            mock_check_det = stack.enter_context(
+                mock.patch.object(
+                    fuchsia,
+                    "check_determinism_command",
+                    return_value=["echo"],
+                    autospec=True,
+                )
+            )
+            mock_subprocess = stack.enter_context(
+                mock.patch.object(
+                    rustc_remote_wrapper,
+                    "subprocess",
+                    autospec=True,
+                    spec_set=True,
+                )
+            )
+            mock_subprocess.call.return_value = 0
+            status = r.run_local()
+
+        self.assertEqual(status, 0)
+        mock_subprocess.call.assert_called_once()
+        mock_check_det.assert_called_once()
+        checked_outputs = set(mock_check_det.call_args.kwargs["outputs"])
+        self.assertIn(output, checked_outputs)
+        self.assertNotIn(link_depfile_path, checked_outputs)
+
     def test_prepare_linker_scripts(self) -> None:
         exec_root = Path("/home/project")
         working_dir = exec_root / "build-here"

@@ -356,8 +356,70 @@ def rewrite_depfile(
         the original depfile.
     """
     output = output or dep_file
-    new_deps = depfile.transform_paths(dep_file.read_text(), transform)
-    output.write_text(new_deps)
+
+    def _transform_escaped(path: str) -> str:
+        return depfile.escape_path(transform(depfile.unescape_path(path)))
+
+    new_deps = depfile.transform_paths(
+        dep_file.read_text(encoding="utf-8", errors="surrogateescape"),
+        _transform_escaped,
+    )
+    output.write_text(new_deps, encoding="utf-8", errors="surrogateescape")
+
+
+def _normalize_link_dep_path(
+    raw_path: str,
+    working_dir_abs: str,
+    exec_root_abs: str,
+    transform: Callable[[str], str],
+) -> str:
+    """Unescapes, transforms, and relativizes a linker depfile path."""
+    transformed = transform(depfile.unescape_path(raw_path))
+    dep_abs = os.path.abspath(os.path.join(working_dir_abs, transformed))
+    for root in (working_dir_abs, exec_root_abs):
+        if os.path.commonpath((root, dep_abs)) == root:
+            return os.path.relpath(dep_abs, working_dir_abs)
+    return posixpath.normpath(transformed)
+
+
+def _filter_persistent_link_deps(
+    src: Path,
+    dst: Path,
+    working_dir: Path,
+    exec_root: Path,
+    transform: Callable[[str], str],
+) -> None:
+    """Writes a normalized linker depfile keeping only deps that exist on disk."""
+    working_dir_abs = os.path.abspath(working_dir)
+    exec_root_abs = os.path.abspath(exec_root)
+    lines = []
+    for rule in depfile.parse_lines(
+        src.read_text(encoding="utf-8", errors="surrogateescape").splitlines(
+            keepends=True
+        )
+    ):
+        if rule.is_phony:
+            continue
+        targets = " ".join(
+            depfile.escape_path(
+                _normalize_link_dep_path(
+                    t.text, working_dir_abs, exec_root_abs, transform
+                )
+            )
+            for t in rule.targets
+        )
+        persistent = " ".join(
+            depfile.escape_path(dep)
+            for dep in (
+                _normalize_link_dep_path(
+                    d.text, working_dir_abs, exec_root_abs, transform
+                )
+                for d in rule.deps
+            )
+            if (working_dir / dep).exists()
+        )
+        lines.append(f"{targets}: {persistent}\n")
+    dst.write_text("".join(lines), encoding="utf-8", errors="surrogateescape")
 
 
 def _matches_file_not_found(line: str) -> bool:
@@ -2584,19 +2646,23 @@ exec "${{cmd[@]}}"
 
         return path
 
-    def _relativize_remote_deps(self, path: str) -> str:
+    def _relativize_remote_deps(
+        self, path: str, quiet_unrelativizable: bool = False
+    ) -> str:
         p = Path(path)
         if (rel_remote := self._try_relativize_remote_dep(p)) is not None:
             new_path = str(rel_remote)
             self.vmsg(f"transformed dep path: {path} -> {new_path}")
             return new_path
 
-        if p.is_absolute():
+        if p.is_absolute() and not quiet_unrelativizable:
             msg(f"Unable to relativize path: {path}")
 
         return path
 
-    def _relativize_remote_or_local_deps(self, path: str) -> str:
+    def _relativize_remote_or_local_deps(
+        self, path: str, quiet_unrelativizable: bool = False
+    ) -> str:
         """Relativize remote or local paths in depfiles.
 
         Use this variant when it is uncertain whether or not a depfile
@@ -2628,7 +2694,9 @@ exec "${{cmd[@]}}"
                 self.vmsg(f"transformed dep path: {path} -> {new_path}")
                 return new_path
 
-        return self._relativize_remote_deps(path)
+        return self._relativize_remote_deps(
+            path, quiet_unrelativizable=quiet_unrelativizable
+        )
 
     def _filtered_outputs_for_comparison(
         self,
@@ -2670,6 +2738,33 @@ exec "${{cmd[@]}}"
                 remote_file_filtered,
                 lambda line: line.replace(
                     str(_REMOTE_PROJECT_ROOT), str(self.exec_root_rel)
+                ),
+            )
+            return True
+
+        if local_file.name.endswith(".link.d"):
+            # Raw linker depfiles from rustc may contain ephemeral temp
+            # paths (e.g., /tmp/rustcXXXXXX/* or *.rcgu.o) whose names
+            # differ between local and remote runs; compare only persistent
+            # dependencies that exist in the working directory.
+            _filter_persistent_link_deps(
+                local_file,
+                local_file_filtered,
+                self.working_dir,
+                self.exec_root,
+                functools.partial(
+                    self._relativize_remote_or_local_deps,
+                    quiet_unrelativizable=True,
+                ),
+            )
+            _filter_persistent_link_deps(
+                remote_file,
+                remote_file_filtered,
+                self.working_dir,
+                self.exec_root,
+                functools.partial(
+                    self._relativize_remote_deps,
+                    quiet_unrelativizable=True,
                 ),
             )
             return True

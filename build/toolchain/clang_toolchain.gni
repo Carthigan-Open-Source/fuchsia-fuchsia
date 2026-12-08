@@ -170,24 +170,31 @@ template("clang_toolchain") {
     ar = "${prefix}/llvm-ar"
     ld = cxx
 
-    # if (rust_rbe_enable) {
-    #   verify_depfile = false
-    # }
-    if (verify_depfile) {
-      depfile_verifier = string_join(
-              " ",
-              [
-                    rebase_path(python_exe_src, root_build_dir),
+    rust_depfile_finalizer = string_join(
+            " ",
+            [
+                  rebase_path(python_exe_src, root_build_dir),
 
-                    # Speed up startup time by not searching for
-                    # site packages.
-                    "-S",
-                  ] + python_forkserver_client_args + [
-                    rebase_path("//build/toolchain/verify_depfile.py",
-                                root_build_dir),
-                    "--ignore-prefix=$rebased_rustc_prefix",
-                    "--ignore-rspfile=${rbe_toolchain_vars.rust_compilation_deps_path}",
-                  ])
+                  # Speed up startup time by not searching for
+                  # site packages.
+                  "-S",
+                ] + python_forkserver_client_args + [
+                  rebase_path("//build/toolchain/finalize_rust_depfile.py",
+                              root_build_dir),
+                  "--ignore-prefix=$rebased_rustc_prefix",
+                  "--ignore-rspfile=${rbe_toolchain_vars.rust_compilation_deps_path}",
+                  "--source-root=" + rebase_path("//", root_build_dir),
+                ])
+
+    # TODO(https://fxbug.dev/594049387): lld-link has no equivalent to
+    # --dependency-file.
+    _is_pecoff = invoker.toolchain_os == "win"
+    if (!_is_pecoff) {
+      _link_depfile_arg_prefix = "-Clink-arg="
+      if (invoker.toolchain_os != "fuchsia") {
+        _link_depfile_arg_prefix += "-Wl,"
+      }
+      _link_depfile_arg_prefix += "--dependency-file="
     }
 
     forward_variables_from(invoker, [ "use_strip" ])
@@ -542,12 +549,23 @@ template("clang_toolchain") {
       }
       link_map_arg += "--Map=\"{{UNSTRIPPED_OUTFILE}}.map\""
 
+      # TODO(https://fxbug.dev/594049387): lld-link has no equivalent to
+      # --dependency-file.
+      _link_depfile_args = []
+      if (!_is_pecoff) {
+        _link_depfile = "$outfile.link.d"
+        _link_depfile_args +=
+            [ "${_link_depfile_arg_prefix}\"$_link_depfile\"" ]
+      }
+
       command +=
           string_join(" ",
                       _rust_command_prefix + [
                             "--emit=dep-info=$depfile,link{{EMIT_RMETA}}",
                             "-Zdep-info-omit-d-target",
                             link_map_arg,
+                          ] + _link_depfile_args +
+                          [
                             "{{rustflags}}",
                             "-o",
                             "\"{{UNSTRIPPED_OUTFILE}}\"",
@@ -559,9 +577,11 @@ template("clang_toolchain") {
       } else {
         command += " {{rustdeps}} {{externs}}"
       }
-      if (verify_depfile) {
-        command += " && $depfile_verifier --label='{{label}}' --depfile=$depfile {{sources}}"
+      command += " && $rust_depfile_finalizer --label='{{label}}' --depfile=\"$depfile\""
+      if (defined(_link_depfile)) {
+        command += " --link-depfile=\"$_link_depfile\""
       }
+      command += " {{sources}}"
 
       # Append command suffix and expand {{STRIP_ARGS}} and
       # {{REMOTE_STRIP_PREFIX}}. Keep .rustc on $outfile so downstream Rust
@@ -708,9 +728,7 @@ template("clang_toolchain") {
       } else {
         command += " {{rustdeps}} {{externs}}"
       }
-      if (verify_depfile) {
-        command += " && $depfile_verifier --label='{{label}}' --depfile=$depfile {{sources}}"
-      }
+      command += " && $rust_depfile_finalizer --label='{{label}}' --depfile=\"$depfile\" {{sources}}"
 
       description = "RUST {{output}}"
       outputs = [
@@ -754,9 +772,7 @@ template("clang_toolchain") {
       } else {
         command += " {{rustdeps}} {{externs}}"
       }
-      if (verify_depfile) {
-        command += " && $depfile_verifier --label='{{label}}' --depfile=$depfile {{sources}}"
-      }
+      command += " && $rust_depfile_finalizer --label='{{label}}' --depfile=\"$depfile\" {{sources}}"
 
       description = "RUST {{output}}"
 
@@ -831,11 +847,22 @@ template("clang_toolchain") {
                                         "{{DEPFILE}}",
                                         depfile)
 
+      # TODO(https://fxbug.dev/594049387): lld-link has no equivalent to
+      # --dependency-file.
+      _link_depfile_args = []
+      if (!_is_pecoff) {
+        _link_depfile = "$_main_output.link.d"
+        _link_depfile_args +=
+            [ "${_link_depfile_arg_prefix}\"$_link_depfile\"" ]
+      }
+
       command =
           string_join(" ",
                       _rust_command_prefix + [
                             "--emit=dep-info=$depfile,link,metadata=${rmeta}",
                             "-Zdep-info-omit-d-target",
+                          ] + _link_depfile_args +
+                          [
                             "{{rustflags}}",
                             "-o",
                             _main_output,
@@ -850,9 +877,11 @@ template("clang_toolchain") {
       } else {
         command += " {{rustdeps}} {{externs}}"
       }
-      if (verify_depfile) {
-        command += " && $depfile_verifier --label='{{label}}' --depfile=$depfile {{sources}}"
+      command += " && $rust_depfile_finalizer --label='{{label}}' --depfile=\"$depfile\""
+      if (defined(_link_depfile)) {
+        command += " --link-depfile=\"$_link_depfile\""
       }
+      command += " {{sources}}"
 
       description = "RUST {{output}}"
       outputs = [

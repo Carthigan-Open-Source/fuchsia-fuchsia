@@ -187,6 +187,7 @@ class LinkerAttributes(object):
     use_ld: Path | None = None
     link_reproducer: Path | None = None
     link_map_output: Path | None = None
+    link_depfile: Path | None = None
     want_sysroot_libgcc: bool = False
     link_arg_files: list[Path] = dataclasses.field(default_factory=list)
     linker_scripts: list[Path] = dataclasses.field(default_factory=list)
@@ -219,6 +220,7 @@ def _parse_link_args(link_args: Iterable[str]) -> LinkerAttributes:
                     "dynamic-linker",
                     "reproduce",
                     "Map",
+                    "dependency-file",
                     "script",
                     "symbol-ordering-file",
                     "T",
@@ -254,6 +256,9 @@ def _parse_link_args(link_args: Iterable[str]) -> LinkerAttributes:
                 attrs.link_reproducer = Path(value)
             elif name == "Map":
                 attrs.link_map_output = Path(value)
+            elif name == "dependency-file":
+                if value:
+                    attrs.link_depfile = Path(value)
             elif name in ("script", "T"):
                 # Filter out symbol assignments like -Tfoo=0x1234.
                 # Same logic as C++ wrapper.
@@ -721,6 +726,10 @@ class RustAction(object):
     def link_map_output(self) -> Path | None:
         return self._linker_attributes.link_map_output
 
+    @property
+    def link_depfile(self) -> Path | None:
+        return self._linker_attributes.link_depfile
+
     def default_rust_sysroot(self) -> Path:
         """This is the relative location of rust sysroot, when unspecified."""
         command = [str(self.compiler), "--print", "sysroot"]
@@ -813,6 +822,8 @@ class RustAction(object):
         link_map = self.link_map_output
         if link_map:
             yield link_map
+        if (link_depfile := self.link_depfile) is not None:
+            yield link_depfile
         link_repro = self.link_reproducer
         if link_repro:
             yield link_repro

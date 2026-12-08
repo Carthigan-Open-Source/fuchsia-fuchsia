@@ -448,6 +448,9 @@ template("zircon_toolchain") {
 
     rspfile_content = "{{inputs}}"
     _rspfile_input = "'@$rspfile'"
+
+    # TODO(https://fxbug.dev/594049387): lld-link has no equivalent to
+    # --dependency-file.
     if (is_pecoff) {
       link_inputs = [
         _rspfile_input,
@@ -713,22 +716,32 @@ template("zircon_toolchain") {
       link_switches += [ "-Clink-arg=$arg" ]
     }
 
-    if (verify_depfile) {
-      post_strip_command +=
-          [
-            "&&",
-            rebase_path(python_exe_src, root_build_dir),
-            "-S",
-          ] + python_forkserver_client_args +
-          [
-            rebase_path("//build/toolchain/verify_depfile.py", root_build_dir),
-            "--label='{{label}}'",
-            "--ignore-prefix=$rebased_rustc_prefix",
-            "--ignore-rspfile=${rbe_toolchain_vars.rust_compilation_deps_path}",
-            "--depfile=$depfile",
-            "--sources-file",
-            "{{target_gen_dir}}/{{label_name}}.rust_sources",
-          ]
+    # TODO(https://fxbug.dev/594049387): lld-link has no equivalent to
+    # --dependency-file.
+    if (!is_pecoff) {
+      _link_depfile = "$outfile.link.d"
+      link_switches += [ "-Clink-arg=--dependency-file=$_link_depfile" ]
+    }
+
+    post_strip_command +=
+        [
+          "&&",
+          rebase_path(python_exe_src, root_build_dir),
+          "-S",
+        ] + python_forkserver_client_args +
+        [
+          rebase_path("//build/toolchain/finalize_rust_depfile.py",
+                      root_build_dir),
+          "--label='{{label}}'",
+          "--ignore-prefix=$rebased_rustc_prefix",
+          "--ignore-rspfile=${rbe_toolchain_vars.rust_compilation_deps_path}",
+          "--source-root=" + rebase_path("//", root_build_dir),
+          "--depfile=$depfile",
+          "--sources-file",
+          "{{target_gen_dir}}/{{label_name}}.rust_sources",
+        ]
+    if (defined(_link_depfile)) {
+      post_strip_command += [ "--link-depfile=$_link_depfile" ]
     }
   }
 

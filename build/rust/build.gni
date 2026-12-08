@@ -21,9 +21,6 @@ declare_args() {
   # `rustc_use_response_file = true` due to the command-line bloat this causes.
   rust_one_rlib_per_dir = true
 
-  # Controls whether the build runs the depfile verifier
-  verify_depfile = true
-
   # Enables a rustc wrapper that detects timeouts and ICEs
   # TODO(pineapple): enable by default when using rust_incremental after
   # b/345596983 is resolved

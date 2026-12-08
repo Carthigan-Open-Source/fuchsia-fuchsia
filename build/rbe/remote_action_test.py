@@ -5382,6 +5382,70 @@ remote_metadata: {{
         self.assertEqual(action.download_inputs(lambda p: True), {})
 
 
+class LinkDepfileComparisonTests(unittest.TestCase):
+    def test_filtered_outputs_for_comparison_link_depfile(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            exec_root = Path(td) / "my workspace"
+            working_dir = exec_root / "out" / "default"
+            working_dir.mkdir(parents=True)
+            scrt1 = working_dir / "gen/zircon/public/sysroot/lib/Scrt1.o"
+            scrt1.parent.mkdir(parents=True)
+            scrt1.write_bytes(b"scrt1")
+            libcxx = working_dir / "lib/libc++.a"
+            libcxx.parent.mkdir(parents=True)
+            libcxx.write_bytes(b"libcxx")
+            spaced = working_dir / "lib/with space/a$b#1.o"
+            spaced.parent.mkdir(parents=True)
+            spaced.write_bytes(b"spaced")
+            action = remote_action.RemoteAction(
+                rewrapper=Path("/path/to/rewrapper"),
+                command=["rustc"],
+                env={},
+                rbe_profile=_FAKE_PROFILE,
+                exec_root=exec_root,
+                working_dir=working_dir,
+                output_files=[Path("foo.link.d")],
+                options=["--canonicalize_working_dir=true"],
+            )
+            local_dep = working_dir / "foo.link.d"
+            remote_dep = working_dir / "foo.link.d.remote"
+            local_filtered = working_dir / "foo.link.d.local_filtered"
+            remote_filtered = working_dir / "foo.link.d.remote_filtered"
+            escaped_scrt1 = str(scrt1).replace(" ", "\\ ")
+            local_dep.write_text(
+                f"exe.unstripped/foo: \\\n"
+                f" {escaped_scrt1} \\\n"
+                f" ../../out/default/lib/libc++.a \\\n"
+                f" lib/with\\ space/a$$b\\#1.o \\\n"
+                f" /tmp/user@host:1/rustcAAAAAA/list \\\n"
+                f" /tmp/dir\\ with\\ space/foo.rcgu.o\n\n"
+                f"{escaped_scrt1}:\n"
+                f"/tmp/user@host:1/rustcAAAAAA/list:\n"
+            )
+            remote_dep.write_text(
+                f"{action.remote_working_dir}/exe.unstripped/foo: \\\n"
+                f" {action.remote_working_dir}/gen/zircon/public/sysroot/lib/Scrt1.o \\\n"
+                f" ../../set_by_reclient/a/lib/libc++.a \\\n"
+                f" {action.remote_working_dir}/lib/with\\ space/a$$b\\#1.o \\\n"
+                f" /tmp/rustcBBBBBB/list \\\n"
+                f" exe.unstripped/foo.0.rcgu.o\n"
+            )
+            self.assertTrue(
+                action._filtered_outputs_for_comparison(
+                    local_dep, local_filtered, remote_dep, remote_filtered
+                )
+            )
+            self.assertEqual(
+                local_filtered.read_text(),
+                remote_filtered.read_text(),
+            )
+            self.assertEqual(
+                local_filtered.read_text(),
+                "exe.unstripped/foo: gen/zircon/public/sysroot/lib/Scrt1.o "
+                "lib/libc++.a lib/with\\ space/a$$b\\#1.o\n",
+            )
+
+
 if __name__ == "__main__":
     remote_action.init_from_main_once()
     unittest.main()

@@ -1,0 +1,17 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/python/python_host_test.gni")
+
+if (is_host) {
+  python_host_test("finalize_rust_depfile_test") {
+    main_source = "finalize_rust_depfile_test.py"
+    sources = [ "//build/toolchain/finalize_rust_depfile.py" ]
+  }
+}
+
+group("tests") {
+  testonly = true
+  deps = [ ":finalize_rust_depfile_test($host_toolchain)" ]
+}

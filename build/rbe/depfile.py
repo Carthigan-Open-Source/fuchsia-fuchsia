@@ -8,7 +8,7 @@
 import dataclasses
 import enum
 import re
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from pathlib import Path
 from typing import AbstractSet
 
@@ -41,78 +41,165 @@ class Token(object):
 
 _SPACE_RE = re.compile(r"[ \t]+")
 _NEWLINE_RE = re.compile(r"\r?\n")
-_PATH_RE = re.compile(r"[a-zA-Z0-9_/.+-]+")
+_PATH_RE = re.compile(r"(?:[^\s:#\\]|\\[ #:\\])+")
+_TARGET_COLON_PATH_RE = re.compile(
+    r"(?:[^\s:#\\]|\\[ #:\\]|:(?!$|[ \t\r\n]|\\\r?\n))+"
+)
+_DEP_PATH_RE = re.compile(r"(?:[^\s#\\]|\\[ #:\\])+")
+_DELIM_COLON_RE = re.compile(r"(?<!\\)(?:\\\\)*:(?=$|[ \t\r\n]|\\\r?\n)")
+_AFTER_COLON_RE = re.compile(r"(?:$|[ \t\r\n]|\\\r?\n)")
 _COMMENT_RE = re.compile(r"#[^\n]*")
+_ESCAPE_SPECIAL_RE = re.compile(r"(\\*)( |#|:)")
 
 
-def _lex_line(line: str) -> Iterable[Token]:
-    prev: Token | None = None
-    while line:  # is not empty
-        next_char = line[0]
+def _ends_with_unescaped_backslash(line: str) -> bool:
+    stripped = line.rstrip("\r\n")
+    return (len(stripped) - len(stripped.rstrip("\\"))) % 2 == 1
 
-        if prev and prev.type == TokenType.LINECONTINUE:
-            newline_match = _NEWLINE_RE.match(line)
-            if newline_match:
-                newline = newline_match.group(0)
-                yield prev
-                prev = None
-                yield Token(text=newline, type=TokenType.NEWLINE)
-                line = line[len(newline) :]
-                continue
 
-            # otherwise, we don't handle escaped sequences yet
-            new = Token(text=prev.text + next_char, type=TokenType.ESCAPED)
-            raise LexError(f"Escape sequences are not handled yet: {new}")
-
-        if next_char == ":":
-            yield Token(text=next_char, type=TokenType.COLON)
-            line = line[1:]
-            continue
-
-        if next_char == "\\":
-            prev = Token(text=next_char, type=TokenType.LINECONTINUE)
-            # do not yield yet, look at text that follows
-            line = line[1:]
-            continue
-
-        space_match = _SPACE_RE.match(line)
-        if space_match:
-            spaces = space_match.group(0)
-            yield Token(text=spaces, type=TokenType.SPACE)
-            line = line[len(spaces) :]
-            continue
-
-        newline_match = _NEWLINE_RE.match(line)
-        if newline_match:
-            newline = newline_match.group(0)
-            yield Token(text=newline, type=TokenType.NEWLINE)
-            line = line[len(newline) :]
-            continue
-
-        comment_match = _COMMENT_RE.match(line)
-        if comment_match:
-            comment = comment_match.group(0)
-            yield Token(text=comment, type=TokenType.COMMENT)
-            line = line[len(comment) :]
-            continue
-
-        path_match = _PATH_RE.match(line)
-        if path_match:
-            path = path_match.group(0)
-            yield Token(text=path, type=TokenType.PATH)
-            line = line[len(path) :]
-            continue
-
-        raise LexError(f'[depfile.lex] Unrecognized text: "{line}"')
-
-    if prev:
-        yield prev
+def _iter_rule_line_groups(lines: Iterable[str]) -> Iterator[Sequence[str]]:
+    """Groups physical lines into logical depfile rules across continuations."""
+    group: list[str] = []
+    for chunk in lines:
+        for phys_line in chunk.splitlines(keepends=True):
+            group.append(phys_line)
+            if not _ends_with_unescaped_backslash(phys_line):
+                yield tuple(group)
+                group.clear()
+    if group:
+        yield tuple(group)
 
 
 def lex(lines: Iterable[str]) -> Iterable[Token]:
     """Divides depfile text into tokens."""
-    for line in lines:
-        yield from _lex_line(line)
+    for group in _iter_rule_line_groups(lines):
+        rule_has_delim_colon = any(
+            _DELIM_COLON_RE.search(phys_line) is not None for phys_line in group
+        )
+        prev: Token | None = None
+        saw_target = False
+        in_deps = False
+        for line in group:
+            while line:  # is not empty
+                next_char = line[0]
+
+                if prev and prev.type == TokenType.LINECONTINUE:
+                    newline_match = _NEWLINE_RE.match(line)
+                    if newline_match:
+                        newline = newline_match.group(0)
+                        yield prev
+                        prev = None
+                        yield Token(text=newline, type=TokenType.NEWLINE)
+                        line = line[len(newline) :]
+                        continue
+
+                    # otherwise, we don't handle escaped sequences yet
+                    new = Token(
+                        text=prev.text + next_char, type=TokenType.ESCAPED
+                    )
+                    raise LexError(
+                        f"Escape sequences are not handled yet: {new}"
+                    )
+
+                if (
+                    next_char == ":"
+                    and not in_deps
+                    and (
+                        not saw_target
+                        or not rule_has_delim_colon
+                        or _AFTER_COLON_RE.match(line, 1) is not None
+                    )
+                ):
+                    yield Token(text=next_char, type=TokenType.COLON)
+                    if saw_target:
+                        in_deps = True
+                    line = line[1:]
+                    continue
+
+                if next_char == "\\" and not (
+                    len(line) > 1 and line[1] in " #:\\"
+                ):
+                    prev = Token(text=next_char, type=TokenType.LINECONTINUE)
+                    # do not yield yet, look at text that follows
+                    line = line[1:]
+                    continue
+
+                space_match = _SPACE_RE.match(line)
+                if space_match:
+                    spaces = space_match.group(0)
+                    yield Token(text=spaces, type=TokenType.SPACE)
+                    line = line[len(spaces) :]
+                    continue
+
+                newline_match = _NEWLINE_RE.match(line)
+                if newline_match:
+                    newline = newline_match.group(0)
+                    yield Token(text=newline, type=TokenType.NEWLINE)
+                    saw_target = False
+                    in_deps = False
+                    line = line[len(newline) :]
+                    continue
+
+                comment_match = _COMMENT_RE.match(line)
+                if comment_match:
+                    comment = comment_match.group(0)
+                    yield Token(text=comment, type=TokenType.COMMENT)
+                    line = line[len(comment) :]
+                    continue
+
+                if in_deps:
+                    path_re = _DEP_PATH_RE
+                elif rule_has_delim_colon:
+                    path_re = _TARGET_COLON_PATH_RE
+                else:
+                    path_re = _PATH_RE
+                path_match = path_re.match(line)
+                if path_match:
+                    path = path_match.group(0)
+                    yield Token(text=path, type=TokenType.PATH)
+                    if not in_deps:
+                        saw_target = True
+                    line = line[len(path) :]
+                    continue
+
+                raise LexError(f'[depfile.lex] Unrecognized text: "{line}"')
+
+        if prev:
+            yield prev
+
+
+def _lex_line(line: str) -> Iterable[Token]:
+    yield from lex((line,))
+
+
+def escape_path(path: str) -> str:
+    """Escapes special Makefile/Ninja characters in a depfile path."""
+    return _ESCAPE_SPECIAL_RE.sub(
+        lambda m: m.group(1) * 2 + "\\" + m.group(2),
+        path.replace("$", "$$"),
+    )
+
+
+def unescape_path(path: str) -> str:
+    """Unescapes depfile path escapes matching _PATH_RE (\\ , \\#, \\:, \\\\, $$)."""
+    if "\\" not in path and "$$" not in path:
+        return path
+    out = []
+    i = 0
+    n = len(path)
+    while i < n:
+        ch = path[i]
+        if ch == "\\" and i + 1 < n and path[i + 1] in (" ", "#", ":", "\\"):
+            out.append(path[i + 1])
+            i += 2
+            continue
+        if ch == "$" and i + 1 < n and path[i + 1] == "$":
+            out.append("$")
+            i += 2
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
 
 
 def _transform_paths(

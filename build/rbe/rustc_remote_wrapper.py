@@ -17,6 +17,7 @@ For full usage, see `rustc_remote_wrapper.py -h`.
 """
 
 import argparse
+import functools
 import os
 import stat
 import subprocess
@@ -469,6 +470,10 @@ class RustRemoteAction(object):
     @property
     def depfile(self) -> Path | None:
         return self._rust_action.depfile
+
+    @property
+    def link_depfile(self) -> Path | None:
+        return self._rust_action.link_depfile
 
     @property
     def primary_output(self) -> Path | None:
@@ -1107,6 +1112,13 @@ class RustRemoteAction(object):
     def _post_remote_success_action(self) -> int:
         if self._depfile_exists():
             self._rewrite_remote_or_local_depfile()
+        if (
+            self.link_depfile is not None
+            and (self.working_dir / self.link_depfile).exists()
+        ):
+            self._rewrite_remote_or_local_depfile(
+                self.link_depfile, quiet_unrelativizable=True
+            )
 
         if (
             self.remote_action.skipping_some_download
@@ -1127,7 +1139,11 @@ class RustRemoteAction(object):
                 self.primary_output.chmod(_EXEC_PERMS)
         return 0
 
-    def _rewrite_remote_or_local_depfile(self) -> None:
+    def _rewrite_remote_or_local_depfile(
+        self,
+        depfile_path: Path | None = None,
+        quiet_unrelativizable: bool = False,
+    ) -> None:
         """Rewrite depfile without working dir absolute paths.
 
         TEMPORARY WORKAROUND until upstream fix lands:
@@ -1150,12 +1166,16 @@ class RustRemoteAction(object):
         # herein should accommodate both possibilities.
         # In the future, it might be possible to determine whether the local
         # or remote result was used from self.action_log.
-        self.vmsg(f"Rewriting the (remote or local) depfile {self.depfile}")
-        if self.depfile is None:
-            raise ValueError("self.depfile is None")
+        target = self.depfile if depfile_path is None else depfile_path
+        self.vmsg(f"Rewriting the (remote or local) depfile {target}")
+        if target is None:
+            raise ValueError("depfile path is None")
         remote_action.rewrite_depfile(
-            dep_file=self.working_dir / self.depfile,  # in-place
-            transform=self.remote_action._relativize_remote_or_local_deps,
+            dep_file=self.working_dir / target,  # in-place
+            transform=functools.partial(
+                self.remote_action._relativize_remote_or_local_deps,
+                quiet_unrelativizable=quiet_unrelativizable,
+            ),
         )
 
     def run_remote(self) -> int:
@@ -1217,7 +1237,12 @@ class RustRemoteAction(object):
         if self.check_determinism:
             self.vmsg("Comparing two local runs of the original command.")
 
-            output_files = list(self._remote_output_files())
+            # Exclude raw linker depfiles from repeatability comparisons
+            # because rustc passes ephemeral temp paths (e.g., /tmp/rustc*)
+            # to the linker before finalize_rust_depfile.py filters them out.
+            output_files = tuple(
+                f for f in self._remote_output_files() if f != self.link_depfile
+            )
 
             max_attempts = self.determinism_attempts
             # For b/328756843, increase repetition count for hard-to-reproduce cases.

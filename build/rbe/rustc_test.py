@@ -57,6 +57,7 @@ class RustActionTests(unittest.TestCase):
         self.assertIsNone(r.linker)
         self.assertEqual(r.link_arg_files, [])
         self.assertIsNone(r.link_map_output)
+        self.assertIsNone(r.link_depfile)
         self.assertIsNone(r.c_sysroot)
         self.assertIsNone(r.use_ld)
         self.assertIsNone(r.link_reproducer)
@@ -558,6 +559,47 @@ class RustActionTests(unittest.TestCase):
             self.assertEqual(r.link_map_output, map_file)
             self.assertIn(map_file, set(r.extra_output_files()))
 
+    def test_link_depfile(self) -> None:
+        dep_file = Path("obj/foo.link.d")
+        for opts in (
+            ("-Clink-args=--dependency-file=./obj/foo.link.d",),
+            ("-Clink-args=-dependency-file=./obj/foo.link.d",),
+            ("-Clink-args=--dependency-file ./obj/foo.link.d",),
+            ("-Clink-args=-dependency-file ./obj/foo.link.d",),
+            ("-Clink-arg=--dependency-file=./obj/foo.link.d",),
+            ("-Clink-arg=-dependency-file=./obj/foo.link.d",),
+            (
+                "-Clink-arg=--dependency-file",
+                "-Clink-arg=./obj/foo.link.d",
+            ),
+            (
+                "-Clink-arg=-dependency-file",
+                "-Clink-arg=./obj/foo.link.d",
+            ),
+            ("-Clink-args=-Wl,--dependency-file=./obj/foo.link.d",),
+            ("-Clink-args=-Wl,-dependency-file=./obj/foo.link.d",),
+            ("-Clink-arg=-Wl,--dependency-file,./obj/foo.link.d",),
+            ("-Clink-arg=-Wl,-dependency-file,./obj/foo.link.d",),
+        ):
+            r = rustc.RustAction(
+                ("../tools/rustc", "../foo/main.rs", "-o", "foo", *opts)
+            )
+            self.assertEqual(r.link_depfile, dep_file)
+            self.assertIn(dep_file, set(r.extra_output_files()))
+
+    def test_link_depfile_empty_ignored(self) -> None:
+        r = rustc.RustAction(
+            (
+                "../tools/rustc",
+                "../foo/main.rs",
+                "-o",
+                "foo",
+                "-Clink-arg=--dependency-file=",
+            )
+        )
+        self.assertIsNone(r.link_depfile)
+        self.assertNotIn(Path("."), set(r.extra_output_files()))
+
     def test_soname(self) -> None:
         soname = "foo.so"
         for opts in (
@@ -598,6 +640,7 @@ class RustActionTests(unittest.TestCase):
                 "-Clink-arg=--sysroot=../sysroot",
                 "-Clink-arg=-fuse-ld=lld",
                 "-Clink-arg=--reproduce=repro.tar",
+                "-Clink-arg=--dependency-file=foo.link.d",
                 "-Clink-args=-Map=foo.map -lgcc -Tfoo.ld obj/bar.a",
             ]
         )
@@ -608,6 +651,7 @@ class RustActionTests(unittest.TestCase):
                 use_ld=Path("lld"),
                 link_reproducer=Path("repro.tar"),
                 link_map_output=Path("foo.map"),
+                link_depfile=Path("foo.link.d"),
                 want_sysroot_libgcc=True,
                 link_arg_files=[Path("obj/bar.a")],
                 linker_scripts=[Path("foo.ld")],
