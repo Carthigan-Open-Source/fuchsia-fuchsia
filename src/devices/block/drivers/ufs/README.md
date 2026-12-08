@@ -152,11 +152,13 @@ For the reverse teardown order, see `Driver::stop` in `src/lib.rs`.
 ```
 
 Each of the 32 slots owns a pre-pinned command descriptor buffer. Only commands
-on the admin slot (slot 31) time out after `command_timeout_sec`, keeping
-bring-up and control commands from hanging while quarantining slot 31 and its
-descriptor buffer until `UTRLDBR[31]` or `HCE` clears. Data slots 0 through 30
-instead log controller and UIC error registers without aborting, and wait
-indefinitely for requests to complete. See the
+on the admin slot (slot 31) time out: `NOP OUT` after 1 s, Query requests after
+1.5 s, and admin SCSI commands after `command_timeout_sec`, which is also the
+upper limit for the first two. The timeout keeps bring-up and control commands
+from hanging, and quarantines slot 31 and its descriptor buffer until
+`UTRLDBR[31]` or `HCE` clears. Data slots 0 through 30 instead log controller
+and UIC error registers without aborting, and wait indefinitely for requests to
+complete. See the
 `src/transfer_request_processor.rs` module docs for why. Client `zx::Pmt`
 handles are never unpinned on drop, and are unpinned only after hardware clears
 the slot, submission fails before ringing `UTRLDBR`, or `HCE` clears to stop
@@ -221,8 +223,10 @@ and then panics rather than hanging client IO.
   registration and system suspend require both.
 * `enable_auto_hibernate` and `auto_hibernate_timer_us`: Enable hardware
   auto-hibernate and set its idle delay in microseconds.
-* `command_timeout_sec`: Timeout in seconds for admin commands and diagnostic
-  logging interval for overdue data slots.
+* `command_timeout_sec`: Timeout in seconds for admin SCSI commands (`START STOP
+  UNIT`, `TEST UNIT READY`), upper limit for the shorter `NOP OUT` and Query
+  timeouts, and diagnostic logging interval for overdue data slots (including
+  RPMB `SECURITY PROTOCOL` commands).
 
 ## Building and testing {:#building-and-testing}
 

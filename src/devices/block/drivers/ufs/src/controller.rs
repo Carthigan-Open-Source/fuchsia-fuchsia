@@ -13,8 +13,8 @@
 
 use crate::constants::{
     AUTO_HIBERNATE_DISABLED, AUTO_HIBERNATE_MAX_TIMER_SCALE, AUTO_HIBERNATE_MAX_TIMER_VALUE,
-    HOST_CONTROLLER_TIMEOUT, ISR_ERROR_LOG_INTERVAL, LINK_STARTUP_ATTEMPTS,
-    LINK_STARTUP_RETRY_DELAY, PA_PWRMODE, UIC_DATA_LINK_LAYER_PA_INIT_ERROR,
+    HCE_DISABLE_TIMEOUT, HCE_ENABLE_TIMEOUT, ISR_ERROR_LOG_INTERVAL, LINK_STARTUP_ATTEMPTS,
+    LINK_STARTUP_RETRY_DELAY, PA_PWRMODE, UIC_COMMAND_TIMEOUT, UIC_DATA_LINK_LAYER_PA_INIT_ERROR,
     UIC_PHY_ADAPTER_LAYER_LINE_RESET,
 };
 use crate::power::{PowerGuard, PowerHooks};
@@ -800,27 +800,36 @@ impl<M: Mmio> UfsController<M> {
         self.state.lock().uic_busy
     }
 
-    /// Overrides [`HOST_CONTROLLER_TIMEOUT`] for `HCE` polling in unit tests.
+    /// Overrides [`HCE_DISABLE_TIMEOUT`] and [`HCE_ENABLE_TIMEOUT`] for `HCE` polling in unit
+    /// tests.
     #[cfg(test)]
     pub fn set_hce_timeout(&self, timeout: zx::MonotonicDuration) {
         self.host_controller_timeout_ns.store(timeout.into_nanos() as u64, Ordering::SeqCst);
     }
 
-    /// Overrides [`HOST_CONTROLLER_TIMEOUT`] for `link_startup` in unit tests.
+    /// Overrides [`UIC_COMMAND_TIMEOUT`] for `link_startup` in unit tests.
     #[cfg(test)]
     pub fn set_link_startup_timeout(&self, timeout: zx::MonotonicDuration) {
         self.link_startup_timeout_ns.store(timeout.into_nanos() as u64, Ordering::SeqCst);
     }
 
-    fn host_controller_timeout(&self) -> zx::MonotonicDuration {
+    fn hce_timeout_override(&self) -> Option<zx::MonotonicDuration> {
         #[cfg(test)]
         {
             let ns = self.host_controller_timeout_ns.load(Ordering::SeqCst);
             if ns != 0 {
-                return zx::MonotonicDuration::from_nanos(ns as i64);
+                return Some(zx::MonotonicDuration::from_nanos(ns as i64));
             }
         }
-        HOST_CONTROLLER_TIMEOUT
+        None
+    }
+
+    fn hce_disable_timeout(&self) -> zx::MonotonicDuration {
+        self.hce_timeout_override().unwrap_or(HCE_DISABLE_TIMEOUT)
+    }
+
+    fn hce_enable_timeout(&self) -> zx::MonotonicDuration {
+        self.hce_timeout_override().unwrap_or(HCE_ENABLE_TIMEOUT)
     }
 
     fn link_startup_timeout(&self) -> zx::MonotonicDuration {
@@ -831,12 +840,13 @@ impl<M: Mmio> UfsController<M> {
                 return zx::MonotonicDuration::from_nanos(ns as i64);
             }
         }
-        HOST_CONTROLLER_TIMEOUT
+        UIC_COMMAND_TIMEOUT
     }
 
     /// Waits for `HCE` to read back as `enable`.
     async fn wait_for_hce(&self, enable: bool) -> Result<(), UfsError> {
-        self.poll_registers(self.host_controller_timeout(), |state| {
+        let timeout = if enable { self.hce_enable_timeout() } else { self.hce_disable_timeout() };
+        self.poll_registers(timeout, |state| {
             (HostControllerEnableReg::read(state.mmio()).host_controller_enable() == enable)
                 .then_some(Ok(()))
         })
@@ -850,9 +860,9 @@ impl<M: Mmio> UfsController<M> {
     ///
     /// # Errors
     ///
-    /// Returns `Timeout` if `HCE` does not settle within [`HOST_CONTROLLER_TIMEOUT`]. If the
-    /// timeout happens while waiting for `HCE` to read 0, also latches
-    /// [`RegisterAccess::OffUnconfirmed`].
+    /// Returns `Timeout` if `HCE` does not settle within [`HCE_DISABLE_TIMEOUT`] or
+    /// [`HCE_ENABLE_TIMEOUT`]. If the timeout happens while waiting for `HCE` to read 0, also
+    /// latches [`RegisterAccess::OffUnconfirmed`].
     async fn reset_and_enable(&self) -> Result<(), UfsError> {
         let was_enabled = {
             let mut state = self.state.lock();
@@ -882,7 +892,7 @@ impl<M: Mmio> UfsController<M> {
     ///
     /// # Errors
     ///
-    /// Returns `Timeout` if `HCE` does not clear within [`HOST_CONTROLLER_TIMEOUT`].
+    /// Returns `Timeout` if `HCE` does not clear within [`HCE_DISABLE_TIMEOUT`].
     async fn disable_host_controller(&self) -> Result<(), UfsError> {
         {
             let mut state = self.state.lock();
@@ -899,7 +909,7 @@ impl<M: Mmio> UfsController<M> {
         }
         // `poll_registers` refuses while access is `OffUnconfirmed`, and `mmio()` asserts
         // `Reachable`, so poll `HCE` here through the field.
-        uic::poll_until(self.host_controller_timeout(), || {
+        uic::poll_until(self.hce_disable_timeout(), || {
             let state = self.state.lock();
             (!HostControllerEnableReg::read(&state.mmio).host_controller_enable()).then_some(())
         })
@@ -989,6 +999,12 @@ impl<M: Mmio> UfsController<M> {
         result
     }
 
+    /// Returns the time left before `deadline`, clamped to zero so a post-issue poll still checks
+    /// its completion registers once and runs timeout cleanup.
+    fn remaining_wait(deadline: zx::MonotonicInstant) -> zx::MonotonicDuration {
+        (deadline - fasync::MonotonicInstant::now().into_zx()).max(zx::MonotonicDuration::ZERO)
+    }
+
     /// Sends a UIC command that completes through `IS.UCCS` with a custom `timeout`. Concurrent
     /// commands are serialized.
     ///
@@ -1003,8 +1019,9 @@ impl<M: Mmio> UfsController<M> {
         if !command.opcode.completes_with_uccs() {
             return Err(UfsError::InvalidParameter);
         }
+        let deadline = fasync::MonotonicInstant::now().into_zx() + timeout;
         let _busy = self.issue_uic_with_guard(command, timeout, |_| {}).await?;
-        self.poll_uic_completion(command.opcode, timeout).await
+        self.poll_uic_completion(command.opcode, Self::remaining_wait(deadline)).await
     }
 
     /// Sends a UIC command that completes through `IS.UCCS`. Concurrent commands are serialized.
@@ -1013,7 +1030,7 @@ impl<M: Mmio> UfsController<M> {
     ///
     /// Returns `InvalidParameter` for hibernate commands, `Timeout`, or `UicError`.
     pub async fn send_uic_command(&self, command: &UicCommand) -> Result<u32, UfsError> {
-        self.send_uic_command_with_timeout(command, HOST_CONTROLLER_TIMEOUT).await
+        self.send_uic_command_with_timeout(command, UIC_COMMAND_TIMEOUT).await
     }
 
     /// Runs `DME_LINKSTARTUP` up to [`LINK_STARTUP_ATTEMPTS`] times until it succeeds and
@@ -1127,14 +1144,15 @@ impl<M: Mmio> UfsController<M> {
         power_mode: u32,
         timeout: zx::MonotonicDuration,
     ) -> Result<(), UfsError> {
+        let deadline = fasync::MonotonicInstant::now().into_zx() + timeout;
         let command = UicCommand::dme(UicCommandOpcode::DmeSet, PA_PWRMODE, 0, power_mode);
         let _busy = self
             .issue_uic_with_guard(&command, timeout, |mmio| {
                 uic::clear_interrupt_status(mmio, |is| is.set_uic_power_mode_status(true));
             })
             .await?;
-        self.poll_uic_completion(command.opcode, timeout).await?;
-        self.poll_registers(timeout, |state| {
+        self.poll_uic_completion(command.opcode, Self::remaining_wait(deadline)).await?;
+        self.poll_registers(Self::remaining_wait(deadline), |state| {
             if !InterruptStatusReg::read(state.mmio()).uic_power_mode_status() {
                 return None;
             }
@@ -1231,14 +1249,15 @@ impl<M: Mmio> UfsController<M> {
                 is.set_uic_hibernate_exit_status(true);
             }
         };
+        let deadline = fasync::MonotonicInstant::now().into_zx() + timeout;
         let _busy = self
             .issue_uic_with_guard(&command, timeout, |mmio| {
                 uic::clear_interrupt_status(mmio, clear_hiber)
             })
             .await?;
         let result = async {
-            self.poll_uic_completion(opcode, timeout).await?;
-            self.poll_registers(timeout, |state| {
+            self.poll_uic_completion(opcode, Self::remaining_wait(deadline)).await?;
+            self.poll_registers(Self::remaining_wait(deadline), |state| {
                 let is = InterruptStatusReg::read(state.mmio());
                 let done = if is_enter {
                     is.uic_hibernate_enter_status()
@@ -1453,7 +1472,8 @@ impl<M: Mmio, H: PowerHooks> PowerGuard<'_, M, H> {
     ///
     /// # Errors
     ///
-    /// Returns `Timeout` if `HCE` does not settle within [`HOST_CONTROLLER_TIMEOUT`].
+    /// Returns `Timeout` if `HCE` does not settle within [`HCE_DISABLE_TIMEOUT`] or
+    /// [`HCE_ENABLE_TIMEOUT`].
     pub async fn reset_and_enable(&mut self) -> Result<(), UfsError> {
         self.controller().reset_and_enable().await
     }
@@ -1464,7 +1484,7 @@ impl<M: Mmio, H: PowerHooks> PowerGuard<'_, M, H> {
     ///
     /// # Errors
     ///
-    /// Returns `Timeout` if `HCE` does not clear within [`HOST_CONTROLLER_TIMEOUT`].
+    /// Returns `Timeout` if `HCE` does not clear within [`HCE_DISABLE_TIMEOUT`].
     pub async fn disable_host_controller(&mut self) -> Result<(), UfsError> {
         self.controller().disable_host_controller().await
     }
@@ -1487,7 +1507,9 @@ impl<M: Mmio, H: PowerHooks> PowerGuard<'_, M, H> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::constants::{PA_MAXRXHSGEAR, PA_TXGEAR};
+    use crate::constants::{
+        HIBERNATE_TIMEOUT, PA_MAXRXHSGEAR, PA_TXGEAR, POWER_MODE_CHANGE_TIMEOUT,
+    };
     use crate::registers::{PowerModeStatus, UicCommandArgument1Reg, UicCommandReg};
     use crate::testing::fake_ufs::{
         CAP_AUTO_HIBERNATE_SUPPORT, FakeMmio, HCS_ACTIVE_LINK, HCS_DEVICE_PRESENT,
@@ -1495,6 +1517,10 @@ mod tests {
         uic_opcode, wait_until,
     };
     use diagnostics_assertions::assert_data_tree;
+    use mmio::MmioError;
+    use mmio::region::MmioRegion;
+    use mmio::vmo::VmoMemory;
+    use std::future::Future;
     use std::pin::pin;
     use std::sync::Barrier;
     use std::sync::atomic::{AtomicBool, AtomicUsize};
@@ -1771,14 +1797,14 @@ mod tests {
         assert_ne!(expected_ahit, 0);
         assert!(p.is_auto_hibernate_active());
 
-        let outer_guard = controller.hold_auto_hibernate(HOST_CONTROLLER_TIMEOUT).await.unwrap();
+        let outer_guard = controller.hold_auto_hibernate(UIC_COMMAND_TIMEOUT).await.unwrap();
         assert!(!p.is_auto_hibernate_active());
         assert_eq!(controller.with_mmio(|mmio| AutoHibernateIdleTimerReg::read(mmio).0), 0);
         let ie = controller.with_mmio(|mmio| InterruptEnableReg::read(mmio));
         assert!(!ie.uic_hibernate_enter_status_enable());
         assert!(!ie.uic_hibernate_exit_status_enable());
 
-        let inner_guard = controller.hold_auto_hibernate(HOST_CONTROLLER_TIMEOUT).await.unwrap();
+        let inner_guard = controller.hold_auto_hibernate(UIC_COMMAND_TIMEOUT).await.unwrap();
 
         let hardware = thread::spawn(move || {
             assert!(wait_until(|| uic_opcode(&regs) == UicCommandOpcode::DmeGet as u32));
@@ -2065,7 +2091,7 @@ mod tests {
             complete_uic_command(&mut regs, 0, 0, |is| is.set_uic_hibernate_exit_status(true));
         });
         ready.wait();
-        controller.hibernate_exit(HOST_CONTROLLER_TIMEOUT).await.unwrap();
+        controller.hibernate_exit(HIBERNATE_TIMEOUT).await.unwrap();
         exit_hw.join().unwrap();
     }
 
@@ -2163,7 +2189,7 @@ mod tests {
             regs
         });
         assert_eq!(
-            controller.change_power_mode(0x11, HOST_CONTROLLER_TIMEOUT).await,
+            controller.change_power_mode(0x11, POWER_MODE_CHANGE_TIMEOUT).await,
             Err(UfsError::UicError { opcode: UicCommandOpcode::DmeSet as u8, code: 2 })
         );
         let mut regs = hw1.join().unwrap();
@@ -2183,7 +2209,7 @@ mod tests {
             regs
         });
         let upmcrs_err = controller
-            .change_power_mode(0x11, HOST_CONTROLLER_TIMEOUT)
+            .change_power_mode(0x11, POWER_MODE_CHANGE_TIMEOUT)
             .await
             .expect_err("PowerFatalError must fail power mode change");
         assert_eq!(
@@ -2241,5 +2267,232 @@ mod tests {
         fire_line_reset(&mut regs);
         assert_eq!(controller.state.lock().suppressed_isr_errors, 0);
         assert!(controller.state.lock().last_isr_error_log_ns.is_some());
+    }
+
+    #[fuchsia::test]
+    fn test_hce_disable_and_enable_timeouts_and_one_deadline_per_uic_command() {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        let advance = |exec: &mut fasync::TestExecutor, delta: zx::MonotonicDuration| {
+            exec.set_fake_time(fasync::MonotonicInstant::now() + delta.into());
+            assert!(exec.wake_expired_timers());
+        };
+        let one_ms = zx::MonotonicDuration::from_millis(1);
+
+        // Stuck `HCE = 0` stays pending before `HCE_DISABLE_TIMEOUT` (100 ms) and times out at it.
+        {
+            let vmo = zx::Vmo::create(1024).unwrap();
+            let mut regs = uic_hardware(&vmo, 0);
+            regs.store32(HostControllerEnableReg::OFFSET, 1);
+            let mut mmio = FakeMmio::new(&vmo, 1024);
+            mmio.set_hce_stuck(true);
+            let controller = Arc::new(UfsController::new(mmio));
+            let Poll::Ready(power) = exec.run_until_stalled(&mut pin!(test_power_for(controller)))
+            else {
+                panic!("test_power_for should resolve immediately");
+            };
+            let Poll::Ready(mut guard) = exec.run_until_stalled(&mut pin!(power.lock())) else {
+                panic!("uncontended lock should resolve immediately");
+            };
+            {
+                let mut fut = pin!(guard.disable_host_controller());
+                assert!(exec.run_until_stalled(&mut fut).is_pending());
+                advance(&mut exec, HCE_DISABLE_TIMEOUT - one_ms);
+                assert!(exec.run_until_stalled(&mut fut).is_pending());
+                advance(&mut exec, one_ms);
+                assert_eq!(exec.run_until_stalled(&mut fut), Poll::Ready(Err(UfsError::Timeout)));
+            }
+            assert_eq!(guard.register_access(), RegisterAccess::OffUnconfirmed);
+        }
+
+        // Stuck `HCE = 1` stays pending before `HCE_ENABLE_TIMEOUT` (500 ms) and times out at it.
+        {
+            let vmo = zx::Vmo::create(1024).unwrap();
+            let mut regs = uic_hardware(&vmo, 0);
+            regs.store32(HostControllerEnableReg::OFFSET, 0);
+            let mut mmio = FakeMmio::new(&vmo, 1024);
+            mmio.set_hce_enable_stuck(true);
+            let controller = Arc::new(UfsController::new(mmio));
+            let Poll::Ready(power) = exec.run_until_stalled(&mut pin!(test_power_for(controller)))
+            else {
+                panic!("test_power_for should resolve immediately");
+            };
+            let Poll::Ready(mut guard) = exec.run_until_stalled(&mut pin!(power.lock())) else {
+                panic!("uncontended lock should resolve immediately");
+            };
+            let mut fut = pin!(guard.reset_and_enable());
+            assert!(exec.run_until_stalled(&mut fut).is_pending());
+            advance(&mut exec, HCE_ENABLE_TIMEOUT - one_ms);
+            assert!(exec.run_until_stalled(&mut fut).is_pending());
+            advance(&mut exec, one_ms);
+            assert_eq!(exec.run_until_stalled(&mut fut), Poll::Ready(Err(UfsError::Timeout)));
+        }
+
+        let budget = zx::MonotonicDuration::from_millis(1000);
+
+        // `send_uic_command_with_timeout` shares one deadline across `HCS.UCRDY` and `IS.UCCS`.
+        {
+            let vmo = zx::Vmo::create(1024).unwrap();
+            let mut regs = uic_hardware(&vmo, 0);
+            regs.store32(HostControllerStatusReg::OFFSET, 0);
+            let controller = UfsController::new(FakeMmio::new(&vmo, 1024));
+            let cmd = UicCommand::dme(UicCommandOpcode::DmeGet, PA_MAXRXHSGEAR, 0, 0);
+            let mut fut = pin!(controller.send_uic_command_with_timeout(&cmd, budget));
+            assert!(exec.run_until_stalled(&mut fut).is_pending());
+
+            advance(&mut exec, zx::MonotonicDuration::from_millis(750));
+            regs.store32(HostControllerStatusReg::OFFSET, HCS_UIC_COMMAND_READY);
+            assert!(exec.run_until_stalled(&mut fut).is_pending());
+            assert_eq!(uic_opcode(&regs), UicCommandOpcode::DmeGet as u32);
+
+            // Only 250 ms remains for `IS.UCCS` (per-stage budgets would wait another 1000 ms).
+            advance(&mut exec, zx::MonotonicDuration::from_millis(249));
+            assert!(exec.run_until_stalled(&mut fut).is_pending());
+            advance(&mut exec, one_ms);
+            assert_eq!(exec.run_until_stalled(&mut fut), Poll::Ready(Err(UfsError::Timeout)));
+        }
+
+        let run_two_stage = |exec: &mut fasync::TestExecutor,
+                             expected_opcode: UicCommandOpcode,
+                             make_fut: fn(
+            Arc<UfsController<FakeMmio>>,
+            zx::MonotonicDuration,
+        ) -> std::pin::Pin<
+            Box<dyn Future<Output = Result<(), UfsError>>>,
+        >|
+         -> Arc<UfsController<FakeMmio>> {
+            let vmo = zx::Vmo::create(1024).unwrap();
+            let mut regs = uic_hardware(&vmo, 0);
+            regs.store32(HostControllerStatusReg::OFFSET, 0);
+            let controller = Arc::new(UfsController::new(FakeMmio::new(&vmo, 1024)));
+            let mut fut = make_fut(Arc::clone(&controller), budget);
+            assert!(exec.run_until_stalled(&mut fut).is_pending());
+
+            // Stage 1 (`HCS.UCRDY`) consumes 375 ms.
+            advance(exec, zx::MonotonicDuration::from_millis(375));
+            regs.store32(HostControllerStatusReg::OFFSET, HCS_UIC_COMMAND_READY);
+            assert!(exec.run_until_stalled(&mut fut).is_pending());
+            assert_eq!(uic_opcode(&regs), expected_opcode as u32);
+
+            // Stage 2 (`IS.UCCS`) consumes another 375 ms.
+            advance(exec, zx::MonotonicDuration::from_millis(375));
+            complete_uic_command(&mut regs, 0, 0, |_| {});
+            assert!(exec.run_until_stalled(&mut fut).is_pending());
+
+            // Only 250 ms remains for stage 3 (`IS.UPMS` / `IS.UHES`).
+            advance(exec, zx::MonotonicDuration::from_millis(249));
+            assert!(exec.run_until_stalled(&mut fut).is_pending());
+            advance(exec, one_ms);
+            assert_eq!(exec.run_until_stalled(&mut fut), Poll::Ready(Err(UfsError::Timeout)));
+            controller
+        };
+
+        // `change_power_mode` shares one deadline across `HCS.UCRDY`, `IS.UCCS`, and `IS.UPMS`.
+        run_two_stage(&mut exec, UicCommandOpcode::DmeSet, |c, b| {
+            Box::pin(async move { c.change_power_mode(0x11, b).await })
+        });
+
+        // `hibernate_enter` shares one deadline across `HCS.UCRDY`, `IS.UCCS`, and `IS.UHES`.
+        let controller = run_two_stage(&mut exec, UicCommandOpcode::DmeHibernateEnter, |c, b| {
+            Box::pin(async move { c.hibernate_enter(b).await })
+        });
+        assert_eq!(controller.hibernate_error_count(), 1);
+    }
+
+    #[fuchsia::test]
+    async fn test_post_issue_uic_wait_checks_completion_and_clears_uccs_at_expired_deadline() {
+        struct InstantUicMmio {
+            inner: FakeMmio,
+            hw_regs: MmioRegion<VmoMemory>,
+            complete_on_issue: bool,
+            uccs_clears: Arc<AtomicUsize>,
+        }
+
+        impl Mmio for InstantUicMmio {
+            fn len(&self) -> usize {
+                self.inner.len()
+            }
+            fn align_offset(&self, align: usize) -> usize {
+                self.inner.align_offset(align)
+            }
+            fn try_load8(&self, offset: usize) -> Result<u8, MmioError> {
+                self.inner.try_load8(offset)
+            }
+            fn try_load16(&self, offset: usize) -> Result<u16, MmioError> {
+                self.inner.try_load16(offset)
+            }
+            fn try_load32(&self, offset: usize) -> Result<u32, MmioError> {
+                self.inner.try_load32(offset)
+            }
+            fn try_load64(&self, offset: usize) -> Result<u64, MmioError> {
+                self.inner.try_load64(offset)
+            }
+            fn try_store8(&mut self, offset: usize, value: u8) -> Result<(), MmioError> {
+                self.inner.try_store8(offset, value)
+            }
+            fn try_store16(&mut self, offset: usize, value: u16) -> Result<(), MmioError> {
+                self.inner.try_store16(offset, value)
+            }
+            fn try_store32(&mut self, offset: usize, value: u32) -> Result<(), MmioError> {
+                if offset == InterruptStatusReg::OFFSET
+                    && InterruptStatusReg::from_raw(value).uic_command_completion_status()
+                {
+                    self.uccs_clears.fetch_add(1, Ordering::AcqRel);
+                }
+                self.inner.try_store32(offset, value)?;
+                if self.complete_on_issue && offset == UicCommandReg::OFFSET && value != 0 {
+                    complete_uic_command(&mut self.hw_regs, 0, 0x1234, |is| {
+                        is.set_uic_power_mode_status(true);
+                        is.set_uic_hibernate_enter_status(true);
+                    });
+                }
+                Ok(())
+            }
+            fn try_store64(&mut self, offset: usize, value: u64) -> Result<(), MmioError> {
+                self.inner.try_store64(offset, value)
+            }
+            fn write_barrier(&self) {
+                self.inner.write_barrier();
+            }
+            fn read_barrier(&self) {
+                // BARRIER: Forward the `Mmio` trait method to the wrapped `FakeMmio`.
+                self.inner.read_barrier();
+            }
+        }
+
+        let make_controller = |complete_on_issue: bool| {
+            let vmo = zx::Vmo::create(1024).unwrap();
+            let hw_regs = uic_hardware(
+                &vmo,
+                HCS_UIC_COMMAND_READY | hcs_power_mode_status(PowerModeStatus::PowerLocal),
+            );
+            let uccs_clears = Arc::new(AtomicUsize::new(0));
+            let mmio = InstantUicMmio {
+                inner: FakeMmio::new(&vmo, 1024),
+                hw_regs,
+                complete_on_issue,
+                uccs_clears: Arc::clone(&uccs_clears),
+            };
+            (UfsController::new(mmio), uccs_clears)
+        };
+
+        // Even when the deadline has already passed after `issue_uic_with_guard`, every post-issue
+        // wait still checks its completion registers once and succeeds if the hardware finished.
+        let (controller, _) = make_controller(true);
+        let dme_get = UicCommand::dme(UicCommandOpcode::DmeGet, PA_MAXRXHSGEAR, 0, 0);
+        assert_eq!(
+            controller.send_uic_command_with_timeout(&dme_get, zx::MonotonicDuration::ZERO).await,
+            Ok(0x1234)
+        );
+        assert_eq!(controller.change_power_mode(0x11, zx::MonotonicDuration::ZERO).await, Ok(()));
+        assert_eq!(controller.hibernate_enter(zx::MonotonicDuration::ZERO).await, Ok(()));
+
+        // When completion is absent at an expired deadline, `poll_uic_completion` still runs its
+        // timeout cleanup and clears `IS.UCCS` (once before issue, once on timeout).
+        let (stalled, uccs_clears) = make_controller(false);
+        assert_eq!(
+            stalled.send_uic_command_with_timeout(&dme_get, zx::MonotonicDuration::ZERO).await,
+            Err(UfsError::Timeout)
+        );
+        assert_eq!(uccs_clears.load(Ordering::Acquire), 2);
     }
 }

@@ -5883,7 +5883,6 @@ pub mod tests {
             StalledResumeCommand::RuntimeSleepBackgroundOps,
         ] {
             let (mmio_vmo, processor) = create_test_processor();
-            processor.set_timeout(zx::MonotonicDuration::from_millis(50));
             processor
                 .controller()
                 .with_mmio(|mmio| mmio.store32(HostControllerEnableReg::OFFSET, 1));
@@ -5891,7 +5890,17 @@ pub mod tests {
             let mut uic_regs = uic_hardware(&mmio_vmo, hcs);
             let (phy_proxy, _phy_calls, phy_task) = fake_phy(0);
 
+            let processor_hw = Arc::clone(&processor);
             let hardware = thread::spawn(move || {
+                let expire_admin_slot = |processor: &TransferRequestProcessor<
+                    crate::testing::fake_ufs::FakeMmio,
+                >| {
+                    processor.request_list().lock().slot_mut(ADMIN_SLOT).unwrap().deadline =
+                        Some(zx::MonotonicInstant::get() - zx::MonotonicDuration::from_seconds(1));
+                    // Re-applying the configured timeout wakes `run_io_timeout_task` without
+                    // shortening timeouts for other commands in this test.
+                    processor.set_timeout(processor.command_timeout());
+                };
                 match case {
                     StalledResumeCommand::PowerDownBoundLunTur => {
                         answer_system_suspend(
@@ -5906,6 +5915,7 @@ pub mod tests {
                         let cmd: CommandUpiu = utp.request(ADMIN_SLOT);
                         assert_eq!(cmd.header.lun, 0);
                         assert_eq!(cmd.cdb[0], ScsiOpcode::TestUnitReady as u8);
+                        expire_admin_slot(&processor_hw);
                         answer_reset_hardware_with_peer_gear(&mut utp, &mut uic_regs, 4);
                         crate::testing::answer_tur(&mut utp, 0);
                         answer_admin_query(
@@ -5925,6 +5935,7 @@ pub mod tests {
                         let query: crate::query::QueryUpiu = utp.request(ADMIN_SLOT);
                         assert_eq!(query.opcode, QueryOpcode::SetFlag as u8);
                         assert_eq!(query.idn, Flag::BackgroundOpsEn as u8);
+                        expire_admin_slot(&processor_hw);
                         complete_power_down_reinit(&mut utp, &mut uic_regs);
                     }
                     StalledResumeCommand::SleepBackgroundOps
@@ -5948,6 +5959,7 @@ pub mod tests {
                         let query: crate::query::QueryUpiu = utp.request(ADMIN_SLOT);
                         assert_eq!(query.opcode, QueryOpcode::SetFlag as u8);
                         assert_eq!(query.idn, Flag::BackgroundOpsEn as u8);
+                        expire_admin_slot(&processor_hw);
                         complete_power_down_reinit(&mut utp, &mut uic_regs);
                     }
                 }

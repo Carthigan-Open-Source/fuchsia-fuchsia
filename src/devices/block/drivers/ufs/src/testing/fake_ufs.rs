@@ -190,6 +190,7 @@ pub struct FakeMmio {
     power_domain: Option<Arc<AtomicBool>>,
     unpowered_accesses: AtomicU32,
     hce_stuck: bool,
+    hce_enable_stuck: bool,
     hce_disable_writes: AtomicU32,
     utrlclr_writes: AtomicU32,
     uic_error_reads: AtomicU32,
@@ -206,6 +207,7 @@ impl FakeMmio {
             power_domain: None,
             unpowered_accesses: AtomicU32::new(0),
             hce_stuck: false,
+            hce_enable_stuck: false,
             hce_disable_writes: AtomicU32::new(0),
             utrlclr_writes: AtomicU32::new(0),
             uic_error_reads: AtomicU32::new(0),
@@ -234,6 +236,11 @@ impl FakeMmio {
     /// When `stuck` is `true`, ignores writes that clear `HCE` (`bit 0 == 0`).
     pub fn set_hce_stuck(&mut self, stuck: bool) {
         self.hce_stuck = stuck;
+    }
+
+    /// When `stuck` is `true`, ignores writes that set `HCE` (`bit 0 == 1`).
+    pub fn set_hce_enable_stuck(&mut self, stuck: bool) {
+        self.hce_enable_stuck = stuck;
     }
 
     /// Number of driver writes that cleared `HCE` (`bit 0 == 0`).
@@ -310,6 +317,9 @@ impl Mmio for FakeMmio {
         self.check_powered();
         ordered_shared_register_access(|| {
             let value = match offset {
+                HostControllerEnableReg::OFFSET if (value & 1) != 0 && self.hce_enable_stuck => {
+                    return Ok(());
+                }
                 HostControllerEnableReg::OFFSET if (value & 1) == 0 => {
                     // ORDERING: Standalone test counter tracking `HCE = 0` writes.
                     self.hce_disable_writes.fetch_add(1, Ordering::Relaxed);

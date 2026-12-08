@@ -24,14 +24,15 @@ use crate::constants::{
     DME_LOCAL_TC0_REPLAY_TIMEOUT_VAL, DRAIN_INFLIGHT_MARGIN, EXTENDED_FEATURE_WRITE_BOOSTER,
     FAST_PWR_MODE, GEOMETRY_SIZE_UNIT, HIGHEST_ACTIVE_ICC_LEVEL, HS_GEAR_ADAPT_MIN, HS_SERIES_B,
     INTEL_PEER_T_ACTIVATE_INCREMENT, INTEL_POST_POWER_MODE_DELAY, LU_ENABLED, LUN_SCAN_COUNT_8,
-    LUN_SCAN_COUNT_32, MAX_NUMBER_LU_8, MAX_NUMBER_LU_32, MIN_LOGICAL_BLOCK_SIZE,
-    PA_ACTIVERXDATALANES, PA_ACTIVETXDATALANES, PA_AVAILRXDATALANES, PA_AVAILTXDATALANES,
-    PA_CONNECTEDRXDATALANES, PA_CONNECTEDTXDATALANES, PA_GRANULARITY, PA_HIBERN8TIME, PA_HSSERIES,
-    PA_INITIAL_ADAPT, PA_LOCALVERINFO, PA_MAXRXHSGEAR, PA_PWRMODEUSERDATA0, PA_PWRMODEUSERDATA1,
-    PA_PWRMODEUSERDATA2, PA_PWRMODEUSERDATA3, PA_PWRMODEUSERDATA4, PA_PWRMODEUSERDATA5,
-    PA_REMOTEVERINFO, PA_RXGEAR, PA_RXTERMINATION, PA_TACTIVATE, PA_TXGEAR, PA_TXHSADAPTTYPE,
-    PA_TXTERMINATION, POWER_MODE_CHANGE_TIMEOUT, SEGMENT_SIZE_UNIT, TERMINATION_ON,
-    URGENT_BKOP_THRESHOLD, WRITE_BOOSTER_FLUSH_THRESHOLD, WRITE_BOOSTER_LIFETIME_EXCEEDED,
+    LUN_SCAN_COUNT_32, MAX_NUMBER_LU_8, MAX_NUMBER_LU_32, MIN_DEVICE_INIT_QUERY_TIMEOUT,
+    MIN_LOGICAL_BLOCK_SIZE, PA_ACTIVERXDATALANES, PA_ACTIVETXDATALANES, PA_AVAILRXDATALANES,
+    PA_AVAILTXDATALANES, PA_CONNECTEDRXDATALANES, PA_CONNECTEDTXDATALANES, PA_GRANULARITY,
+    PA_HIBERN8TIME, PA_HSSERIES, PA_INITIAL_ADAPT, PA_LOCALVERINFO, PA_MAXRXHSGEAR,
+    PA_PWRMODEUSERDATA0, PA_PWRMODEUSERDATA1, PA_PWRMODEUSERDATA2, PA_PWRMODEUSERDATA3,
+    PA_PWRMODEUSERDATA4, PA_PWRMODEUSERDATA5, PA_REMOTEVERINFO, PA_RXGEAR, PA_RXTERMINATION,
+    PA_TACTIVATE, PA_TXGEAR, PA_TXHSADAPTTYPE, PA_TXTERMINATION, POWER_MODE_CHANGE_TIMEOUT,
+    QUERY_TIMEOUT, SEGMENT_SIZE_UNIT, TERMINATION_ON, URGENT_BKOP_THRESHOLD,
+    WRITE_BOOSTER_FLUSH_THRESHOLD, WRITE_BOOSTER_LIFETIME_EXCEEDED,
 };
 use crate::controller::{AutoHibernateHoldGuard, UfsController};
 use crate::descriptors::{
@@ -44,6 +45,12 @@ use crate::quirks::{DeviceQuirks, HostQuirks};
 use crate::scsi::StartStopPowerCondition;
 use crate::transfer_request_processor::TransferRequestProcessor;
 use crate::uic::{UicCommand, UicCommandOpcode};
+
+/// Returns the time left before `deadline`, or `Timeout` once it has passed.
+fn remaining_budget(deadline: zx::MonotonicInstant) -> Result<zx::MonotonicDuration, UfsError> {
+    let remaining = deadline - fasync::MonotonicInstant::now().into_zx();
+    if remaining <= zx::MonotonicDuration::ZERO { Err(UfsError::Timeout) } else { Ok(remaining) }
+}
 
 /// Converts a link `PA_Granularity` code (`1..=6`, MIPI UniPro v2.0 section 5.8.3) to
 /// microseconds, or `None` if out of range.
@@ -132,6 +139,8 @@ pub struct DeviceManager {
     pub drain_inflight_timeout: zx::MonotonicDuration,
     /// Timeout for holding auto-hibernate, reading available lanes, and committing `PA_PWRMode`.
     pub power_mode_change_timeout: zx::MonotonicDuration,
+    /// Total time allowed for `fDeviceInit` to clear during initial bring-up or reset.
+    pub device_init_timeout: zx::MonotonicDuration,
     /// Cached Device Descriptor (`IDN = 0x00`).
     device_descriptor: DeviceDescriptor,
     /// Cached Geometry Descriptor (`IDN = 0x07`).
@@ -181,6 +190,7 @@ impl DeviceManager {
             auto_hibernate_timer_us: AUTO_HIBERNATE_TIMER_US,
             drain_inflight_timeout: COMMAND_TIMEOUT + DRAIN_INFLIGHT_MARGIN,
             power_mode_change_timeout: POWER_MODE_CHANGE_TIMEOUT,
+            device_init_timeout: DEVICE_INIT_TIMEOUT,
             device_descriptor: DeviceDescriptor::default(),
             geometry_descriptor: GeometryDescriptor::default(),
             lun_scan_count: 0,
@@ -293,13 +303,15 @@ impl DeviceManager {
         self.lun_scan_count
     }
 
-    /// Sends `req` and maps a non-zero Query Response to `IoError`.
-    async fn send_checked_query<M: Mmio>(
+    /// Sends `req`, waits at most `timeout` for the response, and maps a non-zero Query Response to
+    /// `IoError`.
+    async fn send_checked_query_with_timeout<M: Mmio>(
         &self,
         processor: &TransferRequestProcessor<M>,
         req: &QueryUpiu,
+        timeout: zx::MonotonicDuration,
     ) -> Result<QueryUpiu, UfsError> {
-        let resp = processor.send_query_upiu(req).await?;
+        let resp = processor.send_query_upiu_with_timeout(req, timeout).await?;
         if resp.header.response != 0 {
             warn!(
                 opcode = req.opcode,
@@ -312,6 +324,15 @@ impl DeviceManager {
             return Err(UfsError::IoError);
         }
         Ok(resp)
+    }
+
+    /// Sends `req` and maps a non-zero Query Response to `IoError`.
+    async fn send_checked_query<M: Mmio>(
+        &self,
+        processor: &TransferRequestProcessor<M>,
+        req: &QueryUpiu,
+    ) -> Result<QueryUpiu, UfsError> {
+        self.send_checked_query_with_timeout(processor, req, QUERY_TIMEOUT).await
     }
 
     /// Reads a device flag.
@@ -437,21 +458,43 @@ impl DeviceManager {
     }
 
     /// Sets `fDeviceInit` and polls until the device clears it (UFS 3.1/4.0 section 14.2).
+    ///
+    /// Each `ReadFlag(DeviceInit)` query uses a floor of [`MIN_DEVICE_INIT_QUERY_TIMEOUT`] (capped
+    /// by [`QUERY_TIMEOUT`] and `device_init_timeout`) so a final wake with sub-millisecond budget
+    /// left does not time out a healthy query and quarantine `ADMIN_SLOT`; a hung final query may
+    /// therefore overshoot `device_init_timeout` by up to that floor.
     pub async fn device_init<M: Mmio>(
         &self,
         processor: &TransferRequestProcessor<M>,
     ) -> Result<(), UfsError> {
         self.set_flag(processor, Flag::DeviceInit).await?;
-        let deadline = zx::MonotonicInstant::after(DEVICE_INIT_TIMEOUT);
+        let deadline = fasync::MonotonicInstant::now().into_zx() + self.device_init_timeout;
+        let query_floor =
+            MIN_DEVICE_INIT_QUERY_TIMEOUT.min(QUERY_TIMEOUT).min(self.device_init_timeout);
+        let budget = || {
+            remaining_budget(deadline).inspect_err(|_| {
+                error!("Timed out waiting for fDeviceInit to clear");
+            })
+        };
         loop {
-            if !self.read_flag(processor, Flag::DeviceInit).await? {
+            let remaining = budget()?;
+            let poll_timeout = remaining.max(query_floor).min(QUERY_TIMEOUT);
+            let resp = self
+                .send_checked_query_with_timeout(
+                    processor,
+                    &QueryUpiu::read_flag(Flag::DeviceInit),
+                    poll_timeout,
+                )
+                .await?;
+            if !resp.flag_value() {
                 return Ok(());
             }
-            if zx::MonotonicInstant::get() > deadline {
+            let remaining = budget()?;
+            if remaining <= DEVICE_INIT_POLL_INTERVAL {
                 error!("Timed out waiting for fDeviceInit to clear");
                 return Err(UfsError::Timeout);
             }
-            fasync::Timer::new(zx::MonotonicInstant::after(DEVICE_INIT_POLL_INTERVAL)).await;
+            fasync::Timer::new(DEVICE_INIT_POLL_INTERVAL).await;
         }
     }
 
@@ -1237,12 +1280,14 @@ mod tests {
         HostControllerIdentificationReg, PowerModeStatus, UicCommandArgument1Reg,
         UicCommandArgument3Reg,
     };
+    use crate::request_list::SlotState;
     use crate::testing::fake_ufs::{
         complete_uic_command, hcs_power_mode_status, uic_hardware, uic_opcode, wait_until,
     };
     use crate::testing::{
         ADMIN_SLOT, OCS_SUCCESS, POWER_MODE_CHANGE_UIC_COMMANDS_G4, UicRecord, answer_queries,
-        create_test_processor, fake_uic_device, fake_utp, link_capabilities,
+        create_test_processor, fake_uic_device, fake_utp, link_capabilities, slot_state,
+        test_power,
     };
     use crate::uic::UicCommandOpcode;
     use crate::upiu::UpiuTransactionCode;
@@ -1608,8 +1653,8 @@ mod tests {
             };
             let done = Arc::new(AtomicBool::new(false));
             let hw_done = Arc::clone(&done);
+            let mut regs = uic_hardware(&mmio_vmo, hcs);
             let hardware = thread::spawn(move || {
-                let mut regs = uic_hardware(&mmio_vmo, hcs);
                 let answer = link_capabilities(4, 4);
                 let mut pwrmode_sets = 0usize;
                 let mut connected_lane_reads = 0usize;
@@ -1651,7 +1696,7 @@ mod tests {
             });
 
             let mut mgr = DeviceManager::new(HostQuirks::default());
-            mgr.power_mode_change_timeout = zx::MonotonicDuration::from_millis(50);
+            mgr.power_mode_change_timeout = zx::MonotonicDuration::from_millis(500);
             let res = mgr.init_uic_power_mode(&processor, None).await;
             done.store(true, Ordering::Release);
             assert_eq!(res, Err(expected_err));
@@ -1903,8 +1948,8 @@ mod tests {
             let (mmio_vmo, processor) = create_test_processor();
             let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let hw_done = Arc::clone(&done);
+            let mut regs = uic_hardware(&mmio_vmo, hcs);
             let hardware = thread::spawn(move || {
-                let mut regs = uic_hardware(&mmio_vmo, hcs);
                 let mut records = Vec::new();
                 loop {
                     let opcode = uic_opcode(&regs);
@@ -1949,7 +1994,7 @@ mod tests {
             });
 
             let mut mgr = DeviceManager::new(HostQuirks::default());
-            mgr.power_mode_change_timeout = zx::MonotonicDuration::from_millis(50);
+            mgr.power_mode_change_timeout = zx::MonotonicDuration::from_millis(500);
             let res = mgr.init_uic_power_mode(&processor, Some(&phy_proxy)).await;
             done.store(true, Ordering::Release);
             let records = hardware.join().unwrap();
@@ -1980,8 +2025,8 @@ mod tests {
             let (mmio_vmo, processor) = create_test_processor();
             let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let hw_done = Arc::clone(&done);
+            let mut regs = uic_hardware(&mmio_vmo, hcs);
             let hardware = thread::spawn(move || {
-                let mut regs = uic_hardware(&mmio_vmo, hcs);
                 let mut records = Vec::new();
                 loop {
                     let opcode = uic_opcode(&regs);
@@ -2814,6 +2859,103 @@ mod tests {
             expire_deadline(&processor, ADMIN_SLOT);
             processor.handle_expired_slots().await;
             assert_eq!(discover_fut.await, Err(UfsError::Timeout));
+        }
+    }
+
+    #[fuchsia::test]
+    async fn test_device_init_limits_read_flag_timeout_to_time_left() {
+        let (mmio_vmo, processor) = create_test_processor();
+        assert_eq!(processor.command_timeout(), COMMAND_TIMEOUT);
+
+        let timeout_task = {
+            let processor = Arc::clone(&processor);
+            fasync::Task::local(async move { processor.run_io_timeout_task().await })
+        };
+
+        // Answer `SetFlag(DeviceInit)` and the first `ReadFlag(DeviceInit)` (value `1`) right
+        // away, and leave the second `ReadFlag` unanswered. With `device_init_timeout` set to
+        // 500 ms, the second `ReadFlag` must time out at the remaining `device_init_timeout`
+        // budget (~500 ms) rather than `QUERY_TIMEOUT` (1.5 s), so total elapsed time stays well
+        // below 1200 ms while the fake thread has a full 500 ms to answer the first poll.
+        let queries = answer_queries(fake_utp(&mmio_vmo, &processor), 2, |resp| {
+            if resp.opcode == QueryOpcode::ReadFlag as u8 {
+                resp.value = U32::new(1);
+            }
+        });
+
+        let mut mgr = DeviceManager::new(HostQuirks::default());
+        mgr.device_init_timeout = zx::MonotonicDuration::from_millis(500);
+
+        let start = zx::MonotonicInstant::get();
+        assert_eq!(mgr.device_init(&processor).await, Err(UfsError::Timeout));
+        let elapsed = zx::MonotonicInstant::get() - start;
+
+        let recorded = queries.join().unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert!(
+            elapsed >= zx::MonotonicDuration::from_millis(450)
+                && elapsed < zx::MonotonicDuration::from_millis(1200),
+            "device_init ran outside expected 500 ms timeout bounds: {} ms",
+            elapsed.into_millis()
+        );
+        assert_eq!(slot_state(&processor, ADMIN_SLOT), SlotState::Timeout);
+
+        let power = test_power(&processor);
+        let mut guard = power.lock().await;
+        assert_eq!(guard.quiesce().await, Ok(()));
+        timeout_task.await;
+    }
+
+    #[fuchsia::test]
+    fn test_device_init_floors_final_poll_timeout_and_skips_tail_sleep() {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        let (mmio_vmo, processor) = create_test_processor();
+        let mut utp = fake_utp(&mmio_vmo, &processor);
+        let mut mgr = DeviceManager::new(HostQuirks::default());
+        mgr.device_init_timeout = zx::MonotonicDuration::from_millis(200);
+
+        let flag_resp = |opcode: QueryOpcode, val: u32| {
+            let mut resp = QueryUpiu::read_flag(Flag::DeviceInit);
+            resp.header.trans_type = crate::upiu::UpiuTransactionCode::QueryResponse as u8;
+            resp.header.task_tag = ADMIN_SLOT;
+            resp.opcode = opcode as u8;
+            resp.value = U32::new(val);
+            resp
+        };
+
+        // 1. Sub-millisecond remaining budget floors `poll_timeout` at
+        // `MIN_DEVICE_INIT_QUERY_TIMEOUT`, leaving `ADMIN_SLOT` free on a healthy response.
+        {
+            let mut fut = std::pin::pin!(mgr.device_init(&processor));
+            assert!(exec.run_until_stalled(&mut fut).is_pending());
+            utp.complete(ADMIN_SLOT, flag_resp(QueryOpcode::SetFlag, 0).as_bytes(), OCS_SUCCESS);
+            assert!(exec.run_until_stalled(&mut fut).is_pending());
+
+            // Advance so 700 us remains (> `DEVICE_INIT_POLL_INTERVAL` = 500 us) before completing
+            // the first `ReadFlag`, leaving 200 us after the 500 us poll sleep.
+            let near_end = mgr.device_init_timeout - zx::MonotonicDuration::from_micros(700);
+            exec.set_fake_time(fasync::MonotonicInstant::now() + near_end.into());
+            utp.complete(ADMIN_SLOT, flag_resp(QueryOpcode::ReadFlag, 1).as_bytes(), OCS_SUCCESS);
+            assert!(exec.run_until_stalled(&mut fut).is_pending());
+
+            exec.set_fake_time(fasync::MonotonicInstant::now() + DEVICE_INIT_POLL_INTERVAL.into());
+            assert!(exec.wake_expired_timers());
+            assert!(exec.run_until_stalled(&mut fut).is_pending());
+
+            assert_eq!(
+                processor.request_list().lock().slot(ADMIN_SLOT).unwrap().timeout,
+                MIN_DEVICE_INIT_QUERY_TIMEOUT
+            );
+
+            // Answer with `fDeviceInit == 1` while 200 us remains (`<= DEVICE_INIT_POLL_INTERVAL`):
+            // returns `Timeout` immediately without arming a tail sleep or quarantining the slot.
+            utp.complete(ADMIN_SLOT, flag_resp(QueryOpcode::ReadFlag, 1).as_bytes(), OCS_SUCCESS);
+            assert_eq!(
+                exec.run_until_stalled(&mut fut),
+                std::task::Poll::Ready(Err(UfsError::Timeout))
+            );
+            assert_eq!(fasync::TestExecutor::next_timer(), None);
+            assert_eq!(slot_state(&processor, ADMIN_SLOT), SlotState::Free);
         }
     }
 }

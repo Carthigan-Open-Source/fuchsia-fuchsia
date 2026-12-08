@@ -129,22 +129,23 @@ async fn poll_with_spin_and_interval<T>(
     interval: zx::MonotonicDuration,
     mut step: impl FnMut() -> Option<T>,
 ) -> Result<T, UfsError> {
-    let start = zx::MonotonicInstant::get();
-    let deadline = start + timeout;
-    let spin_until = start + spin_budget;
+    let deadline = fasync::MonotonicInstant::now().into_zx() + timeout;
+    // Keep the short spin window on real monotonic time so `spin_loop()` cannot hang under
+    // `TestExecutor::new_with_fake_time()`, where executor time only moves across timer polls.
+    let spin_until = zx::MonotonicInstant::get() + spin_budget;
     loop {
         if let Some(value) = step() {
             return Ok(value);
         }
-        let now = zx::MonotonicInstant::get();
-        if now > deadline {
+        let now = fasync::MonotonicInstant::now().into_zx();
+        if now >= deadline {
             return Err(UfsError::Timeout);
         }
-        if now < spin_until {
+        if zx::MonotonicInstant::get() < spin_until {
             spin_loop();
             continue;
         }
-        fasync::Timer::new(zx::MonotonicInstant::after(interval)).await;
+        fasync::Timer::new(interval).await;
     }
 }
 

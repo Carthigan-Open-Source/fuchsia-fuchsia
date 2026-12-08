@@ -26,7 +26,8 @@
 //! terminate its journal. Instead, overdue slots log controller and UIC error registers on each
 //! [`COMMAND_TIMEOUT`] window while DMA stays pinned until hardware completes or `HCE` is
 //! disabled. The admin slot (used synchronously for internal control commands during init,
-//! discovery, and power transitions) returns `ZX_ERR_TIMED_OUT` after `COMMAND_TIMEOUT` while
+//! discovery, and power transitions) returns `ZX_ERR_TIMED_OUT` after its configured timeout
+//! (`NOP_OUT_TIMEOUT`, `QUERY_TIMEOUT`, or `COMMAND_TIMEOUT`, capped by `command_timeout()`) while
 //! keeping the slot quarantined in [`SlotState::Timeout`] with its DMA buffer pinned until
 //! `UTRLDBR[31]` clears or `HCE == 0`.
 //!
@@ -36,8 +37,8 @@ pub use crate::inspect::{BlockIoOp, BlockIoStats};
 
 use crate::constants::{
     ADMIN_SLOT, COMMAND_TIMEOUT, COMMAND_TYPE_UFS_STORAGE, DWORD_ALIGN_MASK, INLINE_DATA_OFFSET,
-    INLINE_DATA_SIZE, MAX_PRDT_ENTRIES, MAX_REQUEST_LIST_SIZE, OCS_OFFSET, OCS_RETRIES,
-    REGISTER_POLL_INTERVAL, SCSI_RETRIES, SCSI_RETRY_DELAY, SDB_SLOTS,
+    INLINE_DATA_SIZE, MAX_PRDT_ENTRIES, MAX_REQUEST_LIST_SIZE, NOP_OUT_TIMEOUT, OCS_OFFSET,
+    OCS_RETRIES, QUERY_TIMEOUT, REGISTER_POLL_INTERVAL, SCSI_RETRIES, SCSI_RETRY_DELAY, SDB_SLOTS,
     SENSE_DESCRIPTOR_FORMAT_CURRENT, SENSE_DESCRIPTOR_FORMAT_DEFERRED, SENSE_EOM, SENSE_FILEMARK,
     SENSE_FIXED_FORMAT_CURRENT, SENSE_FIXED_FORMAT_DEFERRED, SENSE_ILI, SENSE_RESPONSE_CODE_MASK,
     SMALL_TRANSFER_PAGES,
@@ -632,7 +633,8 @@ impl<M: Mmio> TransferRequestProcessor<M> {
         })
     }
 
-    /// Sets the data-slot diagnostic reporting interval and admin slot timeout (`> 0`).
+    /// Sets the admin SCSI command timeout, the upper limit for the NOP OUT and Query timeouts,
+    /// and the data-slot diagnostic reporting interval (`> 0`).
     pub fn set_timeout(&self, timeout: zx::MonotonicDuration) {
         assert!(timeout.into_nanos() > 0, "command timeout must be positive");
         // ORDERING: Standalone timeout duration configuration read when computing deadlines.
@@ -640,10 +642,20 @@ impl<M: Mmio> TransferRequestProcessor<M> {
         self.timeout_waker.wake();
     }
 
-    /// Returns the configured data-slot diagnostic reporting interval and admin slot timeout.
+    /// Returns the admin SCSI command timeout, the upper limit for the NOP OUT and Query timeouts,
+    /// and the data-slot diagnostic reporting interval.
     pub fn command_timeout(&self) -> zx::MonotonicDuration {
         // ORDERING: Standalone timeout duration configuration written by `set_timeout`.
         zx::MonotonicDuration::from_nanos(self.command_timeout_ns.load(Ordering::Relaxed))
+    }
+
+    /// Returns the smaller of `timeout` and `self.command_timeout()`.
+    ///
+    /// A lower `command_timeout_sec` (structured config) or `set_timeout` (tests) shortens
+    /// admin-slot waits. Raising `command_timeout_sec` above 10 s does not lengthen the shorter
+    /// per-command defaults.
+    fn effective_admin_timeout(&self, timeout: zx::MonotonicDuration) -> zx::MonotonicDuration {
+        timeout.min(self.command_timeout())
     }
 
     /// Locks [`RequestList`] and returns a view of its slot and admission queries.
@@ -1161,6 +1173,7 @@ impl<M: Mmio> TransferRequestProcessor<M> {
         request: &[u8],
         prepared: &mut PreparedTransfer<'_, '_>,
         completion: &mut Option<SlotCompletion>,
+        timeout: zx::MonotonicDuration,
     ) -> Result<(), UfsError> {
         if request.len() != layout.request_length() {
             return Err(UfsError::InvalidParameter);
@@ -1227,12 +1240,13 @@ impl<M: Mmio> TransferRequestProcessor<M> {
         });
 
         let now = zx::MonotonicInstant::get();
-        let deadline = now + self.command_timeout();
+        let deadline = now + timeout;
         request_slot.pmt = prepared.pmt.take();
         request_slot.read_back = prepared.read_back.take();
         request_slot.completion = completion.take();
         request_slot.scsi_opcode = scsi_opcode;
         request_slot.deadline = Some(deadline);
+        request_slot.timeout = timeout;
         list.set_slot_state(slot, SlotState::Scheduled);
         self.io_stats.on_request_submitted(now);
         if list.armed_deadline().is_none_or(|armed| deadline < armed) {
@@ -1255,6 +1269,7 @@ impl<M: Mmio> TransferRequestProcessor<M> {
         request: &[u8],
         data: Option<DataTransfer<'_>>,
         completion: SlotCompletion,
+        timeout: zx::MonotonicDuration,
     ) {
         let slot = reserved.slot();
         let mut completion = Some(completion);
@@ -1268,6 +1283,7 @@ impl<M: Mmio> TransferRequestProcessor<M> {
                 request,
                 prepared,
                 &mut completion,
+                timeout,
             );
             if scheduled.is_ok() {
                 reserved.disarm();
@@ -1294,10 +1310,11 @@ impl<M: Mmio> TransferRequestProcessor<M> {
         layout: CommandDescriptorLayout,
         request: &[u8],
         data: Option<DataTransfer<'_>>,
+        timeout: zx::MonotonicDuration,
     ) -> ScsiOutcome {
         let (tx, rx) = oneshot::channel();
         let completion = SlotCompletion { lun, completion: IoCompletion::Oneshot(tx), io_op: None };
-        self.schedule_slot(reserved, scsi_opcode, layout, request, data, completion);
+        self.schedule_slot(reserved, scsi_opcode, layout, request, data, completion, timeout);
         rx.await.unwrap_or(ScsiOutcome::Fail(UfsError::IoError))
     }
 
@@ -1380,6 +1397,7 @@ impl<M: Mmio> TransferRequestProcessor<M> {
             command.as_bytes(),
             data,
             completion,
+            self.command_timeout(),
         );
     }
 
@@ -1495,12 +1513,14 @@ impl<M: Mmio> TransferRequestProcessor<M> {
                 let scsi_opcode = request_slot.scsi_opcode;
                 if slot == ADMIN_SLOT {
                     let completion = request_slot.completion.take();
+                    let slot_timeout = request_slot.timeout;
                     request_slot.read_back = None;
                     request_slot.deadline = None;
+                    request_slot.timeout = zx::MonotonicDuration::ZERO;
                     regs.log_error(
                         slot,
                         scsi_opcode,
-                        command_timeout.into_millis(),
+                        slot_timeout.into_millis(),
                         "UTP admin slot timed out with UTRLDBR still set; retaining DMA pinned",
                     );
                     list.set_slot_state(slot, SlotState::Timeout);
@@ -1579,15 +1599,19 @@ impl<M: Mmio> TransferRequestProcessor<M> {
             let mut interrupted = pin!(
                 poll_fn(|cx| {
                     self.timeout_waker.register(cx.waker());
-                    let list = self.request_list.lock();
+                    let mut list = self.request_list.lock();
                     if list.is_stopped() {
                         return Poll::Ready(true);
                     }
                     match list.next_deadline() {
                         Some(earlier) if earlier < wake_at => Poll::Ready(false),
-                        Some(_) => Poll::Pending,
                         None if list.armed_deadline().is_none() => Poll::Ready(false),
-                        None => Poll::Pending,
+                        Some(_) | None => {
+                            // Keep `armed_deadline` equal to the deadline this task waits for, or
+                            // a later submit with an earlier deadline does not wake it.
+                            list.set_armed_deadline(Some(wake_at));
+                            Poll::Pending
+                        }
                     }
                 })
                 .fuse()
@@ -1608,11 +1632,15 @@ impl<M: Mmio> TransferRequestProcessor<M> {
         layout: CommandDescriptorLayout,
         request: &[u8],
         expected_response: UpiuTransactionCode,
+        timeout: zx::MonotonicDuration,
     ) -> Result<R, UfsError> {
         debug_assert_eq!(size_of::<R>(), layout.response_length());
         let AdminSlotGuard { slot: reserved, _lock: admin_lock } = admin;
         let slot = reserved.slot();
-        match self.submit(reserved, 0, 0, layout, request, None).await {
+        match self
+            .submit(reserved, 0, 0, layout, request, None, self.effective_admin_timeout(timeout))
+            .await
+        {
             ScsiOutcome::Good => {}
             ScsiOutcome::Retry { error, .. } | ScsiOutcome::Fail(error) => return Err(error),
             ScsiOutcome::Rejected(_) => return Err(UfsError::IoError),
@@ -1804,14 +1832,13 @@ impl<M: Mmio> TransferRequestProcessor<M> {
         status
     }
 
-    /// Sends a QUERY REQUEST UPIU on the admin slot and returns the QUERY RESPONSE UPIU.
-    ///
-    /// Bypasses client IO admission, for the driver's own queries at bring-up and in power
-    /// transitions. A transition runs with client IO paused, so it cannot wait for a
-    /// [`ClientTransactionGuard`]. Client queries go through
-    /// [`ClientTransactionGuard::send_query_upiu`]. The response's `Query Response` code is not
-    /// checked; callers interpret it.
-    pub async fn send_query_upiu(&self, query_request: &QueryUpiu) -> Result<QueryUpiu, UfsError> {
+    /// Sends a QUERY REQUEST UPIU on the admin slot and waits at most the smaller of `timeout` and
+    /// [`Self::command_timeout`].
+    pub async fn send_query_upiu_with_timeout(
+        &self,
+        query_request: &QueryUpiu,
+        timeout: zx::MonotonicDuration,
+    ) -> Result<QueryUpiu, UfsError> {
         let admin = self.reserve_admin_slot().await?;
         let mut request = *query_request;
         request.header.task_tag = admin.slot.slot();
@@ -1820,8 +1847,20 @@ impl<M: Mmio> TransferRequestProcessor<M> {
             CommandDescriptorLayout::QUERY,
             request.as_bytes(),
             UpiuTransactionCode::QueryResponse,
+            timeout,
         )
         .await
+    }
+
+    /// Sends a QUERY REQUEST UPIU on the admin slot and returns the QUERY RESPONSE UPIU.
+    ///
+    /// Bypasses client IO admission, for the driver's own queries at bring-up and in power
+    /// transitions. A transition runs with client IO paused, so it cannot wait for a
+    /// [`ClientTransactionGuard`]. Client queries go through
+    /// [`ClientTransactionGuard::send_query_upiu`]. The response's `Query Response` code is not
+    /// checked; callers interpret it.
+    pub async fn send_query_upiu(&self, query_request: &QueryUpiu) -> Result<QueryUpiu, UfsError> {
+        self.send_query_upiu_with_timeout(query_request, QUERY_TIMEOUT).await
     }
 
     /// Sends a NOP OUT UPIU on the admin slot and checks the NOP IN response.
@@ -1837,6 +1876,7 @@ impl<M: Mmio> TransferRequestProcessor<M> {
                 CommandDescriptorLayout::NOP,
                 nop.as_bytes(),
                 UpiuTransactionCode::NopIn,
+                NOP_OUT_TIMEOUT,
             )
             .await?;
         if response.header.response != 0 {
@@ -1870,6 +1910,7 @@ impl<M: Mmio> TransferRequestProcessor<M> {
                     CommandDescriptorLayout::SCSI_COMMAND,
                     command.as_bytes(),
                     None,
+                    self.command_timeout(),
                 )
                 .await;
             let outcome = match submit_outcome {
@@ -1928,6 +1969,7 @@ impl<M: Mmio> TransferRequestProcessor<M> {
                     CommandDescriptorLayout::SCSI_COMMAND,
                     command.as_bytes(),
                     data.clone(),
+                    self.command_timeout(),
                 )
                 .await
             {
@@ -2268,7 +2310,7 @@ mod tests {
     use crate::controller::RegisterAccess;
     use crate::device_manager::DeviceManager;
     use crate::power::{PowerControl, PowerState};
-    use crate::query::QueryOpcode;
+    use crate::query::{Flag, QueryOpcode};
     use crate::quirks::HostQuirks;
     use crate::registers::HostControllerEnableReg;
     use crate::scsi::{InquiryData, ScsiOpcode};
@@ -2276,15 +2318,16 @@ mod tests {
     use crate::testing::{
         ADMIN_SLOT, IoOutcomeReceiver, OCS_SUCCESS, PAGE_SIZE, check_condition,
         create_test_processor, delivered, expire_deadline, fake_utp, io_callback, nop_in,
-        scsi_response, slot_pinned, slot_state, wait_async, wait_for_any_doorbell,
+        scsi_response, slot_pinned, slot_state, test_power, wait_async, wait_for_any_doorbell,
     };
     use diagnostics_assertions::assert_data_tree;
     use fuchsia_inspect::Inspector;
-    use futures::future::join_all;
+    use futures::future::{join_all, pending};
     use futures::poll;
     use std::future::Future;
     use std::pin::Pin;
     use std::sync::atomic::AtomicBool;
+    use std::task::{Context, Waker};
     use std::thread;
     use std::time::Duration;
     use zerocopy::byteorder::big_endian::U32;
@@ -3365,6 +3408,7 @@ mod tests {
             command.as_bytes(),
             None,
             SlotCompletion { lun: 0, completion, io_op: None },
+            COMMAND_TIMEOUT,
         );
         assert_eq!(utp.doorbell(), 1u32 << slot);
         assert!(poll!(&mut drain).is_pending());
@@ -3721,6 +3765,106 @@ mod tests {
         let mut quiesce = pin!(guard.quiesce());
         assert_eq!(exec.run_until_stalled(&mut quiesce), Poll::Ready(Ok(())));
         assert_eq!(exec.run_until_stalled(&mut watchdog), Poll::Ready(()));
+    }
+
+    fn run_stale_armed_deadline_test(keep_long_slot_scheduled: bool) {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_zx(zx::MonotonicInstant::get()));
+
+        let (mmio_vmo, processor) = create_test_processor();
+        let mut utp = fake_utp(&mmio_vmo, &processor);
+        // Spawn the watchdog on `exec` so stalling polls it only when woken by waker or timer.
+        let mut watchdog = {
+            let processor = Arc::clone(&processor);
+            fasync::Task::local(async move { processor.run_io_timeout_task().await })
+        };
+        let _ = exec.run_until_stalled(&mut pending::<()>());
+
+        // Schedule slot 0 with a long deadline `d0` (60 s) so the watchdog arms `Timer(d0)`.
+        processor.set_timeout(zx::MonotonicDuration::from_seconds(60));
+        let mut rx0 = submit_tur(&processor, 0);
+        let d0 = processor.request_list.lock().slot(0).unwrap().deadline.unwrap();
+        let _ = exec.run_until_stalled(&mut pending::<()>());
+        assert_eq!(processor.request_list.lock().armed_deadline(), Some(d0));
+        assert_eq!(fasync::TestExecutor::next_timer(), Some(fasync::MonotonicInstant::from_zx(d0)));
+
+        if !keep_long_slot_scheduled {
+            utp.complete(0, scsi_response(0, 0).as_bytes(), OCS_SUCCESS);
+            assert_eq!(delivered(&mut rx0), Ok(()));
+            assert_eq!(processor.request_list.lock().scheduled_mask(), 0);
+        }
+
+        let mut noop_cx = Context::from_waker(Waker::noop());
+
+        // Submit an admin command with an earlier deadline `d1` (10 s), which lowers
+        // `armed_deadline` to `d1` and wakes the watchdog, then complete it before polling the
+        // watchdog.
+        processor.set_timeout(zx::MonotonicDuration::from_seconds(10));
+        let mut admin1 =
+            pin!(processor.send_admin_scsi_command(0, ScsiOpcode::build_test_unit_ready_cdb()));
+        assert!(admin1.as_mut().poll(&mut noop_cx).is_pending());
+        let d1 = processor.request_list.lock().slot(ADMIN_SLOT).unwrap().deadline.unwrap();
+        assert!(d1 < d0);
+        assert_eq!(processor.request_list.lock().armed_deadline(), Some(d1));
+        utp.complete(ADMIN_SLOT, scsi_response(ADMIN_SLOT, 0).as_bytes(), OCS_SUCCESS);
+        assert_eq!(admin1.as_mut().poll(&mut noop_cx), Poll::Ready(Ok(())));
+        // Raise the timeout to 20 s before polling the watchdog so `set_timeout`'s own wake is
+        // consumed on the next poll and the following submit tests only the submit-path wake check.
+        processor.set_timeout(zx::MonotonicDuration::from_seconds(20));
+
+        // Poll the woken watchdog: no slot expires before `d0`, so it keeps waiting on `Timer(d0)`.
+        let _ = exec.run_until_stalled(&mut pending::<()>());
+        assert_eq!(fasync::TestExecutor::next_timer(), Some(fasync::MonotonicInstant::from_zx(d0)));
+
+        // Submit an unanswered admin command with `d2` (20 s: `d1 <= d2 < d0`). Submit must wake
+        // the watchdog to arm `Timer(d2)` rather than staying asleep until `d0`.
+        let mut admin2 =
+            pin!(processor.send_admin_scsi_command(0, ScsiOpcode::build_test_unit_ready_cdb()));
+        assert!(admin2.as_mut().poll(&mut noop_cx).is_pending());
+        let d2 = processor.request_list.lock().slot(ADMIN_SLOT).unwrap().deadline.unwrap();
+        assert!(d1 <= d2 && d2 < d0);
+        let _ = exec.run_until_stalled(&mut pending::<()>());
+        assert_eq!(fasync::TestExecutor::next_timer(), Some(fasync::MonotonicInstant::from_zx(d2)));
+        assert_eq!(processor.request_list.lock().armed_deadline(), Some(d2));
+
+        // Advance fake time to `d2`: the watchdog fires at `d2` and times out `ADMIN_SLOT`.
+        exec.set_fake_time(fasync::MonotonicInstant::from_zx(d2));
+        assert!(exec.wake_expired_timers());
+        let _ = exec.run_until_stalled(&mut pending::<()>());
+        assert_eq!(admin2.as_mut().poll(&mut noop_cx), Poll::Ready(Err(UfsError::Timeout)));
+        assert_eq!(slot_state(&processor, ADMIN_SLOT), SlotState::Timeout);
+
+        if keep_long_slot_scheduled {
+            assert_eq!(
+                fasync::TestExecutor::next_timer(),
+                Some(fasync::MonotonicInstant::from_zx(d0))
+            );
+            assert_eq!(processor.request_list.lock().armed_deadline(), Some(d0));
+            utp.complete(0, scsi_response(0, 0).as_bytes(), OCS_SUCCESS);
+            assert_eq!(delivered(&mut rx0), Ok(()));
+        } else {
+            assert_eq!(fasync::TestExecutor::next_timer(), None);
+            assert!(processor.request_list.lock().armed_deadline().is_none());
+        }
+
+        let power = test_power(&processor);
+        let mut lock_fut = pin!(power.lock());
+        let Poll::Ready(mut guard) = exec.run_until_stalled(&mut lock_fut) else {
+            panic!("uncontended PowerControl::lock must complete immediately");
+        };
+        let mut quiesce = pin!(guard.quiesce());
+        assert_eq!(exec.run_until_stalled(&mut quiesce), Poll::Ready(Ok(())));
+        assert_eq!(exec.run_until_stalled(&mut watchdog), Poll::Ready(()));
+    }
+
+    #[fuchsia::test]
+    fn test_timeout_watchdog_restores_armed_deadline_across_idle_gap() {
+        run_stale_armed_deadline_test(false);
+    }
+
+    #[fuchsia::test]
+    fn test_timeout_watchdog_restores_armed_deadline_with_later_slot_scheduled() {
+        run_stale_armed_deadline_test(true);
     }
 
     #[fuchsia::test]
@@ -4520,5 +4664,108 @@ mod tests {
             Ok(())
         );
         hardware.join().unwrap();
+    }
+
+    #[fuchsia::test]
+    async fn test_nop_out_uses_nop_out_timeout_and_logs_actual_timeout() {
+        let (mmio_vmo, processor) = create_test_processor();
+        let _utp = fake_utp(&mmio_vmo, &processor);
+        assert_eq!(processor.command_timeout(), COMMAND_TIMEOUT);
+
+        let timeout_task = {
+            let processor = Arc::clone(&processor);
+            fasync::Task::local(async move { processor.run_io_timeout_task().await })
+        };
+
+        let before = zx::MonotonicInstant::get();
+        let mut nop = Box::pin(processor.send_nop_out());
+        assert!(poll!(nop.as_mut()).is_pending());
+        let after = zx::MonotonicInstant::get();
+        {
+            let list = processor.request_list.lock();
+            let slot = list.slot(ADMIN_SLOT).unwrap();
+            assert_eq!(slot.timeout, NOP_OUT_TIMEOUT);
+            let deadline = slot.deadline.unwrap();
+            assert!(
+                deadline >= before + NOP_OUT_TIMEOUT && deadline <= after + NOP_OUT_TIMEOUT,
+                "NOP OUT deadline out of expected range"
+            );
+        }
+
+        assert_eq!(nop.await, Err(UfsError::Timeout));
+        let elapsed = zx::MonotonicInstant::get() - before;
+        assert!(
+            elapsed >= NOP_OUT_TIMEOUT - zx::MonotonicDuration::from_millis(10)
+                && elapsed < COMMAND_TIMEOUT / 2,
+            "expected NOP_OUT_TIMEOUT ({} ms), got {} ms",
+            NOP_OUT_TIMEOUT.into_millis(),
+            elapsed.into_millis()
+        );
+        assert_eq!(slot_state(&processor, ADMIN_SLOT), SlotState::Timeout);
+
+        let power = test_power(&processor);
+        let mut guard = power.lock().await;
+        assert_eq!(guard.quiesce().await, Ok(()));
+        timeout_task.await;
+    }
+
+    #[fuchsia::test]
+    async fn test_query_upiu_uses_query_timeout_capped_by_command_timeout() {
+        let (mmio_vmo, processor) = create_test_processor();
+        let mut utp = fake_utp(&mmio_vmo, &processor);
+        let query = QueryUpiu::read_flag(Flag::DeviceInit);
+        let query_ok = QueryUpiu {
+            header: UpiuHeader {
+                trans_type: UpiuTransactionCode::QueryResponse as u8,
+                task_tag: ADMIN_SLOT,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        // Default `COMMAND_TIMEOUT` (10 s): Query uses `QUERY_TIMEOUT` (1.5 s).
+        assert_eq!(processor.command_timeout(), COMMAND_TIMEOUT);
+        let mut fut = Box::pin(processor.send_query_upiu(&query));
+        assert!(poll!(fut.as_mut()).is_pending());
+        assert_eq!(processor.request_list.lock().slot(ADMIN_SLOT).unwrap().timeout, QUERY_TIMEOUT);
+        utp.complete(ADMIN_SLOT, query_ok.as_bytes(), OCS_SUCCESS);
+        assert!(fut.await.is_ok());
+
+        // Raising `command_timeout` to 15 s keeps Query at 1.5 s while admin SCSI and data IO use
+        // 15 s.
+        let raised = zx::MonotonicDuration::from_seconds(15);
+        processor.set_timeout(raised);
+        let mut fut = Box::pin(processor.send_query_upiu(&query));
+        assert!(poll!(fut.as_mut()).is_pending());
+        assert_eq!(processor.request_list.lock().slot(ADMIN_SLOT).unwrap().timeout, QUERY_TIMEOUT);
+        utp.complete(ADMIN_SLOT, query_ok.as_bytes(), OCS_SUCCESS);
+        assert!(fut.await.is_ok());
+
+        let mut admin_tur =
+            Box::pin(processor.send_admin_scsi_command(0, ScsiOpcode::build_test_unit_ready_cdb()));
+        assert!(poll!(admin_tur.as_mut()).is_pending());
+        assert_eq!(processor.request_list.lock().slot(ADMIN_SLOT).unwrap().timeout, raised);
+        utp.complete(ADMIN_SLOT, scsi_response(ADMIN_SLOT, 0).as_bytes(), OCS_SUCCESS);
+        assert_eq!(admin_tur.await, Ok(()));
+
+        let mut rx = submit_tur(&processor, 0);
+        assert_eq!(processor.request_list.lock().slot(0).unwrap().timeout, raised);
+        utp.complete(0, scsi_response(0, 0).as_bytes(), OCS_SUCCESS);
+        assert_eq!(delivered(&mut rx), Ok(()));
+
+        // Lowering `command_timeout` to 50 ms limits both Query and NOP OUT to 50 ms.
+        let lowered = zx::MonotonicDuration::from_millis(50);
+        processor.set_timeout(lowered);
+        let mut fut = Box::pin(processor.send_query_upiu(&query));
+        assert!(poll!(fut.as_mut()).is_pending());
+        assert_eq!(processor.request_list.lock().slot(ADMIN_SLOT).unwrap().timeout, lowered);
+        utp.complete(ADMIN_SLOT, query_ok.as_bytes(), OCS_SUCCESS);
+        assert!(fut.await.is_ok());
+
+        let mut nop = Box::pin(processor.send_nop_out());
+        assert!(poll!(nop.as_mut()).is_pending());
+        assert_eq!(processor.request_list.lock().slot(ADMIN_SLOT).unwrap().timeout, lowered);
+        utp.complete(ADMIN_SLOT, nop_in(ADMIN_SLOT).as_bytes(), OCS_SUCCESS);
+        assert_eq!(nop.await, Ok(()));
     }
 }

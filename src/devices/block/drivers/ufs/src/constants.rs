@@ -59,10 +59,22 @@ pub const IRQ_SCHEDULER_ROLE: &str = "fuchsia.devices.storage.ufs.irq";
 /// Byte granularity of `MCQCAP.QCFGPTR`: the per-queue configuration block starts at
 /// `QCFGPTR * 0x200` (UFSHCI 4.0 sections 5.2.2 and 5.9.4).
 pub const MCQ_QUEUE_CONFIG_PTR_UNIT: usize = 0x200;
-/// Time allowed for `HCE` to toggle on reset/enable and for a UIC command issued during link
-/// startup to complete (UFSHCI 3.0 sections 5.3.3-5.3.4 / UFSHCI 4.0 sections 5.3.4-5.3.5, and
-/// UFSHCI 4.0 section 7.1.1).
-pub const HOST_CONTROLLER_TIMEOUT: zx::MonotonicDuration = zx::MonotonicDuration::from_seconds(10);
+/// Time allowed for `HCE` to read 0 after the driver writes 0 (`disable_host_controller`,
+/// `reset_and_enable`). UFSHCI 4.0 sections 5.3.5 and 7.1.1 define this step but give no time
+/// limit, so the driver chooses the value.
+pub const HCE_DISABLE_TIMEOUT: zx::MonotonicDuration = zx::MonotonicDuration::from_millis(100);
+/// Time allowed for `HCE` to read 1 after the driver writes 1 (`reset_and_enable`). UFSHCI 4.0
+/// sections 5.3.5 and 7.1.1 define this step but give no time limit, so the driver chooses the
+/// value.
+pub const HCE_ENABLE_TIMEOUT: zx::MonotonicDuration = zx::MonotonicDuration::from_millis(500);
+/// Total time allowed for one UIC DME command (`DME_GET`, `DME_SET`, `DME_PEER_GET`,
+/// `DME_PEER_SET`, `DME_LINKSTARTUP`): the wait for `HCS.UCRDY` plus the wait for `IS.UCCS`. UFSHCI
+/// 4.0 sections 5.6 and 7.1.1 define these commands but give no time limit, so the driver chooses
+/// the value. MIPI UniPro v2.0 bounds the PA Layer part: the PA Layer aborts link startup when
+/// `PA_LINKSTARTUP_TIMER` (100 ms; it restarts once, when the peer first answers) expires (sections
+/// 5.7.8.1 and 5.7.9.1), and a peer GET or SET fails after three waits of `PA_PACPReqTimeout`
+/// (reset value 63 ms, section 5.7.16.3). The driver's 1 s is above both.
+pub const UIC_COMMAND_TIMEOUT: zx::MonotonicDuration = zx::MonotonicDuration::from_seconds(1);
 /// Minimum interval between ISR error log/register-dump bursts so a noisy or stuck UniPro link
 /// cannot saturate the interrupt worker thread while atomic Inspect counters continue counting.
 pub const ISR_ERROR_LOG_INTERVAL: zx::MonotonicDuration = zx::MonotonicDuration::from_seconds(5);
@@ -145,9 +157,18 @@ pub const PRDT_DBC_MASK: u32 = MAX_PRDT_ENTRY_BYTES - 1;
 /// (UFSHCI 3.0/4.0 section 6.1.2).
 pub const DWORD_ALIGN_MASK: u64 = 0x3;
 
-/// Default timeout for admin and query commands, and the periodic diagnostic error-logging interval
-/// for overdue data-path I/O slots (which are never aborted on elapsed time).
+/// Default timeout for admin SCSI commands (`START STOP UNIT`, `TEST UNIT READY`). Also the
+/// interval between diagnostic error logs for overdue data-path I/O slots, including RPMB
+/// `SECURITY PROTOCOL` commands (data slots are never aborted on elapsed time).
 pub const COMMAND_TIMEOUT: zx::MonotonicDuration = zx::MonotonicDuration::from_seconds(10);
+/// Time allowed for a `NOP OUT` / `NOP IN` transport check on the admin slot (UFS 4.0 sections
+/// 10.7.11 and 10.7.12). UFS 4.0 section 13.1.3.1 says the device may not answer the first
+/// `NOP OUT` promptly and the host waits for `NOP IN`. It gives no time limit, so the driver
+/// chooses the value.
+pub const NOP_OUT_TIMEOUT: zx::MonotonicDuration = zx::MonotonicDuration::from_seconds(1);
+/// Time allowed for a Query Request UPIU (descriptors, flags, attributes) on the admin slot. UFS
+/// 4.0 section 10.7.8 defines the UPIU but gives no time limit, so the driver chooses the value.
+pub const QUERY_TIMEOUT: zx::MonotonicDuration = zx::MonotonicDuration::from_millis(1500);
 /// Spin re-reads of `UTRD.OCS` after a completion is signalled, covering the window in which the
 /// controller's posted write of the UTRD has not yet landed in memory.
 pub const OCS_RETRIES: u32 = 100;
@@ -325,19 +346,34 @@ pub const SAMSUNG_MANUFACTURER_ID: u16 = 0x01CE;
 pub const REDHAT_VENDOR_ID: u16 = 0x1B36;
 /// PCI device ID of QEMU's emulated UFS controller, which skips UniPro and power management.
 pub const QEMU_UFS_DEVICE_ID: u16 = 0x0013;
-/// Time allowed for the device to clear `fDeviceInit` after it is set (UFS 3.1/4.0 section
-/// 14.2).
-pub const DEVICE_INIT_TIMEOUT: zx::MonotonicDuration = zx::MonotonicDuration::from_seconds(10);
+/// Time allowed for the device to clear `fDeviceInit` after it is set (UFS 3.1/4.0 section 14.2).
+/// UFS 4.0 sections 13.1.3.3 and 14.2 define this step but give no time limit, so the driver
+/// chooses the value. It matches `kDeviceInitTimeoutUs` in the C++ driver (`ufs.h`). A hung final
+/// poll query can overshoot this deadline by up to [`MIN_DEVICE_INIT_QUERY_TIMEOUT`].
+pub const DEVICE_INIT_TIMEOUT: zx::MonotonicDuration = zx::MonotonicDuration::from_seconds(2);
 /// Interval between `fDeviceInit` reads while waiting for the device to clear it.
 pub const DEVICE_INIT_POLL_INTERVAL: zx::MonotonicDuration =
     zx::MonotonicDuration::from_micros(500);
+/// Minimum per-query timeout for `ReadFlag(DeviceInit)` near the end of `device_init_timeout`.
+///
+/// Prevents a wake with sub-millisecond budget left from timing out a healthy in-flight query and
+/// quarantining `ADMIN_SLOT`; a hung final query may overshoot `device_init_timeout` by up to this
+/// amount.
+pub const MIN_DEVICE_INIT_QUERY_TIMEOUT: zx::MonotonicDuration =
+    zx::MonotonicDuration::from_millis(50);
 /// Time allowed for `HCS.UPMCRS` to report the outcome of a `PA_PWRMode` change (UFSHCI 3.0/4.0
 /// sections 5.3.1-5.3.2 and UFSHCI 3.0 section 5.3.3 / UFSHCI 4.0 section 5.3.4).
-pub const POWER_MODE_CHANGE_TIMEOUT: zx::MonotonicDuration = zx::MonotonicDuration::from_seconds(5);
-/// Time limit for each wait in a link hibernate transition: for the controller to accept a UIC
-/// command (`HCS.UCRDY`, UFSHCI 4.0 section 5.3.4), and for `DME_HIBERNATE_ENTER` or
-/// `DME_HIBERNATE_EXIT` to complete (`IS.UHES` / `IS.UHXS`, section 5.3.1).
-pub const HIBERNATE_TIMEOUT: zx::MonotonicDuration = zx::MonotonicDuration::from_seconds(5);
+/// Per MIPI UniPro v2.0 sections 5.7.14.6 and 5.7.14.7, the PA Layer ends a failed change with
+/// `PWR_FATAL_ERROR` after the `PA_PACPReqTimeout` retries.
+pub const POWER_MODE_CHANGE_TIMEOUT: zx::MonotonicDuration = zx::MonotonicDuration::from_seconds(2);
+/// Total time limit for a link hibernate enter or exit transition: for the controller to accept a
+/// UIC command (`HCS.UCRDY`, UFSHCI 4.0 section 5.3.4), and for `DME_HIBERNATE_ENTER` or
+/// `DME_HIBERNATE_EXIT` to complete (`IS.UCCS` and `IS.UHES` / `IS.UHXS`, section 5.3.1), as well
+/// as for the `HCS.UCRDY` wait after disabling auto-hibernate.
+/// Per MIPI UniPro v2.0 section 5.7.15, the PA Layer bounds entry with the same
+/// `PA_PACPReqTimeout` retries as a power mode change, and exit, after the `PA_TActivate` wait,
+/// with `PA_PeerWakeTimeout` (100 ms).
+pub const HIBERNATE_TIMEOUT: zx::MonotonicDuration = zx::MonotonicDuration::from_seconds(1);
 /// Time the suspend drain waits beyond the command timeout, so that a stuck command times out
 /// before the drain gives up.
 pub const DRAIN_INFLIGHT_MARGIN: zx::MonotonicDuration = zx::MonotonicDuration::from_seconds(2);

@@ -259,6 +259,8 @@ pub struct RequestSlot {
     pub scsi_opcode: u8,
     /// Instant after which the timeout task logs an overdue data slot or times out the admin slot.
     pub deadline: Option<zx::MonotonicInstant>,
+    /// Configured timeout duration for the current command, reported in admin timeout logs.
+    pub timeout: zx::MonotonicDuration,
     /// Physical Memory Token (`zx::Pmt`) pinning the client data VMO for the current request.
     pub pmt: Option<zx::Pmt>,
 }
@@ -270,6 +272,7 @@ impl RequestSlot {
         self.completion = None;
         self.scsi_opcode = 0;
         self.deadline = None;
+        self.timeout = zx::MonotonicDuration::ZERO;
         (self.read_back.take(), self.pmt.take())
     }
 }
@@ -331,6 +334,7 @@ impl RequestList {
                 read_back: None,
                 scsi_opcode: 0,
                 deadline: None,
+                timeout: zx::MonotonicDuration::ZERO,
                 pmt: None,
             });
         }
