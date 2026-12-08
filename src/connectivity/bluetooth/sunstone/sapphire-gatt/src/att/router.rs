@@ -21,95 +21,95 @@ pub enum RouteFilter {
 }
 
 impl RouteFilter {
-    pub fn matches(&self, opcode: Opcode) -> bool {
-        match self {
-            RouteFilter::Responses => matches!(
-                opcode,
-                Opcode::ATT_ERROR_RSP
-                    | Opcode::ATT_EXCHANGE_MTU_RSP
-                    | Opcode::ATT_FIND_INFORMATION_RSP
-                    | Opcode::ATT_FIND_BY_TYPE_VALUE_RSP
-                    | Opcode::ATT_READ_BY_TYPE_RSP
-                    | Opcode::ATT_READ_RSP
-                    | Opcode::ATT_READ_BLOB_RSP
-                    | Opcode::ATT_READ_BY_GROUP_TYPE_RSP
-                    | Opcode::ATT_WRITE_RSP
-                    | Opcode::ATT_PREPARE_WRITE_RSP
-                    | Opcode::ATT_EXECUTE_WRITE_RSP
-            ),
-            RouteFilter::Requests => matches!(
-                opcode,
-                Opcode::ATT_EXCHANGE_MTU_REQ
-                    | Opcode::ATT_FIND_INFORMATION_REQ
-                    | Opcode::ATT_FIND_BY_TYPE_VALUE_REQ
-                    | Opcode::ATT_READ_BY_TYPE_REQ
-                    | Opcode::ATT_READ_REQ
-                    | Opcode::ATT_READ_BLOB_REQ
-                    | Opcode::ATT_READ_BY_GROUP_TYPE_REQ
-                    | Opcode::ATT_WRITE_REQ
-                    | Opcode::ATT_WRITE_CMD
-                    | Opcode::ATT_PREPARE_WRITE_REQ
-                    | Opcode::ATT_EXECUTE_WRITE_REQ
-            ),
-            RouteFilter::ServerEvents => {
-                matches!(opcode, Opcode::ATT_HANDLE_VALUE_NTF | Opcode::ATT_HANDLE_VALUE_IND)
+    /// Returns the `RouteFilter` responsible for handling `opcode`, or `None` if no route handles
+    /// it.
+    pub fn for_opcode(opcode: Opcode) -> Option<Self> {
+        match opcode {
+            Opcode::ATT_ERROR_RSP
+            | Opcode::ATT_EXCHANGE_MTU_RSP
+            | Opcode::ATT_FIND_INFORMATION_RSP
+            | Opcode::ATT_FIND_BY_TYPE_VALUE_RSP
+            | Opcode::ATT_READ_BY_TYPE_RSP
+            | Opcode::ATT_READ_RSP
+            | Opcode::ATT_READ_BLOB_RSP
+            | Opcode::ATT_READ_BY_GROUP_TYPE_RSP
+            | Opcode::ATT_WRITE_RSP
+            | Opcode::ATT_PREPARE_WRITE_RSP
+            | Opcode::ATT_EXECUTE_WRITE_RSP => Some(RouteFilter::Responses),
+            Opcode::ATT_EXCHANGE_MTU_REQ
+            | Opcode::ATT_FIND_INFORMATION_REQ
+            | Opcode::ATT_FIND_BY_TYPE_VALUE_REQ
+            | Opcode::ATT_READ_BY_TYPE_REQ
+            | Opcode::ATT_READ_REQ
+            | Opcode::ATT_READ_BLOB_REQ
+            | Opcode::ATT_READ_MULTIPLE_REQ
+            | Opcode::ATT_READ_BY_GROUP_TYPE_REQ
+            | Opcode::ATT_WRITE_REQ
+            | Opcode::ATT_WRITE_CMD
+            | Opcode::ATT_PREPARE_WRITE_REQ
+            | Opcode::ATT_EXECUTE_WRITE_REQ
+            | Opcode::ATT_READ_MULTIPLE_VARIABLE_REQ => Some(RouteFilter::Requests),
+            Opcode::ATT_HANDLE_VALUE_NTF | Opcode::ATT_HANDLE_VALUE_IND => {
+                Some(RouteFilter::ServerEvents)
             }
-            RouteFilter::Confirmations => matches!(opcode, Opcode::ATT_HANDLE_VALUE_CFM),
+            Opcode::ATT_HANDLE_VALUE_CFM => Some(RouteFilter::Confirmations),
+            Opcode::ATT_READ_MULTIPLE_RSP
+            | Opcode::ATT_READ_MULTIPLE_VARIABLE_RSP
+            | Opcode::ATT_MULTIPLE_HANDLE_VALUE_NTF
+            | Opcode::ATT_SIGNED_WRITE_CMD => None,
         }
+    }
+
+    pub fn matches(&self, opcode: Opcode) -> bool {
+        Self::for_opcode(opcode) == Some(*self)
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
-struct RouteSet {
-    responses: bool,
-    requests: bool,
-    server_events: bool,
-    confirmations: bool,
+const ROUTE_COUNT: usize = 4;
+
+fn route_index(filter: RouteFilter) -> usize {
+    match filter {
+        RouteFilter::Responses => 0,
+        RouteFilter::Requests => 1,
+        RouteFilter::ServerEvents => 2,
+        RouteFilter::Confirmations => 3,
+    }
 }
 
-impl RouteSet {
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum RouteStatus {
+    #[default]
+    Unclaimed,
+    Active,
+    Retired,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct RouteState([RouteStatus; ROUTE_COUNT]);
+
+impl RouteState {
     fn claim(&mut self, filter: RouteFilter) -> bool {
-        match filter {
-            RouteFilter::Responses => {
-                if self.responses {
-                    false
-                } else {
-                    self.responses = true;
-                    true
-                }
-            }
-            RouteFilter::Requests => {
-                if self.requests {
-                    false
-                } else {
-                    self.requests = true;
-                    true
-                }
-            }
-            RouteFilter::ServerEvents => {
-                if self.server_events {
-                    false
-                } else {
-                    self.server_events = true;
-                    true
-                }
-            }
-            RouteFilter::Confirmations => {
-                if self.confirmations {
-                    false
-                } else {
-                    self.confirmations = true;
-                    true
-                }
-            }
+        let status = &mut self.0[route_index(filter)];
+        if *status != RouteStatus::Unclaimed {
+            return false;
         }
+        *status = RouteStatus::Active;
+        true
+    }
+
+    fn retire(&mut self, filter: RouteFilter) {
+        self.0[route_index(filter)] = RouteStatus::Retired;
+    }
+
+    fn is_active(&self, filter: RouteFilter) -> bool {
+        self.0[route_index(filter)] == RouteStatus::Active
     }
 }
 
 /// A statically-dispatched, RPC-less demultiplexer that allows a Client, Server, and
 /// NotificationStream to safely share and poll a single physical L2CapChannelRx link.
 pub struct BearerRouter<Rx, Mtx = SingleThreadMutex> {
-    claimed_routes: Mutex<Mtx, RouteSet>,
+    routes: Mutex<Mtx, RouteState>,
     bearer_rx: AsyncMutex<Mtx, BearerRx<Rx>>,
     route_notifier: Notification<Mtx>,
 }
@@ -120,17 +120,36 @@ impl<Rx, Mtx> fmt::Debug for BearerRouter<Rx, Mtx> {
     }
 }
 
+impl<Rx, Mtx: RawMutex> BearerRouter<Rx, Mtx> {
+    fn retire_route(&self, filter: RouteFilter) {
+        {
+            let mut routes = self.routes.lock();
+            routes.retire(filter);
+        }
+        // Any task that observed `is_active` before this update held `routes` until linking into
+        // `route_notifier`, so notifying now cannot race and drop its wakeup.
+        self.route_notifier.notify_all();
+    }
+}
+
 impl<Rx: L2CapChannelRx, Mtx: RawMutex> BearerRouter<Rx, Mtx> {
     pub fn new(bearer_rx: Rx) -> Self {
         Self {
-            claimed_routes: Mutex::new(RouteSet::default()),
+            routes: Mutex::new(RouteState::default()),
             bearer_rx: AsyncMutex::new(BearerRx::new(bearer_rx)),
             route_notifier: Notification::new(),
         }
     }
 
+    /// Claims exclusive delivery for packets matching `filter`.
+    ///
+    /// Callers should claim all desired routes during setup before polling any handle. Once
+    /// receiving begins, any packet whose route has no active handle (unclaimed, retired, or
+    /// unrouted opcodes) is discarded rather than staged so it does not block other handles.
+    /// Returns `None` if `filter` was already claimed, even if its [`BearerRxHandle`] has since
+    /// been dropped (dropping a handle permanently retires the route).
     pub fn route_to(&self, filter: RouteFilter) -> Option<BearerRxHandle<'_, Rx, Mtx>> {
-        let mut routes = self.claimed_routes.lock();
+        let mut routes = self.routes.lock();
         routes.claim(filter).then(|| BearerRxHandle::new(self, filter))
     }
 
@@ -143,14 +162,20 @@ impl<Rx: L2CapChannelRx, Mtx: RawMutex> BearerRouter<Rx, Mtx> {
 }
 
 #[derive(Debug)]
-pub struct BearerRxHandle<'a, Rx, Mtx = SingleThreadMutex> {
+pub struct BearerRxHandle<'a, Rx, Mtx: RawMutex = SingleThreadMutex> {
     router: &'a BearerRouter<Rx, Mtx>,
     filter: RouteFilter,
 }
 
-impl<'a, Rx, Mtx> BearerRxHandle<'a, Rx, Mtx> {
-    pub fn new(router: &'a BearerRouter<Rx, Mtx>, filter: RouteFilter) -> Self {
+impl<'a, Rx, Mtx: RawMutex> BearerRxHandle<'a, Rx, Mtx> {
+    fn new(router: &'a BearerRouter<Rx, Mtx>, filter: RouteFilter) -> Self {
         Self { router, filter }
+    }
+}
+
+impl<Rx, Mtx: RawMutex> Drop for BearerRxHandle<'_, Rx, Mtx> {
+    fn drop(&mut self) {
+        self.router.retire_route(self.filter);
     }
 }
 
@@ -163,16 +188,17 @@ impl<'a, Rx: L2CapChannelRx, Mtx: RawMutex> BearerRxHandle<'a, Rx, Mtx> {
     /// Acquires the shared `BearerRx` lock once a staged packet matches this handle's
     /// `RouteFilter`.
     ///
-    /// Skips non-fatal malformed SDUs already cleared by `stage_next_sdu()`, and wakes other
-    /// waiting handles before returning fatal errors such as `LinkClosed`.
+    /// Skips non-fatal malformed SDUs already cleared by `stage_next_sdu()`, discards staged
+    /// packets with no active route, and wakes other waiting handles before returning fatal
+    /// errors such as `LinkClosed`.
     async fn lock_matching_packet(
         &self,
     ) -> Result<AsyncMutexGuard<'a, Mtx, BearerRx<Rx>>, BearerRecvError> {
         let mut lock = self.router.bearer_rx.lock().await;
         loop {
-            match lock.peek_opcode().await {
+            let opcode = match lock.peek_opcode().await {
                 Ok(opcode) if self.filter.matches(opcode) => return Ok(lock),
-                Ok(_) => {}
+                Ok(opcode) => opcode,
                 Err(e) if e.is_fatal() => {
                     drop(lock);
                     self.router.route_notifier.notify_all();
@@ -180,12 +206,41 @@ impl<'a, Rx: L2CapChannelRx, Mtx: RawMutex> BearerRxHandle<'a, Rx, Mtx> {
                 }
                 // `stage_next_sdu()` already consumed and cleared the malformed SDU.
                 Err(_) => continue,
-            }
-            self.router.route_notifier.notify_all();
-            lock = {
-                self.router.route_notifier.wait_and(move || drop(lock)).await;
-                self.router.bearer_rx.lock().await
             };
+
+            // The staged packet does not match this handle's filter; check whether another active
+            // route owns it.
+            let routes = self.router.routes.lock();
+            // TODO(https://fxbug.dev/592742766): Unsolicited packets targeting an active but idle
+            // route (such as `Responses` or `Confirmations` between transactions) remain staged
+            // and head-of-line block other routes until that handle polls or drops.
+            if RouteFilter::for_opcode(opcode).is_some_and(|target| routes.is_active(target)) {
+                // Leave the packet staged for its active owner and sleep until a handle consumes
+                // it, drops (`retire_route`), or the link closes. Do not call `notify_all()`
+                // here, or multiple waiters will livelock on an idle route's packet.
+                //
+                // Hold both guards until `wait_and` links this waiter (the closure runs
+                // synchronously on first poll before yielding, so `routes` is never held across
+                // suspension):
+                // - `routes`: prevents a lost wakeup if the owner drops via `retire_route`.
+                // - `lock`: prevents a lost wakeup if the owner consumes the packet and notifies
+                //   before this waiter is linked.
+                lock = {
+                    self.router
+                        .route_notifier
+                        .wait_and(move || {
+                            drop(routes);
+                            drop(lock);
+                        })
+                        .await;
+                    self.router.bearer_rx.lock().await
+                };
+            } else {
+                // No active handle owns this opcode (unrouted, unclaimed, or retired); discard the
+                // staged packet and keep `lock` to read the next SDU.
+                drop(routes);
+                lock.discard_staged_packet();
+            }
         }
     }
 
@@ -237,7 +292,9 @@ mod tests {
     use crate::att::pdu::{ATT_HANDLE_VALUE_NTF_HEADER_SIZE, ATT_READ_REQ_SIZE};
     use sapphire_async::executor::BoundedExecutor;
     use sapphire_async::testing::TestExecutor;
-    use sapphire_emboss::att::{AttHandleValueNtfHeaderWriter, AttReadReq, AttReadReqWriter};
+    use sapphire_emboss::att::{
+        AttHandleValueNtfHeaderWriter, AttHeader, AttReadReq, AttReadReqWriter,
+    };
     use sapphire_emboss::{CheckComplete, CheckOk, InfallibleRead};
     use zerocopy::{IntoBytes, TryFromBytes};
 
@@ -493,5 +550,215 @@ mod tests {
             assert!(sender_handle.is_finished());
             assert!(receiver_handle.is_finished());
         });
+    }
+
+    async fn send_raw_packet<Tx: L2CapChannelTx>(tx: &mut BearerTx<Tx>, bytes: &[u8]) {
+        tx.send(Packet::try_ref_from_bytes(bytes).unwrap()).await.unwrap();
+    }
+
+    /// Tests that unimplemented request opcodes route to `RouteFilter::Requests` (so an active
+    /// server can reply with `Request Not Supported`), while `ATT_SIGNED_WRITE_CMD` is unrouted.
+    #[test]
+    fn test_route_filter_for_opcode() {
+        assert_eq!(
+            RouteFilter::for_opcode(Opcode::ATT_READ_MULTIPLE_REQ),
+            Some(RouteFilter::Requests)
+        );
+        assert_eq!(
+            RouteFilter::for_opcode(Opcode::ATT_READ_MULTIPLE_VARIABLE_REQ),
+            Some(RouteFilter::Requests)
+        );
+        assert_eq!(RouteFilter::for_opcode(Opcode::ATT_SIGNED_WRITE_CMD), None);
+    }
+
+    /// Tests that multiple concurrent waiters block without livelocking on a packet owned by an
+    /// active idle route, and unblock once that handle consumes it.
+    #[test]
+    fn test_router_idle_route_blocks_without_livelock() {
+        let (app_channel, server_tx, _server_rx) = setup_mock_channel();
+        let mut bearer_tx = BearerTx::new(server_tx);
+        let router = BearerRouter::<_>::new(app_channel.receiver);
+
+        BoundedExecutor::new(TestExecutor::new(), |executor| {
+            let mut events = router.route_to(RouteFilter::ServerEvents).unwrap();
+            let mut responses = router.route_to(RouteFilter::Responses).unwrap();
+            let mut confirmations = router.route_to(RouteFilter::Confirmations).unwrap();
+
+            let events_task = executor.spawn(async move {
+                let mut buf = [MaybeUninit::uninit(); MAX_SUPPORTED_MTU];
+                assert_eq!(
+                    events.next_packet(&mut buf).await.unwrap().opcode,
+                    Opcode::ATT_HANDLE_VALUE_NTF.into()
+                );
+            });
+            let responses_task = executor.spawn(async move {
+                let mut buf = [MaybeUninit::uninit(); MAX_SUPPORTED_MTU];
+                assert_eq!(
+                    responses.next_packet(&mut buf).await.unwrap().opcode,
+                    Opcode::ATT_READ_RSP.into()
+                );
+            });
+
+            let _sender = executor.spawn(async move {
+                send_raw_packet(&mut bearer_tx, &[u8::from(Opcode::ATT_HANDLE_VALUE_CFM)]).await;
+                send_raw_packet(
+                    &mut bearer_tx,
+                    &[u8::from(Opcode::ATT_HANDLE_VALUE_NTF), 0x01, 0x00, 0xAA],
+                )
+                .await;
+                send_raw_packet(&mut bearer_tx, &[u8::from(Opcode::ATT_READ_RSP), 0x42]).await;
+                futures::future::pending::<()>().await;
+            });
+
+            executor.run_until_stalled();
+            assert!(!events_task.is_finished());
+            assert!(!responses_task.is_finished());
+
+            let cfm_task = executor.spawn(async move {
+                confirmations
+                    .with_next_packet(|p| assert_eq!(p.opcode, Opcode::ATT_HANDLE_VALUE_CFM.into()))
+                    .await
+                    .unwrap();
+            });
+
+            executor.run_until_stalled();
+            assert!(cfm_task.is_finished());
+            assert!(events_task.is_finished());
+            assert!(responses_task.is_finished());
+        });
+    }
+
+    /// Tests that dropping a `BearerRxHandle` permanently retires the route and unblocks waiters.
+    #[test]
+    fn test_router_retired_route_unblocks_waiting_handles() {
+        let (app_channel, server_tx, _server_rx) = setup_mock_channel();
+        let mut bearer_tx = BearerTx::new(server_tx);
+        let router = BearerRouter::<_>::new(app_channel.receiver);
+
+        BoundedExecutor::new(TestExecutor::new(), |executor| {
+            let req_handle = router.route_to(RouteFilter::Requests).unwrap();
+            let mut events = router.route_to(RouteFilter::ServerEvents).unwrap();
+
+            let _sender = executor.spawn(async move {
+                send_raw_packet(&mut bearer_tx, &[u8::from(Opcode::ATT_READ_REQ), 0x01, 0x00])
+                    .await;
+                send_raw_packet(
+                    &mut bearer_tx,
+                    &[u8::from(Opcode::ATT_HANDLE_VALUE_NTF), 0x01, 0x00, 0xAA],
+                )
+                .await;
+                futures::future::pending::<()>().await;
+            });
+
+            let events_task = executor.spawn(async move {
+                let mut buf = [MaybeUninit::uninit(); MAX_SUPPORTED_MTU];
+                assert_eq!(
+                    events.next_packet(&mut buf).await.unwrap().opcode,
+                    Opcode::ATT_HANDLE_VALUE_NTF.into()
+                );
+            });
+
+            executor.run_until_stalled();
+            assert!(!events_task.is_finished());
+
+            assert!(router.route_to(RouteFilter::Requests).is_none());
+            drop(req_handle);
+            assert!(router.route_to(RouteFilter::Requests).is_none());
+
+            executor.run_until_stalled();
+            assert!(events_task.is_finished());
+        });
+    }
+
+    mod proptests {
+        use super::*;
+        use proptest::prelude::*;
+
+        /// Collects every byte value recognized as a valid ATT opcode by Emboss.
+        fn valid_opcodes() -> Vec<Opcode> {
+            (0..=u8::MAX)
+                .filter_map(|b| AttHeader::new(&[b]).attribute_opcode().try_read().ok())
+                .collect()
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(100))]
+
+            /// For any subset of active routes and any sequence of valid ATT opcodes, packets for
+            /// active routes are delivered in FIFO order while unclaimed and unrouted opcodes are
+            /// discarded without blocking or livelocking.
+            #[test]
+            fn test_router_delivers_active_and_discards_unrouted(
+                active in any::<[bool; ROUTE_COUNT]>(),
+                // Capped at 12 so all packets fit in `MockL2CapMpscCfg`'s 16-slot queue.
+                opcodes in prop::collection::vec(proptest::sample::select(valid_opcodes()), 1..=12),
+            ) {
+                let (app_channel, server_tx, _server_rx) = setup_mock_channel();
+                let mut bearer_tx = BearerTx::new(server_tx);
+                let router = BearerRouter::<_>::new(app_channel.receiver);
+
+                let routes = [
+                    RouteFilter::Responses,
+                    RouteFilter::Requests,
+                    RouteFilter::ServerEvents,
+                    RouteFilter::Confirmations,
+                ];
+                // Partition the stream into expected `(opcode, seq)` deliveries per active route;
+                // packets for unclaimed routes or unrouted opcodes should be discarded.
+                let mut expected: [Vec<(u8, u8)>; ROUTE_COUNT] = Default::default();
+                for (seq, &op) in opcodes.iter().enumerate() {
+                    if let Some(target) = RouteFilter::for_opcode(op) {
+                        let idx = route_index(target);
+                        if active[idx] {
+                            expected[idx].push((u8::from(op), seq as u8));
+                        }
+                    }
+                }
+
+                BoundedExecutor::new(TestExecutor::new(), |executor| {
+                    // Claim each active route and spawn a receiver verifying FIFO delivery.
+                    let mut listeners = Vec::new();
+                    for (idx, filter) in routes.into_iter().enumerate() {
+                        if !active[idx] {
+                            continue;
+                        }
+                        let mut handle = router.route_to(filter).unwrap();
+                        let route_expected = std::mem::take(&mut expected[idx]);
+                        let has_expected = !route_expected.is_empty();
+
+                        let task = executor.spawn(async move {
+                            let mut buf = [MaybeUninit::uninit(); MAX_SUPPORTED_MTU];
+                            if route_expected.is_empty() {
+                                // Still poll so routes with no matching packets exercise
+                                // concurrent parked waiters on `route_notifier`.
+                                let _ = handle.next_packet(&mut buf).await;
+                            } else {
+                                for (exp_op, exp_seq) in route_expected {
+                                    let p = handle.next_packet(&mut buf).await.unwrap();
+                                    assert_eq!((p.opcode, p.data[0]), (exp_op, exp_seq));
+                                }
+                            }
+                        });
+                        listeners.push((task, has_expected));
+                    }
+
+                    // Tag each packet with its index as a 1-byte payload to check exact FIFO
+                    // ordering, then hold the sender open so parked waiters don't see `LinkClosed`.
+                    let _sender = executor.spawn(async move {
+                        for (seq, op) in opcodes.into_iter().enumerate() {
+                            send_raw_packet(&mut bearer_tx, &[u8::from(op), seq as u8]).await;
+                        }
+                        futures::future::pending::<()>().await;
+                    });
+
+                    // Active routes with matching packets must finish; routes with none must
+                    // remain parked without livelocking or receiving another route's packet.
+                    executor.run_until_stalled();
+                    for (task, has_expected) in listeners {
+                        assert_eq!(task.is_finished(), has_expected);
+                    }
+                });
+            }
+        }
     }
 }
