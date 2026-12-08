@@ -44,7 +44,6 @@ rustc_library("starnix_kernel_lib") {
 
   source_root = "lib.rs"
   deps = [
-    ":android_5.10_kernel_config",
     ":starnix_kernel_structured_config",
     "//sdk/fidl/fuchsia.component.runner:fuchsia.component.runner_rust",
     "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_rust",
@@ -113,10 +112,16 @@ rustc_library("starnix_kernel_lib") {
     forward_variables_from(_concurrent_jobs.vars, "*")
   }
 
-  # The kernel uses libtrace-engine.so. A second, static trace engine would
-  # attribute trace events from Linux tasks to the kernel's own process, as it
-  # uses zx_process_self().
-  assert_no_deps = [ "//zircon/system/ulib/trace-engine:trace-engine-static" ]
+  assert_no_deps = [
+    # Runtime-only `/pkg/data/config.gz` resource owned by `:starnix_kernel`;
+    # keep it off the Rust compile/link graph.
+    ":android_5.10_kernel_config",
+
+    # The kernel uses libtrace-engine.so. A second, static trace engine would
+    # attribute trace events from Linux tasks to the kernel's own process, as it
+    # uses zx_process_self().
+    "//zircon/system/ulib/trace-engine:trace-engine-static",
+  ]
 }
 
 rustc_binary("starnix_kernel_bin") {
@@ -166,10 +171,16 @@ rustc_binary("starnix_kernel_bin") {
   # TODO(https://fxbug.dev/492249787): Remove once new libc rollout is complete.
   deps += experimental_libc_deps
 
-  # The kernel uses libtrace-engine.so. A second, static trace engine would
-  # attribute trace events from Linux tasks to the kernel's own process, as it
-  # uses zx_process_self().
-  assert_no_deps = [ "//zircon/system/ulib/trace-engine:trace-engine-static" ]
+  assert_no_deps = [
+    # Runtime-only `/pkg/data/config.gz` resource owned by `:starnix_kernel`;
+    # keep it off the Rust compile/link graph.
+    ":android_5.10_kernel_config",
+
+    # The kernel uses libtrace-engine.so. A second, static trace engine would
+    # attribute trace events from Linux tasks to the kernel's own process, as it
+    # uses zx_process_self().
+    "//zircon/system/ulib/trace-engine:trace-engine-static",
+  ]
 }
 
 # Components
@@ -211,7 +222,10 @@ fuchsia_structured_config_rust_lib("starnix_kernel_structured_config") {
 
 fuchsia_component("starnix_kernel") {
   cm_label = ":starnix_kernel_manifest"
-  deps = [ ":starnix_kernel_bin" ]
+  deps = [
+    ":android_5.10_kernel_config",
+    ":starnix_kernel_bin",
+  ]
 }
 
 # Packages
