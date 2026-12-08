@@ -47,6 +47,12 @@ group("tests_no_e2e") {
 
 bazel_test_suite("bazel_tests") {
   tests = [ "//src/connectivity/..." ]
+  exclude_tests = [
+    # TODO(https://fxbug.dev/42055239): Requires real audio hardware and system
+    # audio services unavailable on core products (such as core_with_minfs).
+    # Included via product-specific e2e targets instead.
+    "//src/connectivity/bluetooth/profiles/tests/bt-a2dp-loopback:bt-a2dp-loopback-test_test",
+  ]
 }
 
 group("tests") {

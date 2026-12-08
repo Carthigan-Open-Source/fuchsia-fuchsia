@@ -1,0 +1,108 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_test(
+    name = "bt_a2dp_loopback",
+    srcs = ["src/main.rs"],
+    build_flags = ["//build/config/rust/lints:deny_unused_results"],
+    edition = "2024",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.bluetooth.bredr.test:fuchsia.bluetooth.bredr.test_rust",
+        "//sdk/fidl/fuchsia.media:fuchsia.media_rust",
+        "//sdk/fidl/fuchsia.mediacodec:fuchsia.mediacodec_rust",
+        "//sdk/fidl/fuchsia.metrics:fuchsia.metrics_rust",
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_rust",
+        "//sdk/fidl/fuchsia.tracing.provider:fuchsia.tracing.provider_rust",
+        "//sdk/rust/zx",
+        "//src/connectivity/bluetooth/testing/mock-piconet-server:lib",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component-test",
+        "//src/sys/lib/cm_rust",
+        "//third_party/rust_crates/vendor:log",
+    ],
+)
+
+fx_packaged_binary(
+    name = "bin_packaged_bin",
+    testonly = True,
+    binary = ":bt_a2dp_loopback",
+    binary_name = "bt_a2dp_loopback",
+)
+
+fx_component_manifest(
+    name = "bt-a2dp-loopback-component_manifest",
+    testonly = True,
+    component_name = "bt-a2dp-loopback-component",
+    includes = [
+        "//sdk/lib/inspect:offer.shard",
+        "//sdk/lib/sys/component:realm_builder.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/media/codec/factory:meta/include_codecfactory.shard",
+        "//src/sys/test_runners/rust:default.shard.cml",
+    ],
+    manifest = "meta/bt-a2dp-loopback.cml",
+    restricted_features = ["allow_non_hermetic_packages"],
+)
+
+fx_test_component(
+    name = "bt-a2dp-loopback-component",
+    compiled_manifest = ":bt-a2dp-loopback-component_manifest",
+    test_type = "system",
+    deps = [":bin_packaged_bin"],
+)
+
+fx_package(
+    name = "bt-a2dp-loopback-test",
+    testonly = True,
+    components = [
+        # The v2 A2DP component.
+        "//src/connectivity/bluetooth/profiles/bt-a2dp:component",
+
+        # Mock Piconet Server
+        "//src/connectivity/bluetooth/testing/mock-piconet-server:component",
+
+        # Fake cobalt component that provides Cobalt services to A2DP.
+        "//src/cobalt/bin/testing/fake_cobalt:component_v2",
+
+        # In GN, realm_builder_server_component is pulled in transitively via
+        # //src/lib/fuchsia-component-test.
+        "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
+    ],
+    test_components = [":bt-a2dp-loopback-component"],
+)
+
+fx_test(
+    name = "bt-a2dp-loopback-test_test",
+    # Ensures that the loopback test is only run on devices that support audio.
+    environments = [
+        "//build/testing/environments:astro_env",
+        "//build/testing/environments:sherlock_env",
+        "//build/testing/environments:nelson_env",
+    ],
+    # The max severity is set to ERROR due to the Cobalt connector ERROR message
+    # if the `Logger` capability is unavailable. This occurs in some cases when
+    # the `fake-cobalt` component exits (because the test has completed) before
+    # the A2DP component attempts to connect to it. This is not a bug in the
+    # test, and may be fixed if we enforce ordering in component shut down.
+    max_log_severity = "ERROR",
+    package = ":bt-a2dp-loopback-test",
+)
