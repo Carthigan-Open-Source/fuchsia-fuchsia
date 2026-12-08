@@ -1,0 +1,45 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_component_manifest(
+    name = "subpackaged_echo_realm_manifest",
+    testonly = True,
+    component_name = "default",
+    manifest = "meta/subpackaged_echo_realm.cml",
+)
+
+fx_component(
+    name = "subpackaged_echo_realm_component",
+    testonly = True,
+    compiled_manifest = ":subpackaged_echo_realm_manifest",
+)
+
+fx_package(
+    name = "subpackaged_echo_realm_rust",
+    testonly = True,
+    components = [":subpackaged_echo_realm_component"],
+    subpackages = [
+        "//examples/components/routing/rust/echo_client",
+        "//examples/components/routing/rust/echo_server",
+    ],
+)
+
+fx_package(
+    name = "subpackaged_echo_realm_cpp",
+    testonly = True,
+    components = [":subpackaged_echo_realm_component"],
+    subpackages = [
+        "//examples/components/routing/cpp/echo_client",
+        "//examples/components/routing/cpp/echo_server",
+    ],
+)

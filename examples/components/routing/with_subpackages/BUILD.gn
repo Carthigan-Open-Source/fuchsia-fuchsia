@@ -4,7 +4,7 @@
 
 assert(is_fuchsia, "These targets are only compiled in the fuchsia toolchain.")
 
-import("//build/components.gni")
+import("//build/bazel/bazel_fuchsia_package.gni")
 
 group("subpackaged-echo-realm") {
   testonly = true
@@ -15,24 +15,16 @@ group("subpackaged-echo-realm") {
   ]
 }
 
-fuchsia_package_with_single_component("subpackaged_echo_realm_rust") {
-  component_name = "default"
+# Kept for //examples/components/routing:components-routing-example in GN.
+bazel_fuchsia_package("subpackaged_echo_realm_rust") {
+  bazel_config = "fuchsia_platform"
   testonly = true
-  manifest = "meta/subpackaged_echo_realm.cml"
-  subpackages = [
-    "../rust/echo_client",
-    "../rust/echo_server",
-  ]
 }
 
-fuchsia_package_with_single_component("subpackaged_echo_realm_cpp") {
-  component_name = "default"
+# Kept for //examples/components/routing:components-routing-example in GN.
+bazel_fuchsia_package("subpackaged_echo_realm_cpp") {
+  bazel_config = "fuchsia_platform"
   testonly = true
-  manifest = "meta/subpackaged_echo_realm.cml"
-  subpackages = [
-    "../cpp/echo_client",
-    "../cpp/echo_server",
-  ]
 }
 
 group("hermetic_tests") {
