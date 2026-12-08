@@ -18,6 +18,8 @@
 
 namespace paver {
 
+// Device partitioner for Iris and Palomino boards, which share the same partition layout and A/B
+// metadata format (slot state in `devinfo`, active boot LUN in the UFS bBootLunEn attribute).
 class IrisPartitioner : public DevicePartitioner {
  public:
   static zx::result<std::unique_ptr<DevicePartitioner>> Initialize(

@@ -1210,7 +1210,8 @@ TEST_F(MoonflowerPartitionerTests, SupportsPartition) {
 
 class IrisPartitionerTests : public GptDevicePartitionerTests {
  protected:
-  IrisPartitionerTests() : GptDevicePartitionerTests("iris") {}
+  explicit IrisPartitionerTests(fbl::String board_name = "iris")
+      : GptDevicePartitionerTests(std::move(board_name)) {}
 
   void SetUp() override {
     GptDevicePartitionerTests::SetUp();
@@ -1275,6 +1276,31 @@ class IrisPartitionerTests : public GptDevicePartitionerTests {
   async::Loop loop_{&kAsyncLoopConfigNeverAttachToThread};
   std::unique_ptr<FakeUfsSvc> fake_ufs_svc_;
 };
+
+class IrisPartitionerPalominoBoardTests : public IrisPartitionerTests {
+ protected:
+  IrisPartitionerPalominoBoardTests() : IrisPartitionerTests("hickory") {}
+};
+
+TEST_F(IrisPartitionerPalominoBoardTests, InitializeSucceeds) {
+  std::unique_ptr<BlockDevice> gpt_dev;
+  ASSERT_NO_FATAL_FAILURE(CreateIrisFullGptDevice(&gpt_dev));
+
+  ASSERT_OK(CreatePartitioner());
+}
+
+class IrisPartitionerUnsupportedBoardTests : public IrisPartitionerTests {
+ protected:
+  IrisPartitionerUnsupportedBoardTests() : IrisPartitionerTests("unsupported-board") {}
+};
+
+TEST_F(IrisPartitionerUnsupportedBoardTests, InitializeFails) {
+  std::unique_ptr<BlockDevice> gpt_dev;
+  ASSERT_NO_FATAL_FAILURE(CreateIrisFullGptDevice(&gpt_dev));
+
+  zx::result status = CreatePartitioner();
+  ASSERT_STATUS(status.status_value(), ZX_ERR_NOT_SUPPORTED);
+}
 
 TEST_F(IrisPartitionerTests, InitializeWithoutGptFails) {
   std::unique_ptr<BlockDevice> gpt_dev;
