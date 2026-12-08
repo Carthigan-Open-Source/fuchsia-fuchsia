@@ -23,7 +23,9 @@ SECTIONS {
 
   /*
    * The .text* sections become the actual binary blob.
-   * The entry point must be first, so it can be put into .text.entry.
+   * The entry point must be first: LLD places HERMETIC_ENTRY first via
+   * --symbol-ordering-file=hermetic-code-blob.order (with -ffunction-sections),
+   * and .text.entry is also ordered first for explicit section attributes.
    */
   .text : { *(.text.entry) *(.text*) }
   ASSERT(HERMETIC_ENTRY == 0,

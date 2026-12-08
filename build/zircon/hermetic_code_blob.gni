@@ -8,7 +8,9 @@ import("//build/zircon/c_utils.gni")
 # (enforced at link-time):
 #
 # * the named function (`entrypoint`) is first in the link order and all of the
-#   sources/deps together form a closed set that is collectively hermetic;
+#   sources/deps together form a closed set that is collectively hermetic
+#   (`//build/config/zircon:hermetic-code-blob` orders `HERMETIC_ENTRY` first
+#   via `--symbol-ordering-file` and `-ffunction-sections`);
 # * no dynamic relocations.
 #
 # It produces the raw binary content of a position-indepdendent executable,

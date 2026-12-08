@@ -481,13 +481,27 @@ config("forbid-guard-variables") {
 # LINT.IfChange(hermetic-code-blob)
 # This is used by hermetic_code_blob() in hermetic_code_blob.gni.
 compiler_config("hermetic-code-blob") {
-  inputs = [ "hermetic-code-blob.ld" ]
+  inputs = [
+    "hermetic-code-blob.ld",
+    "hermetic-code-blob.order",
+  ]
 
-  # Use a custom linker script rather than the default PIE layout.
-  linker_flags = [ "-T" + rebase_path(inputs[0], root_build_dir) ]
+  # Use a custom linker script rather than the default PIE layout, and order
+  # HERMETIC_ENTRY first in .text.
+  linker_flags = [
+    "-T" + rebase_path("hermetic-code-blob.ld", root_build_dir),
+    "--symbol-ordering-file=" +
+        rebase_path("hermetic-code-blob.order", root_build_dir),
+  ]
 
-  ldflags = []
-  rustflags = [ "-Cdefault-linker-libraries=no" ]
+  # Place each function in its own section so LLD's --symbol-ordering-file can
+  # order HERMETIC_ENTRY first in .text regardless of declaration order.
+  cflags = [ "-ffunction-sections" ]
+  ldflags = [ "-ffunction-sections" ]
+  rustflags = [
+    "-Cdefault-linker-libraries=no",
+    "-Zfunction-sections",
+  ]
 
   # Don't add any additional sections or dependencies.
   configs = [ ":no-synthetic-sections" ]
