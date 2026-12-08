@@ -16,7 +16,8 @@ use fplugin::Vmo;
 use fuchsia_trace::duration;
 use rustc_hash::FxHashMap;
 use serde::Serialize;
-use std::collections::{HashMap, HashSet};
+use smallvec_litemap::SmallVecLiteMap;
+use std::collections::HashMap;
 use std::fmt::Display;
 
 /// Consider that two floats are equals if they differ less than [FLOAT_COMPARISON_EPSILON].
@@ -46,21 +47,23 @@ pub struct MemorySummary {
 }
 
 fn compute_share_count(
-    claims: &HashSet<Claim>,
+    claims: &SmallVecLiteMap<Claim, (), 2>,
     subjects_buf: &mut Vec<GlobalPrincipalIdentifier>,
 ) -> usize {
     match claims.len() {
         0 => 0,
         1 => 1,
         2 => {
-            let mut iter = claims.iter();
-            let s1 = iter.next().unwrap().subject;
-            let s2 = iter.next().unwrap().subject;
-            if s1 == s2 { 1 } else { 2 }
+            if claims.get_indexed(0).unwrap().0.subject == claims.get_indexed(1).unwrap().0.subject
+            {
+                1
+            } else {
+                2
+            }
         }
         _ => {
             subjects_buf.clear();
-            subjects_buf.extend(claims.iter().map(|c| c.subject));
+            subjects_buf.extend(claims.keys().map(|c| c.subject));
             subjects_buf.sort_unstable();
             subjects_buf.dedup();
             subjects_buf.len()
@@ -565,11 +568,14 @@ mod tests {
             .into(),
         );
         for (source, subject) in claims {
-            res.claims.insert(Claim {
-                source: GlobalPrincipalIdentifier::new_for_test(source),
-                subject: GlobalPrincipalIdentifier::new_for_test(subject),
-                claim_type: ClaimType::Direct,
-            });
+            res.claims.insert(
+                Claim {
+                    source: GlobalPrincipalIdentifier::new_for_test(source),
+                    subject: GlobalPrincipalIdentifier::new_for_test(subject),
+                    claim_type: ClaimType::Direct,
+                },
+                (),
+            );
         }
         res
     }
@@ -773,64 +779,91 @@ mod tests {
     fn test_compute_share_count() {
         let mut subjects_buf = Vec::new();
 
-        let empty_claims = HashSet::new();
+        let empty_claims = SmallVecLiteMap::new();
         assert_eq!(compute_share_count(&empty_claims, &mut subjects_buf), 0);
 
-        let mut single_claim = HashSet::new();
-        single_claim.insert(Claim {
-            source: GlobalPrincipalIdentifier::new_for_test(1),
-            subject: GlobalPrincipalIdentifier::new_for_test(1),
-            claim_type: ClaimType::Direct,
-        });
+        let mut single_claim = SmallVecLiteMap::new();
+        single_claim.insert(
+            Claim {
+                source: GlobalPrincipalIdentifier::new_for_test(1),
+                subject: GlobalPrincipalIdentifier::new_for_test(1),
+                claim_type: ClaimType::Direct,
+            },
+            (),
+        );
         assert_eq!(compute_share_count(&single_claim, &mut subjects_buf), 1);
 
-        let mut two_same_subject = HashSet::new();
-        two_same_subject.insert(Claim {
-            source: GlobalPrincipalIdentifier::new_for_test(1),
-            subject: GlobalPrincipalIdentifier::new_for_test(10),
-            claim_type: ClaimType::Direct,
-        });
-        two_same_subject.insert(Claim {
-            source: GlobalPrincipalIdentifier::new_for_test(2),
-            subject: GlobalPrincipalIdentifier::new_for_test(10),
-            claim_type: ClaimType::Indirect,
-        });
+        let mut two_same_subject = SmallVecLiteMap::new();
+        two_same_subject.insert(
+            Claim {
+                source: GlobalPrincipalIdentifier::new_for_test(1),
+                subject: GlobalPrincipalIdentifier::new_for_test(10),
+                claim_type: ClaimType::Direct,
+            },
+            (),
+        );
+        two_same_subject.insert(
+            Claim {
+                source: GlobalPrincipalIdentifier::new_for_test(2),
+                subject: GlobalPrincipalIdentifier::new_for_test(10),
+                claim_type: ClaimType::Indirect,
+            },
+            (),
+        );
         assert_eq!(compute_share_count(&two_same_subject, &mut subjects_buf), 1);
 
-        let mut two_diff_subject = HashSet::new();
-        two_diff_subject.insert(Claim {
-            source: GlobalPrincipalIdentifier::new_for_test(1),
-            subject: GlobalPrincipalIdentifier::new_for_test(10),
-            claim_type: ClaimType::Direct,
-        });
-        two_diff_subject.insert(Claim {
-            source: GlobalPrincipalIdentifier::new_for_test(2),
-            subject: GlobalPrincipalIdentifier::new_for_test(20),
-            claim_type: ClaimType::Direct,
-        });
+        let mut two_diff_subject = SmallVecLiteMap::new();
+        two_diff_subject.insert(
+            Claim {
+                source: GlobalPrincipalIdentifier::new_for_test(1),
+                subject: GlobalPrincipalIdentifier::new_for_test(10),
+                claim_type: ClaimType::Direct,
+            },
+            (),
+        );
+        two_diff_subject.insert(
+            Claim {
+                source: GlobalPrincipalIdentifier::new_for_test(2),
+                subject: GlobalPrincipalIdentifier::new_for_test(20),
+                claim_type: ClaimType::Direct,
+            },
+            (),
+        );
         assert_eq!(compute_share_count(&two_diff_subject, &mut subjects_buf), 2);
 
-        let mut multi_claims = HashSet::new();
-        multi_claims.insert(Claim {
-            source: GlobalPrincipalIdentifier::new_for_test(1),
-            subject: GlobalPrincipalIdentifier::new_for_test(10),
-            claim_type: ClaimType::Direct,
-        });
-        multi_claims.insert(Claim {
-            source: GlobalPrincipalIdentifier::new_for_test(2),
-            subject: GlobalPrincipalIdentifier::new_for_test(10),
-            claim_type: ClaimType::Indirect,
-        });
-        multi_claims.insert(Claim {
-            source: GlobalPrincipalIdentifier::new_for_test(3),
-            subject: GlobalPrincipalIdentifier::new_for_test(20),
-            claim_type: ClaimType::Direct,
-        });
-        multi_claims.insert(Claim {
-            source: GlobalPrincipalIdentifier::new_for_test(4),
-            subject: GlobalPrincipalIdentifier::new_for_test(30),
-            claim_type: ClaimType::Direct,
-        });
+        let mut multi_claims = SmallVecLiteMap::new();
+        multi_claims.insert(
+            Claim {
+                source: GlobalPrincipalIdentifier::new_for_test(1),
+                subject: GlobalPrincipalIdentifier::new_for_test(10),
+                claim_type: ClaimType::Direct,
+            },
+            (),
+        );
+        multi_claims.insert(
+            Claim {
+                source: GlobalPrincipalIdentifier::new_for_test(2),
+                subject: GlobalPrincipalIdentifier::new_for_test(10),
+                claim_type: ClaimType::Indirect,
+            },
+            (),
+        );
+        multi_claims.insert(
+            Claim {
+                source: GlobalPrincipalIdentifier::new_for_test(3),
+                subject: GlobalPrincipalIdentifier::new_for_test(20),
+                claim_type: ClaimType::Direct,
+            },
+            (),
+        );
+        multi_claims.insert(
+            Claim {
+                source: GlobalPrincipalIdentifier::new_for_test(4),
+                subject: GlobalPrincipalIdentifier::new_for_test(30),
+                claim_type: ClaimType::Direct,
+            },
+            (),
+        );
         assert_eq!(compute_share_count(&multi_claims, &mut subjects_buf), 3);
     }
 

@@ -7,7 +7,7 @@ use fidl_fuchsia_memory_attribution_plugin_common as fplugin;
 use indexmap::IndexMap;
 use rustc_hash::{FxBuildHasher, FxHashMap};
 use serde::Serialize;
-use std::collections::HashSet;
+use smallvec_litemap::SmallVecLiteMap;
 use std::fmt::Debug;
 use summary::MemorySummary;
 
@@ -197,7 +197,7 @@ impl InflatedPrincipal {
 }
 
 /// Type of the claim, that changes depending on how the claim was created.
-#[derive(Clone, Copy, Eq, PartialEq, Hash, Debug, Serialize)]
+#[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Serialize)]
 pub enum ClaimType {
     /// A principal claimed this resource directly.
     Direct,
@@ -222,7 +222,7 @@ impl From<u64> for Koid {
 /// Note that this object is slightly different from the [fplugin::Attribution] object: it goes from
 /// a Resource to a Principal, and covers also indirect attribution claims of sub- and parent
 /// resources.
-#[derive(Clone, Copy, Eq, PartialEq, Hash, Debug, Serialize)]
+#[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Serialize)]
 pub struct Claim {
     /// Principal to which the resources are attributed.
     pub(crate) subject: GlobalPrincipalIdentifier,
@@ -276,11 +276,19 @@ pub enum ResourceAnnotation {
     Blob(BlobAnnotation),
 }
 
+fn serialize_claims<S: serde::Serializer>(
+    claims: &SmallVecLiteMap<Claim, (), 2>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(claims.keys())
+}
+
 /// Resource annotated with additional information.
 #[derive(Debug, Serialize)]
 pub struct InflatedResource {
     pub resource: Resource,
-    pub claims: HashSet<Claim>,
+    #[serde(serialize_with = "serialize_claims")]
+    pub claims: SmallVecLiteMap<Claim, (), 2>,
     pub annotations: Vec<ResourceAnnotation>,
 }
 
@@ -318,11 +326,11 @@ impl InflatedResource {
             Default::default();
         let mut self_claims = Vec::new();
 
-        for claim in self.claims.iter().cloned() {
+        for &claim in self.claims.keys() {
             if claim.source == claim.subject {
                 // Self claims are taken out of the graph because they are never transferred. This
                 // is to implement sharing.
-                self_claims.push(claim);
+                self_claims.push((claim, ()));
             } else {
                 claims_by_source
                     .entry(claim.source)
@@ -338,7 +346,8 @@ impl InflatedResource {
             for tagged_claim in claimlist.iter_mut() {
                 self.claims.extend(
                     InflatedResource::process_claims_recursive(tagged_claim, &claims_by_source)
-                        .into_iter(),
+                        .into_iter()
+                        .map(|c| (c, ())),
                 );
             }
         }
@@ -546,11 +555,14 @@ pub fn attribute_vmos(attribution_data: AttributionData) -> ProcessedAttribution
             match resource {
                 ResourceReference::KernelObject(koid) => {
                     if let Some(r) = resources.get_mut(&koid) {
-                        r.claims.insert(Claim {
-                            source: attribution.source,
-                            subject: attribution.subject,
-                            claim_type: ClaimType::Direct,
-                        });
+                        r.claims.insert(
+                            Claim {
+                                source: attribution.source,
+                                subject: attribution.subject,
+                                claim_type: ClaimType::Direct,
+                            },
+                            (),
+                        );
                     }
                 }
                 ResourceReference::ProcessMapped {
@@ -600,11 +612,14 @@ pub fn attribute_vmos(attribution_data: AttributionData) -> ProcessedAttribution
                         }
                     }
                     for &vmo_idx in &matched_vmo_indices {
-                        resources[vmo_idx].claims.insert(Claim {
-                            source: attribution.source,
-                            subject: attribution.subject,
-                            claim_type: ClaimType::Direct,
-                        });
+                        resources[vmo_idx].claims.insert(
+                            Claim {
+                                source: attribution.source,
+                                subject: attribution.subject,
+                                claim_type: ClaimType::Direct,
+                            },
+                            (),
+                        );
                     }
                 }
             }
@@ -616,19 +631,24 @@ pub fn attribute_vmos(attribution_data: AttributionData) -> ProcessedAttribution
     // principal hierarchy will not attribute resources higher in the resource hierarchy than the
     // ones attributed by their ancestors (ie. attribution is always more precise as we go deeper).
     for res_idx in 0..resources.len() {
-        if !resources[res_idx].claims.iter().any(|c| c.claim_type == ClaimType::Direct) {
+        if !resources[res_idx].claims.keys().any(|c| c.claim_type == ClaimType::Direct) {
             // There is no direct claim to propagate, we can skip this resource.
             continue;
         }
 
-        let propagated_claims: Vec<Claim> = resources[res_idx]
+        let propagated_claims: Vec<(Claim, ())> = resources[res_idx]
             .claims
-            .iter()
+            .keys()
             .filter(|c| c.claim_type == ClaimType::Direct)
-            .map(|claim| Claim {
-                source: claim.source,
-                subject: claim.subject,
-                claim_type: ClaimType::Indirect,
+            .map(|claim| {
+                (
+                    Claim {
+                        source: claim.source,
+                        subject: claim.subject,
+                        claim_type: ClaimType::Indirect,
+                    },
+                    (),
+                )
             })
             .collect();
         let mut frontier = Vec::new();
@@ -640,11 +660,11 @@ pub fn attribute_vmos(attribution_data: AttributionData) -> ProcessedAttribution
                 // remain a rare event.
                 continue;
             };
-            if resources[child_idx].claims.iter().any(|c| c.claim_type == ClaimType::Direct) {
+            if resources[child_idx].claims.keys().any(|c| c.claim_type == ClaimType::Direct) {
                 // If there is a direct claim on the resource, don't propagate.
                 continue;
             }
-            resources[child_idx].claims.extend(propagated_claims.iter().cloned());
+            resources[child_idx].claims.extend(propagated_claims.iter().copied());
             frontier.extend(resources[child_idx].children());
         }
     }
@@ -655,7 +675,7 @@ pub fn attribute_vmos(attribution_data: AttributionData) -> ProcessedAttribution
 
     // Reusable buffers to avoid heap allocations per VMO.
     let mut ancestors_buf: Vec<u64> = Vec::with_capacity(8);
-    let mut child_claims_buf: Vec<Claim> = Vec::new();
+    let mut child_claims_buf: Vec<(Claim, ())> = Vec::new();
 
     // Push claimed resources to principals. We are interested in VMOs as the VMOs are the resources
     // actually holding memory. We also keep track of the process to display its name in the output.
@@ -674,12 +694,15 @@ pub fn attribute_vmos(attribution_data: AttributionData) -> ProcessedAttribution
             if vmo.total_populated_bytes.unwrap_or_default() == 0 {
                 let mut current_parent = vmo.parent;
                 child_claims_buf.clear();
-                for c in &resources[res_idx].claims {
-                    child_claims_buf.push(Claim {
-                        subject: c.subject,
-                        source: c.source,
-                        claim_type: ClaimType::Child,
-                    });
+                for c in resources[res_idx].claims.keys() {
+                    child_claims_buf.push((
+                        Claim {
+                            subject: c.subject,
+                            source: c.source,
+                            claim_type: ClaimType::Child,
+                        },
+                        (),
+                    ));
                 }
                 // Add the parents of a VMO as "Child" claims. This is done so that slices of VMOs,
                 // with possibly no memory of their own, get attributed the resources of their
@@ -698,7 +721,7 @@ pub fn attribute_vmos(attribution_data: AttributionData) -> ProcessedAttribution
                     let Some(parent_idx) = resources.get_index_of(&parent_koid) else {
                         break;
                     };
-                    resources[parent_idx].claims.extend(child_claims_buf.iter().cloned());
+                    resources[parent_idx].claims.extend(child_claims_buf.iter().copied());
                     current_parent = match &resources[parent_idx].resource.resource_type {
                         fplugin::ResourceType::Job(_) => panic!("This should not happen"),
                         fplugin::ResourceType::Process(_) => panic!("This should not happen"),
@@ -708,14 +731,14 @@ pub fn attribute_vmos(attribution_data: AttributionData) -> ProcessedAttribution
                 }
             }
 
-            for claim in &resources[res_idx].claims {
+            for claim in resources[res_idx].claims.keys() {
                 if let Some(&p_idx) = principal_by_id.get(&claim.subject) {
                     principals[p_idx].resources.extend_from_slice(&ancestors_buf);
                 }
             }
         } else if let fplugin::ResourceType::Process(_) = &resources[res_idx].resource.resource_type
         {
-            for claim in &resources[res_idx].claims {
+            for claim in resources[res_idx].claims.keys() {
                 if let Some(&p_idx) = principal_by_id.get(&claim.subject) {
                     principals[p_idx].resources.push(resource_koid);
                 }
@@ -739,7 +762,7 @@ pub fn attribute_vmos(attribution_data: AttributionData) -> ProcessedAttribution
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use summary::{PrincipalSummary, VmoSummary};
 
     #[test]
@@ -1809,27 +1832,72 @@ mod tests {
             }
             .into(),
         );
-        res.claims.insert(Claim {
-            source: GlobalPrincipalIdentifier::new_for_test(1),
-            subject: GlobalPrincipalIdentifier::new_for_test(2),
-            claim_type: ClaimType::Direct,
-        });
-        res.claims.insert(Claim {
-            source: GlobalPrincipalIdentifier::new_for_test(2),
-            subject: GlobalPrincipalIdentifier::new_for_test(3),
-            claim_type: ClaimType::Direct,
-        });
-        res.claims.insert(Claim {
-            source: GlobalPrincipalIdentifier::new_for_test(2),
-            subject: GlobalPrincipalIdentifier::new_for_test(4),
-            claim_type: ClaimType::Direct,
-        });
+        res.claims.insert(
+            Claim {
+                source: GlobalPrincipalIdentifier::new_for_test(1),
+                subject: GlobalPrincipalIdentifier::new_for_test(2),
+                claim_type: ClaimType::Direct,
+            },
+            (),
+        );
+        res.claims.insert(
+            Claim {
+                source: GlobalPrincipalIdentifier::new_for_test(2),
+                subject: GlobalPrincipalIdentifier::new_for_test(3),
+                claim_type: ClaimType::Direct,
+            },
+            (),
+        );
+        res.claims.insert(
+            Claim {
+                source: GlobalPrincipalIdentifier::new_for_test(2),
+                subject: GlobalPrincipalIdentifier::new_for_test(4),
+                claim_type: ClaimType::Direct,
+            },
+            (),
+        );
 
         res.process_claims();
 
-        let mut final_subjects: Vec<u64> = res.claims.iter().map(|c| c.subject.0.get()).collect();
+        let mut final_subjects: Vec<u64> = res.claims.keys().map(|c| c.subject.0.get()).collect();
         final_subjects.sort_unstable();
         assert_eq!(final_subjects, vec![3, 4]);
+    }
+
+    #[test]
+    fn test_inflated_resource_claims_serialize_as_sequence() {
+        let c1 = Claim {
+            source: GlobalPrincipalIdentifier::new_for_test(1),
+            subject: GlobalPrincipalIdentifier::new_for_test(10),
+            claim_type: ClaimType::Direct,
+        };
+        let c2 = Claim {
+            source: GlobalPrincipalIdentifier::new_for_test(2),
+            subject: GlobalPrincipalIdentifier::new_for_test(20),
+            claim_type: ClaimType::Indirect,
+        };
+        let c3 = Claim {
+            source: GlobalPrincipalIdentifier::new_for_test(3),
+            subject: GlobalPrincipalIdentifier::new_for_test(30),
+            claim_type: ClaimType::Child,
+        };
+
+        let mut res = InflatedResource::new(
+            fplugin::Resource {
+                koid: Some(1),
+                name_index: Some(0),
+                resource_type: Some(fplugin::ResourceType::Vmo(fplugin::Vmo::default())),
+                ..Default::default()
+            }
+            .into(),
+        );
+        res.claims.insert(c2, ());
+        res.claims.insert(c1, ());
+        res.claims.insert(c3, ());
+        res.claims.insert(c2, ());
+
+        let json = serde_json::to_value(&res).unwrap();
+        assert_eq!(json["claims"], serde_json::to_value(&[c1, c2, c3]).unwrap());
     }
 
     /// What is tested: Top-down indirect claim propagation across multi-level resource hierarchies
@@ -1908,7 +1976,7 @@ mod tests {
         ));
 
         let vmo_res = processed.resources.get(&1003).expect("VMO 1003 should exist");
-        let vmo_subjects: HashSet<u64> = vmo_res.claims.iter().map(|c| c.subject.0.get()).collect();
+        let vmo_subjects: HashSet<u64> = vmo_res.claims.keys().map(|c| c.subject.0.get()).collect();
         assert_eq!(vmo_subjects, HashSet::from([2]));
     }
 
@@ -1987,9 +2055,9 @@ mod tests {
         ));
 
         let parent_res = processed.resources.get(&2002).unwrap();
-        assert!(parent_res.claims.iter().any(|c| c.claim_type == ClaimType::Child));
+        assert!(parent_res.claims.keys().any(|c| c.claim_type == ClaimType::Child));
         let grandparent_res = processed.resources.get(&2001).unwrap();
-        assert!(grandparent_res.claims.iter().any(|c| c.claim_type == ClaimType::Child));
+        assert!(grandparent_res.claims.keys().any(|c| c.claim_type == ClaimType::Child));
 
         let p1 = processed.principals.get(&GlobalPrincipalIdentifier::new_for_test(1)).unwrap();
         assert!(p1.resources.contains(&2001));
@@ -2064,7 +2132,7 @@ mod tests {
         ));
 
         let vmo_res = processed.resources.get(&3002).unwrap();
-        let vmo_subjects: HashSet<u64> = vmo_res.claims.iter().map(|c| c.subject.0.get()).collect();
+        let vmo_subjects: HashSet<u64> = vmo_res.claims.keys().map(|c| c.subject.0.get()).collect();
         assert_eq!(vmo_subjects, HashSet::from([1]));
     }
 
@@ -2243,13 +2311,13 @@ mod tests {
         assert!(
             mid_vmo
                 .claims
-                .iter()
+                .keys()
                 .any(|c| c.claim_type == ClaimType::Child && c.subject.0.get() == 1)
         );
         assert!(
             mid_vmo
                 .claims
-                .iter()
+                .keys()
                 .any(|c| c.claim_type == ClaimType::Child && c.subject.0.get() == 2)
         );
 
@@ -2257,13 +2325,13 @@ mod tests {
         assert!(
             root_vmo
                 .claims
-                .iter()
+                .keys()
                 .any(|c| c.claim_type == ClaimType::Child && c.subject.0.get() == 1)
         );
         assert!(
             root_vmo
                 .claims
-                .iter()
+                .keys()
                 .any(|c| c.claim_type == ClaimType::Child && c.subject.0.get() == 2)
         );
     }
@@ -2453,7 +2521,7 @@ mod tests {
                 .get(&6002)
                 .unwrap()
                 .claims
-                .iter()
+                .keys()
                 .map(|c| c.subject.0.get())
                 .collect::<Vec<_>>(),
             vec![1]
@@ -2464,7 +2532,7 @@ mod tests {
                 .get(&6003)
                 .unwrap()
                 .claims
-                .iter()
+                .keys()
                 .map(|c| c.subject.0.get())
                 .collect::<Vec<_>>(),
             vec![1]

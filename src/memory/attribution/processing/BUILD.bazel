@@ -33,6 +33,7 @@ rustc_library(
         "//sdk/fidl/fuchsia.kernel:fuchsia.kernel_rust_common",
         "//sdk/fidl/fuchsia.memory.attribution.plugin:fuchsia.memory.attribution.plugin_rust_common",
         "//sdk/rust/zx-types",
+        "//src/lib/collections/smallvec-litemap",
         "//src/lib/fidl/rust/fidl",
         "//third_party/rust_crates/vendor:anyhow",
         "//third_party/rust_crates/vendor:bstr",
