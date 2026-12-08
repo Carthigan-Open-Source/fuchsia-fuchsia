@@ -11,9 +11,20 @@ from honeydew import errors
 from honeydew.auxiliary_devices.usb_power_hub import usb_power_hub
 from honeydew.fuchsia_device import fuchsia_device
 from honeydew.transports.fastboot import types as fastboot_types
+from honeydew.transports.ffx import errors as ffx_errors
 from honeydew.typing import custom_types as honeydew_types
 
 _LOGGER: logging.Logger = logging.getLogger(__name__)
+_FUCHSIA_ONLINE_CHECK_TIMEOUT_SEC = 2.0
+
+
+def _is_fuchsia_online(dut: fuchsia_device.FuchsiaDevice) -> bool:
+    try:
+        dut.ffx.check_connection(timeout=_FUCHSIA_ONLINE_CHECK_TIMEOUT_SEC)
+        return True
+    except ffx_errors.FfxConnectionError as err:
+        _LOGGER.debug("DUT is not reachable in Fuchsia mode: %s", err)
+        return False
 
 
 async def _cycle_vbus_power(
@@ -22,8 +33,10 @@ async def _cycle_vbus_power(
 ) -> None:
     """Cycles VBUS power on the USB power hub to trigger a fresh attach edge."""
     usb_power_hub.power_off()
-    await asyncio.sleep(off_duration_sec)
-    usb_power_hub.power_on()
+    try:
+        await asyncio.sleep(off_duration_sec)
+    finally:
+        usb_power_hub.power_on()
 
 
 async def reboot_to_fastboot_mode(
@@ -145,6 +158,9 @@ async def recover_to_fuchsia_mode(
 ) -> None:
     """Ensures DUT is rebooted out of Fastboot and restored back to Fuchsia.
 
+    Returns immediately without modifying `usb_power_hub` when the DUT is not
+    in Fastboot mode and is already reachable in Fuchsia mode via FFX.
+
     Args:
         dut: Honeydew FuchsiaDevice instance.
         usb_power_hub: Optional USB Power Hub fixture.
@@ -160,7 +176,12 @@ async def recover_to_fuchsia_mode(
             so a handoff failure is not silently masked by a cold reboot.
     """
     _LOGGER.info("Ensuring device is booted back to Fuchsia...")
-    if usb_power_hub:
+    in_fastboot = dut.fastboot.is_in_fastboot_mode()
+    if not in_fastboot and _is_fuchsia_online(dut):
+        _LOGGER.info("Device is already online in Fuchsia; skipping recovery.")
+        return
+
+    if usb_power_hub is not None:
         usb_power_hub.power_on()
 
     # Allow 2s settling delay for USB enumeration and endpoints to stabilize.
@@ -170,7 +191,7 @@ async def recover_to_fuchsia_mode(
     # In lieu of that fix, if teardown is entered while the DUT is stranded in
     # an unenumerated Fastboot stall, cycling VBUS forces a fresh PMIC VBUS
     # attach event so `is_in_fastboot_mode()` sees the DUT and boots Fuchsia.
-    if not dut.fastboot.is_in_fastboot_mode():
+    if not in_fastboot:
         if usb_power_hub is not None:
             try:
                 dut.fastboot.wait_for_fastboot_mode(timeout=2.0)
@@ -179,6 +200,7 @@ async def recover_to_fuchsia_mode(
                     "Device not seen in fastboot. Cycling VBUS to rescue "
                     "potential UEFI stall..."
                 )
+                dut.ffx.notify_intentional_disconnect()
                 await _cycle_vbus_power(usb_power_hub)
                 try:
                     dut.fastboot.wait_for_fastboot_mode(timeout=5.0)
@@ -191,8 +213,9 @@ async def recover_to_fuchsia_mode(
                     )
         else:
             await asyncio.sleep(2)
+        in_fastboot = dut.fastboot.is_in_fastboot_mode()
 
-    if dut.fastboot.is_in_fastboot_mode():
+    if in_fastboot:
         _LOGGER.info("Device is in Fastboot mode; issuing fastboot continue...")
         try:
             await _boot_from_fastboot_to_fuchsia(
@@ -214,7 +237,8 @@ async def recover_to_fuchsia_mode(
             # In lieu of that fix, if `fastboot continue` timed out because the
             # DUT warm-reset back into an unenumerated Fastboot state, cycling
             # VBUS re-enumerates USB before issuing the fallback `reboot`.
-            if usb_power_hub:
+            if usb_power_hub is not None:
+                dut.ffx.notify_intentional_disconnect()
                 await _cycle_vbus_power(usb_power_hub)
                 await asyncio.sleep(2)
             await _boot_from_fastboot_to_fuchsia(
