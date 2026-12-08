@@ -62,6 +62,7 @@ executable("adb-file-sync") {
     "//zircon/system/ulib/fbl",
     "//zircon/system/ulib/zx",
   ]
+  public = []
 }
 
 fuchsia_component("adb-file-sync-component") {

@@ -19,9 +19,11 @@ executable("bin") {
     "build_info.h",
     "main.cc",
   ]
-
-  deps = [
+  public_deps = [
+    "//sdk/fidl/fuchsia.buildinfo:fuchsia.buildinfo_cpp",
     "//sdk/fidl/fuchsia.buildinfo.test:fuchsia.buildinfo.test_cpp",
+  ]
+  deps = [
     "//sdk/lib/async-loop:async-loop-cpp",
     "//sdk/lib/async-loop:async-loop-default",
     "//sdk/lib/component/outgoing/cpp",
@@ -60,10 +62,11 @@ cc_test_executable("test-bin") {
     "build_info.h",
     "build_info_test.cc",
   ]
-
-  deps = [
+  public_deps = [
     "//sdk/fidl/fuchsia.buildinfo:fuchsia.buildinfo_cpp",
     "//sdk/fidl/fuchsia.buildinfo.test:fuchsia.buildinfo.test_cpp",
+  ]
+  deps = [
     "//sdk/fidl/fuchsia.component:fuchsia.component_cpp",
     "//sdk/lib/sys/component/cpp/testing:cpp",
     "//src/lib/fxl/test:gtest_main",

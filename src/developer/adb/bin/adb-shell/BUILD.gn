@@ -53,7 +53,13 @@ if (is_fuchsia) {
 if (is_fuchsia) {
   executable("adb-shell") {
     sources = [ "main.cc" ]
-    deps = [ ":common" ]
+    deps = [
+      ":common",
+      "//sdk/lib/async-loop:async-loop-cpp",
+      "//sdk/lib/component/incoming/cpp",
+      "//sdk/lib/component/outgoing/cpp",
+      "//sdk/lib/syslog/cpp",
+    ]
   }
 }
 
@@ -78,8 +84,12 @@ if (is_fuchsia) {
       "//sdk/fidl/fuchsia.developer.console:fuchsia.developer.console_cpp_testing",
       "//sdk/fidl/fuchsia.hardware.adb:fuchsia.hardware.adb_cpp_testing",
       "//sdk/lib/async-loop:async-loop-cpp",
+      "//sdk/lib/async-loop:async-loop-default",
       "//sdk/lib/async-loop-testing/cpp",
+      "//sdk/lib/component/incoming/cpp",
+      "//sdk/lib/component/outgoing/cpp",
       "//sdk/lib/sys/cpp/testing:cpp",
+      "//sdk/lib/syslog/cpp",
       "//zircon/system/ulib/zxtest",
     ]
     testonly = true

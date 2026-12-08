@@ -17,10 +17,12 @@ test("integration_tests") {
 
   # The actual tests.
   sources += [ "dynamic_loader.cc" ]
-
+  public_deps = [ "//src/developer/debug/shared" ]
   deps = [
+    "//src/developer/debug/debug_agent:lib",
     "//src/developer/debug/debug_agent:test_lib",
     "//src/developer/debug/ipc",
+    "//src/developer/debug/shared/logging",
     "//src/lib/fxl",
     "//src/lib/fxl/test:gtest_main",
     "//third_party/googletest:gtest",

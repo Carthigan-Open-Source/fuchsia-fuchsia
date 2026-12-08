@@ -51,6 +51,10 @@ cc_library(
     alwayslink = True,
 )
 
+# Allow GN dependents to #include transitive public_deps headers without
+# declaring direct dependencies on them.
+# TODO(https://fxbug.dev/573092893): Remove check_includes_strict = false.
+# @bazel2gn:raw_attribute:check_includes_strict = false
 cc_library(
     name = "shared",
     srcs = [
@@ -131,6 +135,12 @@ cc_library(
             "message_loop_poll.h",
         ],
     }),
+    # event_pair_watcher.h uses an angled workspace-root #include <src/...>.
+    # @bazel2gn:skip
+    copts = ["-I."],
+    implementation_deps = [
+        "//sdk/lib/stdcompat",
+    ],
     visibility = ["//visibility:public"],
     deps = [
         "//sdk/lib/fit-promise",
@@ -138,7 +148,9 @@ cc_library(
         "//src/developer/debug/shared/logging",
         "//src/lib/containers/cpp",
         "//src/lib/fxl",
+        "//src/zircon/lib/zircon",
         "//third_party/re2",
+        "//zircon/system/ulib/fbl",
     ] + select({
         "@platforms//os:fuchsia": [
             "//sdk/lib/async:async-cpp",
@@ -149,7 +161,7 @@ cc_library(
             "//sdk/lib/fit",
             "//zircon/system/ulib/zx",
         ],
-        "//conditions:default": [],
+        "//conditions:default": ["//zircon/system/public"],
     }),
     alwayslink = True,
 )

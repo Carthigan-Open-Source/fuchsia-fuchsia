@@ -98,6 +98,14 @@ source_set("tests") {
     "zxdump_thread_state_unittest.cc",
   ]
 
+  public_deps = [
+    ":test_support",
+    "//src/developer/debug/zxdb/common",
+    "//src/developer/debug/zxdb/symbols",
+    "//src/developer/debug/zxdb/symbols:test_support",
+    "//src/lib/fxl",
+  ]
+
   data_deps = [
     ":fake_home($host_toolchain)",
     ":sample_core($host_toolchain)",
@@ -109,16 +117,16 @@ source_set("tests") {
 
   deps = [
     ":client",
-    ":test_support",
     "//src/developer/debug/zxdb/common:test_support",
     "//src/developer/debug/zxdb/expr:test_support",
-    "//src/developer/debug/zxdb/symbols:test_support",
     "//src/lib/zxdump",
     "//third_party/googletest:gtest",
     "//third_party/zstd",
 
     # Duplicate the crashpad dependency below to avoid making it into
     # public_deps of :client.
+    "//src/lib/elfldltl:headers",
+    "//src/lib/unwinder:headers",
     "//third_party/crashpad/src/compat",
     "//third_party/crashpad/src/snapshot",
     "//third_party/crashpad/src/snapshot:test_support",
@@ -342,6 +350,7 @@ static_library("client") {
     "//third_party/mini_chromium/src/base",
     "//third_party/rapidjson",
     "//third_party/zstd",
+    "//zircon/system/ulib/fbl",
     "//zircon/third_party/ulib/safemath",
   ]
   visibility = [
@@ -370,7 +379,10 @@ static_library("client") {
     "//src/lib/llvm/host:LLVMX86Desc",
     "//src/lib/llvm/host:LLVMX86Disassembler",
     "//src/lib/uuid",
+    "//zircon/system/public",
   ]
+  check_includes_strict = false
+  deps += [ "//third_party/crashpad/src/snapshot:context" ]
 }
 
 source_set("test_support") {
@@ -406,6 +418,7 @@ source_set("test_support") {
   ]
   public_deps = [
     ":client",
+    "//src/developer/debug/shared:test_support",
     "//src/developer/debug/zxdb/common:test_support",
     "//src/developer/debug/zxdb/symbols:test_support",
     "//third_party/googletest:gtest",

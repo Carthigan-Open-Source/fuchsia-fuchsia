@@ -69,7 +69,11 @@ if (is_fuchsia) {
     deps = [
       ":adb-config",
       ":common",
+      "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+      "//sdk/lib/async-loop:async-loop-cpp",
+      "//sdk/lib/syslog/cpp",
     ]
+    public = []
   }
 }
 
@@ -102,6 +106,7 @@ if (is_fuchsia) {
     ]
     testonly = true
     emit_tool_path = false
+    public = []
   }
 }
 if (is_fuchsia) {

@@ -60,6 +60,8 @@ fuchsia_structured_config_cpp_elf_lib(
     cm_label = ":manifest",
 )
 
+# Binaries do not export public headers in GN.
+# @bazel2gn:raw_attribute:public = []
 fx_cc_binary(
     name = "adb",
     srcs = [
@@ -75,6 +77,9 @@ fx_cc_binary(
     deps = [
         ":adb-config",
         ":common",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/syslog/cpp",
     ],
 )
 
@@ -92,6 +97,8 @@ fx_component(
     deps = [":adb_packaged"],
 )
 
+# Binaries do not export public headers in GN.
+# @bazel2gn:raw_attribute:public = []
 fx_cc_test_binary(
     name = "adb-test-bin",
     srcs = [

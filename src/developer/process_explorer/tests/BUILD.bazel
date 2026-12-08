@@ -47,6 +47,7 @@ fx_cc_test_binary(
         "//src/lib/fsl",
         "//src/lib/fxl/test:gtest_main",
         "//src/lib/testing/loop_fixture",
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
         "//zircon/system/ulib/fbl",
     ],
 )

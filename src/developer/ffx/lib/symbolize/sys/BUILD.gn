@@ -45,6 +45,11 @@ if (is_host) {
       "wrapper.cc",
       "wrapper.h",
     ]
-    deps = [ "//tools/symbolizer:src" ]
+    deps = [
+      "//src/developer/debug/ipc",
+      "//src/developer/debug/zxdb/common",
+      "//tools/symbolizer:src",
+    ]
+    check_includes = false
   }
 }

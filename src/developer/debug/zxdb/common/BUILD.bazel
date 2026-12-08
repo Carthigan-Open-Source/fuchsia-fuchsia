@@ -21,6 +21,8 @@ cc_library(
     deps = [
         ":common",
         "//src/developer/debug/shared:test_support",
+        "//src/lib/fxl",
+        "@com_google_googletest//:gtest",
     ],
     alwayslink = True,
 )
@@ -45,7 +47,9 @@ cc_library(
     implementation_deps = [
         ":common",
         ":test_support",
+        "//src/developer/debug/shared",
         "//src/lib/files",
+        "//src/lib/fxl",
         "//zircon/system/ulib/fbl",
         "@com_google_googletest//:gtest",
     ],
@@ -107,6 +111,7 @@ cc_library(
         "//src/lib/fxl",
         "//src/lib/unwinder",
         "//third_party/curl:libcurl",
+        "//zircon/system/ulib/fbl",
     ],
     alwayslink = True,
 )

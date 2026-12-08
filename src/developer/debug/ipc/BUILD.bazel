@@ -22,7 +22,10 @@ cc_library(
         "//src/developer/debug/shared",
         "//src/developer/debug/shared:test_support",
         "@com_google_googletest//:gtest",
-    ],
+    ] + select({
+        "@platforms//os:fuchsia": [],
+        "//conditions:default": ["//zircon/system/public"],
+    }),
     deps = [":ipc"],
     alwayslink = True,
 )
@@ -49,14 +52,13 @@ cc_library(
         "records.h",
         "unwinder_support.h",
     ],
-    implementation_deps = [
-        "//src/developer/debug/shared",
-    ] + select({
+    implementation_deps = select({
         "@platforms//os:fuchsia": [],
         "//conditions:default": ["//zircon/system/public"],
     }),
     visibility = ["//visibility:public"],
     deps = [
+        "//src/developer/debug/shared",
         "//src/lib/fxl",
         "//src/lib/unwinder",
     ],

@@ -132,14 +132,25 @@ source_set("tests") {
     "server_unittest.cc",
   ]
   deps = [
-    ":debug_adapter",
-    "//src/developer/debug/zxdb/client:test_support",
+    "//src/developer/debug/ipc",
+    "//src/developer/debug/zxdb/common",
     "//src/developer/debug/zxdb/common:test_support",
+    "//src/developer/debug/zxdb/console",
+    "//src/developer/debug/zxdb/symbols:test_support",
+    "//src/lib/fxl",
+    "//third_party/github.com/google/cppdap",
     "//third_party/googletest:gtest",
   ]
   visibility = [
     ":*",
     "//src/developer/debug/zxdb:*",
   ]
-  public_deps = [ "//src/developer/debug/zxdb/console:test_support" ]
+  public_deps = [
+    ":debug_adapter",
+    "//src/developer/debug/shared",
+    "//src/developer/debug/zxdb/client",
+    "//src/developer/debug/zxdb/client:test_support",
+    "//src/developer/debug/zxdb/console:test_support",
+  ]
+  check_includes_strict = false
 }
