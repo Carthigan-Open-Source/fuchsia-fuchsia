@@ -46,8 +46,17 @@ impl MetadataServer {
         self,
         pdev: &fidl_next::Client<fdevice_next::Device>,
     ) -> Result<Self, zx::Status> {
-        let data = pdev.get_metadata(&self.name).await.map_err(|_| zx::Status::INTERNAL)??.metadata;
+        let data = pdev
+            .get_metadata(self.name.as_str())
+            .await
+            .map_err(|_| zx::Status::INTERNAL)??
+            .metadata;
         Ok(Self { data: Some(Arc::new(data)), name: self.name })
+    }
+
+    /// Returns the persisted metadata bytes stored in this server, if any.
+    pub fn persisted_metadata(&self) -> Option<&[u8]> {
+        self.data.as_deref().map(Vec::as_slice)
     }
 
     pub async fn forward_from_incoming(
@@ -277,7 +286,9 @@ mod tests {
     #[fuchsia::test]
     async fn serve_on_borrowed_dispatcher() {
         let dispatcher = ScopeDispatcher::new();
+        assert_eq!(MetadataServer::new("empty").persisted_metadata(), None);
         let server = MetadataServer { data: Some(Arc::new(vec![1, 2, 3])), name: "test".into() };
+        assert_eq!(server.persisted_metadata(), Some([1, 2, 3].as_slice()));
         let mut fs = ServiceFs::new();
         // A borrowed `AsyncDispatcherRef<'_>` is enough; `serve_on` takes its own refcount.
         assert!(

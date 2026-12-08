@@ -7,7 +7,7 @@
 use fdf_component::DriverError;
 use fidl::{Persistable, Serializable};
 use fidl_next_fuchsia_hardware_platform_device as fpdev;
-use log::{debug, error};
+use log::{Level, error, log};
 use mmio::region::MmioRegion;
 use mmio::vmo::{VmoMapping, VmoMemory};
 use std::future::Future;
@@ -48,6 +48,23 @@ pub trait PlatformDevice {
     ) -> impl Future<Output = Result<fidl_fuchsia_driver_metadata::Dictionary, DriverError>>;
 }
 
+const DEFAULT_DICTIONARY_METADATA_ID: &str = "fuchsia.driver.metadata.Dictionary";
+
+async fn get_dictionary_metadata_with_log_level(
+    client: &fidl_next::Client<fpdev::Device>,
+    metadata_id: &str,
+    unpersist_error_level: Level,
+) -> Result<fidl_fuchsia_driver_metadata::Dictionary, DriverError> {
+    let bytes = client.get_persisted_metadata_by_id(metadata_id).await?;
+    fidl::unpersist(&bytes).map_err(|err| {
+        log!(
+            unpersist_error_level,
+            "Failed to unpersist metadata dictionary for {metadata_id}: {err:?}"
+        );
+        DriverError::Status(Status::INVALID_ARGS)
+    })
+}
+
 impl PlatformDevice for fidl_next::Client<fpdev::Device> {
     type Mmio = MmioRegion<VmoMemory>;
 
@@ -62,9 +79,8 @@ impl PlatformDevice for fidl_next::Client<fpdev::Device> {
     }
 
     async fn get_typed_metadata<T: Persistable + Serializable>(&self) -> Result<T, DriverError> {
-        let name = T::SERIALIZABLE_NAME;
-        let metadata_res = self.get_metadata(name).await??;
-        fidl::unpersist(&metadata_res.metadata).map_err(|err| {
+        let bytes = self.get_persisted_metadata_by_id(T::SERIALIZABLE_NAME).await?;
+        fidl::unpersist(&bytes).map_err(|err| {
             error!("Failed to parse pdev metadata: {err}");
             DriverError::Status(Status::INVALID_ARGS)
         })
@@ -73,13 +89,12 @@ impl PlatformDevice for fidl_next::Client<fpdev::Device> {
     async fn get_deserialized_metadata<T: serde::de::DeserializeOwned>(
         &self,
     ) -> Result<T, DriverError> {
-        let name = "fuchsia.driver.metadata.Dictionary";
-        let metadata_res = self.get_metadata(name).await??;
-        let dict: fidl_fuchsia_driver_metadata::Dictionary =
-            fidl::unpersist(&metadata_res.metadata).map_err(|err| {
-                error!("Failed to unpersist dictionary: {err}");
-                DriverError::Status(Status::INVALID_ARGS)
-            })?;
+        let dict = get_dictionary_metadata_with_log_level(
+            self,
+            DEFAULT_DICTIONARY_METADATA_ID,
+            Level::Error,
+        )
+        .await?;
         fdf_metadata::from_dictionary(dict).map_err(|err| {
             error!("Failed to deserialize config from dictionary: {err:?}");
             DriverError::Status(Status::INVALID_ARGS)
@@ -94,15 +109,11 @@ impl PlatformDevice for fidl_next::Client<fpdev::Device> {
         Ok(metadata_res.metadata)
     }
 
-    async fn get_dictionary_metadata(
+    fn get_dictionary_metadata(
         &self,
         metadata_id: &str,
-    ) -> Result<fidl_fuchsia_driver_metadata::Dictionary, DriverError> {
-        let bytes = self.get_persisted_metadata_by_id(metadata_id).await?;
-        fidl::unpersist(&bytes).map_err(|err| {
-            debug!("Failed to unpersist metadata dictionary for {}: {:?}", metadata_id, err);
-            DriverError::Status(Status::INVALID_ARGS)
-        })
+    ) -> impl Future<Output = Result<fidl_fuchsia_driver_metadata::Dictionary, DriverError>> {
+        get_dictionary_metadata_with_log_level(self, metadata_id, Level::Debug)
     }
 }
 
@@ -427,5 +438,38 @@ mod tests {
         );
 
         let _ = server.abort().await;
+    }
+
+    #[fuchsia::test]
+    async fn test_deserialized_metadata() {
+        #[derive(Debug, PartialEq, serde::Deserialize)]
+        struct TestConfig {
+            delay_ns: u64,
+        }
+
+        let server = TestServer::new();
+        let (client, server_task) = server.run();
+        assert_eq!(
+            client.get_deserialized_metadata::<TestConfig>().await.err().map(|e| e.log_to_status()),
+            Some(Status::NOT_FOUND)
+        );
+        let _ = server_task.abort().await;
+
+        let mut server = TestServer::new();
+        let dict = fidl_fuchsia_driver_metadata::Dictionary {
+            entries: Some(vec![fidl_fuchsia_driver_metadata::DictionaryEntry {
+                key: "delay_ns".to_string(),
+                value: fidl_fuchsia_driver_metadata::DictionaryValue::Int64(42),
+            }]),
+            ..Default::default()
+        };
+        server.metadata.insert(DEFAULT_DICTIONARY_METADATA_ID, fidl::persist(&dict).unwrap());
+
+        let (client, server_task) = server.run();
+        assert_eq!(
+            client.get_deserialized_metadata::<TestConfig>().await.unwrap(),
+            TestConfig { delay_ns: 42 }
+        );
+        let _ = server_task.abort().await;
     }
 }
