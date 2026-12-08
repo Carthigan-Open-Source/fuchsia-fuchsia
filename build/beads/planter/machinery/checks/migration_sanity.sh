@@ -331,6 +331,7 @@ BAZEL_TEST_RULES = {
     "go_test",
     "host_go_test",
     "host_rustc_test",
+    "fx_bootfs_test",
     "fx_unittest_package",
     "cc_test",
     "host_cc_test",
@@ -1715,6 +1716,7 @@ def is_bazel_only_private_test_dep(
             continue
         is_gn_converted_consumer = (
             other["skip_line"] is None
+            and other["rule"] not in NO_GN_EQUIV_BAZEL_RULES
             and (other["rule"] in CONVERTIBLE_BAZEL_RULES or other["rule"] in BAZEL_TEST_RULES)
             and (other["name"] not in packaged_binaries or other["rule"] in BAZEL_TEST_RULES)
         )
@@ -3917,7 +3919,7 @@ for pkg_dir in sorted(candidate_dirs):
     packaged_binaries = {
         t["binary_ref"]
         for t in bazel_targets
-        if t["rule"] in ("fx_packaged_binary", "fx_unittest_component") and t.get("binary_ref")
+        if t["rule"] in ("fx_bootfs_test", "fx_packaged_binary", "fx_unittest_component") and t.get("binary_ref")
     }
     for t in bazel_targets:
         if t["rule"] == "fx_unittest_package":
@@ -8574,7 +8576,7 @@ for pkg_dir in sorted(candidate_dirs):
     def check_unsynced_bazel2gn_directory(p_dir, b_rel, g_rel, g_info, b_targets):
         syncable_rules = (
             CONVERTIBLE_BAZEL_RULES
-            | (BAZEL_TEST_RULES - UNSUPPORTED_TEST_BINARY_RULES)
+            | (BAZEL_TEST_RULES - UNSUPPORTED_TEST_BINARY_RULES - NO_GN_EQUIV_BAZEL_RULES)
             | {"fuchsia_fidl_library", "fidl_library", "bind_library"}
             | (KNOWN_BAZEL2GN_RULES - NO_GN_EQUIV_BAZEL_RULES)
         )
@@ -9250,6 +9252,7 @@ for pkg_dir in sorted(candidate_dirs):
         if os.path.basename(clean_dir) == bin_name:
             full_lbls.add(f"//{clean_dir}")
         consumer_rules = {
+            "fx_bootfs_test",
             "fx_unittest_package",
             "fx_packaged_binary",
             "fx_test_component",
@@ -9359,7 +9362,7 @@ for pkg_dir in sorted(candidate_dirs):
     # Check that non-host-only rustc_test targets are packaged for the device in BUILD.bazel
     # (fx_unittest_package / fx_test, a standalone helper fx_component, or another Bazel package).
     def check_rust_unit_test_layout(cur_pkg_dir, brel, r_tests, r_used):
-        if {"fx_test", "fx_unittest_package"} & r_used:
+        if {"fx_bootfs_test", "fx_test", "fx_unittest_package"} & r_used:
             return
         grel = os.path.join(cur_pkg_dir, "BUILD.gn")
         # With fx_test available, cq_reachability unpackaged_rust_device_test reports the
@@ -9596,7 +9599,7 @@ for pkg_dir in sorted(candidate_dirs):
                     loc = local_target_name(lbl)
                     if loc:
                         packaged.add(loc)
-            elif crule in ("fx_unittest_component", "fx_packaged_binary"):
+            elif crule in ("fx_bootfs_test", "fx_unittest_component", "fx_packaged_binary"):
                 loc = local_target_name(str_val(ckws.get("binary")))
                 if loc:
                     packaged.add(loc)
@@ -12790,6 +12793,7 @@ def _check_filegroup_test_grouping(bz_rel, pkg, tree):
         "host_py_test",
         "host_shac_test",
         "host_test",
+        "fx_bootfs_test",
         "fx_unittest_package",
         "fx_test",
         "driver_bind_bytecode_test",

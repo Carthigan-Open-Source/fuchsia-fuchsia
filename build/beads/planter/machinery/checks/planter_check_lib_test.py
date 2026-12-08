@@ -27,7 +27,10 @@ class PlanterCheckLibTest(unittest.TestCase):
         self.assertIn("bundles/assembly", pcl.EXCLUDED_GLOBAL_DIRS)
         self.assertIn("third_party/rust_crates", pcl.EXCLUDED_GLOBAL_DIRS)
         self.assertIn("rustc_test", pcl.BAZEL_TEST_RULES)
+        self.assertIn("fx_bootfs_test", pcl.BAZEL_TEST_RULES)
         self.assertIn("fx_unittest_package", pcl.BAZEL_TEST_RULES)
+        self.assertIn("fx_bootfs_test", pcl.DEVICE_TEST_RULES)
+        self.assertIn("fx_bootfs_test", pcl.MANUAL_TAG_FORWARDING_TEST_RULES)
         self.assertIn("golden_test", pcl.BAZEL_TEST_RULES)
         self.assertIn("template", pcl.GN_NON_TARGET_KEYWORDS)
         self.assertIn("declare_args", pcl.GN_NON_TARGET_KEYWORDS)
@@ -1761,16 +1764,16 @@ rustc_library(
             env_dual["PLANTER_TARGET_DIR"] = "src/dual_anc/child"
             env_dual["PLANTER_TARGET_DIRS"] = "src/dual_anc/child"
 
-            def cq_findings_of(category):
-                return [
+            def cq_findings_of(category, target_env=env_dual):
+                return tuple(
                     f
                     for f in json.loads(
                         subprocess.check_output(
-                            [cq_reach_sh], env=env_dual, text=True
+                            [cq_reach_sh], env=target_env, text=True
                         )
                     )
                     if f.get("category") == category
-                ]
+                )
 
             unexp = cq_findings_of("unexported_bazel_test")
             self.assertEqual(len(unexp), 1)
@@ -1863,8 +1866,12 @@ rustc_library(
                 }
                 """,
             )
-            self.assertEqual(cq_findings_of("unexported_bazel_test"), [])
-            self.assertEqual(cq_findings_of("unwired_bazel_test_suite"), [])
+            self.assertSequenceEqual(
+                cq_findings_of("unexported_bazel_test"), ()
+            )
+            self.assertSequenceEqual(
+                cq_findings_of("unwired_bazel_test_suite"), ()
+            )
 
             # `exclude_tests` keeps a test out on purpose.
             write(
@@ -1880,7 +1887,9 @@ rustc_library(
                 }
                 """,
             )
-            self.assertEqual(cq_findings_of("unexported_bazel_test"), [])
+            self.assertSequenceEqual(
+                cq_findings_of("unexported_bazel_test"), ()
+            )
 
             # A pattern suite that no test group reaches doesn't count.
             write(
@@ -1961,7 +1970,9 @@ rustc_library(
             self.assertNotIn("'src/dual_anc/child/BUILD.gn'", hint)
             # A package with child packages may be an area root, so its suite is fine.
             write("src/dual_anc/child/sub/BUILD.bazel", "")
-            self.assertEqual(cq_findings_of("per_package_bazel_test_suite"), [])
+            self.assertSequenceEqual(
+                cq_findings_of("per_package_bazel_test_suite"), ()
+            )
             os.remove(
                 os.path.join(tmpdir, "src/dual_anc/child/sub/BUILD.bazel")
             )
@@ -2048,7 +2059,136 @@ rustc_library(
                     ("src/dual_anc/child/BUILD.bazel", 4, "warning"),
                 ],
             )
-            self.assertEqual(cq_findings_of("unexported_bazel_test"), [])
+            self.assertSequenceEqual(
+                cq_findings_of("unexported_bazel_test"), ()
+            )
+
+            # `fx_bootfs_test` is recognized as a device test rule that wraps
+            # its inner `fx_cc_test_binary` and honors `tags = ["manual"]`,
+            # including when `BUILD.gn` drops `group("tests")` for a Bazel
+            # pattern suite (or keeps a sentinel GN file in dual-build).
+            write("src/BUILD.gn", "")
+            write(
+                "src/bootfs_pkg/BUILD.gn",
+                """
+                group("tests") {
+                  testonly = true
+                  deps = [ ":child_bootfs_test" ]
+                }
+                bootfs_test("child_bootfs_test") {}
+                """,
+            )
+            subprocess.run(["git", "-C", tmpdir, "add", "."], check=True)
+            subprocess.run(
+                ["git", "-C", tmpdir, "commit", "-q", "-m", "bootfs base"],
+                check=True,
+            )
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    tmpdir,
+                    "update-ref",
+                    "refs/remotes/origin/main",
+                    "HEAD",
+                ],
+                check=True,
+            )
+            write(
+                "src/BUILD.gn",
+                """
+                bazel_test_suite("bazel_tests") {
+                  tests = [ "//src/..." ]
+                }
+                group("tests") {
+                  testonly = true
+                  deps = [ ":bazel_tests" ]
+                }
+                """,
+            )
+            write(
+                "src/bootfs_pkg/BUILD.bazel",
+                """
+                load("//build/bazel/rules/testing:fx_bootfs_test.bzl", "fx_bootfs_test")
+
+                fx_cc_test_binary(
+                    name = "child_bin",
+                    srcs = ["test.cc"],
+                )
+
+                fx_bootfs_test(
+                    name = "child_bootfs_test",
+                    binary = ":child_bin",
+                )
+
+                fx_bootfs_test(
+                    name = "child_manual_bootfs_test",
+                    binary = ":child_bin",
+                    tags = ["manual"],
+                )
+                """,
+            )
+            env_bootfs = env | {
+                "PLANTER_CHANGE_BASE": "origin/main",
+                "PLANTER_TARGET_DIR": "src/bootfs_pkg",
+                "PLANTER_TARGET_DIRS": "src/bootfs_pkg",
+            }
+
+            # Dual-build `BUILD.gn` keeps `bootfs_test(...)` above the sentinel
+            # referencing the generated `cc_test_executable`; no orphan errors.
+            write(
+                "src/bootfs_pkg/BUILD.gn",
+                """
+                bootfs_test("child_bootfs_test") {
+                  deps = [ ":child_bin" ]
+                }
+                ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
+                cc_test_executable("child_bin") {}
+                """,
+            )
+            self.assertSequenceEqual(
+                cq_findings_of("unexported_bazel_test", env_bootfs), ()
+            )
+            self.assertSequenceEqual(
+                cq_findings_of("orphaned_test_target", env_bootfs), ()
+            )
+
+            # Partial migration keeping a non-test GN file without `group("tests")`
+            # passes `check_base_gn_test_preservation` only when `fx_bootfs_test`
+            # unwraps `:child_bin` and is selected by `bazel_test_suite()`.
+            write("src/bootfs_pkg/BUILD.gn", 'source_set("helper") {}\n')
+            self.assertSequenceEqual(
+                cq_findings_of("unexported_bazel_test", env_bootfs), ()
+            )
+            self.assertSequenceEqual(
+                cq_findings_of("orphaned_test_target", env_bootfs), ()
+            )
+            self.assertSequenceEqual(
+                cq_findings_of("dropped_tests_group", env_bootfs), ()
+            )
+
+            write(
+                "src/BUILD.gn",
+                """
+                bazel_test_suite("bazel_tests") {
+                  tests = [ "//src/other/..." ]
+                }
+                group("tests") {
+                  testonly = true
+                  deps = [ ":bazel_tests" ]
+                }
+                """,
+            )
+            self.assertSequenceEqual(
+                tuple(
+                    f["message"].split("'")[1]
+                    for f in cq_findings_of("unexported_bazel_test", env_bootfs)
+                ),
+                (":child_bootfs_test",),
+            )
+            self.assertEqual(
+                len(cq_findings_of("dropped_tests_group", env_bootfs)), 1
+            )
 
     def test_build_only_scope_rustfmt_clone_reflow(self):
         checks_dir = os.path.dirname(os.path.abspath(__file__))

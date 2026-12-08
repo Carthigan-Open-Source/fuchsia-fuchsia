@@ -2064,6 +2064,7 @@ BAZEL_TEST_RULES = (
     "rust_test",
     "host_rustc_test",
     "wrap_host_rust_test",
+    "fx_bootfs_test",
     "fx_test",
     "fx_unittest_package",
     "fx_unittest_component",
@@ -2394,6 +2395,7 @@ def parse_bazel_package_targets(bazel_path, bazel_rel):
             if rule in (
                 "rustc_test",
                 "rust_test",
+                "fx_bootfs_test",
                 "fx_test",
                 "fx_unittest_package",
                 "driver_bind_bytecode_test",
