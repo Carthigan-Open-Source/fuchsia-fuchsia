@@ -15,10 +15,13 @@
 #include <lib/vfs/cpp/pseudo_dir.h>
 #include <lib/vfs/cpp/service.h>
 
+#include <algorithm>
 #include <atomic>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -29,15 +32,16 @@ namespace adb_reboot {
 
 class FakeBlockDeviceComponent : public component_testing::LocalComponentImpl {
  public:
-  FakeBlockDeviceComponent() {
+  explicit FakeBlockDeviceComponent(uint32_t block_size = 512)
+      : vmo_size_(std::max<size_t>(8192, static_cast<size_t>(block_size) * 2)) {
     zx::vmo vmo;
-    zx_status_t status = zx::vmo::create(4096, 0, &vmo);
+    zx_status_t status = zx::vmo::create(vmo_size_, 0, &vmo);
     ZX_ASSERT(status == ZX_OK);
     status = vmo.duplicate(ZX_RIGHT_SAME_RIGHTS, &vmo_);
     ZX_ASSERT(status == ZX_OK);
     block_server::PartitionInfo info = {};
-    info.block_count = 4096 / 512;
-    info.block_size = 512;
+    info.block_count = vmo_size_ / block_size;
+    info.block_size = block_size;
     info.type_guid[0] = 1;
     info.instance_guid[0] = 2;
     info.name = "misc";
@@ -58,7 +62,15 @@ class FakeBlockDeviceComponent : public component_testing::LocalComponentImpl {
     ZX_ASSERT(status == ZX_OK);
   }
 
+  void WriteVmo(const void* buffer, uint64_t offset, size_t size) {
+    zx_status_t status = vmo_.write(buffer, offset, size);
+    ZX_ASSERT(status == ZX_OK);
+  }
+
+  size_t vmo_size() const { return vmo_size_; }
+
  private:
+  size_t vmo_size_;
   zx::vmo vmo_;
   std::unique_ptr<block_server::FakeServer> server_;
 };
@@ -135,7 +147,7 @@ class AdbRebootTest : public gtest::RealLoopFixture {
           return std::move(local_power_state_control);
         });
 
-    auto fake_block_device = std::make_unique<FakeBlockDeviceComponent>();
+    auto fake_block_device = std::make_unique<FakeBlockDeviceComponent>(block_size());
     fake_block_device_ptr_ = fake_block_device.get();
     builder.AddLocalChild("block_device",
                           [&, fake_block_device = std::move(fake_block_device)]() mutable {
@@ -170,6 +182,8 @@ class AdbRebootTest : public gtest::RealLoopFixture {
   }
 
  protected:
+  virtual uint32_t block_size() const { return 512; }
+
   std::optional<component_testing::RealmRoot> realm_;
   fidl::Client<fuchsia_hardware_adb::Provider> reboot_;
   LocalPowerStateControl* local_power_state_control_ptr_ = nullptr;
@@ -227,7 +241,16 @@ TEST_F(AdbRebootTest, RebootRecovery) {
   });
 }
 
-TEST_F(AdbRebootTest, RebootFastboot) {
+class AdbRebootBlockSizeTest : public AdbRebootTest, public testing::WithParamInterface<uint32_t> {
+ protected:
+  uint32_t block_size() const override { return GetParam(); }
+};
+
+TEST_P(AdbRebootBlockSizeTest, RebootFastboot) {
+  const size_t vmo_size = fake_block_device_ptr_->vmo_size();
+  std::vector<uint8_t> initial(vmo_size, 0xAB);
+  fake_block_device_ptr_->WriteVmo(initial.data(), 0, initial.size());
+
   local_power_state_control_ptr_->ExpectRebootRecovery();
 
   zx::socket server, client;
@@ -247,6 +270,34 @@ TEST_F(AdbRebootTest, RebootFastboot) {
   fake_block_device_ptr_->ReadVmo(&message, 0, sizeof(message));
   ASSERT_STREQ(reinterpret_cast<const char*>(message.command), "boot-recovery");
   ASSERT_STREQ(reinterpret_cast<const char*>(message.recovery), "recovery\n--fastboot\n");
+
+  // Bytes beyond the bootloader message must remain untouched.
+  std::vector<uint8_t> trailing(vmo_size - sizeof(message));
+  fake_block_device_ptr_->ReadVmo(trailing.data(), sizeof(message), trailing.size());
+  EXPECT_EQ(trailing, std::vector<uint8_t>(trailing.size(), 0xAB));
+}
+
+INSTANTIATE_TEST_SUITE_P(AdbReboot, AdbRebootBlockSizeTest, testing::Values(512u, 4096u, 65536u));
+
+class AdbRebootUnsupportedBlockSizeTest : public AdbRebootTest {
+ protected:
+  uint32_t block_size() const override { return 128 * 1024; }
+};
+
+TEST_F(AdbRebootUnsupportedBlockSizeTest, RebootFastbootSkipsShutdownOnError) {
+  zx::socket server, client;
+  ASSERT_EQ(zx::socket::create(ZX_SOCKET_STREAM, &server, &client), ZX_OK);
+
+  bool callback_complete = false;
+  reboot_->ConnectToService({std::move(client), "fastboot"}).ThenExactlyOnce([&](auto& result) {
+    ASSERT_TRUE(result.is_error());
+    ASSERT_TRUE(result.error_value().is_domain_error());
+    EXPECT_EQ(result.error_value().domain_error(), ZX_ERR_NOT_SUPPORTED);
+    callback_complete = true;
+  });
+  RunLoopUntil([&]() { return callback_complete; });
+  RunLoopUntilIdle();
+  EXPECT_FALSE(local_power_state_control_ptr_->reboot_complete.load());
 }
 
 }  // namespace adb_reboot

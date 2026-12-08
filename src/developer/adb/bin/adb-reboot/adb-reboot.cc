@@ -6,7 +6,7 @@
 
 #include <fidl/fuchsia.hardware.adb/cpp/wire.h>
 #include <fidl/fuchsia.hardware.power.statecontrol/cpp/wire.h>
-#include <fidl/fuchsia.storage.block/cpp/markers.h>
+#include <fidl/fuchsia.storage.block/cpp/wire.h>
 #include <lib/android_bootloader_message/cpp/android_bootloader_message.h>
 #include <lib/async/cpp/task.h>
 #include <lib/component/incoming/cpp/protocol.h>
@@ -15,8 +15,14 @@
 #include <zircon/errors.h>
 #include <zircon/types.h>
 
+#include <bit>
+#include <cstdint>
+#include <cstring>
 #include <optional>
 #include <string>
+#include <vector>
+
+#include <fbl/algorithm.h>
 
 #include "src/storage/lib/block_client/cpp/reader_writer.h"
 #include "src/storage/lib/block_client/cpp/remote_block_device.h"
@@ -45,8 +51,45 @@ zx_status_t WriteBootloaderMessage(std::string arg) {
     return device_result.status_value();
   }
   std::unique_ptr<block_client::RemoteBlockDevice> device = std::move(device_result.value());
+  fuchsia_storage_block::wire::BlockInfo info;
+  if (zx_status_t status = device->BlockGetInfo(&info); status != ZX_OK) {
+    FX_LOGS(ERROR) << "Failed to get block info: " << zx_status_get_string(status);
+    return status;
+  }
+  if (!std::has_single_bit(info.block_size)) {
+    FX_LOGS(ERROR) << "Invalid block size: " << info.block_size;
+    return ZX_ERR_INVALID_ARGS;
+  }
+
   block_client::ReaderWriter reader_writer(*device);
-  return reader_writer.Write(0, sizeof(*message), &*message);
+  const size_t write_size = fbl::round_up(sizeof(*message), static_cast<size_t>(info.block_size));
+  if (write_size == sizeof(*message)) {
+    if (zx_status_t status = reader_writer.Write(0, sizeof(*message), &*message); status != ZX_OK) {
+      FX_LOGS(ERROR) << "Failed to write misc block: " << zx_status_get_string(status);
+      return status;
+    }
+  } else {
+    std::vector<uint8_t> buf(write_size);
+    if (zx_status_t status = reader_writer.Read(0, buf.size(), buf.data()); status != ZX_OK) {
+      FX_LOGS(ERROR) << "Failed to read misc block: " << zx_status_get_string(status);
+      return status;
+    }
+    std::memcpy(buf.data(), &*message, sizeof(*message));
+    if (zx_status_t status = reader_writer.Write(0, buf.size(), buf.data()); status != ZX_OK) {
+      FX_LOGS(ERROR) << "Failed to write misc block: " << zx_status_get_string(status);
+      return status;
+    }
+  }
+
+  BlockFifoRequest flush_request = {
+      .command = {.opcode = BLOCK_OPCODE_FLUSH, .flags = 0},
+      .vmoid = BLOCK_VMOID_INVALID,
+  };
+  if (zx_status_t status = device->FifoTransaction(&flush_request, 1); status != ZX_OK) {
+    FX_LOGS(ERROR) << "Failed to flush misc block device: " << zx_status_get_string(status);
+    return status;
+  }
+  return ZX_OK;
 }
 
 void AdbReboot::ConnectToService(ConnectToServiceRequestView request,
