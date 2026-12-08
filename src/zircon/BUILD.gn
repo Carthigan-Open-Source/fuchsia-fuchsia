@@ -11,6 +11,7 @@ group("tests") {
     "bin:tests",
     "tests",
     "//zircon/kernel:tests",
+    "//zircon/skills/zpo:tests",
     "//zircon/system/ulib:tests",
     "//zircon/system/utest:tests",
     "//zircon/tools:tests",
