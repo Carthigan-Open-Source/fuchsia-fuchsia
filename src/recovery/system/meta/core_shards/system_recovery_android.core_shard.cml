@@ -65,8 +65,8 @@
         {
             config: [
                 "fuchsia.pkgcache.UseDriverBlobPaging",
-                "fuchsia.recovery.android.TopMargin",
                 "fuchsia.recovery.android.TouchScreenEnabled",
+                "fuchsia.recovery.android.VerticalMargin",
                 "fuchsia.recovery.DisplayRotation",
                 "fuchsia.system-updater.ManifestPublicKeys",
             ],

@@ -66,7 +66,7 @@ enum PowerKeyRebootState {
 struct RecoveryAppAssistant {
     display_rotation: DisplayRotation,
     touch_screen_enabled: bool,
-    top_margin: u16,
+    vertical_margin: u16,
     sideload_request_sender: Arc<Mutex<Option<oneshot::Sender<UpdaterRequest>>>>,
     exposed_dir: Arc<vfs::directory::simple::Simple>,
     svc_dir: Arc<vfs::directory::simple::Simple>,
@@ -82,7 +82,7 @@ impl RecoveryAppAssistant {
     fn new(
         display_rotation: DisplayRotation,
         touch_screen_enabled: bool,
-        top_margin: u16,
+        vertical_margin: u16,
         sideload_request_sender: Arc<Mutex<Option<oneshot::Sender<UpdaterRequest>>>>,
         exposed_dir: Arc<vfs::directory::simple::Simple>,
         svc_dir: Arc<vfs::directory::simple::Simple>,
@@ -95,7 +95,7 @@ impl RecoveryAppAssistant {
         Self {
             display_rotation,
             touch_screen_enabled,
-            top_margin,
+            vertical_margin,
             sideload_request_sender,
             exposed_dir,
             svc_dir,
@@ -121,7 +121,7 @@ impl AppAssistant for RecoveryAppAssistant {
             params.view_key,
             params.app_sender,
             self.touch_screen_enabled,
-            self.top_margin,
+            self.vertical_margin,
             Arc::clone(&self.sideload_request_sender),
             Arc::clone(&self.exposed_dir),
             Arc::clone(&self.svc_dir),
@@ -153,7 +153,7 @@ struct RecoveryViewAssistant {
     // tuple of touch contact id, start location, current location
     active_contact: Option<(input::touch::ContactId, IntPoint, IntPoint)>,
     touch_screen_enabled: bool,
-    top_margin: u16,
+    vertical_margin: u16,
     sideload_request_sender: Arc<Mutex<Option<oneshot::Sender<UpdaterRequest>>>>,
     exposed_dir: Arc<vfs::directory::simple::Simple>,
     svc_dir: Arc<vfs::directory::simple::Simple>,
@@ -198,7 +198,7 @@ impl RecoveryViewAssistant {
         view_key: ViewKey,
         app_sender: AppSender,
         touch_screen_enabled: bool,
-        top_margin: u16,
+        vertical_margin: u16,
         sideload_request_sender: Arc<Mutex<Option<oneshot::Sender<UpdaterRequest>>>>,
         exposed_dir: Arc<vfs::directory::simple::Simple>,
         svc_dir: Arc<vfs::directory::simple::Simple>,
@@ -243,7 +243,7 @@ impl RecoveryViewAssistant {
             waiting_for_confirmation: false,
             active_contact: None,
             touch_screen_enabled,
-            top_margin,
+            vertical_margin,
             sideload_request_sender,
             exposed_dir,
             svc_dir,
@@ -423,8 +423,8 @@ impl ViewAssistant for RecoveryViewAssistant {
 
             builder.group().column().max_size().main_align(MainAxisAlignment::Start).contents(
                 |builder| {
-                    if self.top_margin > 0 {
-                        builder.space(size2(size.width, self.top_margin as f32));
+                    if self.vertical_margin > 0 {
+                        builder.space(size2(size.width, self.vertical_margin as f32));
                     }
                     if let Some(logo_file) = &self.logo_file {
                         // Centre the logo
@@ -1090,7 +1090,7 @@ fn main() -> Result<(), Error> {
             let assistant = Box::new(RecoveryAppAssistant::new(
                 display_rotation,
                 config.touch_screen_enabled,
-                config.top_margin,
+                config.vertical_margin,
                 sideload_request_sender,
                 exposed_dir,
                 svc_dir,

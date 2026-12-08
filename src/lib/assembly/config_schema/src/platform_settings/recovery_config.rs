@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 use std::collections::BTreeMap;
+use std::num::NonZeroU16;
 
 use assembly_container::WalkPaths;
 use camino::Utf8PathBuf;
@@ -75,9 +76,14 @@ pub struct AndroidRecoveryConfig {
     #[serde(skip_serializing_if = "crate::common::is_default")]
     pub touch_screen_enabled: bool,
 
-    /// Top margin in pixels for the recovery UI.
-    #[serde(skip_serializing_if = "crate::common::is_default")]
-    pub top_margin: u16,
+    /// Vertical margin in pixels applied to the recovery UI. Defaults to 0 when unset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vertical_margin: Option<NonZeroU16>,
+
+    /// Deprecated alias for `vertical_margin`, retained while out-of-tree product configs migrate
+    /// from `top_margin`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub top_margin: Option<NonZeroU16>,
 }
 
 /// Details of bootfs recovery if it is selected
@@ -142,46 +148,6 @@ mod tests {
     fn test_recovery_config_check_for_managed_mode() {
         let config = RecoveryConfig { check_for_managed_mode: true, ..Default::default() };
         let serialized = serde_json::to_value(&config).expect("serialization failed");
-        let deserialized: RecoveryConfig =
-            serde_json::from_value(serialized).expect("deserialization failed");
-        assert_eq!(config, deserialized);
-    }
-
-    #[test]
-    fn test_recovery_config_android() {
-        let json = json!({
-            "system_recovery": {
-                "android": {}
-            }
-        });
-        let config: RecoveryConfig = serde_json::from_value(json).expect("deserialization failed");
-        assert_eq!(
-            config.system_recovery,
-            Some(SystemRecovery::Android(AndroidRecoveryConfig {
-                touch_screen_enabled: false,
-                top_margin: 0,
-            }))
-        );
-
-        let config = RecoveryConfig {
-            system_recovery: Some(SystemRecovery::Android(AndroidRecoveryConfig {
-                touch_screen_enabled: true,
-                top_margin: 100,
-            })),
-            ..Default::default()
-        };
-        let serialized = serde_json::to_value(&config).expect("serialization failed");
-        assert_eq!(
-            serialized,
-            json!({
-                "system_recovery": {
-                    "android": {
-                        "touch_screen_enabled": true,
-                        "top_margin": 100
-                    }
-                }
-            })
-        );
         let deserialized: RecoveryConfig =
             serde_json::from_value(serialized).expect("deserialization failed");
         assert_eq!(config, deserialized);

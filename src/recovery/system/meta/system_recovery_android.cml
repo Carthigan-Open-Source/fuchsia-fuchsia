@@ -76,8 +76,8 @@
             from: "framework",
         },
         {
-            config: "fuchsia.recovery.android.TopMargin",
-            key: "top_margin",
+            config: "fuchsia.recovery.android.VerticalMargin",
+            key: "vertical_margin",
             availability: "optional",
             type: "uint16",
             default: 0,
