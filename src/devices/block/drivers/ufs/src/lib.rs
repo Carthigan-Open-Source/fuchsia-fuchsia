@@ -130,11 +130,11 @@ mod transfer_request_processor;
 
 use crate::block_device::{BlockServerCompleter, LunBlockServer, UfsBlockDevice};
 use crate::constants::{
-    AUTO_HIBERNATE_TIMER_US, COMMAND_TIMEOUT, DRAIN_INFLIGHT_MARGIN,
-    INTERCONNECT_AVG_BANDWIDTH_BPS, INTERCONNECT_INSTANCE, INTERCONNECT_PEAK_BANDWIDTH_BPS,
-    INTERCONNECT_TAG_UFS, IRQ_SCHEDULER_ROLE, LINK_IDLE_AHIT_MULTIPLIER, LINK_IDLE_TIMEOUT,
-    LU_ENABLED, MIN_MMIO_SIZE, PCI_INSTANCE, PDEV_INSTANCE, PHY_INSTANCE, POWER_LEVEL_ON, RPMB_LUN,
-    RUNTIME_SLEEP_TIMEOUT, WORKER_SCHEDULER_ROLE,
+    AUTO_HIBERNATE_TIMER_US, COMMAND_TIMEOUT, INTERCONNECT_AVG_BANDWIDTH_BPS,
+    INTERCONNECT_INSTANCE, INTERCONNECT_PEAK_BANDWIDTH_BPS, INTERCONNECT_TAG_UFS,
+    IRQ_SCHEDULER_ROLE, LINK_IDLE_AHIT_MULTIPLIER, LINK_IDLE_TIMEOUT, LU_ENABLED, MIN_MMIO_SIZE,
+    PCI_INSTANCE, PDEV_INSTANCE, PHY_INSTANCE, POWER_LEVEL_ON, RPMB_LUN, RUNTIME_SLEEP_TIMEOUT,
+    WORKER_SCHEDULER_ROLE,
 };
 use crate::controller::{RegisterAccess, UfsController};
 use crate::device_manager::{DeviceManager, DiscoveredUnit};
@@ -886,8 +886,8 @@ impl UfsDriver {
         }
     }
 
-    /// Starts teardown: shuts down the power worker, locks [`PowerControl`], and closes new
-    /// submissions.
+    /// Starts teardown: signals stop so an unbounded suspend drain gives way to `stop()`, shuts
+    /// down the power worker, locks [`PowerControl`], and closes new submissions.
     ///
     /// Returns the [`PowerGuard`], taken before submissions close so they never close under a
     /// running power transition. `stop()` holds it until the scope is cancelled, so no transition
@@ -898,6 +898,8 @@ impl UfsDriver {
     ) -> PowerGuard<'a, M, H> {
         if let Some(worker) = power_worker {
             worker.shutdown().await;
+        } else {
+            power.processor.request_stop();
         }
         let guard = power.lock().await;
         power.processor.close_submissions();
@@ -954,7 +956,6 @@ impl UfsDriver {
 
     fn apply_timeout_config<M: Mmio>(
         processor: &TransferRequestProcessor<M>,
-        device_manager: &mut DeviceManager,
         config: &ufs_rust_config::Config,
     ) {
         if config.command_timeout_sec > 0 {
@@ -962,7 +963,6 @@ impl UfsDriver {
                 config.command_timeout_sec,
             )));
         }
-        device_manager.drain_inflight_timeout = processor.command_timeout() + DRAIN_INFLIGHT_MARGIN;
     }
 
     /// Brings up the controller, link and device, then registers the child nodes. Stops the
@@ -987,8 +987,8 @@ impl UfsDriver {
                 return Err(status.into());
             }
         };
-        let mut device_manager = DeviceManager::new(quirks);
-        Self::apply_timeout_config(&processor, &mut device_manager, config);
+        let device_manager = DeviceManager::new(quirks);
+        Self::apply_timeout_config(&processor, config);
         let power = Arc::new(PowerControl::new(
             device_manager,
             Arc::clone(&processor),
@@ -1562,7 +1562,7 @@ mod tests {
     use crate::descriptors::{
         DescriptorType, DeviceDescriptor, GeometryDescriptor, UnitDescriptor,
     };
-    use crate::power::{PowerControl, PowerState};
+    use crate::power::{Admission, PowerControl, PowerState};
     use crate::registers::{
         HostControllerEnableReg, HostControllerIdentificationReg, HostControllerStatusReg,
         InterruptEnableReg, InterruptStatusReg, PowerModeStatus,
@@ -2125,6 +2125,81 @@ mod tests {
     }
 
     #[fuchsia::test]
+    async fn test_close_for_stop_abandons_suspend_drain_when_data_slot_is_stuck() {
+        let (mmio_vmo, processor) = create_test_processor();
+        let mut utp = fake_utp(&mmio_vmo, &processor);
+        let mut hce = HostControllerEnableReg::from_raw(0);
+        hce.set_host_controller_enable(true);
+        WritableRegister::write(&hce, &mut utp.regs);
+
+        // Submit a data write on slot 0 and leave it incomplete so system suspend blocks in the
+        // in-flight drain.
+        let data_vmo = Arc::new(zx::Vmo::create(PAGE_SIZE).unwrap());
+        let (completion, rx) = io_callback();
+        processor.submit_io(
+            0,
+            ScsiOpcode::build_write_10_cdb(0, 1),
+            Some(DataTransfer::write(data_vmo, 0, PAGE_SIZE as u32)),
+            completion,
+        );
+        assert!(slot_pinned(&processor, 0));
+
+        let scope = fasync::Scope::new();
+        let mut mgr = DeviceManager::new(HostQuirks::default());
+        mgr.power_down_supported = true;
+        let power = Arc::new(PowerControl::new(mgr, Arc::clone(&processor), None, ()));
+        let worker = PowerWorker::spawn(
+            &scope,
+            PowerWorkerParams {
+                power: Arc::clone(&power),
+                link_idle_timeout: LINK_IDLE_TIMEOUT,
+                runtime_sleep_timeout: RUNTIME_SLEEP_TIMEOUT,
+            },
+        );
+
+        let mut suspend_fut = pin!(worker.suspend());
+        assert!(futures::poll!(suspend_fut.as_mut()).is_pending());
+        assert!(wait_async(|| processor.requests().power().admission == Admission::Wait).await);
+        assert_eq!(slot_state(&processor, ADMIN_SLOT), SlotState::Free);
+
+        // Park a second client on admission while suspend drains; aborting the drain on teardown
+        // must keep admission closed until `close_submissions()` fails it with `IoError`.
+        let mut parked_txn = pin!(processor.begin_client_transaction());
+        assert!(futures::poll!(parked_txn.as_mut()).is_pending());
+
+        // Teardown must abandon the unbounded suspend drain rather than hanging in
+        // `close_for_stop()`, leaving hardware untouched so `quiesce()` can reclaim the slot.
+        let close_res = select! {
+            guard = UfsDriver::close_for_stop(Some(&worker), &power).fuse() => Some(guard),
+            () = fasync::Timer::new(zx::MonotonicInstant::after(
+                zx::MonotonicDuration::from_seconds(2),
+            ))
+            .fuse() => None,
+        };
+        let Some(mut guard) = close_res else {
+            scope.cancel().await;
+            panic!("close_for_stop hung while system suspend waited on a stuck slot");
+        };
+        assert_eq!(suspend_fut.await, Err(zx::Status::IO));
+        assert!(matches!(parked_txn.await, Err(UfsError::IoError)));
+        assert_eq!(guard.power().mode, PowerState::Active);
+        assert_eq!(guard.power().admission, Admission::Wait);
+        assert!(!guard.arm_demand_wake());
+        assert!(!guard.power().needs_reset);
+        assert!(processor.request_list().lock().is_closing());
+        assert_eq!(slot_state(&processor, ADMIN_SLOT), SlotState::Free);
+        assert!(slot_pinned(&processor, 0));
+
+        assert_eq!(guard.quiesce().await, Ok(()));
+        assert!(!HostControllerEnableReg::read(&utp.regs).host_controller_enable());
+        assert!(!slot_pinned(&processor, 0));
+        assert_eq!(rx.await.unwrap().io_status(), Err(zx::Status::IO));
+
+        drop(guard);
+        scope.cancel().await;
+    }
+
+    #[fuchsia::test]
     async fn test_stop_quiesce_aborts_unresponsive_inflight_slot() {
         let (mmio_vmo, processor) = create_test_processor();
         let mut utp = fake_utp(&mmio_vmo, &processor);
@@ -2262,9 +2337,7 @@ mod tests {
     #[fuchsia::test]
     fn test_apply_timeout_config_updates_processor_and_preserves_default_on_zero() {
         let (_mmio_vmo, processor) = create_test_processor();
-        let mut device_manager = DeviceManager::new(HostQuirks::default());
         assert_eq!(processor.command_timeout(), COMMAND_TIMEOUT);
-        assert_eq!(device_manager.drain_inflight_timeout, COMMAND_TIMEOUT + DRAIN_INFLIGHT_MARGIN);
 
         let custom = ufs_rust_config::Config {
             suspend_enabled: false,
@@ -2273,17 +2346,15 @@ mod tests {
             auto_hibernate_timer_us: AUTO_HIBERNATE_TIMER_US,
             command_timeout_sec: 15,
         };
-        UfsDriver::apply_timeout_config(&processor, &mut device_manager, &custom);
+        UfsDriver::apply_timeout_config(&processor, &custom);
         let fifteen_sec = zx::MonotonicDuration::from_seconds(15);
         assert_eq!(processor.command_timeout(), fifteen_sec);
-        assert_eq!(device_manager.drain_inflight_timeout, fifteen_sec + DRAIN_INFLIGHT_MARGIN);
 
         // A zero `command_timeout_sec` preserves the existing timeout rather than arming a 0s
         // deadline.
         let zero_sec = ufs_rust_config::Config { command_timeout_sec: 0, ..custom };
-        UfsDriver::apply_timeout_config(&processor, &mut device_manager, &zero_sec);
+        UfsDriver::apply_timeout_config(&processor, &zero_sec);
         assert_eq!(processor.command_timeout(), fifteen_sec);
-        assert_eq!(device_manager.drain_inflight_timeout, fifteen_sec + DRAIN_INFLIGHT_MARGIN);
     }
 
     #[fuchsia::test]

@@ -36,12 +36,12 @@
 pub use crate::inspect::{BlockIoOp, BlockIoStats};
 
 use crate::constants::{
-    ADMIN_SLOT, COMMAND_TIMEOUT, COMMAND_TYPE_UFS_STORAGE, DWORD_ALIGN_MASK, INLINE_DATA_OFFSET,
-    INLINE_DATA_SIZE, MAX_PRDT_ENTRIES, MAX_REQUEST_LIST_SIZE, NOP_OUT_TIMEOUT, OCS_OFFSET,
-    OCS_RETRIES, QUERY_TIMEOUT, REGISTER_POLL_INTERVAL, SCSI_RETRIES, SCSI_RETRY_DELAY, SDB_SLOTS,
-    SENSE_DESCRIPTOR_FORMAT_CURRENT, SENSE_DESCRIPTOR_FORMAT_DEFERRED, SENSE_EOM, SENSE_FILEMARK,
-    SENSE_FIXED_FORMAT_CURRENT, SENSE_FIXED_FORMAT_DEFERRED, SENSE_ILI, SENSE_RESPONSE_CODE_MASK,
-    SMALL_TRANSFER_PAGES,
+    ADMIN_SLOT, COMMAND_TIMEOUT, COMMAND_TYPE_UFS_STORAGE, DRAIN_POLL_INTERVAL, DWORD_ALIGN_MASK,
+    INLINE_DATA_OFFSET, INLINE_DATA_SIZE, MAX_PRDT_ENTRIES, MAX_REQUEST_LIST_SIZE, NOP_OUT_TIMEOUT,
+    OCS_OFFSET, OCS_RETRIES, QUERY_TIMEOUT, REGISTER_POLL_INTERVAL, SCSI_RETRIES, SCSI_RETRY_DELAY,
+    SDB_SLOTS, SENSE_DESCRIPTOR_FORMAT_CURRENT, SENSE_DESCRIPTOR_FORMAT_DEFERRED, SENSE_EOM,
+    SENSE_FILEMARK, SENSE_FIXED_FORMAT_CURRENT, SENSE_FIXED_FORMAT_DEFERRED, SENSE_ILI,
+    SENSE_RESPONSE_CODE_MASK, SMALL_TRANSFER_PAGES,
 };
 use crate::controller::UfsController;
 use crate::dma_buffer::ContiguousDmaBuffer;
@@ -77,7 +77,7 @@ use std::fmt;
 use std::future::poll_fn;
 use std::hint::spin_loop;
 use std::pin::pin;
-use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::task::Poll;
 use zerocopy::{FromBytes, FromZeros, Immutable, IntoBytes};
@@ -409,16 +409,26 @@ struct AdminSlotGuard<'a, M: Mmio> {
 }
 
 /// Guarantees a multi-command client sequence (such as RPMB `SECURITY PROTOCOL OUT`/`IN`) stays
-/// counted in `active_client_transactions` so [`TransferRequestProcessor::drain_inflight`] waits
-/// before suspending. Created by [`TransferRequestProcessor::begin_client_transaction`] once
-/// admission passes. Dropping it releases its inner [`CountGuard`], decrementing the count.
+/// counted in `active_client_transactions` so [`TransferRequestProcessor::wait_for_inflight_drain`]
+/// and [`TransferRequestProcessor::drain_inflight`] wait before suspending or stopping. Created by
+/// [`TransferRequestProcessor::begin_client_transaction`] once admission passes. Dropping it
+/// releases its inner [`CountGuard`], decrementing the count.
 ///
 /// Client queries and SCSI commands are sent through this guard, so a client path cannot send
 /// one without waiting for admission.
 #[must_use = "dropping the guard ends the active client transaction"]
 pub struct ClientTransactionGuard<'a, M: Mmio> {
     processor: &'a TransferRequestProcessor<M>,
-    _count: CountGuard<'a>,
+    count: Option<CountGuard<'a>>,
+}
+
+impl<M: Mmio> Drop for ClientTransactionGuard<'_, M> {
+    fn drop(&mut self) {
+        // Decrement `active_client_transactions` before waking `drain_waker` so a woken
+        // `wait_for_inflight_drain()` observes the updated count.
+        drop(self.count.take());
+        self.processor.drain_waker.wake();
+    }
 }
 
 impl<M: Mmio> ClientTransactionGuard<'_, M> {
@@ -589,6 +599,12 @@ pub struct TransferRequestProcessor<M: Mmio> {
     activity_generation: AtomicU64,
     /// Wakes [`Self::wait_for_activity_change`] when `activity_generation` advances.
     activity_waker: AtomicWaker,
+    /// Wakes [`Self::wait_for_inflight_drain`] on slot completions, client transaction drops, and
+    /// [`Self::request_stop`].
+    drain_waker: AtomicWaker,
+    /// Set by driver teardown so [`Self::wait_for_inflight_drain`] abandons an unbounded suspend
+    /// drain and hands control back to `stop()`'s bounded drain and `quiesce()`.
+    stop_requested: AtomicBool,
 }
 
 impl<M: Mmio> fmt::Debug for TransferRequestProcessor<M> {
@@ -630,6 +646,8 @@ impl<M: Mmio> TransferRequestProcessor<M> {
             active_client_transactions: AtomicUsize::new(0),
             activity_generation: AtomicU64::new(0),
             activity_waker: AtomicWaker::new(),
+            drain_waker: AtomicWaker::new(),
+            stop_requested: AtomicBool::new(false),
         })
     }
 
@@ -793,6 +811,70 @@ impl<M: Mmio> TransferRequestProcessor<M> {
         res
     }
 
+    /// Marks driver teardown in progress so [`Self::wait_for_inflight_drain`] stops waiting.
+    pub fn request_stop(&self) {
+        self.stop_requested.store(true, Ordering::Release);
+        self.drain_waker.wake();
+    }
+
+    /// Returns whether [`Self::request_stop`] has been called for driver teardown.
+    pub fn is_stop_requested(&self) -> bool {
+        self.stop_requested.load(Ordering::Acquire)
+    }
+
+    /// Waits until all live transfer slots and multi-command client transactions finish (ignoring
+    /// a timed-out admin slot; see [`Requests::has_inflight_work`]).
+    ///
+    /// Data-path requests cannot be aborted while the controller owns their DMA buffers, so system
+    /// suspend waits for in-flight IO to complete rather than giving up on a software timer. Logs
+    /// a warning every [`COMMAND_TIMEOUT`] while blocked so a wedged drain is visible in syslog.
+    ///
+    /// # Errors
+    ///
+    /// Returns `IoError` if [`Self::request_stop`] is called while waiting, so driver teardown can
+    /// run its bounded drain and `quiesce()`.
+    pub async fn wait_for_inflight_drain(&self) -> Result<(), UfsError> {
+        let start = fasync::MonotonicInstant::now().into_zx();
+        let mut next_warn = start + COMMAND_TIMEOUT;
+        loop {
+            if self.is_stop_requested() {
+                info!("Driver stop abandoned suspend IO drain; hardware state unchanged");
+                return Err(UfsError::IoError);
+            }
+            let _ = self.process_slots(ALL_SLOTS_MASK);
+            if !self.requests().has_inflight_work() {
+                return Ok(());
+            }
+            let now = fasync::MonotonicInstant::now().into_zx();
+            if now >= next_warn {
+                let busy_slots = {
+                    let list = self.request_list.lock();
+                    ((!list.free_mask()) & ALL_SLOTS_MASK).count_ones()
+                };
+                let active_transactions = self.active_client_transactions.load(Ordering::Acquire);
+                warn!(
+                    elapsed_ms = (now - start).into_millis(),
+                    busy_slots,
+                    active_transactions;
+                    "Suspend IO drain still waiting for in-flight work"
+                );
+                next_warn = now + COMMAND_TIMEOUT;
+            }
+            let woken = poll_fn(|cx| {
+                self.drain_waker.register(cx.waker());
+                if self.is_stop_requested() || !self.requests().has_inflight_work() {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            });
+            select_biased! {
+                () = woken.fuse() => {}
+                () = fasync::Timer::new(DRAIN_POLL_INTERVAL).fuse() => {}
+            }
+        }
+    }
+
     /// Installs the sink for [`IoCompletion::Request`] outcomes. Must be called before the first
     /// such submission; later calls are ignored.
     pub fn set_io_completer(&self, completer: Arc<dyn IoCompleter>) {
@@ -875,6 +957,7 @@ impl<M: Mmio> TransferRequestProcessor<M> {
             self.slot_available.notify_all();
         }
         list.wake_all_slot_wakers();
+        self.drain_waker.wake();
     }
 
     fn wake_slot_waiters_for_mask(&self, list: &mut RequestList, released_mask: u64) {
@@ -884,6 +967,7 @@ impl<M: Mmio> TransferRequestProcessor<M> {
         }
         if (released_mask & ALL_SLOTS_MASK) != 0 {
             list.wake_all_slot_wakers();
+            self.drain_waker.wake();
         }
     }
 
@@ -971,8 +1055,8 @@ impl<M: Mmio> TransferRequestProcessor<M> {
 
     /// Waits for client IO admission and starts a multi-command client transaction.
     ///
-    /// Holds [`Self::drain_inflight`] open until the returned guard drops so system suspend cannot
-    /// split a multi-command sequence.
+    /// Holds [`Self::wait_for_inflight_drain`] and [`Self::drain_inflight`] open until the
+    /// returned guard drops so system suspend or stop cannot split a multi-command sequence.
     pub async fn begin_client_transaction(
         &self,
     ) -> Result<ClientTransactionGuard<'_, M>, UfsError> {
@@ -983,9 +1067,9 @@ impl<M: Mmio> TransferRequestProcessor<M> {
                 return Poll::Ready(Err(err));
             }
             if list.power().allows_client_io() {
-                let _count = CountGuard::new(&self.active_client_transactions);
+                let count = Some(CountGuard::new(&self.active_client_transactions));
                 self.on_activity_start(&list);
-                return Poll::Ready(Ok(ClientTransactionGuard { processor: self, _count }));
+                return Poll::Ready(Ok(ClientTransactionGuard { processor: self, count }));
             }
             if waiting.is_none() {
                 waiting = Some(self.park_on_admission(&list));
@@ -4767,5 +4851,49 @@ mod tests {
         assert_eq!(processor.request_list.lock().slot(ADMIN_SLOT).unwrap().timeout, lowered);
         utp.complete(ADMIN_SLOT, nop_in(ADMIN_SLOT).as_bytes(), OCS_SUCCESS);
         assert_eq!(nop.await, Ok(()));
+    }
+
+    #[fuchsia::test]
+    fn test_wait_for_inflight_drain_wakes_without_timer_and_uses_fallback() {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        let (mmio_vmo, processor) = create_test_processor();
+        let mut utp = fake_utp(&mmio_vmo, &processor);
+
+        // 1. Normal slot completion wakes drain immediately with no timer advance.
+        let mut rx = submit_tur(&processor, 0);
+        let mut drain = pin!(processor.wait_for_inflight_drain());
+        assert!(exec.run_until_stalled(&mut drain).is_pending());
+        utp.complete(0, scsi_response(0, 0).as_bytes(), OCS_SUCCESS);
+        assert_eq!(delivered(&mut rx), Ok(()));
+        assert_eq!(exec.run_until_stalled(&mut drain), Poll::Ready(Ok(())));
+
+        // 2. Dropping a `ClientTransactionGuard` wakes drain immediately with no timer advance.
+        let Poll::Ready(Ok(txn)) =
+            exec.run_until_stalled(&mut pin!(processor.begin_client_transaction()))
+        else {
+            panic!("begin_client_transaction should succeed when idle");
+        };
+        let mut drain = pin!(processor.wait_for_inflight_drain());
+        assert!(exec.run_until_stalled(&mut drain).is_pending());
+        drop(txn);
+        assert_eq!(exec.run_until_stalled(&mut drain), Poll::Ready(Ok(())));
+
+        // 3. Missed completion interrupt is caught by the `DRAIN_POLL_INTERVAL` fallback timer.
+        let mut rx = submit_tur(&processor, 0);
+        let mut drain = pin!(processor.wait_for_inflight_drain());
+        assert!(exec.run_until_stalled(&mut drain).is_pending());
+        utp.write_completion(0, scsi_response(0, 0).as_bytes(), OCS_SUCCESS);
+        assert!(exec.run_until_stalled(&mut drain).is_pending());
+        exec.set_fake_time(fasync::MonotonicInstant::now() + DRAIN_POLL_INTERVAL.into());
+        assert!(exec.wake_expired_timers());
+        assert_eq!(exec.run_until_stalled(&mut drain), Poll::Ready(Ok(())));
+        assert_eq!(delivered(&mut rx), Ok(()));
+
+        // 4. `request_stop()` wakes a stuck drain immediately without advancing fake time.
+        let _rx = submit_tur(&processor, 0);
+        let mut drain = pin!(processor.wait_for_inflight_drain());
+        assert!(exec.run_until_stalled(&mut drain).is_pending());
+        processor.request_stop();
+        assert_eq!(exec.run_until_stalled(&mut drain), Poll::Ready(Err(UfsError::IoError)));
     }
 }

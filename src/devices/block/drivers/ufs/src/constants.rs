@@ -274,6 +274,11 @@ pub const REGISTER_POLL_INTERVAL: zx::MonotonicDuration = zx::MonotonicDuration:
 /// Time a register poll spins before it starts sleeping [`REGISTER_POLL_INTERVAL`] between
 /// reads, so fast completions are not delayed by a timer.
 pub const SPIN_POLL_BUDGET: zx::MonotonicDuration = zx::MonotonicDuration::from_micros(10);
+/// Fallback poll interval while waiting for in-flight requests to drain before system suspend.
+///
+/// Normal slot completions, client transaction drops, and `request_stop()` wake the drain
+/// immediately via `drain_waker`; this timer only catches missed completion interrupts.
+pub const DRAIN_POLL_INTERVAL: zx::MonotonicDuration = zx::MonotonicDuration::from_millis(100);
 /// `PA_TxHsAdaptType` value requesting the full initial adaptation sequence (MIPI UniPro v2.0
 /// section 5.8.3).
 pub const PA_INITIAL_ADAPT: u32 = 0x01;
@@ -374,9 +379,6 @@ pub const POWER_MODE_CHANGE_TIMEOUT: zx::MonotonicDuration = zx::MonotonicDurati
 /// `PA_PACPReqTimeout` retries as a power mode change, and exit, after the `PA_TActivate` wait,
 /// with `PA_PeerWakeTimeout` (100 ms).
 pub const HIBERNATE_TIMEOUT: zx::MonotonicDuration = zx::MonotonicDuration::from_seconds(1);
-/// Time the suspend drain waits beyond the command timeout, so that a stuck command times out
-/// before the drain gives up.
-pub const DRAIN_INFLIGHT_MARGIN: zx::MonotonicDuration = zx::MonotonicDuration::from_seconds(2);
 /// Wait before the first warning that an external power step is stalled. Normal calls finish in
 /// well under one second.
 pub const POWER_STEP_STALL_WARN: zx::MonotonicDuration = zx::MonotonicDuration::from_seconds(5);

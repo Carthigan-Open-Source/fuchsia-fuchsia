@@ -32,10 +32,12 @@
 //!   transition: [`PowerGuard::resume`] -> [`PowerGuard::reset_hardware`] +
 //!   [`PowerGuard::finish_resume`].
 //!
-//! Failures: transitions do not try to undo individual steps. If draining in-flight transfers
-//! times out, nothing has changed yet, so suspend reopens client IO and stays `Active`. Any other
-//! suspend failure stops the transition where it is, keeps client IO paused, and marks the hardware
-//! as needing a reset on the next demand wake. A failed `LinkIdle` entry disables `LinkIdle`
+//! Failures: transitions do not try to undo individual steps. Suspend waits without a timeout
+//! for in-flight transfers to drain, because a data request cannot be aborted while the
+//! controller owns its DMA buffers; driver teardown can still abandon that wait before hardware is
+//! touched, leaving the driver `Active`. Any other suspend failure stops the transition where it
+//! is, keeps client IO paused, and marks the hardware as needing a reset on the next demand wake.
+//! A failed `LinkIdle` entry disables `LinkIdle`
 //! and rolls back in place to `Active` (resetting via [`PowerGuard::resume`] only if rollback
 //! fails). A failed `RuntimeSleep` entry disables `RuntimeSleep` and resets immediately, while
 //! a deferral query error before sleep leaves runtime sleep enabled and returns `Active`. If a
@@ -391,6 +393,12 @@ impl<'a, M: Mmio, H: PowerHooks> DerefMut for IoGuard<'_, 'a, M, H> {
 
 impl<M: Mmio, H: PowerHooks> Drop for IoGuard<'_, '_, M, H> {
     fn drop(&mut self) {
+        if self.guard.processor.is_stop_requested() {
+            // Keep parked clients gated during teardown until `close_submissions()` fails them,
+            // rather than reopening admission while a stuck slot is still active.
+            self.guard.update_power(|cur| DevicePowerState { admission: Admission::Wait, ..cur });
+            return;
+        }
         self.guard.update_power(|cur| DevicePowerState::settled(cur.mode, cur.needs_reset));
     }
 }
@@ -407,10 +415,10 @@ impl<M: Mmio, H: PowerHooks> IoGuard<'_, '_, M, H> {
         self.is_idle() && self.guard.is_link_in_auto_hibernate()
     }
 
-    /// Waits up to `drain_inflight_timeout` for in-flight client transfers and transactions to
-    /// finish.
+    /// Waits until all in-flight client transfers and transactions finish, or returns `IoError` if
+    /// driver teardown interrupts the wait.
     async fn drain(&self) -> Result<(), UfsError> {
-        self.guard.processor.drain_inflight(self.guard.drain_inflight_timeout).await
+        self.guard.processor.wait_for_inflight_drain().await
     }
 
     /// Records `mode` and `needs_reset` while keeping client IO admission closed until this guard
@@ -526,7 +534,9 @@ impl<'a, M: Mmio, H: PowerHooks> PowerGuard<'a, M, H> {
     pub fn arm_demand_wake(&mut self) -> bool {
         let mut armed = false;
         self.update_power(|cur| {
-            if cur.admission == Admission::Wait {
+            if cur.admission == Admission::Wait
+                && matches!(cur.mode, PowerState::SystemSleep | PowerState::PowerDown)
+            {
                 armed = true;
                 DevicePowerState { admission: Admission::RequestWake, ..cur }
             } else {
@@ -750,8 +760,6 @@ impl<'a, M: Mmio, H: PowerHooks> PowerGuard<'a, M, H> {
     /// cutting its supply could lose cached data, and the next demand wake resets the hardware.
     /// Skipped once register access is blocked (PHY `LinkIdle` or `HibernateSleep`) or the
     /// controller is already off, since `IE` is then masked and the registers may be unclocked.
-    /// Not called after a drain timeout: requests remain in flight and data slots cannot be
-    /// aborted, so the driver stays `Active`.
     async fn stop_after_failed_suspend(&mut self) {
         if !self.register_access().is_reachable() {
             return;
@@ -761,26 +769,18 @@ impl<'a, M: Mmio, H: PowerHooks> PowerGuard<'a, M, H> {
         }
     }
 
-    /// Pauses client IO, drains active transfers, wakes from any runtime low-power state, and
-    /// drives the hardware into `target`, leaving `paused` open on drain failure so IO resumes
-    /// immediately.
+    /// Pauses client IO, waits for active transfers to drain, wakes from any runtime low-power
+    /// state, and drives the hardware into `target`.
     async fn enter_suspend(
         &mut self,
         from: PowerState,
         target: PowerState,
     ) -> Result<(), UfsError> {
         let mut paused = self.pause_client_io(Admission::Wait);
-        if from == PowerState::Active
-            && let Err(e) = paused.drain().await
-        {
-            // Data requests cannot be aborted, so there is nothing safe to stop; suspend gives up,
-            // resumes client IO, and stays `Active` while the system suspends.
-            warn!(
-                timeout_ms = paused.drain_inflight_timeout.into_millis(),
-                err:% = e;
-                "Timed out draining in-flight IO before suspend"
-            );
-            return Err(e);
+        if from == PowerState::Active {
+            // Nothing has changed yet, so a shutdown request can abandon the drain here:
+            // `stop()` then runs its own bounded `drain_inflight` and `quiesce()`.
+            paused.drain().await?;
         }
         let res = async {
             // Wake to `Active` first so every source state shares one entry sequence.
@@ -815,10 +815,10 @@ impl<'a, M: Mmio, H: PowerHooks> PowerGuard<'a, M, H> {
     ///
     /// # Errors
     ///
-    /// Returns `Timeout` if in-flight client IO fails to drain, or the transition error. After a
-    /// transition error, the target state is recorded with client IO paused, the hardware is
-    /// marked for a reset on the next demand wake, and the host controller is stopped if still
-    /// reachable.
+    /// Returns `IoError` without changing hardware state if driver teardown interrupts the
+    /// in-flight drain before hardware is touched (leaving the driver `Active`). For any later
+    /// transition error, records the target state with client IO paused, marks the hardware for a
+    /// reset on the next demand wake, and stops the host controller if it is still reachable.
     pub async fn suspend(&mut self) -> Result<(), UfsError> {
         let state = self.power();
         // A failed suspend leaves `needs_reset` set in `SystemSleep` or `PowerDown` until a
@@ -2214,8 +2214,8 @@ pub mod tests {
         let _uic_regs = uic_hardware(&mmio_vmo, 0);
 
         // 1. Ring data slot 0 and expire its stall deadline: slot 0 stays `Scheduled` (data slots
-        //    are never aborted on elapsed time), and system suspend refuses with
-        //    `Err(UfsError::Timeout)` while reopening client IO.
+        //    are never aborted on elapsed time), and system suspend keeps waiting instead of
+        //    giving up on a software timer, with new client IO still parked.
         let (completion, mut rx) = io_callback();
         processor.submit_io(0, ScsiOpcode::build_test_unit_ready_cdb(), None, completion);
         assert!(utp.wait_for_doorbell(0));
@@ -2224,12 +2224,19 @@ pub mod tests {
         assert_eq!(processor.request_list().lock().slot(0).unwrap().state, SlotState::Scheduled);
         assert_eq!(processor.data_timeout_logs(), 1);
 
-        let mut mgr = DeviceManager::new(HostQuirks::default());
-        mgr.drain_inflight_timeout = zx::MonotonicDuration::from_millis(5);
+        let mgr = DeviceManager::new(HostQuirks::default());
         let power = PowerControl::new(mgr, Arc::clone(&processor), None, TestPowerHooks::default());
         let mut p = power.lock().await;
 
-        assert_eq!(p.suspend().await, Err(UfsError::Timeout));
+        {
+            let mut suspend_fut = pin!(p.suspend());
+            assert_eq!(poll!(&mut suspend_fut), Poll::Pending);
+            fasync::Timer::new(zx::MonotonicInstant::after(zx::MonotonicDuration::from_millis(20)))
+                .await;
+            assert_eq!(poll!(&mut suspend_fut), Poll::Pending);
+            assert_eq!(processor.requests().power().admission, Admission::Wait);
+            assert_eq!(slot_state(&processor, ADMIN_SLOT), SlotState::Free);
+        }
         assert_eq!(p.power().mode, PowerState::Active);
         assert!(p.power().allows_client_io());
 
@@ -2365,11 +2372,17 @@ pub mod tests {
     }
 
     #[fuchsia::test]
-    async fn test_suspend_fails_when_overdue_data_slot_remains_scheduled() {
+    async fn test_suspend_waits_for_overdue_data_slot_before_entering_power_down() {
         let (mmio_vmo, processor) = create_test_processor();
-        let utp = fake_utp(&mmio_vmo, &processor);
+        let mut utp = fake_utp(&mmio_vmo, &processor);
+        let hcs = hcs_power_mode_status(PowerModeStatus::PowerLocal) | HCS_DEVICE_PRESENT;
+        let mut uic_regs = uic_hardware(&mmio_vmo, hcs);
+        processor.controller().with_mmio(|mmio| {
+            mmio.store32(HostControllerEnableReg::OFFSET, 1);
+            mmio.store32(UtrListRunStopReg::OFFSET, 1);
+        });
 
-        let (completion, _rx) = io_callback();
+        let (completion, mut rx) = io_callback();
         let write_vmo = Arc::new(zx::Vmo::create(PAGE_SIZE).unwrap());
         processor.submit_io(
             0,
@@ -2387,18 +2400,35 @@ pub mod tests {
         let mut mgr = DeviceManager::new(HostQuirks::default());
         mgr.init_inspect(&ufs_node);
         mgr.power_down_supported = true;
-        mgr.drain_inflight_timeout = zx::MonotonicDuration::from_millis(5);
         inspector.root().record(ufs_node);
 
         let power = PowerControl::new(mgr, Arc::clone(&processor), None, TestPowerHooks::default());
         let mut p = power.lock().await;
-        assert_eq!(p.suspend().await, Err(UfsError::Timeout));
-        assert_eq!(p.power().mode, PowerState::Active);
-        assert!(p.power().allows_client_io());
+        {
+            let mut suspend_fut = pin!(p.suspend());
+            assert_eq!(poll!(&mut suspend_fut), Poll::Pending);
+            fasync::Timer::new(zx::MonotonicInstant::after(zx::MonotonicDuration::from_millis(20)))
+                .await;
+            assert_eq!(poll!(&mut suspend_fut), Poll::Pending);
+            assert_eq!(processor.requests().power().admission, Admission::Wait);
+            assert_eq!(slot_state(&processor, ADMIN_SLOT), SlotState::Free);
+
+            // Once the overdue data slot finishes, the drain completes and suspend enters
+            // `PowerDown`.
+            utp.complete(0, scsi_response(0, 0).as_bytes(), OCS_SUCCESS);
+            let hardware = thread::spawn(move || {
+                answer_system_suspend(&mut utp, &mut uic_regs, StartStopPowerCondition::PowerDown);
+            });
+            assert_eq!(suspend_fut.await, Ok(()));
+            hardware.join().unwrap();
+        }
+        assert_eq!(delivered(&mut rx), Ok(()));
+        assert_eq!(p.power().mode, PowerState::PowerDown);
+        assert!(!p.power().needs_reset);
         assert_data_tree!(inspector, root: {
             ufs: contains {
-                power_suspended: false,
-                suspend_failures: 1u64,
+                power_suspended: true,
+                suspend_failures: 0u64,
             }
         });
 
@@ -2427,7 +2457,6 @@ pub mod tests {
         assert_eq!(crate::testing::slot_state(&processor, ADMIN_SLOT), SlotState::Timeout);
         let mut mgr = DeviceManager::new(HostQuirks::default());
         mgr.auto_hibernate_timer_us = AUTO_HIBERNATE_TIMER_US;
-        mgr.drain_inflight_timeout = zx::MonotonicDuration::from_millis(5);
         let power = PowerControl::new(mgr, Arc::clone(&processor), None, TestPowerHooks::default());
         let mut p = power.lock().await;
         assert!(p.is_admin_slot_timed_out());

@@ -18,11 +18,11 @@ use mmio::Mmio;
 
 use crate::UfsError;
 use crate::constants::{
-    AUTO_HIBERNATE_TIMER_US, COMMAND_TIMEOUT, DEVICE_INIT_POLL_INTERVAL, DEVICE_INIT_TIMEOUT,
+    AUTO_HIBERNATE_TIMER_US, DEVICE_INIT_POLL_INTERVAL, DEVICE_INIT_TIMEOUT,
     DL_AFC0_REQ_TIMEOUT_VAL, DL_FC0_PROTECTION_TIMEOUT_VAL, DL_TC0_REPLAY_TIMEOUT_VAL,
     DME_LOCAL_AFC0_REQ_TIMEOUT_VAL, DME_LOCAL_FC0_PROTECTION_TIMEOUT_VAL,
-    DME_LOCAL_TC0_REPLAY_TIMEOUT_VAL, DRAIN_INFLIGHT_MARGIN, EXTENDED_FEATURE_WRITE_BOOSTER,
-    FAST_PWR_MODE, GEOMETRY_SIZE_UNIT, HIGHEST_ACTIVE_ICC_LEVEL, HS_GEAR_ADAPT_MIN, HS_SERIES_B,
+    DME_LOCAL_TC0_REPLAY_TIMEOUT_VAL, EXTENDED_FEATURE_WRITE_BOOSTER, FAST_PWR_MODE,
+    GEOMETRY_SIZE_UNIT, HIGHEST_ACTIVE_ICC_LEVEL, HS_GEAR_ADAPT_MIN, HS_SERIES_B,
     INTEL_PEER_T_ACTIVATE_INCREMENT, INTEL_POST_POWER_MODE_DELAY, LU_ENABLED, LUN_SCAN_COUNT_8,
     LUN_SCAN_COUNT_32, MAX_NUMBER_LU_8, MAX_NUMBER_LU_32, MIN_DEVICE_INIT_QUERY_TIMEOUT,
     MIN_LOGICAL_BLOCK_SIZE, PA_ACTIVERXDATALANES, PA_ACTIVETXDATALANES, PA_AVAILRXDATALANES,
@@ -135,8 +135,6 @@ pub struct DeviceManager {
     /// Hardware auto-hibernate idle timer in microseconds (`0` disables auto-hibernate or
     /// indicates `CAP.AUTOH8` is unsupported); restored on return to `Active`.
     pub auto_hibernate_timer_us: u32,
-    /// Time allotted to drain in-flight client IO before entering system low power.
-    pub drain_inflight_timeout: zx::MonotonicDuration,
     /// Timeout for holding auto-hibernate, reading available lanes, and committing `PA_PWRMode`.
     pub power_mode_change_timeout: zx::MonotonicDuration,
     /// Total time allowed for `fDeviceInit` to clear during initial bring-up or reset.
@@ -188,7 +186,6 @@ impl DeviceManager {
         Self {
             quirks,
             auto_hibernate_timer_us: AUTO_HIBERNATE_TIMER_US,
-            drain_inflight_timeout: COMMAND_TIMEOUT + DRAIN_INFLIGHT_MARGIN,
             power_mode_change_timeout: POWER_MODE_CHANGE_TIMEOUT,
             device_init_timeout: DEVICE_INIT_TIMEOUT,
             device_descriptor: DeviceDescriptor::default(),
@@ -1270,7 +1267,7 @@ mod tests {
     use super::*;
     use crate::UfsError;
     use crate::constants::{
-        GOOGLE_UFSHCI_MANUFACTURER_ID, PA_AVAILRXDATALANES, PA_AVAILTXDATALANES,
+        COMMAND_TIMEOUT, GOOGLE_UFSHCI_MANUFACTURER_ID, PA_AVAILRXDATALANES, PA_AVAILTXDATALANES,
         PA_CONNECTEDRXDATALANES, PA_CONNECTEDTXDATALANES, PA_MAXRXHSGEAR, PA_PWRMODE,
         SAMSUNG_MANUFACTURER_ID,
     };
