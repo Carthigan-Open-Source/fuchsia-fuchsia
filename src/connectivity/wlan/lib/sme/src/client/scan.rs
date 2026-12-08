@@ -46,16 +46,24 @@ impl<T> DiscoveryScan<T> {
         self.tokens.append(&mut scan.tokens)
     }
 }
+/// Scheduled scan match results delivered to [`ScheduledScanReceiver`], along with an optional
+/// wake lease token from MLME/driver.
+#[derive(Debug)]
+pub struct ScheduledScanMatches {
+    pub scan_results: fidl::Vmo,
+    pub wake_lease: Option<zx::EventPair>,
+}
+
 /// Client end of a scheduled scan session.
 pub struct ScheduledScanReceiver {
-    scan_results_receiver: mpsc::UnboundedReceiver<fidl::Vmo>,
+    scan_results_receiver: mpsc::UnboundedReceiver<ScheduledScanMatches>,
     pub(crate) txn_id: ScanTxnId,
     mlme_sink: MlmeSink,
     stopped_by_firmware: bool,
 }
 impl ScheduledScanReceiver {
     fn new(
-        scan_results_receiver: mpsc::UnboundedReceiver<fidl::Vmo>,
+        scan_results_receiver: mpsc::UnboundedReceiver<ScheduledScanMatches>,
         txn_id: ScanTxnId,
         mlme_sink: MlmeSink,
     ) -> Self {
@@ -63,7 +71,7 @@ impl ScheduledScanReceiver {
     }
 }
 impl futures::stream::Stream for ScheduledScanReceiver {
-    type Item = fidl::Vmo;
+    type Item = ScheduledScanMatches;
 
     fn poll_next(
         mut self: std::pin::Pin<&mut Self>,
@@ -92,14 +100,14 @@ impl Drop for ScheduledScanReceiver {
 /// Represents the internal state of an active scheduled scan. Used to accumulate streamed scheduled
 /// scan results and send them via VMO when ready.
 pub(crate) struct ScheduledScanState {
-    scan_results_sender: mpsc::UnboundedSender<fidl::Vmo>,
+    scan_results_sender: mpsc::UnboundedSender<ScheduledScanMatches>,
     bss_map: std::collections::HashMap<
         Bssid,
         (fidl_ieee80211::BssDescription, wlan_common::ie::IesMerger),
     >,
 }
 impl ScheduledScanState {
-    fn new(scan_results_sender: mpsc::UnboundedSender<fidl::Vmo>) -> Self {
+    fn new(scan_results_sender: mpsc::UnboundedSender<ScheduledScanMatches>) -> Self {
         Self { scan_results_sender, bss_map: HashMap::new() }
     }
 }
@@ -215,6 +223,7 @@ impl<T> ScanScheduler<T> {
     pub(crate) fn on_scheduled_scan_matches_available(
         &mut self,
         txn_id: ScanTxnId,
+        wake_lease: Option<zx::EventPair>,
         sme_inspect: &Arc<inspect::SmeTree>,
         cfg: &crate::client::ClientConfig,
         device_info: &fidl_mlme::DeviceInfo,
@@ -238,8 +247,10 @@ impl<T> ScanScheduler<T> {
                 .collect::<Vec<_>>();
 
             match wlan_common::scan::write_vmo(results_fidl) {
-                Ok(vmo) => {
-                    let _ = session.scan_results_sender.unbounded_send(vmo);
+                Ok(scan_results) => {
+                    let _ = session
+                        .scan_results_sender
+                        .unbounded_send(ScheduledScanMatches { scan_results, wake_lease });
                 }
                 Err(e) => {
                     log::error!("Failed to write VMO for sched scan results: {:?}", e);
@@ -522,9 +533,11 @@ mod tests {
         LazyLock::new(|| [0x7A, 0xE7, 0x76, 0xD9, 0xF2, 0x67].into());
 
     impl ScheduledScanReceiver {
-        pub(crate) fn try_next(&mut self) -> Result<Option<fidl::Vmo>, mpsc::TryRecvError> {
+        pub(crate) fn try_next(
+            &mut self,
+        ) -> Result<Option<ScheduledScanMatches>, mpsc::TryRecvError> {
             match self.scan_results_receiver.try_recv() {
-                Ok(vmo) => Ok(Some(vmo)),
+                Ok(item) => Ok(Some(item)),
                 Err(mpsc::TryRecvError::Closed) => {
                     self.stopped_by_firmware = true;
                     Ok(None)
@@ -1269,23 +1282,45 @@ mod tests {
         let cfg = crate::client::ClientConfig::default();
         let device_info = test_utils::fake_device_info(*CLIENT_ADDR);
         let security_support = wlan_common::test_utils::fake_features::fake_security_support();
+        let (wake_lease, wake_lease_peer) = zx::EventPair::create();
         sched.on_scheduled_scan_matches_available(
             sched_txn_id,
+            Some(wake_lease),
             &sme_inspect,
             &cfg,
             &device_info,
             &security_support,
         );
 
-        // Verify scheduled scan receiver got the matches
+        // Verify scheduled scan receiver got the matches and forwarded wake lease
         assert_matches!(
             stream.try_next(),
-            Ok(Some(scan_results)) => {
+            Ok(Some(ScheduledScanMatches { scan_results, wake_lease: Some(received_lease) })) => {
+                assert_eq!(
+                    received_lease.koid().unwrap(),
+                    wake_lease_peer.basic_info().unwrap().related_koid,
+                );
                 let results = wlan_common::scan::read_vmo(scan_results).unwrap();
                 assert_eq!(results.len(), 1);
                 let parsed_bss = wlan_common::bss::BssDescription::try_from(results[0].bss_description.clone()).unwrap();
                 assert_eq!(parsed_bss.ssid, Ssid::try_from("scheduled").unwrap());
             }
+        );
+
+        // Unknown txn_id drops the wake lease immediately
+        let (orphan_lease, orphan_peer) = zx::EventPair::create();
+        sched.on_scheduled_scan_matches_available(
+            999,
+            Some(orphan_lease),
+            &sme_inspect,
+            &cfg,
+            &device_info,
+            &security_support,
+        );
+        assert_matches!(
+            orphan_peer
+                .wait_one(zx::Signals::EVENTPAIR_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST),
+            zx::WaitResult::Ok(_)
         );
 
         // Verify discovery scan state has the match

@@ -136,7 +136,6 @@ pub struct Disconnecting {
     cfg: ClientConfig,
     action: PostDisconnectAction,
     _timeout: Option<EventHandle>,
-    #[expect(dead_code)]
     wake_lease: Option<wlan_power_manager::WakeLease>,
 }
 
@@ -244,6 +243,7 @@ impl Idle {
                         code: fidl_ieee80211::StatusCode::InternalFailure,
                     }
                     .into(),
+                    None,
                 );
                 return Err(self);
             }
@@ -275,7 +275,11 @@ impl Idle {
                                 code: fidl_ieee80211::StatusCode::OweHandshakeFailure,
                             }
                             .into();
-                            report_connect_finished(&mut cmd.connect_txn_sink, connect_result);
+                            report_connect_finished(
+                                &mut cmd.connect_txn_sink,
+                                connect_result,
+                                None,
+                            );
                             return Err(self);
                         }
                     };
@@ -332,6 +336,7 @@ impl Idle {
         self,
         context: &mut Context,
         action: PostDisconnectAction,
+        disconnecting_wake_lease: Option<wlan_power_manager::WakeLease>,
         state_change_ctx: &mut Option<StateChangeContext>,
     ) -> AfterDisconnectState {
         match action {
@@ -348,11 +353,15 @@ impl Idle {
                 }
             }
             PostDisconnectAction::ReportConnectFinished { mut sink, result } => {
-                sink.send_connect_result(result);
+                let wake_lease =
+                    disconnecting_wake_lease.map(wlan_power_manager::WakeLease::into_token);
+                sink.send_connect_result(result, wake_lease);
                 AfterDisconnectState::Idle(self)
             }
             PostDisconnectAction::ReportRoamFinished { mut sink, result } => {
-                sink.send_roam_result(result);
+                let wake_lease =
+                    disconnecting_wake_lease.map(wlan_power_manager::WakeLease::into_token);
+                sink.send_roam_result(result, wake_lease);
                 AfterDisconnectState::Idle(self)
             }
             PostDisconnectAction::None => AfterDisconnectState::Idle(self),
@@ -427,7 +436,7 @@ impl Connecting {
         let auth_method = self.cmd.protection.rsn_auth_method();
         let wmm_param = parse_wmm_from_ies(&conf.association_ies);
 
-        let link_state = match conf.result_code {
+        let (link_state, sme_lease_token) = match conf.result_code {
             fidl_ieee80211::StatusCode::Success => {
                 // If OWE, get the public key from the association response first to derive PMK.
                 if let Protection::Rsna(rsna) = &mut self.cmd.protection
@@ -474,8 +483,13 @@ impl Connecting {
                     }
                 }
 
+                let sme_lease_token = self
+                    .wake_lease
+                    .as_ref()
+                    .and_then(wlan_power_manager::WakeLease::duplicate_token);
                 // TODO(https://fxbug.dev/359842400) Check that peer_sta_address matches request.
-                match LinkState::new(self.cmd.protection, self.wake_lease, context) {
+                let link_state = match LinkState::new(self.cmd.protection, self.wake_lease, context)
+                {
                     Ok(link_state) => link_state,
                     Err(LinkStateFailure {
                         reason: failure_reason,
@@ -503,7 +517,8 @@ impl Connecting {
                                 .or(sme_wake_lease),
                         });
                     }
-                }
+                };
+                (link_state, sme_lease_token)
             }
             other => {
                 let msg = format!("Connect request failed: {other:?}");
@@ -534,7 +549,11 @@ impl Connecting {
         state_change_ctx.set_msg("Connect succeeded".to_string());
 
         if let LinkState::LinkUp(_) = link_state {
-            report_connect_finished(&mut self.cmd.connect_txn_sink, ConnectResult::Success);
+            report_connect_finished(
+                &mut self.cmd.connect_txn_sink,
+                ConnectResult::Success,
+                sme_lease_token,
+            );
             self.reassociation_loop_count = 0;
         }
 
@@ -561,6 +580,7 @@ impl Connecting {
     fn on_deauthenticate_ind(
         mut self,
         ind: fidl_mlme::DeauthenticateIndication,
+        driver_wake_lease: Option<zx::EventPair>,
         state_change_ctx: &mut Option<StateChangeContext>,
     ) -> Idle {
         let msg = format!(
@@ -570,6 +590,8 @@ impl Connecting {
         warn!("{}", msg);
         // A deauthenticate_ind means that MLME has already cleared the association,
         // so we go directly to Idle instead of through Disconnecting.
+        let wake_lease = driver_wake_lease
+            .or_else(|| self.wake_lease.map(wlan_power_manager::WakeLease::into_token));
         report_connect_finished(
             &mut self.cmd.connect_txn_sink,
             ConnectResult::Failed(
@@ -579,6 +601,7 @@ impl Connecting {
                 }
                 .into(),
             ),
+            wake_lease,
         );
         state_change_ctx.set_msg(msg);
         Idle { cfg: self.cfg }
@@ -685,7 +708,7 @@ impl Connecting {
     }
 
     fn disconnect(mut self, context: &mut Context, action: PostDisconnectAction) -> Disconnecting {
-        report_connect_finished(&mut self.cmd.connect_txn_sink, ConnectResult::Canceled);
+        report_connect_finished(&mut self.cmd.connect_txn_sink, ConnectResult::Canceled, None);
         send_deauthenticate_request(&self.cmd.bss.bssid, &context.mlme_sink);
         let timeout = context.timer.schedule(event::DeauthenticateTimeout);
         Disconnecting {
@@ -720,10 +743,19 @@ impl Associated {
 
         if self.reassociation_loop_count >= MAX_REASSOCIATIONS_WITHOUT_LINK_UP {
             // We have exceeded our retry count. Disconnect.
+            let disconnecting_lease = driver_wake_lease
+                .map(wlan_power_manager::WakeLease::from_token)
+                .or(sme_wake_lease)
+                .or_else(|| context.power_manager.take_wake_lease(DISCONNECTING_WAKE_LEASE));
+            let wake_lease = disconnecting_lease
+                .as_ref()
+                .and_then(wlan_power_manager::WakeLease::duplicate_token);
             let fidl_disconnect_info =
                 fidl_sme::DisconnectInfo { is_sme_reconnecting: false, disconnect_source };
-            self.connect_txn_sink
-                .send(ConnectTransactionEvent::OnDisconnect { info: fidl_disconnect_info });
+            self.connect_txn_sink.send(ConnectTransactionEvent::OnDisconnect {
+                info: fidl_disconnect_info,
+                wake_lease,
+            });
             let msg = format!(
                 "received DisassociateInd msg; reason code {:?}. Too many retries, disconnecting.",
                 ind.reason_code
@@ -736,18 +768,25 @@ impl Associated {
                 cfg: self.cfg,
                 action: PostDisconnectAction::None,
                 _timeout: Some(timeout),
-                wake_lease: driver_wake_lease
-                    .map(wlan_power_manager::WakeLease::from_token)
-                    .or(sme_wake_lease)
-                    .or_else(|| context.power_manager.take_wake_lease(DISCONNECTING_WAKE_LEASE)),
+                wake_lease: disconnecting_lease,
             })
         } else {
+            let connecting_lease = context
+                .power_manager
+                .take_wake_lease(CONNECTING_WAKE_LEASE)
+                .or_else(|| driver_wake_lease.map(wlan_power_manager::WakeLease::from_token))
+                .or(sme_wake_lease);
             if connected_duration.is_some() {
                 // Only notify clients of SME if the link was fully established.
+                let wake_lease = connecting_lease
+                    .as_ref()
+                    .and_then(wlan_power_manager::WakeLease::duplicate_token);
                 let fidl_disconnect_info =
                     fidl_sme::DisconnectInfo { is_sme_reconnecting: true, disconnect_source };
-                self.connect_txn_sink
-                    .send(ConnectTransactionEvent::OnDisconnect { info: fidl_disconnect_info });
+                self.connect_txn_sink.send(ConnectTransactionEvent::OnDisconnect {
+                    info: fidl_disconnect_info,
+                    wake_lease,
+                });
             }
 
             let msg = format!("received DisassociateInd msg; reason code {:?}", ind.reason_code);
@@ -787,14 +826,11 @@ impl Associated {
                                         .into(),
                                     },
                                     _timeout: Some(timeout),
-                                    wake_lease: driver_wake_lease
-                                        .map(wlan_power_manager::WakeLease::from_token)
-                                        .or(sme_wake_lease)
-                                        .or_else(|| {
-                                            context
-                                                .power_manager
-                                                .take_wake_lease(DISCONNECTING_WAKE_LEASE)
-                                        }),
+                                    wake_lease: connecting_lease.or_else(|| {
+                                        context
+                                            .power_manager
+                                            .take_wake_lease(DISCONNECTING_WAKE_LEASE)
+                                    }),
                                 });
                             }
                         },
@@ -822,11 +858,7 @@ impl Associated {
                 protection_ie: self.protection_ie,
                 reassociation_loop_count: self.reassociation_loop_count + 1,
                 eapol_cache: vec![],
-                wake_lease: context
-                    .power_manager
-                    .take_wake_lease(CONNECTING_WAKE_LEASE)
-                    .or_else(|| driver_wake_lease.map(wlan_power_manager::WakeLease::from_token))
-                    .or(sme_wake_lease),
+                wake_lease: connecting_lease,
             })
         }
     }
@@ -834,9 +866,12 @@ impl Associated {
     fn on_deauthenticate_ind(
         mut self,
         ind: fidl_mlme::DeauthenticateIndication,
+        driver_wake_lease: Option<zx::EventPair>,
         state_change_ctx: &mut Option<StateChangeContext>,
     ) -> Idle {
-        let (_, connected_duration, _sme_wake_lease) = self.link_state.disconnect();
+        let (_, connected_duration, sme_wake_lease) = self.link_state.disconnect();
+        let wake_lease = driver_wake_lease
+            .or_else(|| sme_wake_lease.map(wlan_power_manager::WakeLease::into_token));
 
         let disconnect_reason = fidl_sme::DisconnectCause {
             mlme_event_name: fidl_sme::DisconnectMlmeEventName::DeauthenticateIndication,
@@ -852,8 +887,10 @@ impl Associated {
 
         match connected_duration {
             Some(_duration) => {
-                self.connect_txn_sink
-                    .send(ConnectTransactionEvent::OnDisconnect { info: disconnect_info });
+                self.connect_txn_sink.send(ConnectTransactionEvent::OnDisconnect {
+                    info: disconnect_info,
+                    wake_lease,
+                });
             }
             None => match self.roam_in_progress {
                 Some(_) => {
@@ -871,6 +908,7 @@ impl Associated {
                             ),
                         }
                         .into(),
+                        wake_lease,
                     );
                 }
                 _ => {
@@ -881,6 +919,7 @@ impl Associated {
                             reason: EstablishRsnaFailureReason::InternalError,
                         }
                         .into(),
+                        wake_lease,
                     );
                 }
             },
@@ -914,6 +953,7 @@ impl Associated {
             LinkState::EstablishingRsna(_) => true,
             LinkState::Init(_) | LinkState::LinkUp(_) | LinkState::LinkUpReconfiguring(_) => false,
         };
+        let prev_lease_token = self.link_state.duplicate_wake_lease_token();
 
         let link_state = match update_handler(
             self.link_state,
@@ -924,6 +964,13 @@ impl Associated {
         ) {
             Ok(link_state) => link_state,
             Err(LinkStateFailure { reason: failure_reason, wake_lease: sme_wake_lease }) => {
+                let disconnecting_lease = context
+                    .power_manager
+                    .take_wake_lease(DISCONNECTING_WAKE_LEASE)
+                    .or(sme_wake_lease);
+                let wake_lease = disconnecting_lease
+                    .as_ref()
+                    .and_then(wlan_power_manager::WakeLease::duplicate_token);
                 send_deauthenticate_request(&self.latest_ap_state.bssid, &context.mlme_sink);
 
                 let timeout = context.timer.schedule(event::DeauthenticateTimeout);
@@ -944,6 +991,7 @@ impl Associated {
                                 establish_rsna_failure_reason: Some(failure_reason),
                             }
                             .into(),
+                            wake_lease,
                         );
                     }
                     _ => {
@@ -954,6 +1002,7 @@ impl Associated {
                                 reason: failure_reason,
                             }
                             .into(),
+                            wake_lease,
                         );
                     }
                 }
@@ -961,10 +1010,7 @@ impl Associated {
                     cfg: self.cfg,
                     action: PostDisconnectAction::None,
                     _timeout: Some(timeout),
-                    wake_lease: context
-                        .power_manager
-                        .take_wake_lease(DISCONNECTING_WAKE_LEASE)
-                        .or(sme_wake_lease),
+                    wake_lease: disconnecting_lease,
                 });
             }
         };
@@ -977,11 +1023,16 @@ impl Associated {
                     report_roam_finished(
                         &mut self.connect_txn_sink,
                         RoamResult::Success(Box::new(*self.latest_ap_state.clone())),
+                        prev_lease_token,
                     );
                     self.roam_in_progress = None;
                 }
                 _ => {
-                    report_connect_finished(&mut self.connect_txn_sink, ConnectResult::Success);
+                    report_connect_finished(
+                        &mut self.connect_txn_sink,
+                        ConnectResult::Success,
+                        prev_lease_token,
+                    );
                 }
             }
             self.reassociation_loop_count = 0;
@@ -1090,6 +1141,13 @@ impl Associated {
         match self.link_state.handle_timeout(event, state_change_ctx, context) {
             Ok(link_state) => Ok(Associated { link_state, ..self }),
             Err(LinkStateFailure { reason: failure_reason, wake_lease: sme_wake_lease }) => {
+                let disconnecting_lease = context
+                    .power_manager
+                    .take_wake_lease(DISCONNECTING_WAKE_LEASE)
+                    .or(sme_wake_lease);
+                let wake_lease = disconnecting_lease
+                    .as_ref()
+                    .and_then(wlan_power_manager::WakeLease::duplicate_token);
                 send_deauthenticate_request(&self.latest_ap_state.bssid, &context.mlme_sink);
                 let timeout = context.timer.schedule(event::DeauthenticateTimeout);
                 match self.roam_in_progress {
@@ -1109,6 +1167,7 @@ impl Associated {
                                 establish_rsna_failure_reason: Some(failure_reason),
                             }
                             .into(),
+                            wake_lease,
                         );
                     }
                     _ => {
@@ -1119,6 +1178,7 @@ impl Associated {
                                 reason: failure_reason,
                             }
                             .into(),
+                            wake_lease,
                         );
                     }
                 }
@@ -1127,10 +1187,7 @@ impl Associated {
                     cfg: self.cfg,
                     action: PostDisconnectAction::None,
                     _timeout: Some(timeout),
-                    wake_lease: context
-                        .power_manager
-                        .take_wake_lease(DISCONNECTING_WAKE_LEASE)
-                        .or(sme_wake_lease),
+                    wake_lease: disconnecting_lease,
                 })
             }
         }
@@ -1207,6 +1264,7 @@ impl Roaming {
     fn on_deauthenticate_ind(
         self,
         ind: fidl_mlme::DeauthenticateIndication,
+        driver_wake_lease: Option<zx::EventPair>,
         state_change_ctx: &mut Option<StateChangeContext>,
     ) -> Result<Roaming, Idle> {
         let peer_sta_address: Bssid = ind.peer_sta_address.into();
@@ -1230,7 +1288,7 @@ impl Roaming {
         };
         let msg =
             format!("Roam failed due to deauthentication, reason_code: {:?}", ind.reason_code);
-        Err(self.to_idle(msg, failure, state_change_ctx))
+        Err(self.to_idle(msg, failure, driver_wake_lease, state_change_ctx))
     }
 
     fn on_sae_handshake_ind(
@@ -1289,7 +1347,7 @@ impl Roaming {
                 // send a deauth.
                 send_deauthenticate_request(&self.cmd.bss.bssid, &context.mlme_sink);
 
-                Err(self.to_idle(msg, failure, state_change_ctx))
+                Err(self.to_idle(msg, failure, None, state_change_ctx))
             }
         }
     }
@@ -1325,6 +1383,7 @@ impl Roaming {
         mut self,
         msg: String,
         failure: RoamFailure,
+        driver_wake_lease: Option<zx::EventPair>,
         state_change_ctx: &mut Option<StateChangeContext>,
     ) -> Idle {
         warn!("{}", msg);
@@ -1332,7 +1391,9 @@ impl Roaming {
             msg,
             disconnect_source: failure.disconnect_info.disconnect_source,
         });
-        report_roam_finished(&mut self.cmd.connect_txn_sink, failure.into());
+        let wake_lease = driver_wake_lease
+            .or_else(|| self.wake_lease.map(wlan_power_manager::WakeLease::into_token));
+        report_roam_finished(&mut self.cmd.connect_txn_sink, failure.into(), wake_lease);
         Idle { cfg: self.cfg }
     }
 }
@@ -1344,7 +1405,12 @@ impl Disconnecting {
         state_change_ctx: &mut Option<StateChangeContext>,
         context: &mut Context,
     ) -> AfterDisconnectState {
-        Idle { cfg: self.cfg }.on_disconnect_complete(context, self.action, state_change_ctx)
+        Idle { cfg: self.cfg }.on_disconnect_complete(
+            context,
+            self.action,
+            self.wake_lease,
+            state_change_ctx,
+        )
     }
 
     #[allow(clippy::result_large_err)] // TODO(https://fxbug.dev/401255153)
@@ -1361,6 +1427,7 @@ impl Disconnecting {
             return Err(Idle { cfg: self.cfg }.on_disconnect_complete(
                 context,
                 self.action,
+                self.wake_lease,
                 state_change_ctx,
             ));
         }
@@ -1371,6 +1438,8 @@ impl Disconnecting {
         // We were already disconnecting, so we don't need to initiate another request.
         // Instead, clean up the state from the previous attempt and set the new
         // post-disconnect action.
+        let wake_lease =
+            self.wake_lease.as_ref().and_then(wlan_power_manager::WakeLease::duplicate_token);
         match self.action {
             PostDisconnectAction::RespondDisconnect { responder } => {
                 if let Err(e) = responder.send() {
@@ -1378,13 +1447,13 @@ impl Disconnecting {
                 }
             }
             PostDisconnectAction::ReportConnectFinished { mut sink, result } => {
-                report_connect_finished(&mut sink, result);
+                report_connect_finished(&mut sink, result, wake_lease);
             }
             PostDisconnectAction::ReportRoamFinished { mut sink, result } => {
-                report_roam_finished(&mut sink, result);
+                report_roam_finished(&mut sink, result, wake_lease);
             }
             PostDisconnectAction::BeginConnect(mut cmd) => {
-                report_connect_finished(&mut cmd.connect_txn_sink, ConnectResult::Canceled);
+                report_connect_finished(&mut cmd.connect_txn_sink, ConnectResult::Canceled, None);
             }
             PostDisconnectAction::None => (),
         }
@@ -1441,9 +1510,10 @@ impl ClientState {
                         Err(disconnecting) => transition.to(disconnecting).into(),
                     }
                 }
-                MlmeEvent::DeauthenticateInd { ind, .. } => {
+                MlmeEvent::DeauthenticateInd { ind, wake_lease } => {
                     let (transition, connecting) = state.release_data();
-                    let idle = connecting.on_deauthenticate_ind(ind, &mut state_change_ctx);
+                    let idle =
+                        connecting.on_deauthenticate_ind(ind, wake_lease, &mut state_change_ctx);
                     transition.to(idle).into()
                 }
                 MlmeEvent::DisassociateInd { ind, wake_lease } => {
@@ -1500,9 +1570,10 @@ impl ClientState {
                         Err(disconnecting) => transition.to(disconnecting).into(),
                     }
                 }
-                MlmeEvent::DeauthenticateInd { ind, .. } => {
+                MlmeEvent::DeauthenticateInd { ind, wake_lease } => {
                     let (transition, associated) = state.release_data();
-                    let idle = associated.on_deauthenticate_ind(ind, &mut state_change_ctx);
+                    let idle =
+                        associated.on_deauthenticate_ind(ind, wake_lease, &mut state_change_ctx);
                     transition.to(idle).into()
                 }
                 MlmeEvent::SignalReport { ind } => {
@@ -1525,10 +1596,11 @@ impl ClientState {
                     }
                     state.into()
                 }
-                MlmeEvent::OnRssiThresholdBreached { cur_rssi_dbm, .. } => {
-                    state
-                        .connect_txn_sink
-                        .send(ConnectTransactionEvent::OnRssiThresholdBreached { cur_rssi_dbm });
+                MlmeEvent::OnRssiThresholdBreached { cur_rssi_dbm, wake_lease } => {
+                    state.connect_txn_sink.send(ConnectTransactionEvent::OnRssiThresholdBreached {
+                        cur_rssi_dbm,
+                        wake_lease,
+                    });
                     state.latest_ap_state.rssi_dbm = cur_rssi_dbm;
                     state.last_signal_report_time = now();
                     state.into()
@@ -1616,9 +1688,9 @@ impl ClientState {
                         Err(disconnecting) => transition.to(disconnecting).into(),
                     }
                 }
-                MlmeEvent::DeauthenticateInd { ind, .. } => {
+                MlmeEvent::DeauthenticateInd { ind, wake_lease } => {
                     let (transition, roaming) = state.release_data();
-                    match roaming.on_deauthenticate_ind(ind, &mut state_change_ctx) {
+                    match roaming.on_deauthenticate_ind(ind, wake_lease, &mut state_change_ctx) {
                         Ok(roaming) => transition.to(roaming).into(),
                         Err(idle) => transition.to(idle).into(),
                     }
@@ -1827,9 +1899,10 @@ impl ClientState {
             disconnected_from_link_up = true;
             let fidl_disconnect_info =
                 fidl_sme::DisconnectInfo { is_sme_reconnecting: false, disconnect_source };
-            state
-                .connect_txn_sink
-                .send(ConnectTransactionEvent::OnDisconnect { info: fidl_disconnect_info });
+            state.connect_txn_sink.send(ConnectTransactionEvent::OnDisconnect {
+                info: fidl_disconnect_info,
+                wake_lease: None,
+            });
         }
 
         let start_state = self.state_name();
@@ -1860,7 +1933,7 @@ impl ClientState {
         match self {
             Self::Idle(state) => {
                 let (transition, state) = state.release_data();
-                match state.on_disconnect_complete(context, action, state_change_ctx) {
+                match state.on_disconnect_complete(context, action, None, state_change_ctx) {
                     AfterDisconnectState::Idle(idle) => transition.to(idle).into(),
                     AfterDisconnectState::Connecting(connecting) => {
                         transition.to(connecting).into()
@@ -2222,7 +2295,8 @@ fn roam_handle_result(
                 Some(wake_lease) => (Some(wake_lease), driver_wake_lease),
                 None => (driver_wake_lease.map(wlan_power_manager::WakeLease::from_token), None),
             };
-
+            let sme_lease_token =
+                wake_lease.as_ref().and_then(wlan_power_manager::WakeLease::duplicate_token);
             // Get started with link state before going to Associated.
             let link_state = match LinkState::new(state.cmd.protection, wake_lease, context) {
                 Ok(link_state) => link_state,
@@ -2263,7 +2337,11 @@ fn roam_handle_result(
                             ),
                         )));
                     } else {
-                        report_roam_finished(&mut state.cmd.connect_txn_sink, failure.into());
+                        report_roam_finished(
+                            &mut state.cmd.connect_txn_sink,
+                            failure.into(),
+                            sme_wake_lease.map(wlan_power_manager::WakeLease::into_token),
+                        );
                         return Err(AfterRoamFailureState::Idle(Box::new(Idle { cfg: state.cfg })));
                     }
                 }
@@ -2281,6 +2359,7 @@ fn roam_handle_result(
                     report_roam_finished(
                         &mut state.cmd.connect_txn_sink,
                         RoamResult::Success(Box::new(*state.cmd.bss.clone())),
+                        sme_lease_token,
                     );
                     None
                 }
@@ -2343,6 +2422,7 @@ fn roam_handle_result(
                 Err(AfterRoamFailureState::Idle(Box::new(state.to_idle(
                     msg,
                     failure,
+                    driver_wake_lease,
                     state_change_ctx,
                 ))))
             }
@@ -2630,6 +2710,7 @@ mod tests {
     use std::sync::Arc;
     use std::task::Poll;
     use std::vec;
+    use test_case::test_case;
     use wlan_common::bss::Protection as BssProtection;
     use wlan_common::channel::{Bandwidth, Channel};
     use wlan_common::ie::fake_ies::{fake_probe_resp_wsc_ie_bytes, get_vendor_ie_bytes_for_wsc_ie};
@@ -2682,12 +2763,13 @@ mod tests {
         // (mlme->sme) Send a ConnectConf as a response
         let connect_conf = create_connect_conf(bss.bssid, fidl_ieee80211::StatusCode::Success);
         let _state = state.on_mlme_event(connect_conf, &mut h.context);
-        assert!(h.fake_power_manager.is_lease_dropped(CONNECTING_WAKE_LEASE));
+        assert!(!h.fake_power_manager.is_lease_dropped(CONNECTING_WAKE_LEASE));
 
-        // User should be notified that we are connected
-        assert_matches!(connect_txn_stream.try_recv(), Ok(ConnectTransactionEvent::OnConnectResult { result, is_reconnect: false }) => {
+        // User should be notified that we are connected, holding the handoff wake lease
+        assert_matches!(connect_txn_stream.try_recv(), Ok(ConnectTransactionEvent::OnConnectResult { result, is_reconnect: false, wake_lease: Some(_) }) => {
             assert_eq!(result, ConnectResult::Success);
         });
+        assert!(h.fake_power_manager.is_lease_dropped(CONNECTING_WAKE_LEASE));
 
         assert_data_tree!(@executor h.executor, h.inspector, root: contains {
             usme: contains {
@@ -2774,12 +2856,13 @@ mod tests {
         // (mlme->sme) Send an EapolInd, mock supplicant with completion status
         let update = SecAssocUpdate::Status(SecAssocStatus::EssSaEstablished);
         let _state = on_eapol_ind(state, &mut h, bss.bssid, &suppl_mock, vec![update]);
-        assert!(h.fake_power_manager.is_lease_dropped(CONNECTING_WAKE_LEASE));
+        assert!(!h.fake_power_manager.is_lease_dropped(CONNECTING_WAKE_LEASE));
 
         expect_set_ctrl_port(&mut h.mlme_stream, bss.bssid, fidl_mlme::ControlledPortState::Open);
-        assert_matches!(connect_txn_stream.try_recv(), Ok(ConnectTransactionEvent::OnConnectResult { result, is_reconnect: false }) => {
+        assert_matches!(connect_txn_stream.try_recv(), Ok(ConnectTransactionEvent::OnConnectResult { result, is_reconnect: false, wake_lease: Some(_) }) => {
             assert_eq!(result, ConnectResult::Success);
         });
+        assert!(h.fake_power_manager.is_lease_dropped(CONNECTING_WAKE_LEASE));
 
         assert_data_tree!(@executor h.executor, h.inspector, root: contains {
             usme: contains {
@@ -2865,7 +2948,7 @@ mod tests {
         let _state = on_eapol_ind(state, &mut h, bss.bssid, &suppl_mock, vec![update]);
 
         expect_set_ctrl_port(&mut h.mlme_stream, bss.bssid, fidl_mlme::ControlledPortState::Open);
-        assert_matches!(connect_txn_stream.try_recv(), Ok(ConnectTransactionEvent::OnConnectResult { result, is_reconnect: false }) => {
+        assert_matches!(connect_txn_stream.try_recv(), Ok(ConnectTransactionEvent::OnConnectResult { result, is_reconnect: false, wake_lease: Some(_) }) => {
             assert_eq!(result, ConnectResult::Success);
         });
     }
@@ -2933,7 +3016,7 @@ mod tests {
         let _state = on_eapol_ind(state, &mut h, bss.bssid, &suppl_mock, vec![update]);
 
         expect_set_ctrl_port(&mut h.mlme_stream, bss.bssid, fidl_mlme::ControlledPortState::Open);
-        assert_matches!(connect_txn_stream.try_recv(), Ok(ConnectTransactionEvent::OnConnectResult { result, is_reconnect: false }) => {
+        assert_matches!(connect_txn_stream.try_recv(), Ok(ConnectTransactionEvent::OnConnectResult { result, is_reconnect: false, wake_lease: Some(_) }) => {
             assert_eq!(result, ConnectResult::Success);
         });
 
@@ -3002,7 +3085,7 @@ mod tests {
         let _state = state.on_mlme_event(connect_conf, &mut h.context);
 
         // User should be notified that we are connected
-        assert_matches!(connect_txn_stream.try_recv(), Ok(ConnectTransactionEvent::OnConnectResult { result, is_reconnect: false }) => {
+        assert_matches!(connect_txn_stream.try_recv(), Ok(ConnectTransactionEvent::OnConnectResult { result, is_reconnect: false, wake_lease: Some(_) }) => {
             assert_eq!(result, ConnectResult::Success);
         });
 
@@ -3062,7 +3145,7 @@ mod tests {
         let _state = state.on_mlme_event(connect_conf, &mut h.context);
 
         // User should be notified that we are connected
-        assert_matches!(connect_txn_stream.try_recv(), Ok(ConnectTransactionEvent::OnConnectResult { result, is_reconnect: false }) => {
+        assert_matches!(connect_txn_stream.try_recv(), Ok(ConnectTransactionEvent::OnConnectResult { result, is_reconnect: false, wake_lease: Some(_) }) => {
             assert_eq!(result, ConnectResult::Success);
         });
 
@@ -3173,7 +3256,7 @@ mod tests {
         let _state = on_eapol_ind(state, &mut h, bss.bssid, &suppl_mock, vec![update]);
 
         expect_set_ctrl_port(&mut h.mlme_stream, bss.bssid, fidl_mlme::ControlledPortState::Open);
-        assert_matches!(connect_txn_stream.try_recv(), Ok(ConnectTransactionEvent::OnConnectResult { result, is_reconnect: false }) => {
+        assert_matches!(connect_txn_stream.try_recv(), Ok(ConnectTransactionEvent::OnConnectResult { result, is_reconnect: false, wake_lease: Some(_) }) => {
             assert_eq!(result, ConnectResult::Success);
         });
     }
@@ -3194,7 +3277,7 @@ mod tests {
 
         // There should not be a Connect request sent to MLME because OWE initiation fails
         assert_matches!(h.mlme_stream.try_recv(), Err(_));
-        assert_matches!(connect_txn_stream.try_recv(), Ok(ConnectTransactionEvent::OnConnectResult { result, is_reconnect: false }) => {
+        assert_matches!(connect_txn_stream.try_recv(), Ok(ConnectTransactionEvent::OnConnectResult { result, is_reconnect: false, wake_lease: None }) => {
             assert_eq!(result, AssociationFailure {
                 bss_protection: bss.protection(),
                 code: fidl_ieee80211::StatusCode::OweHandshakeFailure,
@@ -3256,7 +3339,7 @@ mod tests {
         assert!(!suppl_mock.is_supplicant_started());
         let state = exchange_deauth(state, &mut h);
         assert_idle(state);
-        assert_matches!(connect_txn_stream.try_recv(), Ok(ConnectTransactionEvent::OnConnectResult { result, is_reconnect: false }) => {
+        assert_matches!(connect_txn_stream.try_recv(), Ok(ConnectTransactionEvent::OnConnectResult { result, is_reconnect: false, wake_lease: Some(_) }) => {
             assert_eq!(result, AssociationFailure {
                 bss_protection: bss.protection(),
                 code: fidl_ieee80211::StatusCode::OweHandshakeFailure,
@@ -3353,7 +3436,7 @@ mod tests {
         );
 
         assert_matches!(connect_txn_stream.try_recv(),
-        Ok(ConnectTransactionEvent::OnConnectResult { result, is_reconnect: false }) => {
+        Ok(ConnectTransactionEvent::OnConnectResult { result, is_reconnect: false, wake_lease: Some(_) }) => {
             assert_matches!(result, ConnectResult::Failed(_))
         });
 
@@ -3409,7 +3492,7 @@ mod tests {
             wake_lease: None,
         };
         let state = state.on_mlme_event(deauth_ind, &mut h.context);
-        assert_matches!(connect_txn_stream1.try_recv(), Ok(ConnectTransactionEvent::OnConnectResult { result, is_reconnect: false }) => {
+        assert_matches!(connect_txn_stream1.try_recv(), Ok(ConnectTransactionEvent::OnConnectResult { result, is_reconnect: false, wake_lease: None }) => {
             assert_eq!(result, AssociationFailure {
                 bss_protection,
                 code: fidl_ieee80211::StatusCode::SpuriousDeauthOrDisassoc,
@@ -3449,7 +3532,7 @@ mod tests {
         };
         let state = state.on_mlme_event(disassoc_ind, &mut h.context);
         let state = exchange_deauth(state, &mut h);
-        assert_matches!(connect_txn_stream1.try_recv(), Ok(ConnectTransactionEvent::OnConnectResult { result, is_reconnect: false }) => {
+        assert_matches!(connect_txn_stream1.try_recv(), Ok(ConnectTransactionEvent::OnConnectResult { result, is_reconnect: false, wake_lease: Some(_) }) => {
             assert_eq!(result, AssociationFailure {
                 bss_protection,
                 code: fidl_ieee80211::StatusCode::SpuriousDeauthOrDisassoc,
@@ -3492,7 +3575,7 @@ mod tests {
         let state = state.on_mlme_event(assoc_conf, &mut h.context);
 
         let state = exchange_deauth(state, &mut h);
-        assert_matches!(connect_txn_stream.try_recv(), Ok(ConnectTransactionEvent::OnConnectResult { result, is_reconnect: false }) => {
+        assert_matches!(connect_txn_stream.try_recv(), Ok(ConnectTransactionEvent::OnConnectResult { result, is_reconnect: false, wake_lease: Some(_) }) => {
             assert_eq!(result, EstablishRsnaFailure {
                 auth_method: Some(auth::MethodName::Psk),
                 reason: EstablishRsnaFailureReason::StartSupplicantFailed,
@@ -3645,7 +3728,7 @@ mod tests {
         let state = on_eapol_ind(state, &mut h, bss.bssid, &suppl_mock, vec![update]);
 
         expect_deauth_req(&mut h.mlme_stream, bss.bssid, fidl_ieee80211::ReasonCode::StaLeaving);
-        assert_matches!(connect_txn_stream.try_recv(), Ok(ConnectTransactionEvent::OnConnectResult { result, is_reconnect: false }) => {
+        assert_matches!(connect_txn_stream.try_recv(), Ok(ConnectTransactionEvent::OnConnectResult { result, is_reconnect: false, wake_lease: Some(_) }) => {
             assert_eq!(result, EstablishRsnaFailure {
                 auth_method: Some(auth::MethodName::Psk),
                 reason: EstablishRsnaFailureReason::InternalError,
@@ -3797,7 +3880,7 @@ mod tests {
 
         // Check that SME sends a deauthenticate request and fails the connection
         expect_deauth_req(&mut h.mlme_stream, bss.bssid, fidl_ieee80211::ReasonCode::StaLeaving);
-        assert_matches!(connect_txn_stream.try_recv(), Ok(ConnectTransactionEvent::OnConnectResult { result, is_reconnect: false }) => {
+        assert_matches!(connect_txn_stream.try_recv(), Ok(ConnectTransactionEvent::OnConnectResult { result, is_reconnect: false, wake_lease: Some(_) }) => {
             assert_eq!(result, EstablishRsnaFailure {
                 auth_method: Some(auth::MethodName::Psk),
                 reason: EstablishRsnaFailureReason::RsnaResponseTimeout(wlan_rsn::Error::EapolHandshakeNotStarted),
@@ -4040,7 +4123,7 @@ mod tests {
         let state = state.handle_timeout(timeout.event, &mut h.context);
 
         expect_deauth_req(&mut h.mlme_stream, bss.bssid, fidl_ieee80211::ReasonCode::StaLeaving);
-        assert_matches!(connect_txn_stream.try_recv(), Ok(ConnectTransactionEvent::OnConnectResult { result, is_reconnect: false }) => {
+        assert_matches!(connect_txn_stream.try_recv(), Ok(ConnectTransactionEvent::OnConnectResult { result, is_reconnect: false, wake_lease: Some(_) }) => {
             assert_eq!(result, EstablishRsnaFailure {
                 auth_method: Some(auth::MethodName::Psk),
                 reason: EstablishRsnaFailureReason::RsnaResponseTimeout(wlan_rsn::Error::EapolHandshakeIncomplete("PTKSA never initialized".to_string())),
@@ -4226,7 +4309,7 @@ mod tests {
 
         // Check that SME sends a deauthenticate request and fails the connection
         expect_deauth_req(&mut h.mlme_stream, bss.bssid, fidl_ieee80211::ReasonCode::StaLeaving);
-        assert_matches!(connect_txn_stream.try_recv(), Ok(ConnectTransactionEvent::OnConnectResult { result, is_reconnect: false }) => {
+        assert_matches!(connect_txn_stream.try_recv(), Ok(ConnectTransactionEvent::OnConnectResult { result, is_reconnect: false, wake_lease: Some(_) }) => {
             assert_eq!(result, EstablishRsnaFailure {
                 auth_method: Some(auth::MethodName::Psk),
                 reason: EstablishRsnaFailureReason::RsnaCompletionTimeout(wlan_rsn::Error::EapolHandshakeIncomplete("PTKSA never initialized".to_string())),
@@ -4415,14 +4498,14 @@ mod tests {
             association_id: 42,
             association_ies,
         };
-        let roam_result_ind_event = MlmeEvent::RoamResultInd { ind: ind.clone(), wake_lease: None };
+        let roam_result_ind_event = MlmeEvent::RoamResultInd { ind, wake_lease: None };
         let state = state.on_mlme_event(roam_result_ind_event, &mut h.context);
         assert_matches!(&state, ClientState::Associated(state) => {
             assert_matches!(&state.link_state, LinkState::LinkUp { .. });
         });
 
         // User should be notified that the roam succeeded.
-        assert_matches!(connect_txn_stream.try_recv(), Ok(ConnectTransactionEvent::OnRoamResult {result}) => {
+        assert_matches!(connect_txn_stream.try_recv(), Ok(ConnectTransactionEvent::OnRoamResult { result, wake_lease: Some(_) }) => {
             assert_eq!(result, RoamResult::Success(Box::new(*selected_bss.clone())));
         });
 
@@ -4488,12 +4571,13 @@ mod tests {
         assert_matches!(&state, ClientState::Associated(state) => {
             assert_matches!(&state.link_state, LinkState::LinkUp { .. });
         });
-        assert!(h.fake_power_manager.is_lease_dropped(ROAMING_WAKE_LEASE));
+        assert!(!h.fake_power_manager.is_lease_dropped(ROAMING_WAKE_LEASE));
 
         // User should be notified that the roam succeeded.
-        assert_matches!(connect_txn_stream.try_recv(), Ok(ConnectTransactionEvent::OnRoamResult {result}) => {
+        assert_matches!(connect_txn_stream.try_recv(), Ok(ConnectTransactionEvent::OnRoamResult { result, wake_lease: Some(_) }) => {
             assert_eq!(result, RoamResult::Success(Box::new(*selected_bss.clone())));
         });
+        assert!(h.fake_power_manager.is_lease_dropped(ROAMING_WAKE_LEASE));
 
         h.executor.run_singlethreaded(expect_state_events_link_up_roaming_link_up(
             &h.inspector,
@@ -4569,7 +4653,7 @@ mod tests {
             association_id: 42,
             association_ies,
         };
-        let roam_result_ind_event = MlmeEvent::RoamResultInd { ind: ind.clone(), wake_lease: None };
+        let roam_result_ind_event = MlmeEvent::RoamResultInd { ind, wake_lease: None };
         let state = state.on_mlme_event(roam_result_ind_event, &mut h.context);
 
         assert_matches!(&state, ClientState::Associated(state)  => {
@@ -4666,12 +4750,13 @@ mod tests {
         assert_matches!(&state, ClientState::Associated(state) => {
             assert_matches!(&state.link_state, LinkState::LinkUp { .. });
         });
-        assert!(h.fake_power_manager.is_lease_dropped(ROAMING_WAKE_LEASE));
+        assert!(!h.fake_power_manager.is_lease_dropped(ROAMING_WAKE_LEASE));
 
         // User should be notified that the roam succeeded.
-        assert_matches!(connect_txn_stream.try_recv(), Ok(ConnectTransactionEvent::OnRoamResult {result}) => {
+        assert_matches!(connect_txn_stream.try_recv(), Ok(ConnectTransactionEvent::OnRoamResult { result, wake_lease: Some(_) }) => {
             assert_eq!(result, RoamResult::Success(Box::new((*selected_bss).clone())));
         });
+        assert!(h.fake_power_manager.is_lease_dropped(ROAMING_WAKE_LEASE));
     }
 
     #[test]
@@ -4724,7 +4809,7 @@ mod tests {
         mlme_event_name: fidl_sme::DisconnectMlmeEventName,
         connect_txn_stream: &mut ConnectTransactionStream,
     ) {
-        assert_matches!(connect_txn_stream.try_recv(), Ok(ConnectTransactionEvent::OnRoamResult { result }) => {
+        assert_matches!(connect_txn_stream.try_recv(), Ok(ConnectTransactionEvent::OnRoamResult { result, .. }) => {
             assert_matches!(result, RoamResult::Failed(failure) => {
                 assert_eq!(failure.failure_type, failure_type);
                 assert_eq!(failure.status_code, status_code);
@@ -5241,7 +5326,7 @@ mod tests {
         let state = connecting_state(cmd);
         let state = disconnect(state, &mut h, fidl_sme::UserDisconnectReason::WlanSmeUnitTesting);
         let state = exchange_deauth(state, &mut h);
-        assert_matches!(connect_txn_stream.try_recv(), Ok(ConnectTransactionEvent::OnConnectResult { result, is_reconnect: false }) => {
+        assert_matches!(connect_txn_stream.try_recv(), Ok(ConnectTransactionEvent::OnConnectResult { result, is_reconnect: false, wake_lease: None }) => {
             assert_eq!(result, ConnectResult::Canceled);
         });
         assert_idle(state);
@@ -5505,7 +5590,7 @@ mod tests {
         assert_matches!(&state, ClientState::Disconnecting(_));
         let info = assert_matches!(
             connect_txn_stream.try_recv(),
-            Ok(ConnectTransactionEvent::OnDisconnect { info }) => info
+            Ok(ConnectTransactionEvent::OnDisconnect { info, wake_lease: Some(_) }) => info
         );
         assert!(!info.is_sme_reconnecting);
 
@@ -5556,7 +5641,7 @@ mod tests {
         assert_matches!(&state, ClientState::Connecting(_));
         let info = assert_matches!(
             connect_txn_stream.try_recv(),
-            Ok(ConnectTransactionEvent::OnDisconnect { info }) => info
+            Ok(ConnectTransactionEvent::OnDisconnect { info, wake_lease: Some(_) }) => info
         );
         assert!(info.is_sme_reconnecting);
         assert_matches!(h.mlme_stream.try_recv(), Ok(MlmeRequest::Reconnect(req)) => {
@@ -5616,7 +5701,7 @@ mod tests {
         assert_matches!(h.mlme_stream.try_recv(), Ok(MlmeRequest::Deauthenticate(_)));
         let info = assert_matches!(
             connect_txn_stream.try_recv(),
-            Ok(ConnectTransactionEvent::OnDisconnect { info }) => info
+            Ok(ConnectTransactionEvent::OnDisconnect { info, wake_lease: Some(_) }) => info
         );
         assert!(info.is_sme_reconnecting);
         let state = state.on_mlme_event(
@@ -5626,12 +5711,19 @@ mod tests {
             &mut h.context,
         );
         assert_idle(state);
-        assert_matches!(connect_txn_stream.try_recv(), Ok(ConnectTransactionEvent::OnConnectResult { result, is_reconnect: true }) => {
-            assert_eq!(result, AssociationFailure {
-                bss_protection: bss.protection(),
-                code: fidl_ieee80211::StatusCode::OweHandshakeFailure,
-            }.into());
-        });
+        assert_matches!(
+            connect_txn_stream.try_recv(),
+            Ok(ConnectTransactionEvent::OnConnectResult {
+                result,
+                is_reconnect: true,
+                wake_lease: Some(_),
+            }) => {
+                assert_eq!(result, AssociationFailure {
+                    bss_protection: bss.protection(),
+                    code: fidl_ieee80211::StatusCode::OweHandshakeFailure,
+                }.into());
+            }
+        );
     }
 
     #[test]
@@ -5675,19 +5767,28 @@ mod tests {
         let (cmd, mut connect_txn_stream) = connect_command_one();
         let state = link_up_state(cmd);
 
+        let (_driver_peer, driver_lease) = zx::EventPair::create();
+        let expected_koid = driver_lease.koid().unwrap();
+
         let deauth_ind = MlmeEvent::DeauthenticateInd {
             ind: fidl_mlme::DeauthenticateIndication {
                 peer_sta_address: [0, 0, 0, 0, 0, 0],
                 reason_code: fidl_ieee80211::ReasonCode::LeavingNetworkDeauth,
                 locally_initiated: true,
             },
-            wake_lease: None,
+            wake_lease: Some(driver_lease),
         };
 
-        let _state = state.on_mlme_event(deauth_ind, &mut h.context);
+        let state = state.on_mlme_event(deauth_ind, &mut h.context);
+        assert_idle(state);
+        // Pure pass-through: SME takes no lease of its own and forwards the driver token directly.
+        assert!(h.fake_power_manager.calls.lock().is_empty());
         let fidl_info = assert_matches!(
             connect_txn_stream.try_recv(),
-            Ok(ConnectTransactionEvent::OnDisconnect { info }) => info
+            Ok(ConnectTransactionEvent::OnDisconnect { info, wake_lease: Some(lease) }) => {
+                assert_eq!(lease.koid().unwrap(), expected_koid);
+                info
+            }
         );
         assert!(!fidl_info.is_sme_reconnecting);
         assert_eq!(
@@ -5733,7 +5834,7 @@ mod tests {
         assert!(!h.fake_power_manager.is_lease_dropped(CONNECTING_WAKE_LEASE));
         let info = assert_matches!(
             connect_txn_stream.try_recv(),
-            Ok(ConnectTransactionEvent::OnDisconnect { info }) => info
+            Ok(ConnectTransactionEvent::OnDisconnect { info, wake_lease: Some(_) }) => info
         );
         assert!(info.is_sme_reconnecting);
         assert_eq!(
@@ -5752,13 +5853,14 @@ mod tests {
         // (mlme->sme) Send a ConnectConf
         let connect_conf = create_connect_conf(bss.bssid, fidl_ieee80211::StatusCode::Success);
         let _state = state.on_mlme_event(connect_conf, &mut h.context);
-        assert!(h.fake_power_manager.is_lease_dropped(CONNECTING_WAKE_LEASE));
+        assert!(!h.fake_power_manager.is_lease_dropped(CONNECTING_WAKE_LEASE));
 
         // User should be notified that we are reconnected
-        assert_matches!(connect_txn_stream.try_recv(), Ok(ConnectTransactionEvent::OnConnectResult { result, is_reconnect }) => {
+        assert_matches!(connect_txn_stream.try_recv(), Ok(ConnectTransactionEvent::OnConnectResult { result, is_reconnect, wake_lease: Some(_) }) => {
             assert_eq!(result, ConnectResult::Success);
             assert!(is_reconnect);
         });
+        assert!(h.fake_power_manager.is_lease_dropped(CONNECTING_WAKE_LEASE));
 
         assert_data_tree!(@executor h.executor, h.inspector, root: contains {
             usme: contains {
@@ -5816,7 +5918,7 @@ mod tests {
         assert_idle(state);
 
         // User should be notified that reconnection attempt failed
-        assert_matches!(connect_txn_stream.try_recv(), Ok(ConnectTransactionEvent::OnConnectResult { result, is_reconnect }) => {
+        assert_matches!(connect_txn_stream.try_recv(), Ok(ConnectTransactionEvent::OnConnectResult { result, is_reconnect, wake_lease: Some(_) }) => {
             assert_eq!(result, AssociationFailure {
                 bss_protection: BssProtection::Open,
                 code: fidl_ieee80211::StatusCode::RefusedReasonUnspecified,
@@ -5859,7 +5961,7 @@ mod tests {
         assert_idle(state);
         let info = assert_matches!(
             connect_txn_stream.try_recv(),
-            Ok(ConnectTransactionEvent::OnDisconnect { info }) => info
+            Ok(ConnectTransactionEvent::OnDisconnect { info, wake_lease: None }) => info
         );
         assert!(!info.is_sme_reconnecting);
         assert_eq!(
@@ -5905,7 +6007,7 @@ mod tests {
 
         let info = assert_matches!(
             connect_txn_stream.try_recv(),
-            Ok(ConnectTransactionEvent::OnDisconnect { info }) => info
+            Ok(ConnectTransactionEvent::OnDisconnect { info, wake_lease: None }) => info
         );
         assert!(!info.is_sme_reconnecting);
         assert_eq!(
@@ -5994,7 +6096,11 @@ mod tests {
         // Failed connect result should be sent to the connect transaction sink.
         assert_matches!(
             connect_txn_stream.try_recv(),
-            Ok(ConnectTransactionEvent::OnConnectResult { result, is_reconnect: false }) => {
+            Ok(ConnectTransactionEvent::OnConnectResult {
+                result,
+                is_reconnect: false,
+                wake_lease: None,
+            }) => {
                 assert_eq!(result, AssociationFailure {
                     bss_protection: bss.protection(),
                     code: fidl_ieee80211::StatusCode::InternalFailure,
@@ -6044,7 +6150,11 @@ mod tests {
         // Failed connect result should be sent to the connect transaction sink.
         assert_matches!(
             connect_txn_stream.try_recv(),
-            Ok(ConnectTransactionEvent::OnConnectResult { result, is_reconnect: false }) => {
+            Ok(ConnectTransactionEvent::OnConnectResult {
+                result,
+                is_reconnect: false,
+                wake_lease: None,
+            }) => {
                 assert_eq!(result, AssociationFailure {
                     bss_protection: bss.protection(),
                     code: fidl_ieee80211::StatusCode::InternalFailure,
@@ -6369,13 +6479,25 @@ mod tests {
         let (cmd, mut connect_txn_stream) = connect_command_one();
         let state = link_up_state(cmd);
 
+        let (_driver_peer, driver_lease) = zx::EventPair::create();
+        let expected_koid = driver_lease.koid().unwrap();
+
         let state = state.on_mlme_event(
-            MlmeEvent::OnRssiThresholdBreached { cur_rssi_dbm: -77, wake_lease: None },
+            MlmeEvent::OnRssiThresholdBreached {
+                cur_rssi_dbm: -77,
+                wake_lease: Some(driver_lease),
+            },
             &mut h.context,
         );
+        assert!(h.fake_power_manager.calls.lock().is_empty());
         assert_matches!(
             connect_txn_stream.try_recv(),
-            Ok(ConnectTransactionEvent::OnRssiThresholdBreached { cur_rssi_dbm: -77 })
+            Ok(ConnectTransactionEvent::OnRssiThresholdBreached {
+                cur_rssi_dbm: -77,
+                wake_lease: Some(lease),
+            }) => {
+                assert_eq!(lease.koid().unwrap(), expected_koid);
+            }
         );
         let status = state.status();
         let ap_info = assert_matches!(status, ClientSmeStatus::Connected(info) => info);
@@ -6385,7 +6507,7 @@ mod tests {
     #[test]
     fn firmware_roam_takes_sme_roaming_lease_until_link_up() {
         let mut h = TestHelper::new();
-        let (cmd, _connect_txn_stream) = connect_command_one();
+        let (cmd, mut connect_txn_stream) = connect_command_one();
         let state = link_up_state(cmd);
         let selected_bssid = [8, 8, 8, 8, 8, 8];
         let selected_bss = fake_bss_description!(Open, ssid: Ssid::try_from("foo").unwrap(), bssid: selected_bssid);
@@ -6428,6 +6550,11 @@ mod tests {
         assert_matches!(&state, ClientState::Associated(state) => {
             assert_matches!(&state.link_state, LinkState::LinkUp { .. });
         });
+        assert!(!h.fake_power_manager.is_lease_dropped(ROAMING_WAKE_LEASE));
+        assert_matches!(
+            connect_txn_stream.try_recv(),
+            Ok(ConnectTransactionEvent::OnRoamResult { wake_lease: Some(_), .. })
+        );
         assert!(h.fake_power_manager.is_lease_dropped(ROAMING_WAKE_LEASE));
     }
 
@@ -6503,7 +6630,7 @@ mod tests {
         //    and does not acquire sme-disconnecting.
         {
             let mut h = TestHelper::new();
-            let (cmd, _connect_txn_stream) = connect_command_one();
+            let (cmd, mut connect_txn_stream) = connect_command_one();
             let bss = (*cmd.bss).clone();
             let state = idle_state().connect(cmd, &mut h.context);
             assert_matches!(h.mlme_stream.try_recv(), Ok(MlmeRequest::Connect(_)));
@@ -6534,6 +6661,10 @@ mod tests {
             let state = exchange_deauth(state, &mut h);
             assert_idle(state);
             assert_matches!(
+                connect_txn_stream.try_recv(),
+                Ok(ConnectTransactionEvent::OnConnectResult { wake_lease: Some(_), .. })
+            );
+            assert_matches!(
                 driver_peer.wait_one(
                     zx::Signals::EVENTPAIR_PEER_CLOSED,
                     zx::MonotonicInstant::INFINITE_PAST,
@@ -6546,7 +6677,7 @@ mod tests {
         //    sme-disconnecting, and drops it once Idle is reached.
         {
             let mut h = TestHelper::new();
-            let (cmd, _connect_txn_stream) = connect_command_one();
+            let (cmd, mut connect_txn_stream) = connect_command_one();
             let bss = (*cmd.bss).clone();
             let state = idle_state().connect(cmd, &mut h.context);
             assert_matches!(h.mlme_stream.try_recv(), Ok(MlmeRequest::Connect(_)));
@@ -6567,6 +6698,10 @@ mod tests {
 
             let state = exchange_deauth(state, &mut h);
             assert_idle(state);
+            assert_matches!(
+                connect_txn_stream.try_recv(),
+                Ok(ConnectTransactionEvent::OnConnectResult { wake_lease: Some(_), .. })
+            );
             assert!(h.fake_power_manager.is_lease_dropped(CONNECTING_WAKE_LEASE));
         }
     }
@@ -6575,7 +6710,7 @@ mod tests {
     fn autonomous_reconnect_wpa2_carries_lease_through_rsna_to_link_up() {
         let mut h = TestHelper::new();
         let (supplicant, suppl_mock) = mock_psk_supplicant();
-        let (cmd, _connect_txn_stream) = connect_command_wpa2(supplicant);
+        let (cmd, mut connect_txn_stream) = connect_command_wpa2(supplicant);
         let bss = (*cmd.bss).clone();
         let state = link_up_state(cmd);
         assert_eq!(h.fake_power_manager.calls.lock().len(), 0);
@@ -6601,6 +6736,11 @@ mod tests {
             driver_peer
                 .wait_one(zx::Signals::EVENTPAIR_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST),
             zx::WaitResult::Ok(_)
+        );
+        assert!(!h.fake_power_manager.is_lease_dropped(CONNECTING_WAKE_LEASE));
+        assert_matches!(
+            connect_txn_stream.try_recv(),
+            Ok(ConnectTransactionEvent::OnDisconnect { wake_lease: Some(_), .. })
         );
         assert!(!h.fake_power_manager.is_lease_dropped(CONNECTING_WAKE_LEASE));
         assert_matches!(h.mlme_stream.try_recv(), Ok(MlmeRequest::Reconnect(req)) => {
@@ -6644,7 +6784,16 @@ mod tests {
         assert_matches!(&state, ClientState::Associated(state) => {
             assert_matches!(&state.link_state, LinkState::LinkUp { .. });
         });
-        // Now that LinkUp is reached, sme-connecting lease is released!
+        assert!(!h.fake_power_manager.is_lease_dropped(CONNECTING_WAKE_LEASE));
+        assert_matches!(
+            connect_txn_stream.try_recv(),
+            Ok(ConnectTransactionEvent::OnConnectResult {
+                result: ConnectResult::Success,
+                is_reconnect: true,
+                wake_lease: Some(_),
+            })
+        );
+        // Once the handoff token in OnConnectResult is consumed, sme-connecting is released!
         assert!(h.fake_power_manager.is_lease_dropped(CONNECTING_WAKE_LEASE));
     }
 
@@ -6652,7 +6801,7 @@ mod tests {
     fn autonomous_reconnect_rsna_timeout_takes_disconnecting_lease() {
         let mut h = TestHelper::new();
         let (supplicant, suppl_mock) = mock_psk_supplicant();
-        let (cmd, _connect_txn_stream) = connect_command_wpa2(supplicant);
+        let (cmd, mut connect_txn_stream) = connect_command_wpa2(supplicant);
         let bss = (*cmd.bss).clone();
         let state = link_up_state(cmd);
 
@@ -6666,6 +6815,10 @@ mod tests {
         };
         let state = state.on_mlme_event(disassociate_ind, &mut h.context);
         assert!(!h.fake_power_manager.is_lease_dropped(CONNECTING_WAKE_LEASE));
+        assert_matches!(
+            connect_txn_stream.try_recv(),
+            Ok(ConnectTransactionEvent::OnDisconnect { wake_lease: Some(_), .. })
+        );
         assert_matches!(h.mlme_stream.try_recv(), Ok(MlmeRequest::Reconnect(req)) => {
             assert_eq!(&req.peer_sta_address, bss.bssid.as_array());
         });
@@ -6694,6 +6847,15 @@ mod tests {
         );
         assert!(h.fake_power_manager.is_lease_dropped(CONNECTING_WAKE_LEASE));
         assert!(!h.fake_power_manager.is_lease_dropped(DISCONNECTING_WAKE_LEASE));
+        assert_matches!(
+            connect_txn_stream.try_recv(),
+            Ok(ConnectTransactionEvent::OnConnectResult {
+                is_reconnect: true,
+                wake_lease: Some(_),
+                ..
+            })
+        );
+        assert!(!h.fake_power_manager.is_lease_dropped(DISCONNECTING_WAKE_LEASE));
         assert_matches!(h.mlme_stream.try_recv(), Ok(MlmeRequest::Deauthenticate(req)) => {
             assert_eq!(&req.peer_sta_address, bss.bssid.as_array());
         });
@@ -6712,7 +6874,7 @@ mod tests {
     fn autonomous_reconnect_supplicant_start_failure_takes_disconnecting_lease() {
         let mut h = TestHelper::new();
         let (supplicant, suppl_mock) = mock_psk_supplicant();
-        let (cmd, _connect_txn_stream) = connect_command_wpa2(supplicant);
+        let (cmd, mut connect_txn_stream) = connect_command_wpa2(supplicant);
         let bss = (*cmd.bss).clone();
         let state = link_up_state(cmd);
 
@@ -6726,6 +6888,10 @@ mod tests {
         };
         let state = state.on_mlme_event(disassociate_ind, &mut h.context);
         assert!(!h.fake_power_manager.is_lease_dropped(CONNECTING_WAKE_LEASE));
+        assert_matches!(
+            connect_txn_stream.try_recv(),
+            Ok(ConnectTransactionEvent::OnDisconnect { wake_lease: Some(_), .. })
+        );
         assert_matches!(h.mlme_stream.try_recv(), Ok(MlmeRequest::Reconnect(req)) => {
             assert_eq!(&req.peer_sta_address, bss.bssid.as_array());
         });
@@ -6750,6 +6916,15 @@ mod tests {
         };
         let state = state.on_mlme_event(deauth_conf, &mut h.context);
         assert_idle(state);
+        assert!(!h.fake_power_manager.is_lease_dropped(DISCONNECTING_WAKE_LEASE));
+        assert_matches!(
+            connect_txn_stream.try_recv(),
+            Ok(ConnectTransactionEvent::OnConnectResult {
+                is_reconnect: true,
+                wake_lease: Some(_),
+                ..
+            })
+        );
         assert!(h.fake_power_manager.is_lease_dropped(DISCONNECTING_WAKE_LEASE));
     }
 
@@ -6757,7 +6932,7 @@ mod tests {
     fn firmware_roam_wpa2_carries_lease_through_rsna_to_link_up() {
         let mut h = TestHelper::new();
         let (supplicant, suppl_mock) = mock_psk_supplicant();
-        let (cmd, _connect_txn_stream) = connect_command_wpa2(supplicant);
+        let (cmd, mut connect_txn_stream) = connect_command_wpa2(supplicant);
         let selected_bssid: Bssid = [1, 2, 3, 4, 5, 6].into();
         let mut state = roaming_state(cmd, selected_bssid);
         if let ClientState::Roaming(roaming) = &mut state {
@@ -6811,6 +6986,11 @@ mod tests {
         assert_matches!(&state, ClientState::Associated(state) => {
             assert_matches!(&state.link_state, LinkState::LinkUp { .. });
         });
+        assert!(!h.fake_power_manager.is_lease_dropped(ROAMING_WAKE_LEASE));
+        assert_matches!(
+            connect_txn_stream.try_recv(),
+            Ok(ConnectTransactionEvent::OnRoamResult { wake_lease: Some(_), .. })
+        );
         assert!(h.fake_power_manager.is_lease_dropped(ROAMING_WAKE_LEASE));
     }
 
@@ -6818,7 +6998,7 @@ mod tests {
     fn firmware_roam_supplicant_start_failure_takes_disconnecting_lease() {
         let mut h = TestHelper::new();
         let (supplicant, suppl_mock) = mock_psk_supplicant();
-        let (cmd, _connect_txn_stream) = connect_command_wpa2(supplicant);
+        let (cmd, mut connect_txn_stream) = connect_command_wpa2(supplicant);
         let selected_bssid: Bssid = [1, 2, 3, 4, 5, 6].into();
         let mut state = roaming_state(cmd, selected_bssid);
         if let ClientState::Roaming(roaming) = &mut state {
@@ -6855,6 +7035,11 @@ mod tests {
         };
         let state = state.on_mlme_event(deauth_conf, &mut h.context);
         assert_idle(state);
+        assert!(!h.fake_power_manager.is_lease_dropped(DISCONNECTING_WAKE_LEASE));
+        assert_matches!(
+            connect_txn_stream.try_recv(),
+            Ok(ConnectTransactionEvent::OnRoamResult { wake_lease: Some(_), .. })
+        );
         assert!(h.fake_power_manager.is_lease_dropped(DISCONNECTING_WAKE_LEASE));
     }
 
@@ -6863,7 +7048,7 @@ mod tests {
         let mut h = TestHelper::new();
         let (supplicant, suppl_mock) = mock_psk_supplicant();
         let state = idle_state();
-        let (command, mut _connect_txn_stream) = connect_command_wpa2(supplicant);
+        let (command, mut connect_txn_stream) = connect_command_wpa2(supplicant);
         let bss = (*command.bss).clone();
 
         // 1. Policy Connect
@@ -6893,6 +7078,15 @@ mod tests {
         );
         assert!(h.fake_power_manager.is_lease_dropped(CONNECTING_WAKE_LEASE));
         assert!(!h.fake_power_manager.is_lease_dropped(DISCONNECTING_WAKE_LEASE));
+        assert_matches!(
+            connect_txn_stream.try_recv(),
+            Ok(ConnectTransactionEvent::OnConnectResult {
+                is_reconnect: false,
+                wake_lease: Some(_),
+                ..
+            })
+        );
+        assert!(!h.fake_power_manager.is_lease_dropped(DISCONNECTING_WAKE_LEASE));
         assert_matches!(h.mlme_stream.try_recv(), Ok(MlmeRequest::Deauthenticate(req)) => {
             assert_eq!(&req.peer_sta_address, bss.bssid.as_array());
         });
@@ -6910,7 +7104,7 @@ mod tests {
     fn mid_connection_rekey_failure_takes_disconnecting_lease() {
         let mut h = TestHelper::new();
         let (supplicant, suppl_mock) = mock_psk_supplicant();
-        let (cmd, _connect_txn_stream) = connect_command_wpa2(supplicant);
+        let (cmd, mut connect_txn_stream) = connect_command_wpa2(supplicant);
         let bss = (*cmd.bss).clone();
         let state = link_up_state(cmd);
 
@@ -6937,6 +7131,15 @@ mod tests {
                 .was_lease_held_at_take(EAPOL_REKEY_WAKE_LEASE, DISCONNECTING_WAKE_LEASE)
         );
         assert!(h.fake_power_manager.is_lease_dropped(EAPOL_REKEY_WAKE_LEASE));
+        assert!(!h.fake_power_manager.is_lease_dropped(DISCONNECTING_WAKE_LEASE));
+        assert_matches!(
+            connect_txn_stream.try_recv(),
+            Ok(ConnectTransactionEvent::OnConnectResult {
+                is_reconnect: false,
+                wake_lease: Some(_),
+                ..
+            })
+        );
         assert!(!h.fake_power_manager.is_lease_dropped(DISCONNECTING_WAKE_LEASE));
 
         let deauth_conf = MlmeEvent::DeauthenticateConf {
@@ -7060,6 +7263,183 @@ mod tests {
             assert_matches!(&state.link_state, LinkState::LinkUp { .. });
         });
         assert!(h.fake_power_manager.is_lease_dropped(EAPOL_REKEY_WAKE_LEASE));
+    }
+
+    #[test]
+    fn rejected_eapol_ind_drops_driver_wake_lease_immediately_without_affecting_sme_lease() {
+        let mut h = TestHelper::new();
+        let (supplicant, suppl_mock) = mock_psk_supplicant();
+        let state = idle_state();
+        let (command, mut connect_txn_stream) = connect_command_wpa2(supplicant);
+        let bss = (*command.bss).clone();
+
+        let state = state.connect(command, &mut h.context);
+        assert_matches!(h.mlme_stream.try_recv(), Ok(MlmeRequest::Connect(_)));
+        suppl_mock
+            .set_start_updates(vec![SecAssocUpdate::Status(SecAssocStatus::PmkSaEstablished)]);
+        let state = state.on_mlme_event(
+            create_connect_conf(bss.bssid, fidl_ieee80211::StatusCode::Success),
+            &mut h.context,
+        );
+        assert!(!h.fake_power_manager.is_lease_dropped(CONNECTING_WAKE_LEASE));
+
+        // Foreign-BSSID EAPoL frame arrives with a driver wake lease while EstablishingRsna.
+        let (foreign_peer, foreign_lease) = zx::EventPair::create();
+        let foreign_eapol = MlmeEvent::EapolInd {
+            ind: fidl_mlme::EapolIndication {
+                src_addr: [9, 9, 9, 9, 9, 9],
+                dst_addr: fake_device_info().sta_addr,
+                data: test_utils::eapol_key_frame().into(),
+            },
+            wake_lease: Some(foreign_lease),
+        };
+        let state = state.on_mlme_event(foreign_eapol, &mut h.context);
+        // Driver's foreign EAPoL wake lease is dropped immediately, while SME's own lease stays held.
+        assert_eq!(
+            foreign_peer
+                .wait_one(zx::Signals::EVENTPAIR_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST),
+            zx::WaitResult::Ok(zx::Signals::EVENTPAIR_PEER_CLOSED)
+        );
+        assert!(!h.fake_power_manager.is_lease_dropped(CONNECTING_WAKE_LEASE));
+
+        // Completing RSNA still forwards a duplicate of SME's own lease on OnConnectResult.
+        let update = SecAssocUpdate::Status(SecAssocStatus::EssSaEstablished);
+        let _state = on_eapol_ind(state, &mut h, bss.bssid, &suppl_mock, vec![update]);
+        assert!(!h.fake_power_manager.is_lease_dropped(CONNECTING_WAKE_LEASE));
+        assert_matches!(
+            connect_txn_stream.try_recv(),
+            Ok(ConnectTransactionEvent::OnConnectResult {
+                result: ConnectResult::Success,
+                is_reconnect: false,
+                wake_lease: Some(_),
+            })
+        );
+        assert!(h.fake_power_manager.is_lease_dropped(CONNECTING_WAKE_LEASE));
+    }
+
+    #[test]
+    fn ignored_old_ap_disassoc_and_deauth_during_roam_drop_driver_wake_lease_immediately() {
+        let mut h = TestHelper::new();
+        let (cmd, _connect_txn_stream) = connect_command_one();
+        let orig_bssid = cmd.bss.bssid.to_array();
+        let target_bssid: Bssid = [8, 8, 8, 8, 8, 8].into();
+        let mut state = roaming_state(cmd, target_bssid);
+        if let ClientState::Roaming(roaming) = &mut state {
+            roaming.wake_lease = h.context.power_manager.take_wake_lease(ROAMING_WAKE_LEASE);
+        }
+
+        let (disassoc_peer, disassoc_lease) = zx::EventPair::create();
+        let state = state.on_mlme_event(
+            MlmeEvent::DisassociateInd {
+                ind: fidl_mlme::DisassociateIndication {
+                    peer_sta_address: orig_bssid,
+                    reason_code: fidl_ieee80211::ReasonCode::UnspecifiedReason,
+                    locally_initiated: false,
+                },
+                wake_lease: Some(disassoc_lease),
+            },
+            &mut h.context,
+        );
+        assert_roaming(&state);
+        assert_eq!(
+            disassoc_peer
+                .wait_one(zx::Signals::EVENTPAIR_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST),
+            zx::WaitResult::Ok(zx::Signals::EVENTPAIR_PEER_CLOSED)
+        );
+        assert!(!h.fake_power_manager.is_lease_dropped(ROAMING_WAKE_LEASE));
+
+        let (deauth_peer, deauth_lease) = zx::EventPair::create();
+        let state = state.on_mlme_event(
+            MlmeEvent::DeauthenticateInd {
+                ind: fidl_mlme::DeauthenticateIndication {
+                    peer_sta_address: orig_bssid,
+                    reason_code: fidl_ieee80211::ReasonCode::UnspecifiedReason,
+                    locally_initiated: false,
+                },
+                wake_lease: Some(deauth_lease),
+            },
+            &mut h.context,
+        );
+        assert_roaming(&state);
+        assert_eq!(
+            deauth_peer
+                .wait_one(zx::Signals::EVENTPAIR_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST),
+            zx::WaitResult::Ok(zx::Signals::EVENTPAIR_PEER_CLOSED)
+        );
+        assert!(!h.fake_power_manager.is_lease_dropped(ROAMING_WAKE_LEASE));
+    }
+
+    #[test_case(
+        fidl_ieee80211::StatusCode::Success,
+        true,
+        1;
+        "success"
+    )]
+    #[test_case(
+        fidl_ieee80211::StatusCode::RefusedReasonUnspecified,
+        false,
+        0;
+        "failure_unauthenticated"
+    )]
+    fn roam_result_ind_with_driver_wake_lease_forwards_lease_when_sme_lease_unavailable(
+        status_code: fidl_ieee80211::StatusCode,
+        target_bss_authenticated: bool,
+        association_id: u16,
+    ) {
+        let mut h = TestHelper::new();
+        h.context.power_manager = Arc::new(());
+        let (cmd, mut connect_txn_stream) = connect_command_one();
+        let target_bssid: Bssid = [8, 8, 8, 8, 8, 8].into();
+        let state = roaming_state(cmd, target_bssid);
+
+        let (driver_peer, driver_lease) = zx::EventPair::create();
+        let expected_koid = driver_lease.koid().unwrap();
+
+        let state = state.on_mlme_event(
+            MlmeEvent::RoamResultInd {
+                ind: fidl_mlme::RoamResultIndication {
+                    selected_bssid: target_bssid.to_array(),
+                    status_code,
+                    original_association_maintained: false,
+                    target_bss_authenticated,
+                    association_id,
+                    association_ies: vec![],
+                },
+                wake_lease: Some(driver_lease),
+            },
+            &mut h.context,
+        );
+        let received_lease = if status_code == fidl_ieee80211::StatusCode::Success {
+            assert_matches!(&state, ClientState::Associated(_));
+            assert_matches!(
+                connect_txn_stream.try_recv(),
+                Ok(ConnectTransactionEvent::OnRoamResult {
+                    result: RoamResult::Success(_),
+                    wake_lease: Some(lease),
+                }) => lease
+            )
+        } else {
+            assert_idle(state);
+            assert_matches!(
+                connect_txn_stream.try_recv(),
+                Ok(ConnectTransactionEvent::OnRoamResult {
+                    result: RoamResult::Failed(_),
+                    wake_lease: Some(lease),
+                }) => lease
+            )
+        };
+        assert_eq!(received_lease.koid().unwrap(), expected_koid);
+        assert_eq!(
+            driver_peer
+                .wait_one(zx::Signals::EVENTPAIR_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST),
+            zx::WaitResult::TimedOut(zx::Signals::empty())
+        );
+        drop(received_lease);
+        assert_eq!(
+            driver_peer
+                .wait_one(zx::Signals::EVENTPAIR_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST),
+            zx::WaitResult::Ok(zx::Signals::EVENTPAIR_PEER_CLOSED)
+        );
     }
 
     // Helper functions and data structures for tests

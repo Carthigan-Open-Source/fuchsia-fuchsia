@@ -16,8 +16,8 @@ pub mod test_utils;
 
 use self::event::Event;
 use self::protection::{Protection, SecurityContext};
-pub use self::scan::ScheduledScanReceiver;
 use self::scan::{DiscoveryScan, ScanScheduler};
+pub use self::scan::{ScheduledScanMatches, ScheduledScanReceiver};
 use self::state::{ClientState, ConnectCommand};
 use crate::responder::Responder;
 use crate::{Config, MlmeRequest, MlmeSink, MlmeStream};
@@ -328,19 +328,26 @@ impl ConnectTransactionSink {
         self.is_reconnecting
     }
 
-    pub fn send_connect_result(&mut self, result: ConnectResult) {
-        let event =
-            ConnectTransactionEvent::OnConnectResult { result, is_reconnect: self.is_reconnecting };
+    pub fn send_connect_result(
+        &mut self,
+        result: ConnectResult,
+        wake_lease: Option<zx::EventPair>,
+    ) {
+        let event = ConnectTransactionEvent::OnConnectResult {
+            result,
+            is_reconnect: self.is_reconnecting,
+            wake_lease,
+        };
         self.send(event);
     }
 
-    pub fn send_roam_result(&mut self, result: RoamResult) {
-        let event = ConnectTransactionEvent::OnRoamResult { result };
+    pub fn send_roam_result(&mut self, result: RoamResult, wake_lease: Option<zx::EventPair>) {
+        let event = ConnectTransactionEvent::OnRoamResult { result, wake_lease };
         self.send(event);
     }
 
     pub fn send(&mut self, event: ConnectTransactionEvent) {
-        if let ConnectTransactionEvent::OnDisconnect { info } = &event {
+        if let ConnectTransactionEvent::OnDisconnect { info, .. } = &event {
             self.is_reconnecting = info.is_sme_reconnecting;
         };
         self.sink.send(event);
@@ -351,11 +358,11 @@ pub type ConnectTransactionStream = mpsc::UnboundedReceiver<ConnectTransactionEv
 
 #[derive(Debug, PartialEq)]
 pub enum ConnectTransactionEvent {
-    OnConnectResult { result: ConnectResult, is_reconnect: bool },
-    OnRoamResult { result: RoamResult },
-    OnDisconnect { info: fidl_sme::DisconnectInfo },
+    OnConnectResult { result: ConnectResult, is_reconnect: bool, wake_lease: Option<zx::EventPair> },
+    OnRoamResult { result: RoamResult, wake_lease: Option<zx::EventPair> },
+    OnDisconnect { info: fidl_sme::DisconnectInfo, wake_lease: Option<zx::EventPair> },
     OnSignalReport { ind: fidl_internal::SignalReportIndication },
-    OnRssiThresholdBreached { cur_rssi_dbm: i8 },
+    OnRssiThresholdBreached { cur_rssi_dbm: i8, wake_lease: Option<zx::EventPair> },
     OnChannelSwitched { info: fidl_internal::ChannelSwitchInfo },
 }
 
@@ -704,8 +711,10 @@ impl ClientSme {
             Ok(bss_description) => bss_description,
             Err(e) => {
                 error!("Failed converting FIDL BssDescription in ConnectRequest: {:?}", e);
-                connect_txn_sink
-                    .send_connect_result(SelectNetworkFailure::IncompatibleConnectRequest.into());
+                connect_txn_sink.send_connect_result(
+                    SelectNetworkFailure::IncompatibleConnectRequest.into(),
+                    None,
+                );
                 return connect_txn_stream;
             }
         };
@@ -723,7 +732,7 @@ impl ClientSme {
         {
             warn!("BSS is incompatible");
             connect_txn_sink
-                .send_connect_result(SelectNetworkFailure::IncompatibleConnectRequest.into());
+                .send_connect_result(SelectNetworkFailure::IncompatibleConnectRequest.into(), None);
             return connect_txn_stream;
         }
 
@@ -748,8 +757,10 @@ impl ClientSme {
                         bss_description.ssid, bss_description.bssid, error
                     )
                 );
-                connect_txn_sink
-                    .send_connect_result(SelectNetworkFailure::IncompatibleConnectRequest.into());
+                connect_txn_sink.send_connect_result(
+                    SelectNetworkFailure::IncompatibleConnectRequest.into(),
+                    None,
+                );
                 return connect_txn_stream;
             }
         };
@@ -1020,9 +1031,10 @@ impl super::Station for ClientSme {
                     }
                 }
             }
-            fidl_mlme::MlmeEvent::OnScheduledScanMatchesAvailable { txn_id, .. } => {
+            fidl_mlme::MlmeEvent::OnScheduledScanMatchesAvailable { txn_id, wake_lease } => {
                 self.scan_sched.on_scheduled_scan_matches_available(
                     txn_id,
+                    wake_lease,
                     &self.context.inspect,
                     &self.cfg,
                     &self.context.device_info,
@@ -1072,12 +1084,20 @@ impl super::Station for ClientSme {
     }
 }
 
-fn report_connect_finished(connect_txn_sink: &mut ConnectTransactionSink, result: ConnectResult) {
-    connect_txn_sink.send_connect_result(result);
+fn report_connect_finished(
+    connect_txn_sink: &mut ConnectTransactionSink,
+    result: ConnectResult,
+    wake_lease: Option<zx::EventPair>,
+) {
+    connect_txn_sink.send_connect_result(result, wake_lease);
 }
 
-fn report_roam_finished(connect_txn_sink: &mut ConnectTransactionSink, result: RoamResult) {
-    connect_txn_sink.send_roam_result(result);
+fn report_roam_finished(
+    connect_txn_sink: &mut ConnectTransactionSink,
+    result: RoamResult,
+    wake_lease: Option<zx::EventPair>,
+) {
+    connect_txn_sink.send_roam_result(result, wake_lease);
 }
 
 #[cfg(test)]
@@ -1779,19 +1799,34 @@ mod tests {
             result: fidl_mlme::ScanResult { txn_id: 1, timestamp_nanos: 1000, bss: bss.into() },
         });
 
+        let (_peer, wake_lease) = zx::EventPair::create();
+        let expected_koid = wake_lease.koid().unwrap();
         sme.on_mlme_event(fidl_mlme::MlmeEvent::OnScheduledScanMatchesAvailable {
             txn_id: 1,
-            wake_lease: None,
+            wake_lease: Some(wake_lease),
         });
 
         assert_matches!(
             session_event_stream.try_next(),
-            Ok(Some(scan_results)) => {
+            Ok(Some(ScheduledScanMatches { scan_results, wake_lease: Some(received_lease) })) => {
+                assert_eq!(received_lease.koid().unwrap(), expected_koid);
                 let results = wlan_common::scan::read_vmo(scan_results).unwrap();
                 assert_eq!(results.len(), 1);
                 let parsed_bss = wlan_common::bss::BssDescription::try_from(results[0].bss_description.clone()).unwrap();
                 assert_eq!(parsed_bss.ssid, Ssid::try_from("foo").unwrap());
             }
+        );
+
+        // Unknown txn_id drops the attached wake lease immediately.
+        let (orphan_peer, orphan_lease) = zx::EventPair::create();
+        sme.on_mlme_event(fidl_mlme::MlmeEvent::OnScheduledScanMatchesAvailable {
+            txn_id: 999,
+            wake_lease: Some(orphan_lease),
+        });
+        assert_eq!(
+            orphan_peer
+                .wait_one(zx::Signals::EVENTPAIR_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST),
+            zx::WaitResult::Ok(zx::Signals::EVENTPAIR_PEER_CLOSED)
         );
 
         sme.on_mlme_event(fidl_mlme::MlmeEvent::OnScheduledScanStoppedByFirmware { txn_id: 1 });
@@ -1845,7 +1880,7 @@ mod tests {
         // Verify session 1 receives results
         assert_matches!(
             session_event_stream1.try_next(),
-            Ok(Some(scan_results)) => {
+            Ok(Some(ScheduledScanMatches { scan_results, wake_lease: None })) => {
                 let results = wlan_common::scan::read_vmo(scan_results).unwrap();
                 assert_eq!(results.len(), 1);
                 let parsed_bss = wlan_common::bss::BssDescription::try_from(results[0].bss_description.clone()).unwrap();
@@ -1934,7 +1969,7 @@ mod tests {
         // User should get a message that connection failed
         assert_matches!(
             connect_txn_stream.try_recv(),
-            Ok(ConnectTransactionEvent::OnConnectResult { result, is_reconnect: false }) => {
+            Ok(ConnectTransactionEvent::OnConnectResult { result, is_reconnect: false, wake_lease: None }) => {
                 assert_eq!(result, SelectNetworkFailure::IncompatibleConnectRequest.into());
             }
         );
@@ -1958,7 +1993,7 @@ mod tests {
         // User should get a message that connection failed
         assert_matches!(
             connect_txn_stream.try_recv(),
-            Ok(ConnectTransactionEvent::OnConnectResult { result, is_reconnect: false }) => {
+            Ok(ConnectTransactionEvent::OnConnectResult { result, is_reconnect: false, wake_lease: None }) => {
                 assert_eq!(result, SelectNetworkFailure::IncompatibleConnectRequest.into());
             }
         );
@@ -1982,7 +2017,7 @@ mod tests {
         // User should get a message that connection failed
         assert_matches!(
             connect_txn_stream.try_recv(),
-            Ok(ConnectTransactionEvent::OnConnectResult { result, is_reconnect: false }) => {
+            Ok(ConnectTransactionEvent::OnConnectResult { result, is_reconnect: false, wake_lease: None }) => {
                 assert_eq!(result, SelectNetworkFailure::IncompatibleConnectRequest.into());
             }
         );
@@ -2042,7 +2077,7 @@ mod tests {
         // User should get a message that connection failed
         assert_matches!(
             connect_txn_stream.try_recv(),
-            Ok(ConnectTransactionEvent::OnConnectResult { result, is_reconnect: false }) => {
+            Ok(ConnectTransactionEvent::OnConnectResult { result, is_reconnect: false, wake_lease: None }) => {
                 assert_eq!(result, SelectNetworkFailure::IncompatibleConnectRequest.into());
             }
         );
@@ -2068,7 +2103,7 @@ mod tests {
         // User should get a message that connection failed
         assert_matches!(
             connect_txn_stream.try_recv(),
-            Ok(ConnectTransactionEvent::OnConnectResult { result, is_reconnect: false }) => {
+            Ok(ConnectTransactionEvent::OnConnectResult { result, is_reconnect: false, wake_lease: None }) => {
                 assert_eq!(result, SelectNetworkFailure::IncompatibleConnectRequest.into());
             }
         );
@@ -2098,7 +2133,7 @@ mod tests {
 
         assert_matches!(
             connect_txn_stream.try_recv(),
-            Ok(ConnectTransactionEvent::OnConnectResult { result, is_reconnect: false }) => {
+            Ok(ConnectTransactionEvent::OnConnectResult { result, is_reconnect: false, wake_lease: None }) => {
                 assert_eq!(result, SelectNetworkFailure::IncompatibleConnectRequest.into());
             }
         );
@@ -2117,7 +2152,7 @@ mod tests {
         ));
         assert_matches!(
             connect_txn_stream.try_recv(),
-            Ok(ConnectTransactionEvent::OnConnectResult { result, is_reconnect: false }) => {
+            Ok(ConnectTransactionEvent::OnConnectResult { result, is_reconnect: false, wake_lease: None }) => {
                 assert_eq!(result, SelectNetworkFailure::IncompatibleConnectRequest.into());
             }
         );
@@ -2131,7 +2166,7 @@ mod tests {
         ));
         assert_matches!(
             connect_txn_stream.try_recv(),
-            Ok(ConnectTransactionEvent::OnConnectResult { result, is_reconnect: false }) => {
+            Ok(ConnectTransactionEvent::OnConnectResult { result, is_reconnect: false, wake_lease: None }) => {
                 assert_eq!(result, SelectNetworkFailure::IncompatibleConnectRequest.into());
             }
         );
@@ -2145,7 +2180,7 @@ mod tests {
         ));
         assert_matches!(
             connect_txn_stream.try_recv(),
-            Ok(ConnectTransactionEvent::OnConnectResult { result, is_reconnect: false }) => {
+            Ok(ConnectTransactionEvent::OnConnectResult { result, is_reconnect: false, wake_lease: None }) => {
                 assert_eq!(result, SelectNetworkFailure::IncompatibleConnectRequest.into());
             }
         );
@@ -2176,7 +2211,7 @@ mod tests {
 
         assert_matches!(
             connect_txn_stream.try_recv(),
-            Ok(ConnectTransactionEvent::OnConnectResult { result, is_reconnect: false }) => {
+            Ok(ConnectTransactionEvent::OnConnectResult { result, is_reconnect: false, wake_lease: None }) => {
                 assert_eq!(result, SelectNetworkFailure::IncompatibleConnectRequest.into());
             }
         );
@@ -2208,7 +2243,8 @@ mod tests {
             connect_txn_stream1.try_recv(),
             Ok(ConnectTransactionEvent::OnConnectResult {
                 result: ConnectResult::Canceled,
-                is_reconnect: false
+                is_reconnect: false,
+                wake_lease: None,
             })
         );
 
@@ -2232,7 +2268,8 @@ mod tests {
             connect_txn_stream2.try_recv(),
             Ok(ConnectTransactionEvent::OnConnectResult {
                 result: ConnectResult::Canceled,
-                is_reconnect: false
+                is_reconnect: false,
+                wake_lease: None,
             })
         );
     }

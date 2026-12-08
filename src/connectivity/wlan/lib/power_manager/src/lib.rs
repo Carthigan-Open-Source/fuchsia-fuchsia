@@ -33,6 +33,12 @@ impl WakeLease {
         Self { _token: token }
     }
 
+    /// Consumes the `WakeLease` and returns the underlying wake lease token without duplicating
+    /// the handle.
+    pub fn into_token(self) -> fsystem::LeaseToken {
+        self._token
+    }
+
     /// Returns a duplicate handle to the underlying wake lease token so one-way FIDL senders can
     /// pass a wake baton to recipients without prematurely releasing the lease.
     pub fn duplicate_token(&self) -> Option<fsystem::LeaseToken> {
@@ -536,6 +542,28 @@ mod tests {
         );
 
         drop(duplicated);
+        assert_matches!(
+            server_token
+                .wait_one(zx::Signals::EVENTPAIR_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST),
+            zx::WaitResult::Ok(signals) if signals.contains(zx::Signals::EVENTPAIR_PEER_CLOSED)
+        );
+    }
+
+    #[test]
+    fn test_wake_lease_into_token_transfers_ownership() {
+        let (server_token, client_token) = fsystem::LeaseToken::create();
+        let expected_koid = client_token.koid().expect("client koid");
+        let lease = WakeLease::from_token(client_token);
+        let token = lease.into_token();
+
+        assert_eq!(token.koid().expect("token koid"), expected_koid);
+        assert_eq!(
+            server_token
+                .wait_one(zx::Signals::EVENTPAIR_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST),
+            zx::WaitResult::TimedOut(zx::Signals::empty())
+        );
+
+        drop(token);
         assert_matches!(
             server_token
                 .wait_one(zx::Signals::EVENTPAIR_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST),

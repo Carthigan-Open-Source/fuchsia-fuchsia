@@ -258,6 +258,18 @@ impl LinkState {
         }
     }
 
+    pub fn duplicate_wake_lease_token(&self) -> Option<zx::EventPair> {
+        match self {
+            Self::EstablishingRsna(state) => {
+                state.wake_lease.as_ref().and_then(wlan_power_manager::WakeLease::duplicate_token)
+            }
+            Self::LinkUpReconfiguring(state) => {
+                state.wake_lease.as_ref().and_then(wlan_power_manager::WakeLease::duplicate_token)
+            }
+            Self::Init(_) | Self::LinkUp(_) => None,
+        }
+    }
+
     pub fn disconnect(
         self,
     ) -> (Protection, Option<zx::MonotonicDuration>, Option<wlan_power_manager::WakeLease>) {

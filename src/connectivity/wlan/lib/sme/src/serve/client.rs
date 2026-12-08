@@ -313,8 +313,11 @@ async fn serve_sched_scan_session(
     loop {
         futures::select! {
             scan_results = session_stream.next() => {
-                if let Some(vmo) = scan_results {
-                    txn_handle.send_on_scheduled_scan_matches_available(vmo, None)?;
+                if let Some(matches) = scan_results {
+                    txn_handle.send_on_scheduled_scan_matches_available(
+                        matches.scan_results,
+                        matches.wake_lease,
+                    )?;
                 } else {
                     // Stream closed naturally (SME dropped sender because firmware stopped it).
                     txn_handle.shutdown_with_epitaph(Ok(()));
@@ -366,23 +369,28 @@ async fn serve_connect_txn_stream(
         loop {
             match connect_txn_stream.next().await {
                 Some(event) => match event {
-                    ConnectTransactionEvent::OnConnectResult { result, is_reconnect } => {
+                    ConnectTransactionEvent::OnConnectResult {
+                        result,
+                        is_reconnect,
+                        wake_lease,
+                    } => {
                         let connect_result = convert_connect_result(&result, is_reconnect);
-                        handle.send_on_connect_result(&connect_result, None)
+                        handle.send_on_connect_result(&connect_result, wake_lease)
                     }
-                    ConnectTransactionEvent::OnRoamResult { result } => {
+                    ConnectTransactionEvent::OnRoamResult { result, wake_lease } => {
                         let roam_result = convert_roam_result(&result);
-                        handle.send_on_roam_result(&roam_result, None)
+                        handle.send_on_roam_result(&roam_result, wake_lease)
                     }
-                    ConnectTransactionEvent::OnDisconnect { info } => {
-                        handle.send_on_disconnect(&info, None)
+                    ConnectTransactionEvent::OnDisconnect { info, wake_lease } => {
+                        handle.send_on_disconnect(&info, wake_lease)
                     }
                     ConnectTransactionEvent::OnSignalReport { ind } => {
                         handle.send_on_signal_report(&ind)
                     }
-                    ConnectTransactionEvent::OnRssiThresholdBreached { cur_rssi_dbm } => {
-                        handle.send_on_rssi_threshold_breached(cur_rssi_dbm, None)
-                    }
+                    ConnectTransactionEvent::OnRssiThresholdBreached {
+                        cur_rssi_dbm,
+                        wake_lease,
+                    } => handle.send_on_rssi_threshold_breached(cur_rssi_dbm, wake_lease),
                     ConnectTransactionEvent::OnChannelSwitched { info } => {
                         handle.send_on_channel_switched(&info)
                     }
@@ -490,7 +498,7 @@ fn convert_roam_result(result: &RoamResult) -> fidl_sme::RoamResult {
 mod tests {
     use super::*;
     use crate::client::{ConnectFailure, EstablishRsnaFailure, EstablishRsnaFailureReason};
-    use crate::test_utils;
+    use crate::{Station, test_utils};
     use assert_matches::assert_matches;
     use fidl::endpoints::create_proxy_and_stream;
     use fidl_fuchsia_wlan_internal as fidl_internal;
@@ -504,8 +512,8 @@ mod tests {
     use rand::prelude::ThreadRng;
     use std::pin::pin;
     use test_case::test_case;
-    use wlan_common::random_bss_description;
     use wlan_common::scan::{self, Incompatible};
+    use wlan_common::{fake_bss_description, random_bss_description};
     use wlan_rsn::auth;
 
     #[test]
@@ -680,11 +688,13 @@ mod tests {
             serve_connect_txn_stream(Some(fidl_connect_txn_handle), sme_connect_txn_stream);
         let mut test_fut = pin!(test_fut);
 
-        // Test sending OnConnectResult
+        // Test sending OnConnectResult with wake lease
+        let (connect_lease, connect_lease_peer) = zx::EventPair::create();
         sme_proxy
             .unbounded_send(ConnectTransactionEvent::OnConnectResult {
                 result: ConnectResult::Success,
                 is_reconnect: true,
+                wake_lease: Some(connect_lease),
             })
             .expect("expect sending ConnectTransactionEvent to succeed");
         assert_matches!(exec.run_until_stalled(&mut test_fut), Poll::Pending);
@@ -697,11 +707,41 @@ mod tests {
                     is_credential_rejected: false,
                     is_reconnect: true,
                 },
-                wake_lease: None,
+                wake_lease: Some(received_lease),
+            } => {
+                assert_eq!(
+                    received_lease.koid().unwrap(),
+                    connect_lease_peer.basic_info().unwrap().related_koid,
+                );
             }
         );
 
-        // Test sending OnDisconnect
+        // Test sending OnRoamResult with wake lease
+        let (roam_lease, roam_lease_peer) = zx::EventPair::create();
+        let roam_bss = wlan_common::fake_bss_description!(Open);
+        sme_proxy
+            .unbounded_send(ConnectTransactionEvent::OnRoamResult {
+                result: RoamResult::Success(Box::new(roam_bss.clone())),
+                wake_lease: Some(roam_lease),
+            })
+            .expect("expect sending ConnectTransactionEvent to succeed");
+        assert_matches!(exec.run_until_stalled(&mut test_fut), Poll::Pending);
+        let event = assert_matches!(poll_stream_fut(&mut exec, &mut fidl_client_fut), Poll::Ready(Some(Ok(event))) => event);
+        assert_matches!(
+            event,
+            fidl_sme::ConnectTransactionEvent::OnRoamResult {
+                result: roam_result,
+                wake_lease: Some(received_lease),
+            } => {
+                assert_eq!(roam_result.bssid, roam_bss.bssid.to_array());
+                assert_eq!(
+                    received_lease.koid().unwrap(),
+                    roam_lease_peer.basic_info().unwrap().related_koid,
+                );
+            }
+        );
+
+        // Test sending OnDisconnect with wake lease
         let input_info = fidl_sme::DisconnectInfo {
             is_sme_reconnecting: true,
             disconnect_source: fidl_sme::DisconnectSource::Mlme(fidl_sme::DisconnectCause {
@@ -709,8 +749,12 @@ mod tests {
                 mlme_event_name: fidl_sme::DisconnectMlmeEventName::DeauthenticateIndication,
             }),
         };
+        let (disconnect_lease, disconnect_lease_peer) = zx::EventPair::create();
         sme_proxy
-            .unbounded_send(ConnectTransactionEvent::OnDisconnect { info: input_info })
+            .unbounded_send(ConnectTransactionEvent::OnDisconnect {
+                info: input_info,
+                wake_lease: Some(disconnect_lease),
+            })
             .expect("expect sending ConnectTransactionEvent to succeed");
         assert_matches!(exec.run_until_stalled(&mut test_fut), Poll::Pending);
         let event = assert_matches!(poll_stream_fut(&mut exec, &mut fidl_client_fut), Poll::Ready(Some(Ok(event))) => event);
@@ -718,9 +762,13 @@ mod tests {
             event,
             fidl_sme::ConnectTransactionEvent::OnDisconnect {
                 info: output_info,
-                wake_lease: None,
+                wake_lease: Some(received_lease),
             } => {
                 assert_eq!(input_info, output_info);
+                assert_eq!(
+                    received_lease.koid().unwrap(),
+                    disconnect_lease_peer.basic_info().unwrap().related_koid,
+                );
             }
         );
 
@@ -1031,14 +1079,89 @@ mod tests {
         let mut serve_fut = pin!(serve_connect_txn_stream(Some(handle), stream));
         let mut event_stream = txn_proxy.take_event_stream();
 
-        sink.send(ConnectTransactionEvent::OnRssiThresholdBreached { cur_rssi_dbm: -75 });
+        let (wake_lease, wake_lease_peer) = zx::EventPair::create();
+        sink.send(ConnectTransactionEvent::OnRssiThresholdBreached {
+            cur_rssi_dbm: -75,
+            wake_lease: Some(wake_lease),
+        });
         assert_matches!(exec.run_until_stalled(&mut serve_fut), Poll::Pending);
         assert_matches!(
             exec.run_until_stalled(&mut event_stream.next()),
             Poll::Ready(Some(Ok(fidl_sme::ConnectTransactionEvent::OnRssiThresholdBreached {
                 cur_rssi_dbm: -75,
-                wake_lease: None,
-            })))
+                wake_lease: Some(received_lease),
+            }))) => {
+                assert_eq!(
+                    received_lease.koid().unwrap(),
+                    wake_lease_peer.basic_info().unwrap().related_koid,
+                );
+            }
+        );
+    }
+
+    #[test]
+    fn test_serve_sched_scan_session_forwards_wake_lease() {
+        let mut exec = fasync::TestExecutor::new();
+        let inspector = fuchsia_inspect::Inspector::default();
+        let (sme, _mlme_sink, mut mlme_stream, _time_stream) = client_sme::ClientSme::new(
+            client_sme::ClientConfig::default(),
+            test_utils::fake_device_info([0; 6].into()),
+            inspector.clone(),
+            inspector.root().create_child("sme"),
+            wlan_common::test_utils::fake_features::fake_security_support(),
+            wlan_common::test_utils::fake_features::fake_spectrum_management_support_empty(),
+            Arc::new(()),
+        );
+        let sme = Mutex::new(sme);
+
+        let (proxy, mut stream) = create_proxy_and_stream::<fidl_sme::ClientSmeMarker>();
+        let (txn_proxy, txn_server) =
+            fidl::endpoints::create_proxy::<fidl_sme::ScheduledScanTransactionMarker>();
+        let mut start_fut =
+            proxy.start_scheduled_scan(&fidl_common::ScheduledScanRequest::default(), txn_server);
+
+        let req = assert_matches!(
+            exec.run_until_stalled(&mut stream.next()),
+            Poll::Ready(Some(Ok(req))) => req
+        );
+        let mut handle_fut = pin!(handle_fidl_request(&sme, req));
+        assert_matches!(exec.run_until_stalled(&mut handle_fut), Poll::Pending);
+
+        let txn_id = assert_matches!(
+            exec.run_until_stalled(&mut mlme_stream.next()),
+            Poll::Ready(Some(crate::MlmeRequest::StartScheduledScan(mlme_req, responder))) => {
+                responder.respond(Ok(()));
+                mlme_req.txn_id
+            }
+        );
+        assert_matches!(exec.run_until_stalled(&mut handle_fut), Poll::Pending);
+        assert_matches!(exec.run_until_stalled(&mut start_fut), Poll::Ready(Ok(Ok(()))));
+
+        let bss = fake_bss_description!(Open, ssid: ieee80211::Ssid::try_from("pno").unwrap());
+        sme.lock().on_mlme_event(fidl_mlme::MlmeEvent::OnScanResult {
+            result: fidl_mlme::ScanResult { txn_id, timestamp_nanos: 1000, bss: bss.into() },
+        });
+        let (wake_lease, wake_lease_peer) = zx::EventPair::create();
+        sme.lock().on_mlme_event(fidl_mlme::MlmeEvent::OnScheduledScanMatchesAvailable {
+            txn_id,
+            wake_lease: Some(wake_lease),
+        });
+
+        assert_matches!(exec.run_until_stalled(&mut handle_fut), Poll::Pending);
+        let mut txn_events = txn_proxy.take_event_stream();
+        assert_matches!(
+            exec.run_until_stalled(&mut txn_events.next()),
+            Poll::Ready(Some(Ok(
+                fidl_sme::ScheduledScanTransactionEvent::OnScheduledScanMatchesAvailable {
+                    scan_results: _,
+                    wake_lease: Some(received_lease),
+                }
+            ))) => {
+                assert_eq!(
+                    received_lease.koid().unwrap(),
+                    wake_lease_peer.basic_info().unwrap().related_koid,
+                );
+            }
         );
     }
 
