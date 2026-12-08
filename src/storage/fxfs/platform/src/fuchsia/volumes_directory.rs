@@ -5386,8 +5386,14 @@ mod tests {
     async fn test_admin_shutdown_concurrent_with_volume_lifecycle() {
         const NUM_VOLUMES: usize = 4;
         const ITERATIONS: usize = 40;
+        // Rapid volume create/delete cycles pad the journal on each post-delete sync and transfer
+        // tombstoned `StoreInfo` blocks and 4x journal reservations into `metadata_reservation`
+        // until background compaction reconciles it. Use 16 MiB so foreground tasks cannot
+        // transiently exhaust the device before `check_journal_space` throttles at
+        // `2 * DEFAULT_RECLAIM_SIZE`.
+        const BLOCK_COUNT: u64 = 32768;
 
-        let (filesystem, volumes_directory) = test_setup().await;
+        let (filesystem, volumes_directory) = test_setup_with_blocks(BLOCK_COUNT).await;
         let tasks = (0..NUM_VOLUMES).map(|i| {
             let volumes_directory = volumes_directory.clone();
             let name = format!("vol_{i}");
