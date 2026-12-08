@@ -36,6 +36,7 @@ rustc_library(
         "//sdk/rust/zx-types",
         "//src/developer/ffx/config:lib",
         "//src/developer/ffx/lib/fho:lib",
+        "//src/developer/ffx/lib/safe_string:lib",
         "//src/developer/ffx/lib/symbol-index:lib",
         "//src/developer/ffx/lib/target/holders:lib",
         "//src/developer/ffx/lib/writer:lib",

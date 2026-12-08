@@ -7,6 +7,7 @@
 use crate::{Writer, processes_data};
 use anyhow::Result;
 use processes_data::processed;
+use safe_string::TermSafe;
 use std::io::Write;
 use zx_types;
 
@@ -18,7 +19,7 @@ pub fn pretty_print_processes_data(
     writeln!(w, "Total processes found:    {}", processes_data.processes_count)?;
     writeln!(w)?;
     for process in processes_data.processes {
-        writeln!(w, "Process name:             {}", process.name)?;
+        writeln!(w, "Process name:             {}", TermSafe::from_str_escaped(&process.name))?;
         writeln!(w, "Process koid:             {}", process.koid)?;
         writeln!(w, "Total objects:            {}", process.objects_count)?;
         for objects_by_type in process.objects {
@@ -87,7 +88,7 @@ pub fn pretty_print_processes_name_and_koid(
     writeln!(w, "Total processes found:    {}", processes_data.processes_count)?;
     writeln!(w, "Koid:    Name:")?;
     for process in processes_data.processes {
-        writeln!(w, "{:6}   {}", process.koid, process.name)?;
+        writeln!(w, "{:6}   {}", process.koid, TermSafe::from_str_escaped(&process.name))?;
     }
     Ok(())
 }
@@ -106,4 +107,60 @@ pub fn pretty_print_invalid_koids(
     writeln!(w, "Please input koids that correspond to existing processes.")?;
     writeln!(w, "Use the 'list' subcommand to view a list of all processes and their koid.")?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::processes_data::raw;
+    use ffx_writer::TestBuffers;
+    use pretty_assertions::assert_eq;
+
+    const EVIL_NAME: &str = "evil\x1b[31m\nfake\r\u{009b}2J\x7f-日本語";
+    const ESCAPED_NAME: &str = "evil\\u{1b}[31m\\nfake\\r\\u{9b}2J\\u{7f}-日本語";
+
+    fn sample_process_data() -> processed::ProcessesData {
+        processed::ProcessesData::from(raw::ProcessesData {
+            processes: vec![raw::Process {
+                koid: 123,
+                name: EVIL_NAME.to_string(),
+                objects: vec![],
+            }],
+        })
+    }
+
+    #[fuchsia::test]
+    fn pretty_print_processes_data_escapes_process_name() {
+        let buffers = TestBuffers::default();
+        let writer = Writer::new_test(None, &buffers);
+        pretty_print_processes_data(writer, sample_process_data())
+            .expect("pretty_print_processes_data");
+        assert_eq!(
+            buffers.into_stdout_str(),
+            format!(
+                "Total processes found:    1\n\
+                 \n\
+                 Process name:             {ESCAPED_NAME}\n\
+                 Process koid:             123\n\
+                 Total objects:            0\n\
+                 ===========================================================================\n\
+                 \n"
+            )
+        );
+    }
+
+    #[fuchsia::test]
+    fn pretty_print_processes_name_and_koid_escapes_process_name() {
+        let buffers = TestBuffers::default();
+        let writer = Writer::new_test(None, &buffers);
+        pretty_print_processes_name_and_koid(writer, sample_process_data())
+            .expect("pretty_print_processes_name_and_koid");
+        assert_eq!(
+            buffers.into_stdout_str(),
+            format!(
+                concat!("Total processes found:    1\n", "Koid:    Name:\n", "   123   {}\n",),
+                ESCAPED_NAME
+            )
+        );
+    }
 }

@@ -22,6 +22,7 @@ use fho::{FfxMain, FfxTool};
 use fuchsia_map::json;
 use futures::AsyncReadExt;
 use processes_data::{processed, raw};
+use safe_string::TermSafe;
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
@@ -213,7 +214,7 @@ async fn tree_subcommand(
                 write!(w, "  ")?;
             }
             let symbol = get_symbol_for_task_type(&task.task_type);
-            writeln!(w, "{}: {:<6} {}", symbol, task.koid, task.name)?;
+            writeln!(w, "{}: {:<6} {}", symbol, task.koid, TermSafe::from_str_escaped(&task.name))?;
         }
     }
 
@@ -325,22 +326,46 @@ fn write_symbolized_stack_traces(
     stdin.write_all(stack_trace.as_bytes())?;
     stdin.write_all(BARRIER.as_bytes())?;
 
-    loop {
-        let mut stdout_buf = String::default();
-        match stdout.read_line(&mut stdout_buf) {
-            Ok(_) => {}
-            Err(e) => {
-                log::warn!("reading from symbolizer stdout failed: {}", e);
-                continue;
-            }
-        }
-
-        if stdout_buf.as_str() == BARRIER {
-            break;
-        }
-        write!(w, "{}", stdout_buf)?;
+    let saw_barrier = copy_symbolized_lines(&mut stdout, &mut w)?;
+    drop(stdin);
+    let status = cmd.wait().context("waiting for symbolizer")?;
+    if !saw_barrier {
+        anyhow::bail!("symbolizer exited before completing output (status: {status})");
     }
     Ok(())
+}
+
+/// Copies lines from `reader` into `writer`, escaping terminal control characters until `BARRIER`
+/// is encountered. Returns `Ok(true)` if `BARRIER` was seen, or `Ok(false)` on premature EOF.
+///
+/// Uses raw byte reads with lossy UTF-8 decoding so corrupt non-UTF-8 symbolizer output does not
+/// abort or truncate remaining frames, while propagating genuine I/O errors.
+fn copy_symbolized_lines<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> Result<bool> {
+    let mut stdout_buf = Vec::new();
+    loop {
+        stdout_buf.clear();
+        let bytes_read =
+            reader.read_until(b'\n', &mut stdout_buf).context("reading from symbolizer stdout")?;
+        if bytes_read == 0 {
+            return Ok(false);
+        }
+        let line = String::from_utf8_lossy(&stdout_buf);
+        if line.as_ref() == BARRIER {
+            return Ok(true);
+        }
+        write_escaped_line(writer, &line)?;
+    }
+}
+
+/// Writes a single line read via `BufRead::read_line`, escaping all terminal control characters
+/// via [`TermSafe::from_str_escaped`] while preserving only a single trailing `'\n'` terminator
+/// (embedded `'\n'`, `'\r'`, and other control characters remain escaped).
+fn write_escaped_line<W: Write>(w: &mut W, line: &str) -> std::io::Result<()> {
+    if let Some(body) = line.strip_suffix('\n') {
+        writeln!(w, "{}", TermSafe::from_str_escaped(body))
+    } else {
+        write!(w, "{}", TermSafe::from_str_escaped(line))
+    }
 }
 
 #[cfg(test)]
@@ -443,5 +468,102 @@ mod tests {
         let processes_data =
             get_processes_data(query_proxy).await.expect("failed to get processes_data");
         assert_eq!(processes_data, *EXPECTED_PROCESSES_DATA);
+    }
+
+    #[fuchsia::test]
+    async fn tree_subcommand_escapes_human_and_preserves_json() {
+        let raw_name = "evil\x1b[31m\nfake\r\u{009b}2J\x7f-日本語";
+        let tasks = raw::TasksData {
+            tasks: vec![raw::Task {
+                depth: 1,
+                koid: 42,
+                parent_koid: 1,
+                task_type: "process".to_string(),
+                name: raw_name.to_string(),
+            }],
+        };
+        let payload = serde_json::to_vec(&tasks).unwrap();
+        let scope = fuchsia_async::Scope::new();
+        let make_proxy = |scope: &fuchsia_async::Scope, data: Vec<u8>| -> QueryProxy {
+            let client = fdomain_local::local_client_empty();
+            let handle = scope.to_handle();
+            fake_proxy(client, move |request| match request {
+                QueryRequest::WriteJsonTaskHierarchyData { socket, .. } => {
+                    let bytes = data.clone();
+                    handle.spawn_local(async move {
+                        socket.fdomain_write_all(&bytes).await.unwrap();
+                    });
+                }
+                _ => unreachable!(),
+            })
+        };
+
+        let human_buf = ffx_writer::TestBuffers::default();
+        let human_writer = MachineWriter::new_test(None, &human_buf);
+        tree_subcommand(make_proxy(&scope, payload.clone()), human_writer, true)
+            .await
+            .expect("tree human output");
+        pretty_assertions::assert_eq!(
+            human_buf.into_stdout_str(),
+            "  p: 42     evil\\u{1b}[31m\\nfake\\r\\u{9b}2J\\u{7f}-日本語\n"
+        );
+
+        let json_buf = ffx_writer::TestBuffers::default();
+        let json_writer = MachineWriter::new_test(Some(ffx_writer::Format::Json), &json_buf);
+        tree_subcommand(make_proxy(&scope, payload), json_writer, true)
+            .await
+            .expect("tree json output");
+        let parsed: raw::TasksData =
+            serde_json::from_str(&json_buf.into_stdout_str()).expect("valid tasks json");
+        pretty_assertions::assert_eq!(parsed, tasks);
+    }
+
+    #[fuchsia::test]
+    fn write_escaped_line_preserves_trailing_newline() {
+        let mut out = Vec::new();
+        write_escaped_line(&mut out, "frame\x1b[31m\r\x07\n").unwrap();
+        write_escaped_line(&mut out, "a\nb\n").unwrap();
+        write_escaped_line(&mut out, "\n").unwrap();
+        write_escaped_line(&mut out, "").unwrap();
+        write_escaped_line(&mut out, "clean-日本語\n").unwrap();
+        write_escaped_line(&mut out, "tail\u{009b}H").unwrap();
+        pretty_assertions::assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "frame\\u{1b}[31m\\r\\u{7}\na\\nb\n\nclean-日本語\ntail\\u{9b}H"
+        );
+    }
+
+    #[fuchsia::test]
+    fn copy_symbolized_lines_handles_barrier_invalid_utf8_eof_and_io_error() {
+        let mut input = Vec::new();
+        input.extend_from_slice(b"frame0 \x1b[31m\n");
+        input.extend_from_slice(b"bad-utf8 \xff\xfe\x07\n");
+        input.extend_from_slice(BARRIER.as_bytes());
+        input.extend_from_slice(b"ignored after barrier\n");
+        let mut out = Vec::new();
+        let saw_barrier =
+            copy_symbolized_lines(&mut std::io::Cursor::new(&input), &mut out).unwrap();
+        assert!(saw_barrier);
+        pretty_assertions::assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "frame0 \\u{1b}[31m\nbad-utf8 \u{fffd}\u{fffd}\\u{7}\n"
+        );
+
+        let mut eof_out = Vec::new();
+        let saw_eof_barrier =
+            copy_symbolized_lines(&mut std::io::Cursor::new(b"partial\x1b[2J\n"), &mut eof_out)
+                .unwrap();
+        assert!(!saw_eof_barrier);
+        pretty_assertions::assert_eq!(String::from_utf8(eof_out).unwrap(), "partial\\u{1b}[2J\n");
+
+        struct FailingReader;
+        impl std::io::Read for FailingReader {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "pipe broken"))
+            }
+        }
+        let mut err_reader = BufReader::new(FailingReader);
+        let mut err_out = Vec::new();
+        assert!(copy_symbolized_lines(&mut err_reader, &mut err_out).is_err());
     }
 }
