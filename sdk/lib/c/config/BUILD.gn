@@ -22,7 +22,10 @@ no_floating_point = toolchain_variant.tags + [ "no-floating-point" ] -
 #
 #   * bad_macros
 #     - Optional: Maps $config_json (cmake) names to macro names where llvm-libc
-#     needs cleanup to harmonize all the spellings.
+#     needs cleanup to harmonize all the spellings.  Names not listed here are
+#     assumed to use the common pattern of a "LIBC_COPT_..." macro for the
+#     "LIBC_CONF_..." cmake name.  Map a name to itself if the code uses the
+#     "LIBC_CONF_..." name directly as the macro name.
 #     - Type: scope(string -> string)
 #
 #  * set
@@ -184,7 +187,10 @@ config_categories = [
   },
   {
     name = "wctype"
-    set = [ "LIBC_CONF_WCTYPE_MODE" ]
+    bad_macros = {
+      LIBC_CONF_WCTYPE_MODE = "LIBC_CONF_WCTYPE_MODE"
+    }
+    set = [ "LIBC_CONF_WCTYPE_MODE=LIBC_WCTYPE_MODE_UTF8" ]
     unset = []
     moot = []
   },
@@ -252,16 +258,14 @@ foreach(category, config_categories) {
               {
                 split = string_split(option, "=")
                 name = split[0]
-                macro = name
+
+                # Common bad macro pattern not spelled out in bad_macros.
+                macro = string_replace(name, "LIBC_CONF_", "LIBC_COPT_")
                 if (defined(category.bad_macros)) {
                   bad = category.bad_macros
-                  if (defined(bad[macro])) {
-                    macro = bad[macro]
+                  if (defined(bad[name])) {
+                    macro = bad[name]
                   }
-                }
-                if (macro == name) {
-                  # Common bad macro pattern not spelled out in bad_macros.
-                  macro = string_replace(name, "LIBC_CONF_", "LIBC_COPT_")
                 }
                 pieces = []
                 foreach(piece, split) {

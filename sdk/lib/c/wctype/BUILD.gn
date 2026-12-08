@@ -29,6 +29,12 @@ llvm_libc_source_set("wctype") {
   functions += preempt_header_functions
 
   deps = [ ":support" ]
+  test_deps = [ ":unicode-mode-test" ]
+}
+
+libc_test("unicode-mode-test") {
+  sources = [ "unicode-mode-test.cc" ]
+  deps = [ ":wctype.testonly" ]
 }
 
 llvm_libc_source_set("support") {
