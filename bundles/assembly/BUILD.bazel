@@ -536,7 +536,7 @@ assembly_input_bundle(
         },
         {
             "set": "bootfs",
-            "package_target": "//bundles/assembly/bazel_inputs/src/devices/usb/drivers/usb-hub:package",
+            "package_target": "//src/devices/usb/drivers/usb-hub:package",
             "driver_components": ["meta/usb-hub.cm"],
         },
         {
