@@ -43,11 +43,12 @@ use starnix_uapi::{
     perf_event_read_format_PERF_FORMAT_GROUP, perf_event_read_format_PERF_FORMAT_ID,
     perf_event_read_format_PERF_FORMAT_LOST, perf_event_read_format_PERF_FORMAT_TOTAL_TIME_ENABLED,
     perf_event_read_format_PERF_FORMAT_TOTAL_TIME_RUNNING,
-    perf_event_sample_format_PERF_SAMPLE_CALLCHAIN, perf_event_sample_format_PERF_SAMPLE_ID,
-    perf_event_sample_format_PERF_SAMPLE_IDENTIFIER, perf_event_sample_format_PERF_SAMPLE_IP,
-    perf_event_sample_format_PERF_SAMPLE_PERIOD, perf_event_sample_format_PERF_SAMPLE_READ,
-    perf_event_sample_format_PERF_SAMPLE_REGS_USER,
-    perf_event_sample_format_PERF_SAMPLE_STACK_USER, perf_event_sample_format_PERF_SAMPLE_TID,
+    perf_event_sample_format_PERF_SAMPLE_CALLCHAIN, perf_event_sample_format_PERF_SAMPLE_CPU,
+    perf_event_sample_format_PERF_SAMPLE_ID, perf_event_sample_format_PERF_SAMPLE_IDENTIFIER,
+    perf_event_sample_format_PERF_SAMPLE_IP, perf_event_sample_format_PERF_SAMPLE_PERIOD,
+    perf_event_sample_format_PERF_SAMPLE_READ, perf_event_sample_format_PERF_SAMPLE_REGS_USER,
+    perf_event_sample_format_PERF_SAMPLE_STACK_USER,
+    perf_event_sample_format_PERF_SAMPLE_STREAM_ID, perf_event_sample_format_PERF_SAMPLE_TID,
     perf_event_sample_format_PERF_SAMPLE_TIME, perf_event_type_PERF_RECORD_LOST,
     perf_event_type_PERF_RECORD_SAMPLE, tid_t,
 };
@@ -67,9 +68,14 @@ static READ_FORMAT_ID_GENERATOR: AtomicU64 = AtomicU64::new(0);
 // resize it when mapped.
 // TODO(https://fxbug.dev/540986386): Support dynamic resizing or pass the requested size.
 const ESTIMATED_MMAP_BUFFER_SIZE: u64 = 16 * 1024 * 1024;
-// Size of a PERF_RECORD_LOST record in bytes:
+// Fixed prefix size of a PERF_RECORD_LOST record in bytes:
 // perf_event_header (8) + sample_id (8) + lost_events (8) = 24.
-const LOST_RECORD_SIZE: u64 = 24;
+// When `attr.sample_id_all` is set, up to 6 trailing `struct sample_id` u64
+// slots (TID, TIME, ID, STREAM_ID, CPU, IDENTIFIER = 48 bytes) follow.
+const LOST_RECORD_BASE_SIZE: usize = std::mem::size_of::<LostRecord>();
+const LOST_RECORD_MAX_FOOTER_SIZE: usize = 6 * std::mem::size_of::<u64>();
+const LOST_RECORD_MAX_SIZE: usize = LOST_RECORD_BASE_SIZE + LOST_RECORD_MAX_FOOTER_SIZE;
+const _: () = assert!(LOST_RECORD_BASE_SIZE == 24);
 // Register indices in the profiler's register capture block.
 const AARCH64_REG_PC: usize = 32;
 const AARCH64_REG_SP: usize = 31;
@@ -497,17 +503,50 @@ impl FileOps for PerfEventFile {
 //    succeeded, or 0). The caller uses this returned length to increment the
 //    VMO write offset and update `data_head`, meaning failed writes are
 //    effectively skipped and not exposed to the reader.
+/// Immutable per-event sampling settings passed into record encoding.
+#[derive(Debug, Clone, Copy, Default)]
+struct RecordOptions {
+    sample_type: u64,
+    sample_id_all: bool,
+    sample_period: u64,
+    read_format: u64,
+    sample_regs_user: u64,
+    sample_stack_user: u64,
+}
+
+/// Per-event identifiers written into sample records and `PERF_RECORD_LOST` footers.
+#[derive(Debug, Clone, Copy, Default)]
+struct SampleIds {
+    sample_id: u64,
+    stream_id: u64,
+}
+
+const SAMPLE_ID_ALL_MASK: u64 = perf_event_sample_format_PERF_SAMPLE_TID as u64
+    | perf_event_sample_format_PERF_SAMPLE_TIME as u64
+    | perf_event_sample_format_PERF_SAMPLE_ID as u64
+    | perf_event_sample_format_PERF_SAMPLE_STREAM_ID as u64
+    | perf_event_sample_format_PERF_SAMPLE_CPU as u64
+    | perf_event_sample_format_PERF_SAMPLE_IDENTIFIER as u64;
+
+fn lost_record_len(sample_type: u64, sample_id_all: bool) -> usize {
+    let footer_fields =
+        if sample_id_all { (sample_type & SAMPLE_ID_ALL_MASK).count_ones() } else { 0 };
+    LOST_RECORD_BASE_SIZE + (footer_fields as usize) * std::mem::size_of::<u64>()
+}
+
 fn write_record_to_vmo(
     perf_record_sample: PerfRecordSample<'_>,
     perf_data_vmo: &zx::Vmo,
-    sample_type: u64,
-    sample_id: u64,
-    sample_period: u64,
-    read_format: u64,
+    options: &RecordOptions,
+    ids: SampleIds,
     head: u64,
     metadata: &PerfMetadataValue,
     lost_events: &mut u64,
 ) -> u64 {
+    let sample_type = options.sample_type;
+    let sample_id = ids.sample_id;
+    let sample_period = options.sample_period;
+    let read_format = options.read_format;
     let ring_buffer_size = metadata.data_size;
     if ring_buffer_size == 0 {
         return 0;
@@ -676,26 +715,31 @@ fn write_record_to_vmo(
 
     let mut bytes_written: u64 = 0;
 
-    // If records were dropped earlier, surface a PERF_RECORD_LOST record as
-    // soon as there is room for it alongside the current sample.
-    if *lost_events > 0 && free_space >= record_len as u64 + LOST_RECORD_SIZE {
-        let lost_header = perf_event_header {
-            type_: perf_event_type_PERF_RECORD_LOST,
-            misc: 0,
-            size: LOST_RECORD_SIZE as u16,
-        };
-        let lost_record = LostRecord { header: lost_header, sample_id, lost_events: *lost_events };
+    // If records were dropped earlier, surface a PERF_RECORD_LOST record as soon as there is room
+    // for it alongside the current sample. Unlike Linux's `__perf_output_begin` (which reserves
+    // space for the lost record before the sample and drops the sample if both do not fit),
+    // Starnix keeps a sample that fits on its own and defers PERF_RECORD_LOST until space frees up.
+    let lost_len = lost_record_len(sample_type, options.sample_id_all);
+    if *lost_events > 0 && free_space >= record_len as u64 + lost_len as u64 {
+        let (lost_bytes, built_len) = build_lost_record(
+            *lost_events,
+            sample_type,
+            options.sample_id_all,
+            &perf_record_sample,
+            ids,
+        );
+        debug_assert_eq!(built_len, lost_len);
         if write_circular(
             perf_data_vmo,
             metadata.data_offset,
             ring_buffer_size,
             head,
-            lost_record.as_bytes(),
+            &lost_bytes[..lost_len],
         )
         .is_ok()
         {
             *lost_events = 0;
-            bytes_written += LOST_RECORD_SIZE;
+            bytes_written += lost_len as u64;
         }
     }
 
@@ -717,6 +761,55 @@ fn write_record_to_vmo(
             bytes_written
         }
     }
+}
+
+// Builds a `PERF_RECORD_LOST` record in a stack buffer, appending the trailing
+// `struct sample_id` footer in `perf_event_open(2)` ABI order when
+// `sample_id_all` is enabled.
+fn build_lost_record(
+    lost_events: u64,
+    sample_type: u64,
+    sample_id_all: bool,
+    perf_record_sample: &PerfRecordSample<'_>,
+    ids: SampleIds,
+) -> ([u8; LOST_RECORD_MAX_SIZE], usize) {
+    let mut buf = [0u8; LOST_RECORD_MAX_SIZE];
+    let mut len = LOST_RECORD_BASE_SIZE;
+    if sample_id_all {
+        if (sample_type & perf_event_sample_format_PERF_SAMPLE_TID as u64) != 0 {
+            buf[len..len + 4].copy_from_slice(&perf_record_sample.pid.unwrap_or(0).to_ne_bytes());
+            buf[len + 4..len + 8]
+                .copy_from_slice(&perf_record_sample.tid.unwrap_or(0).to_ne_bytes());
+            len += 8;
+        }
+        if (sample_type & perf_event_sample_format_PERF_SAMPLE_TIME as u64) != 0 {
+            let time = perf_record_sample.time.into_nanos() as u64;
+            buf[len..len + 8].copy_from_slice(&time.to_ne_bytes());
+            len += 8;
+        }
+        if (sample_type & perf_event_sample_format_PERF_SAMPLE_ID as u64) != 0 {
+            buf[len..len + 8].copy_from_slice(&ids.sample_id.to_ne_bytes());
+            len += 8;
+        }
+        if (sample_type & perf_event_sample_format_PERF_SAMPLE_STREAM_ID as u64) != 0 {
+            buf[len..len + 8].copy_from_slice(&ids.stream_id.to_ne_bytes());
+            len += 8;
+        }
+        if (sample_type & perf_event_sample_format_PERF_SAMPLE_CPU as u64) != 0 {
+            // Profiler FXT records carry no CPU ID, so report cpu = 0 (and res = 0); `buf` is
+            // already zero-initialized.
+            len += 8;
+        }
+        if (sample_type & perf_event_sample_format_PERF_SAMPLE_IDENTIFIER as u64) != 0 {
+            buf[len..len + 8].copy_from_slice(&ids.sample_id.to_ne_bytes());
+            len += 8;
+        }
+    }
+    let lost_header =
+        perf_event_header { type_: perf_event_type_PERF_RECORD_LOST, misc: 0, size: len as u16 };
+    let lost_record = LostRecord { header: lost_header, sample_id: ids.sample_id, lost_events };
+    buf[..LOST_RECORD_BASE_SIZE].copy_from_slice(lost_record.as_bytes());
+    (buf, len)
 }
 
 // Writes `data` into the ring buffer's data area at the position
@@ -867,12 +960,8 @@ fn process_fxt_record(
     record: TraceRecord,
     seq_lock_wrapper: &SeqLock<PerfMetadataHeader, PerfMetadataValue>,
     perf_data_vmo: &zx::Vmo,
-    sample_type: u64,
-    sample_id: u64,
-    sample_period: u64,
-    read_format: u64,
-    sample_regs_user: u64,
-    sample_stack_user: u64,
+    options: &RecordOptions,
+    ids: SampleIds,
     koid_session: Option<&PidKoidSession>,
     vmo_write_offset: &mut u64,
     lost_events: &mut u64,
@@ -902,17 +991,15 @@ fn process_fxt_record(
                 regs: &[],
                 stack: &[],
                 regs_abi: perf_sample_regs_abi_PERF_SAMPLE_REGS_ABI_NONE as u64,
-                sample_regs_user,
-                sample_stack_user,
+                sample_regs_user: options.sample_regs_user,
+                sample_stack_user: options.sample_stack_user,
             };
             let metadata = seq_lock_wrapper.get();
             let bytes_written = write_record_to_vmo(
                 perf_record_sample,
                 perf_data_vmo,
-                sample_type,
-                sample_id,
-                sample_period,
-                read_format,
+                options,
+                ids,
                 *vmo_write_offset,
                 &metadata,
                 lost_events,
@@ -1032,17 +1119,15 @@ fn process_fxt_record(
                 regs,
                 stack,
                 regs_abi,
-                sample_regs_user,
-                sample_stack_user,
+                sample_regs_user: options.sample_regs_user,
+                sample_stack_user: options.sample_stack_user,
             };
             let metadata = seq_lock_wrapper.get();
             let bytes_written = write_record_to_vmo(
                 perf_record_sample,
                 perf_data_vmo,
-                sample_type,
-                sample_id,
-                sample_period,
-                read_format,
+                options,
+                ids,
                 *vmo_write_offset,
                 &metadata,
                 lost_events,
@@ -1380,6 +1465,18 @@ pub fn sys_perf_event_open(
                     .duplicate_handle(zx::Rights::SAME_RIGHTS)
                     .unwrap(),
             );
+            let record_options = RecordOptions {
+                sample_type: perf_event_file.sample_type,
+                sample_id_all: perf_event_file.attr.sample_id_all() != 0,
+                sample_period: sample_period.into_nanos() as u64,
+                read_format: perf_event_file.attr.read_format,
+                sample_regs_user: perf_event_file.attr.sample_regs_user,
+                sample_stack_user: perf_event_file.attr.sample_stack_user as u64,
+            };
+            let sample_ids = SampleIds {
+                sample_id: perf_event_file.sample_id,
+                stream_id: perf_event_file.rf_id,
+            };
             let mut handle_record = |record: TraceRecord| {
                 // Records can only be written once mmap() has set up the
                 // ring buffer.
@@ -1388,12 +1485,8 @@ pub fn sys_perf_event_open(
                         record,
                         seq_lock_wrapper,
                         &vmo,
-                        perf_event_file.sample_type,
-                        perf_event_file.sample_id,
-                        sample_period.into_nanos() as u64,
-                        perf_event_file.attr.read_format,
-                        perf_event_file.attr.sample_regs_user,
-                        perf_event_file.attr.sample_stack_user as u64,
+                        &record_options,
+                        sample_ids,
                         Some(&pid_koid_session),
                         &mut vmo_write_offset,
                         &mut lost_events,
@@ -1581,12 +1674,8 @@ mod tests {
             mapped_record,
             &seq_lock,
             &perf_data_vmo,
-            sample_type,
-            0,
-            0,
-            0,
-            0,
-            0,
+            &RecordOptions { sample_type, ..Default::default() },
+            SampleIds::default(),
             Some(&session),
             &mut vmo_write_offset,
             &mut lost_events,
@@ -1633,12 +1722,8 @@ mod tests {
             unmapped_record,
             &seq_lock,
             &perf_data_vmo,
-            sample_type,
-            0,
-            0,
-            0,
-            0,
-            0,
+            &RecordOptions { sample_type, ..Default::default() },
+            SampleIds::default(),
             Some(&session),
             &mut vmo_write_offset,
             &mut lost_events,
@@ -1685,10 +1770,8 @@ mod tests {
         let written = write_record_to_vmo(
             sample,
             &perf_data_vmo,
-            sample_type,
-            0,
-            0,
-            0,
+            &RecordOptions { sample_type, ..Default::default() },
+            SampleIds::default(),
             0,
             &metadata,
             &mut lost_events,
@@ -1759,10 +1842,8 @@ mod tests {
         let written = write_record_to_vmo(
             sample,
             &perf_data_vmo,
-            sample_type,
-            0,
-            0,
-            0,
+            &RecordOptions { sample_type, ..Default::default() },
+            SampleIds::default(),
             0,
             &metadata,
             &mut lost_events,
@@ -1807,10 +1888,8 @@ mod tests {
         let written = write_record_to_vmo(
             sample,
             &perf_data_vmo,
-            sample_type,
-            0,
-            0,
-            0,
+            &RecordOptions { sample_type, ..Default::default() },
+            SampleIds::default(),
             0,
             &metadata,
             &mut lost_events,
@@ -1942,12 +2021,13 @@ mod tests {
             record,
             &seq_lock,
             &perf_data_vmo,
-            sample_type,
-            0,
-            0,
-            0,
-            sample_regs_user,
-            SAMPLE_STACK_USER,
+            &RecordOptions {
+                sample_type,
+                sample_regs_user,
+                sample_stack_user: SAMPLE_STACK_USER,
+                ..Default::default()
+            },
+            SampleIds::default(),
             Some(&session),
             &mut vmo_write_offset,
             &mut lost_events,
@@ -2260,5 +2340,149 @@ mod tests {
             callgraph_config(perf_event_sample_format_PERF_SAMPLE_STACK_USER as u64, 65280);
         assert_eq!(custom_stack.strategy, Some(profiler::CallgraphStrategy::Dwarf));
         assert_eq!(custom_stack.stack_size, Some(65280));
+    }
+
+    #[::fuchsia::test]
+    async fn test_write_record_to_vmo_lost_record_sample_id_all() {
+        let buffer_size = 2 * *PAGE_SIZE;
+        let perf_data_vmo = zx::Vmo::create(buffer_size).unwrap();
+        let vmo_handle_copy =
+            perf_data_vmo.as_handle_ref().duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
+        // SAFETY: The test maintains exclusive write access to this VMO.
+        let seq_lock = unsafe { create_seq_lock(&vmo_handle_copy, buffer_size) };
+        let sample_type = (perf_event_sample_format_PERF_SAMPLE_TID
+            | perf_event_sample_format_PERF_SAMPLE_TIME
+            | perf_event_sample_format_PERF_SAMPLE_ID
+            | perf_event_sample_format_PERF_SAMPLE_STREAM_ID
+            | perf_event_sample_format_PERF_SAMPLE_CPU
+            | perf_event_sample_format_PERF_SAMPLE_IDENTIFIER) as u64;
+        let sample_id: u64 = 0x1111_2222_3333_4444;
+        let stream_id: u64 = 0x5555_6666_7777_8888;
+        let make_sample = || PerfRecordSample {
+            pid: Some(42),
+            tid: Some(43),
+            time: zx::BootInstant::from_nanos(123_456_789),
+            ips: vec![],
+            regs: &[],
+            stack: &[],
+            regs_abi: perf_sample_regs_abi_PERF_SAMPLE_REGS_ABI_NONE as u64,
+            sample_regs_user: 0,
+            sample_stack_user: 0,
+        };
+
+        // Measure one sample's encoded length on an empty ring.
+        let metadata = seq_lock.get();
+        let ids = SampleIds { sample_id, stream_id };
+        let write_sample = |sample_id_all: bool, head: u64, lost_events: &mut u64| {
+            write_record_to_vmo(
+                make_sample(),
+                &perf_data_vmo,
+                &RecordOptions { sample_type, sample_id_all, ..Default::default() },
+                ids,
+                head,
+                &metadata,
+                lost_events,
+            )
+        };
+        let mut lost_events = 0;
+        let sample_len = write_sample(false, 0, &mut lost_events);
+        assert!(sample_len >= 40);
+        assert_eq!(lost_events, 0);
+
+        // Subset footer check: TID | TIME | ID | CPU -> 24 + 4 * 8 = 56 bytes.
+        let subset_type = (perf_event_sample_format_PERF_SAMPLE_TID
+            | perf_event_sample_format_PERF_SAMPLE_TIME
+            | perf_event_sample_format_PERF_SAMPLE_ID
+            | perf_event_sample_format_PERF_SAMPLE_CPU) as u64;
+        let (subset_bytes, subset_len) =
+            build_lost_record(5, subset_type, true, &make_sample(), ids);
+        assert_eq!(subset_len, 56);
+        assert_eq!(lost_record_len(subset_type, true), 56);
+        assert_eq!(u16::from_ne_bytes(subset_bytes[6..8].try_into().unwrap()), 56);
+        assert_eq!(u64::from_ne_bytes(subset_bytes[16..24].try_into().unwrap()), 5);
+        assert_eq!(u32::from_ne_bytes(subset_bytes[24..28].try_into().unwrap()), 42);
+        assert_eq!(u32::from_ne_bytes(subset_bytes[28..32].try_into().unwrap()), 43);
+        assert_eq!(u64::from_ne_bytes(subset_bytes[32..40].try_into().unwrap()), 123_456_789);
+        assert_eq!(u64::from_ne_bytes(subset_bytes[40..48].try_into().unwrap()), sample_id);
+        assert_eq!(u32::from_ne_bytes(subset_bytes[48..52].try_into().unwrap()), 0);
+        assert_eq!(u32::from_ne_bytes(subset_bytes[52..56].try_into().unwrap()), 0);
+
+        // Case 1: `sample_id_all = false` emits a 24-byte PERF_RECORD_LOST with no footer.
+        // Position `head` near the end of the ring with `data_tail = 0` so only 15 bytes are free,
+        // forcing two overflows (`lost_events == 2`).
+        let full_head = metadata.data_size - 16;
+        for expected_lost in 1..=2 {
+            let written = write_sample(false, full_head, &mut lost_events);
+            assert_eq!(written, 0);
+            assert_eq!(lost_events, expected_lost);
+        }
+
+        // Release the ring (`head == data_tail`) and write one sample: PERF_RECORD_LOST (24 bytes)
+        // followed immediately by PERF_RECORD_SAMPLE (`sample_len` bytes).
+        let written_no_footer = write_sample(false, 0, &mut lost_events);
+        assert_eq!(lost_events, 0);
+        assert_eq!(written_no_footer, 24 + sample_len);
+
+        let mut no_footer_bytes = vec![0u8; written_no_footer as usize];
+        perf_data_vmo.read(&mut no_footer_bytes, metadata.data_offset).unwrap();
+        assert_eq!(
+            u32::from_ne_bytes(no_footer_bytes[0..4].try_into().unwrap()),
+            perf_event_type_PERF_RECORD_LOST
+        );
+        assert_eq!(u16::from_ne_bytes(no_footer_bytes[4..6].try_into().unwrap()), 0);
+        assert_eq!(u16::from_ne_bytes(no_footer_bytes[6..8].try_into().unwrap()), 24);
+        assert_eq!(u64::from_ne_bytes(no_footer_bytes[8..16].try_into().unwrap()), sample_id);
+        assert_eq!(u64::from_ne_bytes(no_footer_bytes[16..24].try_into().unwrap()), 2);
+        assert_eq!(
+            u32::from_ne_bytes(no_footer_bytes[24..28].try_into().unwrap()),
+            perf_event_type_PERF_RECORD_SAMPLE
+        );
+
+        // Case 2: `sample_id_all = true` emits 24 + 48 = 72 bytes and requires room for all 72
+        // bytes alongside the sample.
+        for expected_lost in 1..=3 {
+            let written = write_sample(true, full_head, &mut lost_events);
+            assert_eq!(written, 0);
+            assert_eq!(lost_events, expected_lost);
+        }
+
+        // Leave 8-byte-aligned room for `sample_len + 71` free bytes (exact `lost_len - 1`
+        // boundary): the sample is written while `lost_events` stays queued at 3.
+        let tight_head = metadata.data_size - (sample_len + 72);
+        let written_tight = write_sample(true, tight_head, &mut lost_events);
+        assert_eq!(written_tight, sample_len);
+        assert_eq!(lost_events, 3);
+
+        // Once the ring has full capacity, PERF_RECORD_LOST is emitted with `header.size == 72`
+        // and all 6 `struct sample_id` footer fields in `perf_event_open(2)` ABI order.
+        let written_with_footer = write_sample(true, 0, &mut lost_events);
+        assert_eq!(lost_events, 0);
+        assert_eq!(written_with_footer, 72 + sample_len);
+
+        let mut footer_bytes = vec![0u8; written_with_footer as usize];
+        perf_data_vmo.read(&mut footer_bytes, metadata.data_offset).unwrap();
+        assert_eq!(
+            u32::from_ne_bytes(footer_bytes[0..4].try_into().unwrap()),
+            perf_event_type_PERF_RECORD_LOST
+        );
+        assert_eq!(u16::from_ne_bytes(footer_bytes[4..6].try_into().unwrap()), 0);
+        assert_eq!(u16::from_ne_bytes(footer_bytes[6..8].try_into().unwrap()), 72);
+        assert_eq!(u64::from_ne_bytes(footer_bytes[8..16].try_into().unwrap()), sample_id);
+        assert_eq!(u64::from_ne_bytes(footer_bytes[16..24].try_into().unwrap()), 3);
+
+        // Footer in Linux `struct sample_id` ABI order:
+        // TID (pid, tid), TIME, ID, STREAM_ID, CPU (cpu, res), IDENTIFIER.
+        assert_eq!(u32::from_ne_bytes(footer_bytes[24..28].try_into().unwrap()), 42);
+        assert_eq!(u32::from_ne_bytes(footer_bytes[28..32].try_into().unwrap()), 43);
+        assert_eq!(u64::from_ne_bytes(footer_bytes[32..40].try_into().unwrap()), 123_456_789);
+        assert_eq!(u64::from_ne_bytes(footer_bytes[40..48].try_into().unwrap()), sample_id);
+        assert_eq!(u64::from_ne_bytes(footer_bytes[48..56].try_into().unwrap()), stream_id);
+        assert_eq!(u32::from_ne_bytes(footer_bytes[56..60].try_into().unwrap()), 0);
+        assert_eq!(u32::from_ne_bytes(footer_bytes[60..64].try_into().unwrap()), 0);
+        assert_eq!(u64::from_ne_bytes(footer_bytes[64..72].try_into().unwrap()), sample_id);
+        assert_eq!(
+            u32::from_ne_bytes(footer_bytes[72..76].try_into().unwrap()),
+            perf_event_type_PERF_RECORD_SAMPLE
+        );
     }
 }
