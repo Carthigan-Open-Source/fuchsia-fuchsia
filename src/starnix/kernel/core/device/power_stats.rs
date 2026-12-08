@@ -25,12 +25,26 @@
 //! immediately with `EIO` without issuing an RPC, and performs blocking synchronous FIDL IPC
 //! (bounded by the RPC timeout), so it must only be called from blocking syscall or worker
 //! threads, never on the kernel's main async executor.
+//!
+//! Timeouts and disconnections are handled differently:
+//!
+//! * **Transient timeout (`ZX_ERR_TIMED_OUT`):** A timed-out `DeviceSynchronousProxy` is never
+//!   reused (otherwise late replies remain unread on the Zircon channel). The channel is discarded
+//!   rather than reused (released once any monitor and in-flight callers drop their clones), `EIO`
+//!   is cached for the cache TTL, and the next read after the cache TTL opens a fresh `Device`
+//!   channel lazily from the retained `ServiceProxy` without tearing down subscribers.
+//! * **Fatal disconnect (`ZX_CHANNEL_PEER_CLOSED` or service removal):** Peer closure on the
+//!   active `Device` channel or removal of the driver's service directory entry tears down all
+//!   subscribers and releases the retained `ServiceProxy` permanently for that provider instance.
 
 use crate::device::service_watcher::{ScopedSubscriber, ServiceBindingScope, ServiceWatcher};
 use crate::task::{CurrentTask, Kernel};
-use fidl::endpoints::Proxy as _;
+use fidl::endpoints::{Proxy as _, SynchronousProxy as _};
 use fidl_fuchsia_hardware_power_stats as fpowerstats;
-use fuchsia_async::TimeoutExt as _;
+use fuchsia_async::{self as fasync, TimeoutExt as _};
+use futures::StreamExt as _;
+use futures::channel::mpsc;
+use futures::future::{Either, select};
 use starnix_logging::log_warn;
 use starnix_sync::{
     LockDepMutex, LockGuarded, PowerStatsRegistryLock, PowerStatsSnapshotCacheLock,
@@ -39,6 +53,7 @@ use starnix_sync::{
 use starnix_uapi::error;
 use starnix_uapi::errors::Errno;
 use std::collections::HashMap;
+use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -63,20 +78,71 @@ struct CachedStats {
     by_entity: Option<HashMap<String, fpowerstats::Stats>>,
 }
 
-/// Most recent `GetStats` result of a [`PowerStatsProvider`].
-#[derive(Debug, Default)]
+type ProxyMonitorSender = mpsc::UnboundedSender<Option<Arc<fpowerstats::DeviceSynchronousProxy>>>;
+
+/// Reconnect handles retained by a discovered [`PowerStatsProvider`] so it can lazily reopen
+/// `Device` after a transient `GetStats` timeout, notifying `monitor_tx` whenever the active
+/// `Device` proxy is cleared or swapped.
+struct ReconnectState {
+    service_proxy: Arc<fpowerstats::ServiceProxy>,
+    monitor_tx: ProxyMonitorSender,
+}
+
+/// Connection state and most recent `GetStats` result of a [`PowerStatsProvider`].
+///
+/// The four `(proxy.is_some(), reconnect.is_some())` states map cleanly to:
+/// - `(true, false)`: fixed `Device` channel (e.g. injected by tests) with no reconnect path.
+/// - `(true, true)`: managed service instance with an active `Device` channel.
+/// - `(false, true)`: managed service instance paused after a transient `GetStats` timeout.
+/// - `(false, false)`: permanently disconnected (fatal teardown or timeout on a fixed channel).
 struct StatsCache {
+    proxy: Option<Arc<fpowerstats::DeviceSynchronousProxy>>,
+    reconnect: Option<ReconnectState>,
     /// Generation of the most recently issued `GetStats` call.
     last_generation: u64,
     cached: Option<CachedStats>,
 }
 
-/// Clock readings that determine the age of a cached `GetStats` result.
+impl StatsCache {
+    fn new(
+        proxy: Option<Arc<fpowerstats::DeviceSynchronousProxy>>,
+        reconnect: Option<ReconnectState>,
+    ) -> Self {
+        Self { proxy, reconnect, last_generation: 0, cached: None }
+    }
+}
+
+impl std::fmt::Debug for StatsCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StatsCache")
+            .field("has_proxy", &self.proxy.is_some())
+            .field("has_service_proxy", &self.reconnect.is_some())
+            .field("last_generation", &self.last_generation)
+            .field("cached", &self.cached)
+            .finish()
+    }
+}
+
+enum StatsConnection {
+    Connected(Arc<fpowerstats::DeviceSynchronousProxy>),
+    Reconnect(Arc<fpowerstats::ServiceProxy>),
+}
+
+struct PreparedProvider {
+    provider: Arc<PowerStatsProvider>,
+    proxy_monitor_rx: mpsc::UnboundedReceiver<Option<Arc<fpowerstats::DeviceSynchronousProxy>>>,
+}
+
+/// Clock readings and RPC timeout configuration for `GetStats` caching.
 trait CacheClock {
     /// Current boot instant.
     fn now(&self) -> zx::BootInstant;
     /// Total time the system has spent suspended since boot.
     fn suspended_time(&self) -> zx::BootDuration;
+    /// Timeout applied to `Device.GetStats` calls.
+    fn provider_timeout(&self) -> zx::MonotonicDuration {
+        PROVIDER_TIMEOUT
+    }
 }
 
 /// [`CacheClock`] that reads the system clocks.
@@ -98,7 +164,6 @@ impl CacheClock for SystemClock {
 pub struct PowerStatsProvider {
     instance_name: String,
     entities: HashMap<String, fpowerstats::Entity>,
-    proxy: Arc<fpowerstats::DeviceSynchronousProxy>,
     cache: LockDepMutex<StatsCache, PowerStatsSnapshotCacheLock>,
 }
 
@@ -106,34 +171,49 @@ impl PowerStatsProvider {
     /// Creates a [`PowerStatsProvider`] backed by `proxy` for `instance_name` advertising
     /// `entity_names` with empty state lists.
     ///
-    /// Convenience wrapper over [`Self::from_entities`], commonly used by tests injecting a fake
-    /// `Device` channel without going through [`ServiceWatcher`]. Queries for entity names absent
-    /// from `entity_names` fail immediately with `EIO` without issuing `GetStats`.
+    /// Commonly used by tests injecting a fake `Device` channel without going through
+    /// [`ServiceWatcher`]. Queries for entity names absent from `entity_names` fail immediately
+    /// with `EIO` without issuing `GetStats`.
     pub fn new(
         instance_name: impl Into<String>,
         entity_names: impl IntoIterator<Item = impl Into<String>>,
         proxy: fpowerstats::DeviceSynchronousProxy,
     ) -> Self {
-        Self::from_entities(
+        Self::from_parts(
             instance_name,
             entity_names
                 .into_iter()
                 .map(|name| fpowerstats::Entity { name: name.into(), states: Vec::new() }),
-            proxy,
+            Some(Arc::new(proxy)),
+            /* reconnect = */ None,
         )
     }
 
-    /// Creates a [`PowerStatsProvider`] backed by `proxy` for `instance_name` advertising
-    /// `entities` with their full [`fpowerstats::Entity`] metadata.
-    ///
-    /// Used both by service discovery and by tests injecting a fake `Device` channel. If
-    /// `entities` contains duplicate entity names, later entries overwrite earlier ones (matching
-    /// `GetStats` snapshot lookup) and a warning is logged. Queries for entity names absent from
-    /// `entities` fail immediately with `EIO` without issuing `GetStats`.
-    pub fn from_entities(
+    fn from_service_instance(
         instance_name: impl Into<String>,
         entities: impl IntoIterator<Item = fpowerstats::Entity>,
         proxy: fpowerstats::DeviceSynchronousProxy,
+        service_proxy: Arc<fpowerstats::ServiceProxy>,
+    ) -> PreparedProvider {
+        let initial_proxy = Arc::new(proxy);
+        let (monitor_tx, proxy_monitor_rx) = mpsc::unbounded();
+        monitor_tx
+            .unbounded_send(Some(initial_proxy.clone()))
+            .expect("new unbounded monitor channel is open");
+        let provider = Arc::new(Self::from_parts(
+            instance_name,
+            entities,
+            Some(initial_proxy),
+            Some(ReconnectState { service_proxy, monitor_tx }),
+        ));
+        PreparedProvider { provider, proxy_monitor_rx }
+    }
+
+    fn from_parts(
+        instance_name: impl Into<String>,
+        entities: impl IntoIterator<Item = fpowerstats::Entity>,
+        proxy: Option<Arc<fpowerstats::DeviceSynchronousProxy>>,
+        reconnect: Option<ReconnectState>,
     ) -> Self {
         let instance_name = instance_name.into();
         let mut entity_map = HashMap::new();
@@ -148,9 +228,24 @@ impl PowerStatsProvider {
         Self {
             instance_name,
             entities: entity_map,
-            proxy: Arc::new(proxy),
-            cache: LockDepMutex::new(StatsCache::default()),
+            cache: LockDepMutex::new(StatsCache::new(proxy, reconnect)),
         }
+    }
+
+    /// Returns `true` if the currently active `Device` channel has already observed peer closure.
+    ///
+    /// Returns `false` while paused after a transient timeout or after fatal disconnect.
+    fn is_channel_closed(&self) -> bool {
+        self.cache.lock().proxy.as_ref().is_some_and(|proxy| proxy.is_closed().unwrap_or(true))
+    }
+
+    /// Permanently tears down this provider's `Device` and `Service` handles on fatal disconnect
+    /// so later reads do not attempt to reconnect.
+    fn disconnect(&self) {
+        let _disconnected = {
+            let mut cache = self.cache.lock();
+            (cache.proxy.take(), cache.reconnect.take())
+        };
     }
 
     /// Watches for Fuchsia drivers serving `fuchsia.hardware.power.stats.Service` on `kernel`,
@@ -236,6 +331,10 @@ impl PowerStatsProvider {
     /// received. A failed `GetStats` call is reused in the same way, so that a sweep over a hung
     /// provider incurs at most one RPC timeout rather than one per entity.
     ///
+    /// When `GetStats` times out (`ZX_ERR_TIMED_OUT`), the timed-out `Device` channel is discarded
+    /// rather than reused; the next read after the cache TTL lazily opens a fresh `Device` channel
+    /// from the retained `ServiceProxy` without tearing down subscribers.
+    ///
     /// Performs blocking synchronous FIDL IPC and must **not** be called on the kernel's main
     /// async executor (including inside [`Self::watch`] or [`ServiceBindingScope::on_disconnect`]
     /// callbacks).
@@ -259,24 +358,100 @@ impl PowerStatsProvider {
         // `GetStats` runs with `cache` unlocked, so that readers never wait on the lock for a slow
         // or hung provider. Readers that find the report expired at the same time each call
         // `GetStats`.
-        let generation = {
+        let (generation, connection) = {
             let mut cache = self.cache.lock();
             if let Some(cached) = &cache.cached
                 && clock.now() < cached.fetched_at + STATS_CACHE_TTL
             {
                 return self.lookup_entity(cached, entity_name);
             }
+            let connection = if let Some(proxy) = &cache.proxy {
+                StatsConnection::Connected(proxy.clone())
+            } else if let Some(reconnect) = &cache.reconnect {
+                StatsConnection::Reconnect(reconnect.service_proxy.clone())
+            } else {
+                return error!(EIO);
+            };
             cache.last_generation += 1;
-            cache.last_generation
+            (cache.last_generation, connection)
         };
-        let fetched = self.fetch_stats(clock, generation);
+        let (fetched, timed_out_proxy) = self.fetch_stats(clock, generation, connection);
         let result = self.lookup_entity(&fetched, entity_name);
-        // A reply to an earlier call does not replace the reply to a later call.
-        let mut cache = self.cache.lock();
-        if cache.cached.as_ref().is_none_or(|cached| cached.generation < generation) {
-            cache.cached = Some(fetched);
-        }
+        let _disconnected_reconnect = {
+            let mut cache = self.cache.lock();
+            // A reply to an earlier call does not replace the reply to a later call.
+            if cache.cached.as_ref().is_none_or(|cached| cached.generation < generation) {
+                cache.cached = Some(fetched);
+            }
+            timed_out_proxy
+                .as_ref()
+                .and_then(|proxy| Self::drop_timed_out_proxy_locked(&mut cache, proxy))
+        };
+        drop(timed_out_proxy);
         result
+    }
+
+    /// Opens a fresh `Device` channel after a transient timeout and installs it unless another
+    /// reader reconnected first or the provider disconnected in the meantime.
+    fn reconnect_proxy(
+        &self,
+        service_proxy: &fpowerstats::ServiceProxy,
+    ) -> Option<Arc<fpowerstats::DeviceSynchronousProxy>> {
+        let new_proxy = match service_proxy.connect_to_device_sync() {
+            Ok(proxy) => Arc::new(proxy),
+            Err(e) => {
+                log_warn!(
+                    "Failed to reconnect to power stats provider {}: {e}",
+                    self.instance_name
+                );
+                return None;
+            }
+        };
+        let mut disconnected_reconnect = None;
+        let reconnected = {
+            let mut cache = self.cache.lock();
+            if let Some(existing) = &cache.proxy {
+                Some(existing.clone())
+            } else {
+                let send_res = cache
+                    .reconnect
+                    .as_ref()
+                    .map(|reconnect| reconnect.monitor_tx.unbounded_send(Some(new_proxy.clone())));
+                match send_res {
+                    Some(Ok(())) => {
+                        cache.proxy = Some(new_proxy.clone());
+                        Some(new_proxy)
+                    }
+                    Some(Err(_)) => {
+                        disconnected_reconnect = cache.reconnect.take();
+                        None
+                    }
+                    None => None,
+                }
+            }
+        };
+        drop(disconnected_reconnect);
+        reconnected
+    }
+
+    /// Discards `timed_out_proxy` from `cache` and notifies the channel monitor to drop its clone
+    /// so the Zircon channel closes instead of accumulating unread late replies.
+    #[must_use]
+    fn drop_timed_out_proxy_locked(
+        cache: &mut StatsCache,
+        timed_out_proxy: &Arc<fpowerstats::DeviceSynchronousProxy>,
+    ) -> Option<ReconnectState> {
+        if cache.proxy.as_ref().is_some_and(|current| Arc::ptr_eq(current, timed_out_proxy)) {
+            cache.proxy = None;
+            if cache
+                .reconnect
+                .as_ref()
+                .is_some_and(|reconnect| reconnect.monitor_tx.unbounded_send(None).is_err())
+            {
+                return cache.reconnect.take();
+            }
+        }
+        None
     }
 
     /// Calls `GetStats`, timestamping the result when the call returns so that a failure after
@@ -285,18 +460,33 @@ impl PowerStatsProvider {
     /// The provider may read its counters before a system suspend that ends before the reply
     /// arrives, so the timestamp of a report excludes time spent suspended during the call. A
     /// failure has no counters, so its timestamp is not adjusted.
-    fn fetch_stats(&self, clock: &impl CacheClock, generation: u64) -> CachedStats {
+    fn fetch_stats(
+        &self,
+        clock: &impl CacheClock,
+        generation: u64,
+        connection: StatsConnection,
+    ) -> (CachedStats, Option<Arc<fpowerstats::DeviceSynchronousProxy>>) {
         let suspended_before = clock.suspended_time();
-        let deadline = zx::MonotonicInstant::after(PROVIDER_TIMEOUT);
-        let by_entity = match self.proxy.get_stats(deadline) {
-            Ok(reports) => {
-                Some(reports.into_iter().map(|stats| (stats.entity.clone(), stats)).collect())
-            }
-            Err(e) => {
-                log_warn!("Failed to read power stats from {}: {e}", self.instance_name);
-                None
-            }
+        let proxy = match connection {
+            StatsConnection::Connected(proxy) => Some(proxy),
+            StatsConnection::Reconnect(service_proxy) => self.reconnect_proxy(&service_proxy),
         };
+        let mut timed_out_proxy = None;
+        let by_entity = proxy.and_then(|proxy| {
+            let deadline = zx::MonotonicInstant::after(clock.provider_timeout());
+            match proxy.get_stats(deadline) {
+                Ok(reports) => {
+                    Some(reports.into_iter().map(|stats| (stats.entity.clone(), stats)).collect())
+                }
+                Err(e) => {
+                    log_warn!("Failed to read power stats from {}: {e}", self.instance_name);
+                    if matches!(e, fidl::Error::ClientCall(zx::Status::TIMED_OUT)) {
+                        timed_out_proxy = Some(proxy);
+                    }
+                    None
+                }
+            }
+        });
         // `now` is read before `suspended_time()`, so that a suspend between the two reads makes
         // the report older rather than newer.
         let now = clock.now();
@@ -306,12 +496,12 @@ impl PowerStatsProvider {
         } else {
             now
         };
-        CachedStats { generation, fetched_at, by_entity }
+        (CachedStats { generation, fetched_at, by_entity }, timed_out_proxy)
     }
 
     async fn prepare_service_instance(
         instance: Arc<fpowerstats::ServiceProxy>,
-    ) -> Option<Arc<PowerStatsProvider>> {
+    ) -> Option<PreparedProvider> {
         let instance_name = instance.instance_name().to_string();
         let device_proxy = match instance.connect_to_device() {
             Ok(proxy) => proxy,
@@ -342,7 +532,12 @@ impl PowerStatsProvider {
             }
         };
         let sync_proxy = fpowerstats::DeviceSynchronousProxy::new(client_end.into_channel());
-        Some(Arc::new(PowerStatsProvider::from_entities(instance_name, entities, sync_proxy)))
+        Some(PowerStatsProvider::from_service_instance(
+            instance_name,
+            entities,
+            sync_proxy,
+            instance,
+        ))
     }
 }
 
@@ -465,15 +660,82 @@ impl PowerStatsRegistry {
         });
     }
 
+    fn spawn_channel_monitor(
+        self: &Arc<Self>,
+        kernel: &Kernel,
+        active_provider: &ActiveProvider,
+        mut updates: mpsc::UnboundedReceiver<Option<Arc<fpowerstats::DeviceSynchronousProxy>>>,
+    ) {
+        let weak_kernel = kernel.weak_self.clone();
+        let weak_registry = Arc::downgrade(self);
+        let weak_provider = Arc::downgrade(&active_provider.provider);
+        let active = active_provider.active.clone();
+        kernel.kthreads.spawn_future(
+            move || async move {
+                let mut current_proxy: Option<Arc<fpowerstats::DeviceSynchronousProxy>> = None;
+                loop {
+                    let update = match current_proxy.take() {
+                        Some(proxy) => {
+                            let update = {
+                                let peer_closed_fut = pin!(fasync::OnSignals::new(
+                                    proxy.as_channel(),
+                                    zx::Signals::CHANNEL_PEER_CLOSED,
+                                ));
+                                // Keep `updates.next()` as the left branch: `futures::future::select`
+                                // polls its first argument first, so a queued `None`/replacement update
+                                // takes precedence over `CHANNEL_PEER_CLOSED` on a discarded channel.
+                                match select(updates.next(), peer_closed_fut).await {
+                                    Either::Left((update, _)) => Some(update),
+                                    Either::Right(_) => None,
+                                }
+                            };
+                            drop(proxy);
+                            let Some(update) = update else {
+                                if let (Some(kernel), Some(registry), Some(provider)) = (
+                                    weak_kernel.upgrade(),
+                                    weak_registry.upgrade(),
+                                    weak_provider.upgrade(),
+                                ) {
+                                    registry.on_provider_disconnected(
+                                        kernel.kthreads.system_task(),
+                                        &ActiveProvider { provider, active },
+                                    );
+                                }
+                                return;
+                            };
+                            update
+                        }
+                        None => updates.next().await,
+                    };
+                    match update {
+                        Some(next_proxy) => current_proxy = next_proxy,
+                        None => return,
+                    }
+                }
+            },
+            "power_stats_disconnect_monitor",
+        );
+    }
+
     fn on_provider_discovered(
         self: &Arc<Self>,
         current_task: &CurrentTask,
-        provider: Arc<PowerStatsProvider>,
+        prepared: PreparedProvider,
         scope: &mut ServiceBindingScope,
     ) {
+        // Synchronously tear down any already-closed providers before binding the replacement so
+        // a crashed channel never races against a pending `OnSignals` or `REMOVE_FILE` wakeup.
+        let existing_providers = self.inner.lock().providers.clone();
+        for existing in existing_providers {
+            if existing.provider.is_channel_closed() {
+                self.on_provider_disconnected(current_task, &existing);
+            }
+        }
+
+        let PreparedProvider { provider, proxy_monitor_rx } = prepared;
         let active_provider =
             ActiveProvider { provider, active: Arc::new(LockGuarded::new(AtomicBool::new(true))) };
-        scope.monitor_channel(active_provider.provider.proxy.clone());
+        self.spawn_channel_monitor(current_task.kernel(), &active_provider, proxy_monitor_rx);
         let registry_for_disconnect = self.clone();
         let active_for_disconnect = active_provider.clone();
         scope.on_disconnect(move |current_task| {
@@ -495,9 +757,12 @@ impl PowerStatsRegistry {
         current_task: &CurrentTask,
         active_provider: &ActiveProvider,
     ) {
+        active_provider.provider.disconnect();
         let subscribers = {
             let mut inner = self.inner.lock();
-            active_provider.active.write(&inner).store(false, Ordering::Release);
+            if !active_provider.active.write(&inner).swap(false, Ordering::AcqRel) {
+                return;
+            }
             inner.providers.retain(|entry| !Arc::ptr_eq(&entry.active, &active_provider.active));
             inner.subscribers.clone()
         };
@@ -511,16 +776,16 @@ impl PowerStatsRegistry {
 mod tests {
     use super::*;
     use crate::testing::spawn_kernel_and_run;
-    use fidl::endpoints::{create_sync_proxy, create_sync_proxy_and_stream};
-    use fuchsia_async as fasync;
-    use futures::channel::{mpsc, oneshot};
-    use futures::future::{join, select};
-    use futures::{FutureExt as _, StreamExt};
+    use fidl::endpoints::{ServiceProxy as _, create_sync_proxy, create_sync_proxy_and_stream};
+    use futures::FutureExt as _;
+    use futures::channel::oneshot;
+    use futures::future::join;
+    use starnix_sync::Mutex;
     use std::collections::HashSet;
-    use std::pin::pin;
     use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
     use vfs::directory::helper::DirectlyMutable as _;
     use vfs::directory::immutable::Simple;
+    use zx::Peered as _;
 
     fn state(id: i32, entry_count: u32, total_time_ms: u64) -> fpowerstats::StateResidency {
         fpowerstats::StateResidency {
@@ -708,11 +973,22 @@ mod tests {
 
     #[::fuchsia::test]
     fn entity_stats_returns_eio_when_provider_times_out() {
-        // Keep `_server` open without servicing requests so `GetStats` times out.
-        let (proxy, _server) = create_sync_proxy::<fpowerstats::DeviceMarker>();
+        // Keep `server` open without servicing requests so `GetStats` times out.
+        let (proxy, server) = create_sync_proxy::<fpowerstats::DeviceMarker>();
         let provider = PowerStatsProvider::new("hung", ["a"], proxy);
+        let clock =
+            FakeClock::with_timeout(zx::BootInstant::get(), zx::MonotonicDuration::from_millis(20));
 
-        assert_eq!(provider.entity_stats("a"), error!(EIO));
+        assert!(!provider.is_channel_closed());
+        assert_eq!(provider.entity_stats_with_clock("a", &*clock), error!(EIO));
+        // The timed-out synchronous proxy must be discarded so late replies cannot remain unread
+        // on the channel.
+        assert_eq!(server.into_channel().is_closed(), Ok(true));
+        assert!(!provider.is_channel_closed());
+        // Without a `ServiceProxy` to reconnect through, expired reads continue returning `EIO`
+        // immediately rather than blocking on a timed-out channel.
+        clock.advance(STATS_CACHE_TTL);
+        assert_eq!(provider.entity_stats_with_clock("a", &*clock), error!(EIO));
     }
 
     #[::fuchsia::test]
@@ -901,13 +1177,19 @@ mod tests {
     struct FakeClock {
         now_nanos: AtomicI64,
         suspended_nanos: AtomicI64,
+        timeout_nanos: AtomicI64,
     }
 
     impl FakeClock {
         fn at(now: zx::BootInstant) -> Arc<Self> {
+            Self::with_timeout(now, PROVIDER_TIMEOUT)
+        }
+
+        fn with_timeout(now: zx::BootInstant, timeout: zx::MonotonicDuration) -> Arc<Self> {
             Arc::new(Self {
                 now_nanos: AtomicI64::new(now.into_nanos()),
                 suspended_nanos: AtomicI64::new(0),
+                timeout_nanos: AtomicI64::new(timeout.into_nanos()),
             })
         }
 
@@ -933,6 +1215,10 @@ mod tests {
         fn suspended_time(&self) -> zx::BootDuration {
             zx::BootDuration::from_nanos(self.suspended_nanos.load(Ordering::Relaxed))
         }
+
+        fn provider_timeout(&self) -> zx::MonotonicDuration {
+            zx::MonotonicDuration::from_nanos(self.timeout_nanos.load(Ordering::Relaxed))
+        }
     }
 
     /// Serves `GetStats` on `stream`, replying to the `n`th call (counting from 1) with
@@ -956,6 +1242,32 @@ mod tests {
         clock: &FakeClock,
     ) -> Result<u64, Errno> {
         Ok(provider.entity_stats_with_clock(entity, clock)?.state_residency_data[0].total_time_ms)
+    }
+
+    fn read_total_time_ms(
+        provider: &Arc<PowerStatsProvider>,
+        entity: &'static str,
+        clock: &Arc<FakeClock>,
+    ) -> impl std::future::Future<Output = Result<u64, Errno>> + Send + 'static {
+        let provider = provider.clone();
+        let clock = clock.clone();
+        fasync::unblock(move || total_time_ms(&provider, entity, &clock))
+    }
+
+    struct DummyMemberOpener;
+
+    impl fidl::endpoints::MemberOpener for DummyMemberOpener {
+        fn open_member(&self, _member: &str, _server_end: zx::Channel) -> Result<(), fidl::Error> {
+            Ok(())
+        }
+
+        fn instance_name(&self) -> &str {
+            "dummy"
+        }
+    }
+
+    fn dummy_service_proxy() -> Arc<fpowerstats::ServiceProxy> {
+        Arc::new(fpowerstats::ServiceProxy::from_member_opener(Box::new(DummyMemberOpener)))
     }
 
     #[::fuchsia::test]
@@ -1044,45 +1356,503 @@ mod tests {
         .await;
     }
 
-    #[::fuchsia::test]
-    async fn entity_stats_reuses_failure_until_ttl() {
-        let (proxy, mut stream) = create_sync_proxy_and_stream::<fpowerstats::DeviceMarker>();
-        let clock = FakeClock::at(zx::BootInstant::get());
-        let server_clock = clock.clone();
-        let call_count = Arc::new(AtomicU64::new(0));
-        let call_count_server = call_count.clone();
-        join(
-            async move {
-                // Dropping a responder closes the channel, so the unanswered first call is kept
-                // here.
-                let mut unanswered = Vec::new();
-                while let Some(Ok(request)) = stream.next().await {
-                    if let fpowerstats::DeviceRequest::GetStats { responder } = request {
-                        if call_count_server.fetch_add(1, Ordering::Relaxed) == 0 {
-                            // The system suspends while the first call waits to time out.
-                            server_clock.suspend(STATS_CACHE_TTL * 2);
-                            unanswered.push(responder);
-                        } else {
-                            let _ = responder.send(&[stats("a", vec![state(0, 1, 10)])]);
+    enum ReconnectBehavior {
+        Serve(Vec<fpowerstats::Stats>, futures::future::Shared<oneshot::Receiver<()>>),
+        CloseImmediately,
+    }
+
+    struct TimeoutProviderHandle {
+        open_count: Arc<AtomicU64>,
+        get_entities_count: Arc<AtomicU64>,
+        get_stats_count: Arc<AtomicU64>,
+        first_get_stats_rx: mpsc::UnboundedReceiver<()>,
+        first_channel_closed_rx: mpsc::UnboundedReceiver<()>,
+    }
+
+    fn add_timeout_then_reconnect_provider(
+        dir: &Simple,
+        name: &str,
+        timeout_count: u64,
+        suspend_clock: Option<Arc<FakeClock>>,
+        reconnect_behavior: ReconnectBehavior,
+    ) -> TimeoutProviderHandle {
+        let open_count = Arc::new(AtomicU64::new(0));
+        let get_entities_count = Arc::new(AtomicU64::new(0));
+        let get_stats_count = Arc::new(AtomicU64::new(0));
+        let (first_get_stats_tx, first_get_stats_rx) = mpsc::unbounded();
+        let (first_channel_closed_tx, first_channel_closed_rx) = mpsc::unbounded();
+        let reconnect_behavior = Arc::new(reconnect_behavior);
+        {
+            let open_count = open_count.clone();
+            let get_entities_count = get_entities_count.clone();
+            let get_stats_count = get_stats_count.clone();
+            add_service_instance(
+                dir,
+                name,
+                vfs::service::host(move |mut stream: fpowerstats::DeviceRequestStream| {
+                    let connection = open_count.fetch_add(1, Ordering::Relaxed) + 1;
+                    let suspend_clock = suspend_clock.clone();
+                    let get_entities_count = get_entities_count.clone();
+                    let get_stats_count = get_stats_count.clone();
+                    let first_get_stats_tx = first_get_stats_tx.clone();
+                    let first_channel_closed_tx = first_channel_closed_tx.clone();
+                    let reconnect_behavior = reconnect_behavior.clone();
+                    async move {
+                        if connection <= timeout_count {
+                            // Keep unanswered responders alive so dropping a responder does not
+                            // close the channel prematurely before the client times out.
+                            let mut unanswered = Vec::new();
+                            while let Some(Ok(request)) = stream.next().await {
+                                match request {
+                                    fpowerstats::DeviceRequest::GetEntities { responder } => {
+                                        get_entities_count.fetch_add(1, Ordering::Relaxed);
+                                        let _ = responder.send(&[fpowerstats::Entity {
+                                            name: "a".to_string(),
+                                            states: vec![],
+                                        }]);
+                                    }
+                                    fpowerstats::DeviceRequest::GetStats { responder } => {
+                                        get_stats_count.fetch_add(1, Ordering::Relaxed);
+                                        if let Some(clock) = &suspend_clock {
+                                            clock.suspend(STATS_CACHE_TTL * 2);
+                                        }
+                                        unanswered.push(responder);
+                                        let _ = first_get_stats_tx.unbounded_send(());
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            let _ = first_channel_closed_tx.unbounded_send(());
+                        } else if let ReconnectBehavior::Serve(reports, stop_rx) =
+                            reconnect_behavior.as_ref()
+                        {
+                            let serve_fut = pin!(async move {
+                                while let Some(Ok(request)) = stream.next().await {
+                                    if let fpowerstats::DeviceRequest::GetStats { responder } =
+                                        request
+                                    {
+                                        get_stats_count.fetch_add(1, Ordering::Relaxed);
+                                        let _ = responder.send(reports);
+                                    }
+                                }
+                            });
+                            let _ = select(serve_fut, stop_rx.clone()).await;
                         }
                     }
-                }
-            },
-            fasync::unblock(move || {
-                let provider = PowerStatsProvider::new("recovering", ["a"], proxy);
+                }),
+            );
+        }
+        TimeoutProviderHandle {
+            open_count,
+            get_entities_count,
+            get_stats_count,
+            first_get_stats_rx,
+            first_channel_closed_rx,
+        }
+    }
 
-                assert_eq!(total_time_ms(&provider, "a", &clock), error!(EIO));
-                // The failure is reused despite the suspend, since it has no counters to age.
-                let failed_at = clock.now();
-                clock.advance(zx::BootDuration::from_millis(10));
-                assert_eq!(total_time_ms(&provider, "a", &clock), error!(EIO));
-                assert_eq!(call_count.load(Ordering::Relaxed), 1);
+    #[::fuchsia::test]
+    async fn entity_stats_drops_timed_out_channel_and_reconnects_after_ttl() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let dir = start_test_service_dir(kernel);
+            let (mut announced_rx, mut disconnected_rx) = watch_provider_events(kernel);
 
-                clock.set(failed_at + STATS_CACHE_TTL);
-                assert_eq!(total_time_ms(&provider, "a", &clock), Ok(10));
-                assert_eq!(call_count.load(Ordering::Relaxed), 2);
-            }),
-        )
+            let clock = FakeClock::with_timeout(
+                zx::BootInstant::get(),
+                zx::MonotonicDuration::from_millis(20),
+            );
+            let (stop_reconnected_tx, stop_reconnected_rx) = oneshot::channel::<()>();
+            let mut handle = add_timeout_then_reconnect_provider(
+                &dir,
+                "recovering",
+                /* timeout_count = */ 1,
+                Some(clock.clone()),
+                ReconnectBehavior::Serve(
+                    vec![stats("a", vec![state(0, 1, 10)])],
+                    stop_reconnected_rx.shared(),
+                ),
+            );
+
+            let provider = announced_rx.next().await.expect("provider discovered");
+            assert_eq!(handle.open_count.load(Ordering::Relaxed), 1);
+            assert_eq!(handle.get_entities_count.load(Ordering::Relaxed), 1);
+            assert!(!provider.is_channel_closed());
+
+            assert_eq!(read_total_time_ms(&provider, "a", &clock).await, error!(EIO));
+            // The timed-out `Device` channel must be dropped rather than reused, without tearing
+            // down subscribers.
+            handle.first_channel_closed_rx.next().await.expect("timed-out channel closed");
+            assert!(!provider.is_channel_closed());
+            assert!(disconnected_rx.try_recv().is_err());
+
+            // The failure is reused despite the suspend, since it has no counters to age.
+            let failed_at = clock.now();
+            clock.advance(zx::BootDuration::from_millis(10));
+            assert_eq!(total_time_ms(&provider, "a", &clock), error!(EIO));
+            assert_eq!(handle.open_count.load(Ordering::Relaxed), 1);
+            assert_eq!(handle.get_stats_count.load(Ordering::Relaxed), 1);
+
+            // Once `STATS_CACHE_TTL` elapses, the next read opens a fresh `Device` channel lazily
+            // without re-querying `GetEntities` or re-announcing the provider.
+            clock.set(failed_at + STATS_CACHE_TTL);
+            assert_eq!(read_total_time_ms(&provider, "a", &clock).await, Ok(10));
+            assert_eq!(handle.open_count.load(Ordering::Relaxed), 2);
+            assert_eq!(handle.get_entities_count.load(Ordering::Relaxed), 1);
+            assert_eq!(handle.get_stats_count.load(Ordering::Relaxed), 2);
+            assert!(announced_rx.try_recv().is_err());
+            assert!(disconnected_rx.try_recv().is_err());
+
+            // Server-side peer closure on the reconnected `Device` channel is still fatal and
+            // tears down subscribers without reconnecting again.
+            let _ = stop_reconnected_tx.send(());
+            assert_eq!(disconnected_rx.next().await.as_deref(), Some("recovering"));
+            assert!(!provider.is_channel_closed());
+            clock.advance(STATS_CACHE_TTL);
+            assert_eq!(total_time_ms(&provider, "a", &clock), error!(EIO));
+            assert_eq!(handle.open_count.load(Ordering::Relaxed), 2);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn consecutive_timeouts_reconnect_repeatedly_after_ttl() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let dir = start_test_service_dir(kernel);
+            let (mut announced_rx, mut disconnected_rx) = watch_provider_events(kernel);
+
+            let clock = FakeClock::with_timeout(
+                zx::BootInstant::get(),
+                zx::MonotonicDuration::from_millis(20),
+            );
+            let (stop_tx, stop_rx) = oneshot::channel::<()>();
+            let mut handle = add_timeout_then_reconnect_provider(
+                &dir,
+                "multi_timeout",
+                /* timeout_count = */ 2,
+                /* suspend_clock = */ None,
+                ReconnectBehavior::Serve(vec![stats("a", vec![state(0, 1, 30)])], stop_rx.shared()),
+            );
+
+            let provider = announced_rx.next().await.expect("provider discovered");
+
+            // Connections 1 and 2 both time out and close cleanly without tearing down subscribers.
+            assert_eq!(read_total_time_ms(&provider, "a", &clock).await, error!(EIO));
+            handle.first_channel_closed_rx.next().await.expect("channel 1 closed");
+
+            clock.advance(STATS_CACHE_TTL);
+            assert_eq!(read_total_time_ms(&provider, "a", &clock).await, error!(EIO));
+            handle.first_channel_closed_rx.next().await.expect("channel 2 closed");
+            assert!(disconnected_rx.try_recv().is_err());
+
+            // Connection 3 succeeds after the second backoff without re-querying `GetEntities`.
+            clock.advance(STATS_CACHE_TTL);
+            assert_eq!(read_total_time_ms(&provider, "a", &clock).await, Ok(30));
+            assert_eq!(handle.open_count.load(Ordering::Relaxed), 3);
+            assert_eq!(handle.get_entities_count.load(Ordering::Relaxed), 1);
+            assert_eq!(handle.get_stats_count.load(Ordering::Relaxed), 3);
+            assert!(announced_rx.try_recv().is_err());
+            assert!(disconnected_rx.try_recv().is_err());
+
+            let _ = stop_tx.send(());
+            assert_eq!(disconnected_rx.next().await.as_deref(), Some("multi_timeout"));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn remove_file_during_timeout_backoff_tears_down_without_reconnecting() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let dir = start_test_service_dir(kernel);
+            let (mut announced_rx, mut disconnected_rx) = watch_provider_events(kernel);
+
+            let clock = FakeClock::with_timeout(
+                zx::BootInstant::get(),
+                zx::MonotonicDuration::from_millis(20),
+            );
+            let mut handle = add_timeout_then_reconnect_provider(
+                &dir,
+                "removed_during_backoff",
+                /* timeout_count = */ 1,
+                /* suspend_clock = */ None,
+                ReconnectBehavior::CloseImmediately,
+            );
+
+            let provider = announced_rx.next().await.expect("provider discovered");
+            assert_eq!(read_total_time_ms(&provider, "a", &clock).await, error!(EIO));
+            handle.first_channel_closed_rx.next().await.expect("timed-out channel closed");
+
+            // Removing the service directory entry while paused for timeout backoff tears down
+            // subscribers and prevents any subsequent reconnect attempt after `STATS_CACHE_TTL`.
+            dir.remove_entry("removed_during_backoff", /* must_be_directory = */ false)
+                .expect("remove service instance");
+            assert_eq!(disconnected_rx.next().await.as_deref(), Some("removed_during_backoff"));
+
+            clock.advance(STATS_CACHE_TTL);
+            assert_eq!(total_time_ms(&provider, "a", &clock), error!(EIO));
+            assert_eq!(handle.open_count.load(Ordering::Relaxed), 1);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn reconnect_into_closed_server_triggers_fatal_disconnect() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let dir = start_test_service_dir(kernel);
+            let (mut announced_rx, mut disconnected_rx) = watch_provider_events(kernel);
+
+            let clock = FakeClock::with_timeout(
+                zx::BootInstant::get(),
+                zx::MonotonicDuration::from_millis(20),
+            );
+            let mut handle = add_timeout_then_reconnect_provider(
+                &dir,
+                "dying",
+                /* timeout_count = */ 1,
+                /* suspend_clock = */ None,
+                ReconnectBehavior::CloseImmediately,
+            );
+
+            let provider = announced_rx.next().await.expect("provider discovered");
+            assert_eq!(read_total_time_ms(&provider, "a", &clock).await, error!(EIO));
+            handle.first_channel_closed_rx.next().await.expect("timed-out channel closed");
+
+            // After `STATS_CACHE_TTL`, reconnecting opens a fresh channel which the server closes
+            // immediately, returning `EIO` and triggering fatal teardown without reconnecting
+            // again.
+            clock.advance(STATS_CACHE_TTL);
+            assert_eq!(read_total_time_ms(&provider, "a", &clock).await, error!(EIO));
+            assert_eq!(disconnected_rx.next().await.as_deref(), Some("dying"));
+            assert_eq!(handle.open_count.load(Ordering::Relaxed), 2);
+
+            clock.advance(STATS_CACHE_TTL);
+            assert_eq!(total_time_ms(&provider, "a", &clock), error!(EIO));
+            assert_eq!(handle.open_count.load(Ordering::Relaxed), 2);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn slower_timeout_on_old_channel_does_not_discard_replacement_channel() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let dir = start_test_service_dir(kernel);
+            let (mut announced_rx, mut disconnected_rx) = watch_provider_events(kernel);
+
+            let (_stop_tx, stop_rx) = oneshot::channel::<()>();
+            let mut handle = add_timeout_then_reconnect_provider(
+                &dir,
+                "stale_timeout",
+                /* timeout_count = */ 1,
+                /* suspend_clock = */ None,
+                ReconnectBehavior::Serve(vec![stats("a", vec![state(0, 1, 20)])], stop_rx.shared()),
+            );
+
+            let provider = announced_rx.next().await.expect("provider discovered");
+            let base_time = zx::BootInstant::get();
+
+            // Start a slower-timeout reader on channel 1 first and wait until the server receives
+            // its `GetStats` request so it definitely retains a clone of channel 1 across the
+            // fast reader's timeout and the subsequent reconnect.
+            let slow_clock = FakeClock::with_timeout(base_time, PROVIDER_TIMEOUT);
+            let slow_reader = read_total_time_ms(&provider, "a", &slow_clock);
+            handle.first_get_stats_rx.next().await.expect("slow reader request on channel 1");
+
+            // Start a fast-timeout reader on channel 1; it times out first, clearing `proxy` to
+            // `None` while the slow reader still holds channel 1 open.
+            let fast_clock =
+                FakeClock::with_timeout(base_time, zx::MonotonicDuration::from_millis(20));
+            assert_eq!(read_total_time_ms(&provider, "a", &fast_clock).await, error!(EIO));
+
+            // Advance past `STATS_CACHE_TTL` so a third reader lazily opens and installs
+            // replacement channel 2 while the slow reader is still blocked on channel 1.
+            let reconnect_clock = FakeClock::at(base_time + STATS_CACHE_TTL);
+            assert_eq!(read_total_time_ms(&provider, "a", &reconnect_clock).await, Ok(20));
+            assert_eq!(handle.open_count.load(Ordering::Relaxed), 2);
+
+            // When the slow reader on channel 1 eventually times out, its `Arc::ptr_eq` check must
+            // leave replacement channel 2 installed while dropping its last clone of channel 1.
+            assert_eq!(slow_reader.await, error!(EIO));
+            handle
+                .first_channel_closed_rx
+                .next()
+                .await
+                .expect("channel 1 closed after slow reader dropped its clone");
+
+            // A subsequent read after `STATS_CACHE_TTL` must reuse channel 2 without opening a
+            // third channel or tearing down subscribers.
+            reconnect_clock.advance(STATS_CACHE_TTL);
+            assert_eq!(read_total_time_ms(&provider, "a", &reconnect_clock).await, Ok(20));
+            assert_eq!(handle.open_count.load(Ordering::Relaxed), 2);
+            assert!(disconnected_rx.try_recv().is_err());
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    fn drop_timed_out_proxy_locked_ignores_stale_proxy_after_reconnect() {
+        let (stale_proxy, _stale_server) = create_sync_proxy::<fpowerstats::DeviceMarker>();
+        let (replacement_proxy, _replacement_server) =
+            create_sync_proxy::<fpowerstats::DeviceMarker>();
+        let stale_proxy = Arc::new(stale_proxy);
+        let replacement_proxy = Arc::new(replacement_proxy);
+        let (monitor_tx, mut monitor_rx) = mpsc::unbounded();
+        let mut cache = StatsCache::new(
+            Some(replacement_proxy.clone()),
+            Some(ReconnectState { service_proxy: dummy_service_proxy(), monitor_tx }),
+        );
+
+        assert!(
+            PowerStatsProvider::drop_timed_out_proxy_locked(&mut cache, &stale_proxy).is_none()
+        );
+
+        assert!(cache.proxy.as_ref().is_some_and(|proxy| Arc::ptr_eq(proxy, &replacement_proxy)));
+        assert!(cache.reconnect.is_some());
+        assert!(monitor_rx.try_recv().is_err());
+
+        assert!(
+            PowerStatsProvider::drop_timed_out_proxy_locked(&mut cache, &replacement_proxy)
+                .is_none()
+        );
+
+        assert!(cache.proxy.is_none());
+        assert!(cache.reconnect.is_some());
+        assert!(matches!(monitor_rx.try_recv(), Ok(None)));
+    }
+
+    #[::fuchsia::test]
+    async fn monitor_prefers_queued_pause_update_over_closed_channel() {
+        spawn_kernel_and_run(async |current_task| {
+            let _dir = start_test_service_dir(current_task.kernel());
+            let registry = Arc::new(PowerStatsRegistry::default());
+            let (disconnected_tx, mut disconnected_rx) = mpsc::unbounded();
+            registry.watch(current_task.kernel(), move |_, provider, scope| {
+                let name = provider.instance_name().to_string();
+                let disconnected_tx = disconnected_tx.clone();
+                scope.on_disconnect(move |_| {
+                    let _ = disconnected_tx.unbounded_send(name);
+                });
+                Ok(())
+            });
+
+            let (proxy1, server1) = create_sync_proxy::<fpowerstats::DeviceMarker>();
+            let prepared1 = PowerStatsProvider::from_service_instance(
+                "queued_pause",
+                [fpowerstats::Entity { name: "a".to_string(), states: vec![] }],
+                proxy1,
+                dummy_service_proxy(),
+            );
+            let provider = prepared1.provider.clone();
+            let mut scope1 = ServiceBindingScope::default();
+            registry.on_provider_discovered(current_task, prepared1, &mut scope1);
+
+            // Queue `None` and close `server1` before the monitor task polls `CHANNEL_PEER_CLOSED`,
+            // then install a replacement channel; the left `updates.next()` branch must take
+            // precedence over `CHANNEL_PEER_CLOSED` on the discarded channel.
+            let (proxy2, stream2) = create_sync_proxy_and_stream::<fpowerstats::DeviceMarker>();
+            let proxy2 = Arc::new(proxy2);
+            {
+                let mut cache = provider.cache.lock();
+                let stale = cache.proxy.clone().expect("initial proxy installed");
+                assert!(
+                    PowerStatsProvider::drop_timed_out_proxy_locked(&mut cache, &stale).is_none()
+                );
+                drop(server1);
+                cache
+                    .reconnect
+                    .as_ref()
+                    .expect("reconnect retained")
+                    .monitor_tx
+                    .unbounded_send(Some(proxy2.clone()))
+                    .expect("queue replacement proxy");
+                cache.proxy = Some(proxy2);
+            }
+
+            let clock = FakeClock::at(zx::BootInstant::get());
+            let (stop_server2_tx, stop_server2_rx) = oneshot::channel::<()>();
+            let server2_task = fasync::Task::local(async move {
+                let serve_fut =
+                    pin!(serve_provider(stream2, vec![stats("a", vec![state(0, 1, 42)])]));
+                let _ = select(serve_fut, stop_server2_rx).await;
+            });
+            assert_eq!(read_total_time_ms(&provider, "a", &clock).await, Ok(42));
+            assert!(disconnected_rx.try_recv().is_err());
+
+            // Dropping the replacement channel still triggers fatal teardown.
+            let _ = stop_server2_tx.send(());
+            server2_task.await;
+            assert_eq!(disconnected_rx.next().await.as_deref(), Some("queued_pause"));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn crashed_provider_tears_down_before_replacement_instance_binds() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let _dir = start_test_service_dir(kernel);
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let registry = Arc::new(PowerStatsRegistry::default());
+            let events_for_watch = events.clone();
+            registry.watch(kernel, move |_, provider, scope| {
+                let name = provider.instance_name().to_string();
+                events_for_watch.lock().push(format!("bind:{name}"));
+                let events_for_disconnect = events_for_watch.clone();
+                scope.on_disconnect(move |_| {
+                    events_for_disconnect.lock().push(format!("disconnect:{name}"));
+                });
+                Ok(())
+            });
+
+            // Run both discoveries and the intermediate `drop(server1)` inside a single task on
+            // `kthreads` so the disconnect monitor task (which also runs on `kthreads`) cannot
+            // interleave between closing the first channel and discovering the replacement.
+            let (done_tx, done_rx) = oneshot::channel();
+            let kernel_for_task = kernel.clone();
+            let registry_for_task = registry.clone();
+            let events_for_task = events.clone();
+            kernel.kthreads.spawn_future(
+                move || async move {
+                    let system_task = kernel_for_task.kthreads.system_task();
+                    let (proxy1, server1) = create_sync_proxy::<fpowerstats::DeviceMarker>();
+                    let prepared1 = PowerStatsProvider::from_service_instance(
+                        "first",
+                        [],
+                        proxy1,
+                        dummy_service_proxy(),
+                    );
+                    let mut scope1 = ServiceBindingScope::default();
+                    registry_for_task.on_provider_discovered(system_task, prepared1, &mut scope1);
+                    assert_eq!(*events_for_task.lock(), vec!["bind:first"]);
+
+                    drop(server1);
+                    let (proxy2, _server2) = create_sync_proxy::<fpowerstats::DeviceMarker>();
+                    let prepared2 = PowerStatsProvider::from_service_instance(
+                        "second",
+                        [],
+                        proxy2,
+                        dummy_service_proxy(),
+                    );
+                    let mut scope2 = ServiceBindingScope::default();
+                    registry_for_task.on_provider_discovered(system_task, prepared2, &mut scope2);
+                    assert_eq!(
+                        *events_for_task.lock(),
+                        vec!["bind:first", "disconnect:first", "bind:second"]
+                    );
+
+                    let remaining = registry_for_task.inner.lock().providers.clone();
+                    for active in remaining {
+                        registry_for_task.on_provider_disconnected(system_task, &active);
+                    }
+                    let _ = done_tx.send(());
+                },
+                "crashed_provider_replacement_test",
+            );
+            done_rx.await.expect("kthreads task completed");
+        })
         .await;
     }
 
@@ -1147,6 +1917,7 @@ mod tests {
         });
         let provider = Arc::new(PowerStatsProvider::new("closed", ["a"], proxy));
         let clock = FakeClock::at(zx::BootInstant::get());
+        assert!(!provider.is_channel_closed());
 
         let first_provider = provider.clone();
         let first_clock = clock.clone();
@@ -1155,6 +1926,7 @@ mod tests {
             Ok(10)
         );
         server_task.await;
+        assert!(provider.is_channel_closed());
         assert_eq!(total_time_ms(&provider, "a", &clock), Ok(10));
 
         clock.advance(STATS_CACHE_TTL);
