@@ -2,37 +2,34 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/components.gni")
+import("//build/bazel/bazel_fuchsia_package.gni")
 import("//tools/cmc/build/expect_includes.gni")
 
-fuchsia_package("gtest-runner") {
+bazel_fuchsia_package("gtest-runner") {
+  bazel_config = "fuchsia_platform"
   visibility = [
     ":*",
-    "//bundles/assembly/*",
     "//sdk/ctf/*",
     "//src/sys/test_manager:*",
   ]
-  deps = [ ":gtest-runner-component" ]
 }
 
-fuchsia_package("gtest-create-raw-processes-runner") {
+bazel_fuchsia_package("gtest-create-raw-processes-runner") {
+  bazel_config = "fuchsia_platform"
   visibility = [
     ":*",
-    "//bundles/assembly/*",
     "//sdk/ctf/*",
     "//src/sys/test_manager:*",
   ]
-  deps = [ ":gtest-create-raw-processes-runner-component" ]
 }
 
-fuchsia_package("zxtest-runner") {
+bazel_fuchsia_package("zxtest-runner") {
+  bazel_config = "fuchsia_platform"
   visibility = [
     ":*",
-    "//bundles/assembly/*",
     "//sdk/ctf/*",
     "//src/sys/test_manager:*",
   ]
-  deps = [ ":zxtest-runner-component" ]
 }
 
 group("tests") {
@@ -115,9 +112,9 @@ rustc_binary("gtest_bin") {
     "src/main.rs",
     "src/test_server.rs",
   ]
-  output_name = "gtest_runner"
   configs += [ "//build/config/rust:bootfs" ]
   features = [ "gtest" ]
+  output_name = "gtest_runner"
   edition = "2024"
   proc_macro_deps = [ "//third_party/rust_crates:async-trait" ]
   deps = [

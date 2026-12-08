@@ -80,9 +80,9 @@ rustc_binary(
         "src/main.rs",
         "src/test_server.rs",
     ],
-    binary_name = "gtest_runner",
     build_flags = ["//build/config/rust:bootfs"],
     crate_features = ["gtest"],
+    crate_name = "gtest_runner",
     edition = "2024",
     proc_macro_deps = ["//third_party/rust_crates/vendor:async-trait"],
     deps = [
@@ -206,6 +206,13 @@ fx_component(
     deps = [":gtest_packaged_bin"],
 )
 
+fx_package(
+    name = "gtest-runner",
+    components = [":gtest-runner-component"],
+    package_repository_name = "fuchsia.com",
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
 fx_component_manifest(
     name = "gtest-create-raw-processes-runner-component_manifest",
     component_name = "gtest-create-raw-processes-runner",
@@ -223,6 +230,13 @@ fx_component(
     deps = [":gtest_packaged_bin"],
 )
 
+fx_package(
+    name = "gtest-create-raw-processes-runner",
+    components = [":gtest-create-raw-processes-runner-component"],
+    package_repository_name = "fuchsia.com",
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
 fx_component_manifest(
     name = "zxtest-runner-component_manifest",
     component_name = "zxtest-runner",
@@ -238,6 +252,13 @@ fx_component(
     compiled_manifest = ":zxtest-runner-component_manifest",
     visibility = ["//src/sys/test_manager:__pkg__"],
     deps = [":gtest_packaged_bin"],
+)
+
+fx_package(
+    name = "zxtest-runner",
+    components = [":zxtest-runner-component"],
+    package_repository_name = "fuchsia.com",
+    visibility = ["//bundles/assembly:__subpackages__"],
 )
 
 fx_packaged_binary(

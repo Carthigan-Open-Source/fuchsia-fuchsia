@@ -1012,9 +1012,6 @@ group("testing_support") {
     "//bundles/assembly/bazel_inputs/src/lib/fuchsia-component-test/realm_builder_server:pkg",
     "//bundles/assembly/bazel_inputs/src/performance/cpu_profiler",
     "//bundles/assembly/bazel_inputs/src/sys/test_manager:pkg",
-    "//bundles/assembly/bazel_inputs/src/sys/test_runners/gtest:gtest-create-raw-processes-runner",
-    "//bundles/assembly/bazel_inputs/src/sys/test_runners/gtest:gtest-runner",
-    "//bundles/assembly/bazel_inputs/src/sys/test_runners/gtest:zxtest-runner",
   ]
 }
 
