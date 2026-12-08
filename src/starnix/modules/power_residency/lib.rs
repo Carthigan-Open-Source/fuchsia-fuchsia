@@ -153,10 +153,11 @@ struct ResidencyFileSpec {
 ///
 /// The entities are only known once a provider has started, so each device is added asynchronously
 /// via [`PowerStatsProvider::watch`], once a provider reports at least one entity served under it.
-/// Providers reporting no served entities attach nothing to `scope` and are released immediately.
-/// All attributes for a platform device are populated atomically from that single provider;
-/// entities for the same device from any concurrent providers are ignored. If the provider
-/// disconnects, its platform devices are removed so a restarted provider can re-create them.
+/// Providers reporting no served entities attach nothing to `scope`, so this subscriber's scope is
+/// discarded immediately. All attributes for a platform device are populated atomically from that
+/// single provider; entities for the same device from any concurrent providers are ignored. If
+/// the provider disconnects, its platform devices are removed so a restarted provider can
+/// re-create them.
 ///
 /// The DSU's devfreq device and [`GS_DOMAIN_IDLE_DEVICE_NAME`] are added along with
 /// [`DSU_DVFS_ENTITY`]'s file.
@@ -542,8 +543,15 @@ fn format_dvfs_stats(stats: &fpowerstats::Stats) -> String {
 mod tests {
     use super::*;
     use fidl::endpoints::{ServerEnd, create_sync_proxy};
-    use futures::StreamExt;
-    use starnix_core::testing::spawn_kernel_and_run_sync;
+    use futures::channel::{mpsc, oneshot};
+    use futures::future::select;
+    use futures::{FutureExt as _, StreamExt};
+    use starnix_core::device::kobject::{Device, UEventAction};
+    use starnix_core::device::service_watcher::ServiceWatcher;
+    use starnix_core::testing::{spawn_kernel_and_run, spawn_kernel_and_run_sync};
+    use std::pin::pin;
+    use vfs::directory::helper::DirectlyMutable as _;
+    use vfs::directory::immutable::Simple;
 
     fn state(id: i32, entry_count: u32, total_time_ms: u64) -> fpowerstats::StateResidency {
         fpowerstats::StateResidency {
@@ -1236,6 +1244,144 @@ mod tests {
                 &*ClusterMinResidencyFile.read(current_task).expect("read min-residency-us"),
                 b"10000\n"
             );
+        })
+        .await;
+    }
+
+    fn start_test_service_dir(kernel: &Kernel) -> Arc<Simple> {
+        let dir = vfs::directory::immutable::simple();
+        ServiceWatcher::watch_dir_for_testing(kernel, fpowerstats::ServiceMarker, dir.clone());
+        dir
+    }
+
+    fn add_stoppable_provider(
+        dir: &Simple,
+        name: &str,
+        entity_names: impl IntoIterator<Item = impl Into<String>>,
+    ) -> oneshot::Sender<()> {
+        let entities: Vec<_> = entity_names
+            .into_iter()
+            .map(|name| fpowerstats::Entity { name: name.into(), states: vec![] })
+            .collect();
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let stop_rx = stop_rx.shared();
+        let instance_dir = vfs::pseudo_directory! {
+            "device" => vfs::service::host(move |mut stream: fpowerstats::DeviceRequestStream| {
+                let entities = entities.clone();
+                let stop_rx = stop_rx.clone();
+                async move {
+                    let serve_fut = pin!(async move {
+                        while let Some(Ok(request)) = stream.next().await {
+                            if let fpowerstats::DeviceRequest::GetEntities { responder } = request {
+                                let _ = responder.send(&entities);
+                            }
+                        }
+                    });
+                    let _ = select(serve_fut, stop_rx).await;
+                }
+            }),
+        };
+        dir.add_entry_may_overwrite(name, instance_dir, /* overwrite = */ true)
+            .expect("add service instance");
+        stop_tx
+    }
+
+    async fn collect_uevents(
+        uevents: &mut mpsc::UnboundedReceiver<(UEventAction, String)>,
+        expected_action: UEventAction,
+        count: usize,
+    ) -> Vec<String> {
+        let mut paths = Vec::with_capacity(count);
+        while paths.len() < count {
+            let (action, path) = uevents.next().await.expect("device uevent");
+            if action == expected_action {
+                paths.push(path);
+            }
+        }
+        paths
+    }
+
+    #[::fuchsia::test]
+    async fn disconnect_removes_platform_and_dsu_devfreq_devices_and_restart_recreates_them() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let dir = start_test_service_dir(kernel);
+            let (uevent_tx, mut uevent_rx) = mpsc::unbounded();
+            let listener_key = kernel.device_registry.register_listener(
+                move |action, device: Device, _context| {
+                    let _ =
+                        uevent_tx.unbounded_send((action, device.path_from_depth(0).to_string()));
+                },
+            );
+            init_power_residency_device(kernel);
+
+            let residency_device = format!("devices/platform/{RESIDENCY_DEVICE_NAME}");
+            let cap_device = format!("devices/platform/{CAP_SYSFS_DEVICE_NAME}");
+            let dsu_device = format!("devices/platform/{DSU_DEVFREQ_DEVICE_NAME}");
+            let dsu_devfreq_child = format!("{dsu_device}/devfreq/{DSU_DEVFREQ_DEVICE_NAME}");
+            let gs_domain_idle_device = format!("devices/platform/{GS_DOMAIN_IDLE_DEVICE_NAME}");
+
+            let stop_first = add_stoppable_provider(
+                &dir,
+                "first",
+                ["lpcm_a", PLATFORM_POWER_ENTITY, POWER_STATE_STATS_ENTITY, DSU_DVFS_ENTITY],
+            );
+            let _ = collect_uevents(&mut uevent_rx, UEventAction::Add, 5).await;
+
+            assert!(exists(kernel, &format!("{residency_device}/lpcm_a")));
+            assert!(exists(kernel, &format!("{residency_device}/{PLATFORM_POWER_FILE}")));
+            assert!(exists(kernel, &format!("{cap_device}/{POWER_STATE_STATS_FILE}")));
+            assert!(exists(kernel, &format!("{cap_device}/dvfs_stats_clk_dsu")));
+            assert!(exists(kernel, &dsu_device));
+            assert!(exists(kernel, &format!("{dsu_devfreq_child}/available_frequencies")));
+            assert!(exists(kernel, &format!("class/devfreq/{DSU_DEVFREQ_DEVICE_NAME}")));
+            assert!(exists(kernel, &gs_domain_idle_device));
+            assert!(exists(kernel, &format!("bus/platform/devices/{GS_DOMAIN_IDLE_DEVICE_NAME}")));
+
+            // Closing the provider channel tears down all 5 devices and removes the DSU devfreq
+            // child before its platform parent.
+            let _ = stop_first.send(());
+            let removed = collect_uevents(&mut uevent_rx, UEventAction::Remove, 5).await;
+            let child_idx = removed
+                .iter()
+                .position(|path| path == &dsu_devfreq_child)
+                .expect("DSU devfreq child removed");
+            let parent_idx = removed
+                .iter()
+                .position(|path| path == &dsu_device)
+                .expect("DSU platform parent removed");
+            assert!(
+                child_idx < parent_idx,
+                "expected DSU devfreq child to be removed before platform parent: {removed:?}"
+            );
+
+            assert!(!exists(kernel, &residency_device));
+            assert!(!exists(kernel, &format!("bus/platform/devices/{RESIDENCY_DEVICE_NAME}")));
+            assert!(!exists(kernel, &cap_device));
+            assert!(!exists(kernel, &format!("bus/platform/devices/{CAP_SYSFS_DEVICE_NAME}")));
+            assert!(!exists(kernel, &dsu_device));
+            assert!(!exists(kernel, &format!("bus/platform/devices/{DSU_DEVFREQ_DEVICE_NAME}")));
+            assert!(!exists(kernel, &format!("class/devfreq/{DSU_DEVFREQ_DEVICE_NAME}")));
+            assert!(!exists(kernel, &gs_domain_idle_device));
+            assert!(!exists(kernel, &format!("bus/platform/devices/{GS_DOMAIN_IDLE_DEVICE_NAME}")));
+
+            // A restarted provider recreates all 5 devices cleanly.
+            let _stop_restarted = add_stoppable_provider(
+                &dir,
+                "restarted",
+                ["lpcm_b", POWER_STATE_STATS_ENTITY, DSU_DVFS_ENTITY],
+            );
+            let _ = collect_uevents(&mut uevent_rx, UEventAction::Add, 5).await;
+
+            assert!(exists(kernel, &format!("{residency_device}/lpcm_b")));
+            assert!(!exists(kernel, &format!("{residency_device}/lpcm_a")));
+            assert!(exists(kernel, &format!("{cap_device}/{POWER_STATE_STATS_FILE}")));
+            assert!(exists(kernel, &format!("{cap_device}/dvfs_stats_clk_dsu")));
+            assert!(exists(kernel, &format!("{dsu_devfreq_child}/available_frequencies")));
+            assert!(exists(kernel, &format!("class/devfreq/{DSU_DEVFREQ_DEVICE_NAME}")));
+            assert!(exists(kernel, &gs_domain_idle_device));
+
+            kernel.device_registry.unregister_listener(&listener_key);
         })
         .await;
     }

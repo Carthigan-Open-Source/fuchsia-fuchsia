@@ -9,31 +9,38 @@
 //!
 //! Multiple independent Fuchsia Driver Framework drivers may publish instances of
 //! `fuchsia.hardware.power.stats.Service` concurrently, each serving a distinct set of named power
-//! entities over its `Device` protocol. When a service instance appears, its entities are queried
-//! once via `Device.GetEntities` (bounded by [`PROVIDER_TIMEOUT`]); providers are assumed to
-//! report their complete, static entity set as soon as they publish, and failed or timed-out
-//! queries are not retried unless the instance is re-published.
+//! entities over its `Device` protocol. All registrations on a [`Kernel`] share a single
+//! [`ServiceWatcher`] subscription: each discovered service instance is connected and queried once
+//! via `Device.GetEntities` (bounded by a short RPC timeout), and the resulting
+//! [`PowerStatsProvider`] (both its `Device` channel and its `GetStats` cache) is shared across
+//! all Starnix subscribers. Providers are assumed to report their complete, static entity set as
+//! soon as they publish, and failed or timed-out queries are not retried unless the instance is
+//! re-published.
 //!
 //! # Querying and Caching
 //!
 //! `Device.GetStats` fetches residency snapshots for all entities served by a provider in one RPC.
-//! [`PowerStatsProvider::entity_stats`] reuses the most recent `GetStats` outcome for
-//! [`STATS_CACHE_TTL`] on the boot timeline, rejects entity names absent from the provider's
-//! advertised entity set immediately with `EIO` without issuing an RPC, and performs blocking
-//! synchronous FIDL IPC (bounded by [`PROVIDER_TIMEOUT`]), so it must only be called from blocking
-//! syscall or worker threads, never on the kernel's main async executor.
+//! [`PowerStatsProvider::entity_stats`] reuses the most recent `GetStats` outcome for a short TTL
+//! on the boot timeline, rejects entity names absent from the provider's advertised entity set
+//! immediately with `EIO` without issuing an RPC, and performs blocking synchronous FIDL IPC
+//! (bounded by the RPC timeout), so it must only be called from blocking syscall or worker
+//! threads, never on the kernel's main async executor.
 
-use crate::device::service_watcher::{ServiceBindingScope, ServiceWatcher};
+use crate::device::service_watcher::{ScopedSubscriber, ServiceBindingScope, ServiceWatcher};
 use crate::task::{CurrentTask, Kernel};
 use fidl::endpoints::Proxy as _;
 use fidl_fuchsia_hardware_power_stats as fpowerstats;
 use fuchsia_async::TimeoutExt as _;
 use starnix_logging::log_warn;
-use starnix_sync::{LockDepMutex, PowerStatsSnapshotCacheLock};
+use starnix_sync::{
+    LockDepMutex, LockGuarded, PowerStatsRegistryLock, PowerStatsSnapshotCacheLock,
+    PowerStatsSubscriberLock,
+};
 use starnix_uapi::error;
 use starnix_uapi::errors::Errno;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// How long to wait for a power stats provider to respond to a FIDL request before failing.
 const PROVIDER_TIMEOUT: zx::MonotonicDuration = zx::MonotonicDuration::from_seconds(1);
@@ -147,26 +154,30 @@ impl PowerStatsProvider {
     }
 
     /// Watches for Fuchsia drivers serving `fuchsia.hardware.power.stats.Service` on `kernel`,
-    /// opening a `fuchsia.hardware.power.stats.Device` connection to each discovered driver,
-    /// querying its entity list, and invoking `bind` with the resulting [`PowerStatsProvider`].
+    /// invoking `bind` with a shared [`PowerStatsProvider`] for each active driver instance.
     ///
-    /// Callbacks run synchronously on the kernel's main async executor with `system_task`:
+    /// All subscribers on `kernel` share a single [`ServiceWatcher`] registration: each discovered
+    /// Fuchsia driver is connected and queried via `Device.GetEntities` once per [`Kernel`], and
+    /// its `Device` channel and cached `GetStats` snapshot are shared across subscribers.
+    /// Already-live providers are replayed asynchronously to new subscribers without re-querying
+    /// `GetEntities`.
+    ///
+    /// Callbacks run synchronously on the kernel's main async executor with `system_task` under
+    /// `PowerStatsSubscriberLock` (ordered after `ServiceWatcherDriverStateLock` and before
+    /// `DeviceRegistryListenersLock`, `FsRename`, and `SimpleDirectoryEntriesLock`):
     ///
     /// * Entity stats must not be requested directly from within `bind` or `on_disconnect`,
     ///   because querying stats performs blocking synchronous FIDL IPC.
-    /// * Returning `Err` from `bind` logs a warning and rolls back any hooks or scoped devices
-    ///   already attached to `scope` in reverse registration order.
-    /// * The provider's FIDL channel to the Fuchsia driver is automatically monitored for peer
-    ///   closure on `scope`. If `bind` returns `Ok(())` without attaching any disconnect hooks or
-    ///   scoped devices (for example, when the driver reports no entities of interest) and does
-    ///   not retain a clone of `provider`, the scope is discarded and its FIDL connection to that
-    ///   Fuchsia driver is closed immediately rather than retaining an unused channel and monitor
-    ///   task.
-    ///
-    /// Each call to `watch` opens its own `fuchsia.hardware.power.stats.Device` connection to each
-    /// discovered Fuchsia driver, queries `GetEntities` independently, and maintains a separate
-    /// snapshot cache.
-    pub fn watch<F>(kernel: &Kernel, mut bind: F)
+    /// * Returning `Err` from `bind` logs a warning and rolls back only that subscriber's `scope`
+    ///   in reverse registration order without affecting other subscribers.
+    /// * Peer closure on the shared `Device` channel or removal of the driver's service directory
+    ///   entry tears down each subscriber's `scope` (running its hooks and removing its scoped
+    ///   devices in reverse registration order). If `bind` returns `Ok(())` without attaching any
+    ///   disconnect hooks or scoped devices (for example, when the provider reports no entities of
+    ///   interest), that subscriber's `scope` is discarded immediately.
+    /// * Registrations live for the lifetime of `kernel` and should be established during
+    ///   container or module initialization rather than per open or read.
+    pub fn watch<F>(kernel: &Kernel, bind: F)
     where
         F: FnMut(
                 &CurrentTask,
@@ -176,15 +187,7 @@ impl PowerStatsProvider {
             + Send
             + 'static,
     {
-        ServiceWatcher::register_with_prepare(
-            kernel,
-            fpowerstats::ServiceMarker,
-            Self::prepare_service_instance,
-            move |current_task, provider, scope| {
-                scope.monitor_channel(provider.proxy.clone());
-                bind(current_task, &provider, scope)
-            },
-        );
+        kernel.expando.get::<PowerStatsRegistry>().watch(kernel, bind);
     }
 
     /// Ephemeral, framework-generated name for this provider instance, unique to a single driver
@@ -229,9 +232,9 @@ impl PowerStatsProvider {
 
     /// Queries this provider for the current residency [`fpowerstats::Stats`] of `entity_name`.
     ///
-    /// Reuses the provider's `GetStats` report for [`STATS_CACHE_TTL`] after it is received. A
-    /// failed `GetStats` call is reused in the same way, so that a sweep over a hung provider
-    /// waits for one [`PROVIDER_TIMEOUT`] rather than one per entity.
+    /// Reuses the provider's `GetStats` report for a short TTL on the boot timeline after it is
+    /// received. A failed `GetStats` call is reused in the same way, so that a sweep over a hung
+    /// provider incurs at most one RPC timeout rather than one per entity.
     ///
     /// Performs blocking synchronous FIDL IPC and must **not** be called on the kernel's main
     /// async executor (including inside [`Self::watch`] or [`ServiceBindingScope::on_disconnect`]
@@ -239,8 +242,8 @@ impl PowerStatsProvider {
     ///
     /// Returns `Err(EIO)` immediately without issuing an RPC if `entity_name` was not advertised
     /// by this provider's initial `GetEntities` response. Also returns `Err(EIO)` if the provider
-    /// is disconnected (after [`STATS_CACHE_TTL`] elapses), times out, or omits `entity_name` from
-    /// its report.
+    /// is disconnected (after the cache TTL elapses), times out, or omits `entity_name` from its
+    /// report.
     pub fn entity_stats(&self, entity_name: &str) -> Result<fpowerstats::Stats, Errno> {
         self.entity_stats_with_clock(entity_name, &SystemClock)
     }
@@ -343,16 +346,176 @@ impl PowerStatsProvider {
     }
 }
 
+#[derive(Clone)]
+struct ActiveProvider {
+    provider: Arc<PowerStatsProvider>,
+    active: Arc<LockGuarded<AtomicBool, PowerStatsRegistryInner>>,
+}
+
+type PowerStatsBindFn = Box<
+    dyn FnMut(
+            &CurrentTask,
+            &Arc<PowerStatsProvider>,
+            &mut ServiceBindingScope,
+        ) -> Result<(), anyhow::Error>
+        + Send,
+>;
+
+type PowerStatsSubscriber =
+    ScopedSubscriber<PowerStatsBindFn, PowerStatsSubscriberLock, PowerStatsRegistryInner>;
+
+#[derive(Default, PartialEq, Eq)]
+enum WatcherState {
+    #[default]
+    Unregistered,
+    Active,
+    Exited,
+}
+
+#[derive(Default)]
+struct PowerStatsRegistryInner {
+    watcher_state: WatcherState,
+    providers: Vec<ActiveProvider>,
+    subscribers: Vec<Arc<PowerStatsSubscriber>>,
+}
+
+/// Per-[`Kernel`] registry owning the single [`ServiceWatcher`] registration for
+/// `fuchsia.hardware.power.stats.Service` and fanning out prepared [`PowerStatsProvider`]
+/// instances to all subscribers.
+#[derive(Default)]
+struct PowerStatsRegistry {
+    inner: LockDepMutex<PowerStatsRegistryInner, PowerStatsRegistryLock>,
+}
+
+impl PowerStatsRegistry {
+    fn watch<F>(self: &Arc<Self>, kernel: &Kernel, bind: F)
+    where
+        F: FnMut(
+                &CurrentTask,
+                &Arc<PowerStatsProvider>,
+                &mut ServiceBindingScope,
+            ) -> Result<(), anyhow::Error>
+            + Send
+            + 'static,
+    {
+        let subscriber = ScopedSubscriber::new(Box::new(bind) as PowerStatsBindFn);
+        let (start_watcher, existing_providers) = {
+            let mut inner = self.inner.lock();
+            let start_watcher = match inner.watcher_state {
+                WatcherState::Exited => return,
+                WatcherState::Unregistered => {
+                    inner.watcher_state = WatcherState::Active;
+                    true
+                }
+                WatcherState::Active => false,
+            };
+            let providers = if start_watcher { Vec::new() } else { inner.providers.clone() };
+            inner.subscribers.push(subscriber.clone());
+            (start_watcher, providers)
+        };
+        if start_watcher {
+            let registry = self.clone();
+            let exit_guard = scopeguard::guard(self.clone(), |registry| {
+                registry.on_watcher_exited();
+            });
+            ServiceWatcher::register_with_prepare(
+                kernel,
+                fpowerstats::ServiceMarker,
+                PowerStatsProvider::prepare_service_instance,
+                move |current_task, provider, scope| {
+                    let _keep_exit_guard = &exit_guard;
+                    registry.on_provider_discovered(current_task, provider, scope);
+                    Ok(())
+                },
+            );
+        } else if !existing_providers.is_empty() {
+            let weak_kernel = kernel.weak_self.clone();
+            kernel.kthreads.spawn_future(
+                move || async move {
+                    let Some(kernel) = weak_kernel.upgrade() else {
+                        return;
+                    };
+                    let system_task = kernel.kthreads.system_task();
+                    for active_provider in existing_providers {
+                        Self::bind_subscriber(&subscriber, system_task, &active_provider);
+                    }
+                },
+                "power_stats_replay",
+            );
+        }
+    }
+
+    fn on_watcher_exited(&self) {
+        let subscribers = {
+            let mut inner = self.inner.lock();
+            inner.watcher_state = WatcherState::Exited;
+            std::mem::take(&mut inner.subscribers)
+        };
+        drop(subscribers);
+    }
+
+    fn bind_subscriber(
+        subscriber: &Arc<PowerStatsSubscriber>,
+        current_task: &CurrentTask,
+        active_provider: &ActiveProvider,
+    ) {
+        let instance_name = active_provider.provider.instance_name();
+        subscriber.bind(current_task, &active_provider.active, &active_provider.provider, |e| {
+            log_warn!("Power stats subscriber failed to bind {instance_name}: {e:#}");
+        });
+    }
+
+    fn on_provider_discovered(
+        self: &Arc<Self>,
+        current_task: &CurrentTask,
+        provider: Arc<PowerStatsProvider>,
+        scope: &mut ServiceBindingScope,
+    ) {
+        let active_provider =
+            ActiveProvider { provider, active: Arc::new(LockGuarded::new(AtomicBool::new(true))) };
+        scope.monitor_channel(active_provider.provider.proxy.clone());
+        let registry_for_disconnect = self.clone();
+        let active_for_disconnect = active_provider.clone();
+        scope.on_disconnect(move |current_task| {
+            registry_for_disconnect.on_provider_disconnected(current_task, &active_for_disconnect);
+        });
+
+        let subscribers = {
+            let mut inner = self.inner.lock();
+            inner.providers.push(active_provider.clone());
+            inner.subscribers.clone()
+        };
+        for subscriber in subscribers {
+            Self::bind_subscriber(&subscriber, current_task, &active_provider);
+        }
+    }
+
+    fn on_provider_disconnected(
+        &self,
+        current_task: &CurrentTask,
+        active_provider: &ActiveProvider,
+    ) {
+        let subscribers = {
+            let mut inner = self.inner.lock();
+            active_provider.active.write(&inner).store(false, Ordering::Release);
+            inner.providers.retain(|entry| !Arc::ptr_eq(&entry.active, &active_provider.active));
+            inner.subscribers.clone()
+        };
+        for subscriber in subscribers {
+            subscriber.cleanup_stale_bindings(current_task);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::testing::spawn_kernel_and_run;
     use fidl::endpoints::{create_sync_proxy, create_sync_proxy_and_stream};
     use fuchsia_async as fasync;
-    use futures::StreamExt;
     use futures::channel::{mpsc, oneshot};
     use futures::future::{join, select};
-    use starnix_sync::Mutex;
+    use futures::{FutureExt as _, StreamExt};
     use std::collections::HashSet;
     use std::pin::pin;
     use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
@@ -380,13 +543,21 @@ mod tests {
         mut stream: fpowerstats::DeviceRequestStream,
         entities: Vec<fpowerstats::Entity>,
         reports: Vec<fpowerstats::Stats>,
+        get_entities_count: Option<Arc<AtomicU64>>,
+        get_stats_count: Option<Arc<AtomicU64>>,
     ) {
         while let Some(Ok(request)) = stream.next().await {
             match request {
                 fpowerstats::DeviceRequest::GetEntities { responder } => {
+                    if let Some(count) = &get_entities_count {
+                        count.fetch_add(1, Ordering::Relaxed);
+                    }
                     let _ = responder.send(&entities);
                 }
                 fpowerstats::DeviceRequest::GetStats { responder } => {
+                    if let Some(count) = &get_stats_count {
+                        count.fetch_add(1, Ordering::Relaxed);
+                    }
                     let _ = responder.send(&reports);
                 }
                 _ => {}
@@ -402,7 +573,11 @@ mod tests {
             .iter()
             .map(|report| fpowerstats::Entity { name: report.entity.clone(), states: vec![] })
             .collect();
-        serve_provider_with_entities(stream, entities, reports).await;
+        serve_provider_with_entities(
+            stream, entities, reports, /* get_entities_count = */ None,
+            /* get_stats_count = */ None,
+        )
+        .await;
     }
 
     fn start_test_service_dir(kernel: &Kernel) -> Arc<Simple> {
@@ -425,6 +600,59 @@ mod tests {
             name,
             vfs::service::host(move |stream| serve_provider(stream, reports.clone())),
         );
+    }
+
+    fn add_stoppable_service_instance<F, Fut>(
+        dir: &Simple,
+        name: &str,
+        serve: F,
+    ) -> oneshot::Sender<()>
+    where
+        F: Fn(fpowerstats::DeviceRequestStream) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let stop_rx = stop_rx.shared();
+        add_service_instance(
+            dir,
+            name,
+            vfs::service::host(move |stream| {
+                let serve_fut = serve(stream);
+                let stop_rx = stop_rx.clone();
+                async move {
+                    let serve_fut = pin!(serve_fut);
+                    let _ = select(serve_fut, stop_rx).await;
+                }
+            }),
+        );
+        stop_tx
+    }
+
+    fn add_stoppable_provider(
+        dir: &Simple,
+        name: &str,
+        reports: Vec<fpowerstats::Stats>,
+    ) -> oneshot::Sender<()> {
+        add_stoppable_service_instance(dir, name, move |stream| {
+            serve_provider(stream, reports.clone())
+        })
+    }
+
+    fn watch_provider_events(
+        kernel: &Kernel,
+    ) -> (mpsc::UnboundedReceiver<Arc<PowerStatsProvider>>, mpsc::UnboundedReceiver<String>) {
+        let (announced_tx, announced_rx) = mpsc::unbounded();
+        let (disconnected_tx, disconnected_rx) = mpsc::unbounded();
+        PowerStatsProvider::watch(kernel, move |_, provider, scope| {
+            let _ = announced_tx.unbounded_send(provider.clone());
+            let disconnected_tx = disconnected_tx.clone();
+            let name = provider.instance_name().to_string();
+            scope.on_disconnect(move |_| {
+                let _ = disconnected_tx.unbounded_send(name);
+            });
+            Ok(())
+        });
+        (announced_rx, disconnected_rx)
     }
 
     #[::fuchsia::test]
@@ -576,37 +804,15 @@ mod tests {
         spawn_kernel_and_run(async |current_task| {
             let kernel = current_task.kernel();
             let dir = start_test_service_dir(kernel);
+            let (mut announced_rx, mut disconnected_rx) = watch_provider_events(kernel);
 
-            let (announced_tx, mut announced_rx) = mpsc::unbounded();
-            let (disconnected_tx, mut disconnected_rx) = mpsc::unbounded();
-            PowerStatsProvider::watch(kernel, move |_, provider, scope| {
-                let _ = announced_tx.unbounded_send(provider.clone());
-                let disconnected_tx = disconnected_tx.clone();
-                let instance_name = provider.instance_name().to_string();
-                scope.on_disconnect(move |_| {
-                    let _ = disconnected_tx.unbounded_send(instance_name);
-                });
-                Ok(())
-            });
-
-            let (stop_tx, stop_rx) = oneshot::channel::<()>();
-            let stop_rx = Arc::new(Mutex::new(Some(stop_rx)));
-            add_service_instance(
+            let stop_tx = add_stoppable_provider(
                 &dir,
                 "first",
-                vfs::service::host(move |stream| {
-                    let stop_rx = stop_rx.lock().take().expect("stop_rx taken once");
-                    async move {
-                        let serve_fut = pin!(serve_provider(
-                            stream,
-                            vec![
-                                stats("cpu_c2", vec![state(0, 5, 100)]),
-                                stats("unrecovered_entity", vec![state(0, 1, 10)]),
-                            ],
-                        ));
-                        let _ = select(serve_fut, stop_rx).await;
-                    }
-                }),
+                vec![
+                    stats("cpu_c2", vec![state(0, 5, 100)]),
+                    stats("unrecovered_entity", vec![state(0, 1, 10)]),
+                ],
             );
 
             let first = announced_rx.next().await.expect("first provider discovered");
@@ -644,48 +850,49 @@ mod tests {
     }
 
     #[::fuchsia::test]
-    async fn ignored_provider_closes_device_channel_immediately() {
+    async fn watch_rolls_back_failing_subscriber_without_affecting_other_subscribers() {
         spawn_kernel_and_run(async |current_task| {
             let kernel = current_task.kernel();
             let dir = start_test_service_dir(kernel);
 
-            let (bound_tx, mut bound_rx) = mpsc::unbounded();
-            PowerStatsProvider::watch(kernel, move |_, provider, _scope| {
-                // Ignore the provider without cloning `provider` or attaching any hooks/devices.
-                let _ = bound_tx.unbounded_send(provider.instance_name().to_string());
-                Ok(())
+            let (rolled_back_tx, mut rolled_back_rx) = mpsc::unbounded();
+            PowerStatsProvider::watch(kernel, move |_, provider, scope| {
+                let rolled_back_tx = rolled_back_tx.clone();
+                let name = provider.instance_name().to_string();
+                scope.on_disconnect(move |_| {
+                    let _ = rolled_back_tx.unbounded_send(name);
+                });
+                Err(anyhow::anyhow!("simulated bind failure"))
             });
 
-            let (stream_closed_tx, stream_closed_rx) = oneshot::channel();
-            let stream_closed_tx = Arc::new(Mutex::new(Some(stream_closed_tx)));
-            add_service_instance(
-                &dir,
-                "unrelated",
-                vfs::service::host(move |mut stream: fpowerstats::DeviceRequestStream| {
-                    let stream_closed_tx = stream_closed_tx.clone();
-                    async move {
-                        let Some(Ok(fpowerstats::DeviceRequest::GetEntities { responder })) =
-                            stream.next().await
-                        else {
-                            panic!("expected GetEntities request");
-                        };
-                        let _ = responder.send(&[fpowerstats::Entity {
-                            name: "gpu_dvfs".to_string(),
-                            states: vec![],
-                        }]);
-                        assert!(
-                            stream.next().await.is_none(),
-                            "provider channel should close immediately after GetEntities"
-                        );
-                        if let Some(tx) = stream_closed_tx.lock().take() {
-                            let _ = tx.send(());
-                        }
-                    }
-                }),
-            );
+            let (mut healthy_rx, mut healthy_disc_rx) = watch_provider_events(kernel);
 
-            assert_eq!(bound_rx.next().await.as_deref(), Some("unrelated"));
-            stream_closed_rx.await.expect("device stream closed immediately");
+            add_provider_instance(&dir, "shared", vec![stats("cpu_c2", vec![state(0, 2, 40)])]);
+
+            assert_eq!(rolled_back_rx.next().await.as_deref(), Some("shared"));
+            let healthy = healthy_rx.next().await.expect("healthy subscriber bound");
+            assert_eq!(
+                healthy.entity_stats("cpu_c2").expect("healthy query").state_residency_data[0]
+                    .total_time_ms,
+                40
+            );
+            let shared_weak = Arc::downgrade(&healthy);
+            drop(healthy);
+
+            // Removing `"shared"` tears down the healthy subscriber, evicts the provider from the
+            // registry (dropping its `Device` channel), and prevents replay to later subscribers.
+            dir.remove_entry("shared", /* must_be_directory = */ false)
+                .expect("remove shared instance");
+            assert_eq!(healthy_disc_rx.next().await.as_deref(), Some("shared"));
+            assert!(rolled_back_rx.try_recv().is_err());
+
+            let (mut post_disc_rx, _) = watch_provider_events(kernel);
+            add_provider_instance(&dir, "after", vec![stats("cpu_c2", vec![state(0, 3, 50)])]);
+            let after = post_disc_rx.next().await.expect("post-disconnect subscriber bound");
+            assert_eq!(after.instance_name(), "after");
+            // `"after"` binds under `ServiceWatcherDriverStateLock` after `"shared"`'s
+            // `on_disconnect` closure has returned and dropped its `ActiveProvider`.
+            assert_eq!(shared_weak.strong_count(), 0);
         })
         .await;
     }
@@ -984,7 +1191,13 @@ mod tests {
                 &dir,
                 "dsu",
                 vfs::service::host(move |stream| {
-                    serve_provider_with_entities(stream, entities.clone(), vec![])
+                    serve_provider_with_entities(
+                        stream,
+                        entities.clone(),
+                        vec![],
+                        /* get_entities_count = */ None,
+                        /* get_stats_count = */ None,
+                    )
                 }),
             );
 
@@ -1030,6 +1243,165 @@ mod tests {
                 assert_eq!(call_count.load(Ordering::Relaxed), 1);
             }),
         )
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn single_get_entities_and_snapshot_cache_shared_across_subscribers() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let dir = start_test_service_dir(kernel);
+
+            let (mut sub1_rx, _) = watch_provider_events(kernel);
+            let (mut sub2_rx, _) = watch_provider_events(kernel);
+
+            let get_entities_count = Arc::new(AtomicU64::new(0));
+            let get_stats_count = Arc::new(AtomicU64::new(0));
+            let entities = vec![
+                fpowerstats::Entity { name: "gpu_dvfs".to_string(), states: vec![] },
+                fpowerstats::Entity { name: "cpu_c2".to_string(), states: vec![] },
+            ];
+            let reports = vec![
+                stats("gpu_dvfs", vec![state(0, 3, 90)]),
+                stats("cpu_c2", vec![state(0, 5, 120)]),
+            ];
+            {
+                let get_entities_count = get_entities_count.clone();
+                let get_stats_count = get_stats_count.clone();
+                add_service_instance(
+                    &dir,
+                    "shared_driver",
+                    vfs::service::host(move |stream| {
+                        serve_provider_with_entities(
+                            stream,
+                            entities.clone(),
+                            reports.clone(),
+                            Some(get_entities_count.clone()),
+                            Some(get_stats_count.clone()),
+                        )
+                    }),
+                );
+            }
+
+            let provider1 = sub1_rx.next().await.expect("sub1 discovered provider");
+            let provider2 = sub2_rx.next().await.expect("sub2 discovered provider");
+            assert!(Arc::ptr_eq(&provider1, &provider2));
+            assert_eq!(get_entities_count.load(Ordering::Relaxed), 1);
+
+            let clock = FakeClock::at(zx::BootInstant::get());
+            assert_eq!(total_time_ms(&provider1, "cpu_c2", &clock), Ok(120));
+            assert_eq!(total_time_ms(&provider2, "gpu_dvfs", &clock), Ok(90));
+            assert_eq!(get_stats_count.load(Ordering::Relaxed), 1);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn late_subscriber_replays_live_provider_without_requerying_and_tears_down_on_disconnect()
+    {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let dir = start_test_service_dir(kernel);
+            let (mut early_rx, mut early_disc_rx) = watch_provider_events(kernel);
+
+            let get_entities_count = Arc::new(AtomicU64::new(0));
+            let stop_tx = {
+                let get_entities_count = get_entities_count.clone();
+                add_stoppable_service_instance(&dir, "live", move |stream| {
+                    serve_provider_with_entities(
+                        stream,
+                        vec![fpowerstats::Entity { name: "cpu_c2".to_string(), states: vec![] }],
+                        vec![],
+                        Some(get_entities_count.clone()),
+                        /* get_stats_count = */ None,
+                    )
+                })
+            };
+
+            let early_provider = early_rx.next().await.expect("early subscriber bound");
+            assert_eq!(get_entities_count.load(Ordering::Relaxed), 1);
+
+            // Register a late subscriber after the provider is already live.
+            let (mut late_rx, mut late_disc_rx) = watch_provider_events(kernel);
+
+            let late_provider = late_rx.next().await.expect("late subscriber replayed");
+            assert!(Arc::ptr_eq(&early_provider, &late_provider));
+            assert_eq!(get_entities_count.load(Ordering::Relaxed), 1);
+
+            // Disconnecting tears down both early and late subscribers.
+            let _ = stop_tx.send(());
+            assert_eq!(early_disc_rx.next().await.as_deref(), Some("live"));
+            assert_eq!(late_disc_rx.next().await.as_deref(), Some("live"));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn ignored_provider_stays_open_for_late_subscriber_without_requerying() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let dir = start_test_service_dir(kernel);
+
+            let (early_tx, mut early_rx) = mpsc::unbounded();
+            // Return `Ok(())` without attaching hooks or scoped devices to ignore the provider.
+            PowerStatsProvider::watch(kernel, move |_, provider, _| {
+                let _ = early_tx.unbounded_send(Arc::downgrade(provider));
+                Ok(())
+            });
+
+            let get_entities_count = Arc::new(AtomicU64::new(0));
+            {
+                let get_entities_count = get_entities_count.clone();
+                add_service_instance(
+                    &dir,
+                    "ignored_by_early",
+                    vfs::service::host(move |stream| {
+                        serve_provider_with_entities(
+                            stream,
+                            vec![fpowerstats::Entity {
+                                name: "cpu_c2".to_string(),
+                                states: vec![],
+                            }],
+                            vec![],
+                            Some(get_entities_count.clone()),
+                            /* get_stats_count = */ None,
+                        )
+                    }),
+                );
+            }
+
+            let weak_provider = early_rx.next().await.expect("early subscriber invoked");
+            assert_eq!(get_entities_count.load(Ordering::Relaxed), 1);
+            assert!(weak_provider.strong_count() > 0);
+
+            let (mut late_rx, _) = watch_provider_events(kernel);
+            let late_provider = late_rx.next().await.expect("late subscriber replayed");
+            let early_provider = weak_provider.upgrade().expect("provider stayed open");
+            assert!(Arc::ptr_eq(&early_provider, &late_provider));
+            assert_eq!(get_entities_count.load(Ordering::Relaxed), 1);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn watcher_exit_drains_subscribers_and_discards_late_watch() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let (early_dropped_tx, early_dropped_rx) = oneshot::channel::<()>();
+            PowerStatsProvider::watch(kernel, move |_, _, _| {
+                let _keep = &early_dropped_tx;
+                Ok(())
+            });
+
+            let _ = early_dropped_rx.await;
+
+            let (late_dropped_tx, mut late_dropped_rx) = oneshot::channel::<()>();
+            PowerStatsProvider::watch(kernel, move |_, _, _| {
+                let _keep = &late_dropped_tx;
+                Ok(())
+            });
+            assert_eq!(late_dropped_rx.try_recv(), Err(oneshot::Canceled));
+        })
         .await;
     }
 }

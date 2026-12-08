@@ -76,7 +76,7 @@ use futures::future::{Either, Shared, join_all, select, select_all};
 use futures::{FutureExt as _, StreamExt as _, TryStreamExt as _};
 use starnix_logging::{log_info, log_warn};
 use starnix_sync::{
-    LockDepMutex, LockGuarded, ServiceWatcherDriverStateLock, ServiceWatcherInnerLock,
+    LockDepMutex, LockGuarded, LockLevel, ServiceWatcherDriverStateLock, ServiceWatcherInnerLock,
 };
 use std::collections::HashMap;
 use std::future::Future;
@@ -168,8 +168,11 @@ impl ServiceBindingScope {
     /// `Err`).
     ///
     /// Hooks run once in reverse registration order relative to other hooks and scoped devices,
-    /// synchronously on the kernel's main async executor with `system_task` while holding
-    /// `ServiceWatcherDriverStateLock`. `hook` must not block and must respect lock ordering.
+    /// synchronously on the kernel's main async executor with `system_task` while holding the
+    /// registering watcher's subscriber lock (for example, `ServiceWatcherDriverStateLock` for
+    /// [`ServiceWatcher`] or `PowerStatsSubscriberLock` for
+    /// [`PowerStatsProvider::watch`](crate::device::power_stats::PowerStatsProvider::watch)).
+    /// `hook` must not block and must respect lock ordering.
     pub fn on_disconnect(&mut self, hook: impl FnOnce(&CurrentTask) + Send + 'static) {
         self.binding.teardown_hooks.push(Box::new(hook));
     }
@@ -256,62 +259,47 @@ impl<W> ActiveBinding<W> {
     }
 }
 
-struct DriverState<Bind, W> {
+struct SubscriberState<Bind, W> {
     bind: Bind,
     active_bindings: Vec<ActiveBinding<W>>,
 }
 
-trait ServiceDriver<S: ServiceMarker>: Send + Sync {
-    fn handle_instance<'a>(
-        self: Arc<Self>,
-        weak_kernel: &'a Weak<Kernel>,
-        instance: InstanceEntry<S>,
-    ) -> BoxFuture<'a, ()>;
-
-    fn cleanup_stale_bindings(&self, weak_kernel: &Weak<Kernel>);
-}
-
-struct DriverEntry<S: ServiceMarker, P, Prepare, PrepareFut, Bind> {
-    prepare: Prepare,
+/// Manages per-subscriber [`ServiceBindingScope`] bindings under lock level `L`, serializing
+/// `teardown` and `bind` calls, checking instance liveness, rolling back failed binds, and
+/// monitoring channels for peer closure.
+pub(crate) struct ScopedSubscriber<Bind, L, W> {
     /// Protects `bind` and `active_bindings`, serializing all `teardown` and `bind` calls for
-    /// this driver so an old binding's teardown always completes before a replacement or
+    /// this subscriber so an old binding's teardown always completes before a replacement or
     /// restarted instance's `bind` closure runs.
     ///
-    /// To prevent lock inversion with [`ServiceWatcherState::inner`], code holding `state` must
-    /// never lock `ServiceWatcherState::inner`; instance liveness and channel closure are checked
-    /// via lock-free atomics (`InstanceEntry::active`) and kernel handle signals.
-    state: LockDepMutex<DriverState<Bind, ServiceWatcherInner<S>>, ServiceWatcherDriverStateLock>,
-    _marker: PhantomData<fn(S, P, PrepareFut)>,
+    /// To prevent lock inversion with registry/watcher state locks, code holding `state` must
+    /// never lock the parent registry; instance liveness and channel closure are checked via
+    /// lock-free atomics (`instance_active`) and kernel handle signals.
+    state: LockDepMutex<SubscriberState<Bind, W>, L>,
 }
 
-impl<S, P, Prepare, PrepareFut, Bind> DriverEntry<S, P, Prepare, PrepareFut, Bind>
+impl<Bind, L, W> ScopedSubscriber<Bind, L, W>
 where
-    S: ServiceMarker<Proxy: Send + Sync + 'static>,
-    P: Send + 'static,
-    Prepare: Fn(Arc<S::Proxy>) -> PrepareFut + Send + Sync + 'static,
-    PrepareFut: Future<Output = Option<P>> + Send + 'static,
-    Bind: FnMut(&CurrentTask, P, &mut ServiceBindingScope) -> Result<(), anyhow::Error>
-        + Send
-        + 'static,
+    Bind: Send + 'static,
+    L: LockLevel + Send + Sync + 'static,
+    W: 'static,
 {
-    fn new(prepare: Prepare, bind: Bind) -> Arc<Self> {
+    pub(crate) fn new(bind: Bind) -> Arc<Self> {
         Arc::new(Self {
-            prepare,
-            state: LockDepMutex::new(DriverState { bind, active_bindings: Vec::new() }),
-            _marker: PhantomData,
+            state: LockDepMutex::new(SubscriberState { bind, active_bindings: Vec::new() }),
         })
     }
 
     fn cleanup_stale_bindings_locked(
-        state: &mut DriverState<Bind, ServiceWatcherInner<S>>,
+        state: &mut SubscriberState<Bind, W>,
         current_task: &CurrentTask,
     ) {
         let mut i = 0;
         while i < state.active_bindings.len() {
             if state.active_bindings[i].is_stale() {
                 // Do not clear `binding.instance_active` here: a binding may be stale only
-                // because this driver's monitored channel closed, which must not poison other
-                // drivers sharing the same directory entry.
+                // because this subscriber's monitored channel closed, which must not poison other
+                // subscribers sharing the same instance entry.
                 let binding = state.active_bindings.swap_remove(i);
                 binding.teardown(current_task);
             } else {
@@ -320,92 +308,77 @@ where
         }
     }
 
-    fn cleanup_stale_bindings(&self, weak_kernel: &Weak<Kernel>) {
-        let Some(kernel) = weak_kernel.upgrade() else {
-            return;
-        };
-        let system_task = kernel.kthreads.system_task();
+    pub(crate) fn cleanup_stale_bindings(&self, current_task: &CurrentTask) {
         {
             let mut state = self.state.lock();
-            Self::cleanup_stale_bindings_locked(&mut state, system_task);
+            Self::cleanup_stale_bindings_locked(&mut state, current_task);
         }
         // Service tasks run inside `fasync::Task::local` on `kthreads`, whose outer
         // `WrappedMainFuture` only cleans up when the loop exits, so flush any
         // `FsNode`/`FileObject` drops queued by teardown hooks now.
-        system_task.trigger_delayed_releaser();
+        current_task.trigger_delayed_releaser();
     }
 
-    async fn prepare_and_bind_instance(
-        self: Arc<Self>,
-        weak_kernel: &Weak<Kernel>,
-        instance: InstanceEntry<S>,
-    ) {
-        if !instance.active.load(Ordering::Acquire) || weak_kernel.strong_count() == 0 {
-            return;
-        }
-        let Some(prepared) = (self.prepare)(instance.proxy.clone()).await else {
-            return;
-        };
-        if let Some(kernel) = weak_kernel.upgrade()
-            && instance.active.load(Ordering::Acquire)
-        {
-            self.bind_prepared(kernel.kthreads.system_task(), &instance, prepared);
-        }
-    }
+    fn bind_locked<P>(
+        state: &mut SubscriberState<Bind, W>,
+        current_task: &CurrentTask,
+        instance_active: &Arc<LockGuarded<AtomicBool, W>>,
+        payload: P,
+        on_err: impl FnOnce(anyhow::Error),
+    ) -> Option<(Vec<Arc<dyn MonitoredChannel>>, oneshot::Receiver<()>)>
+    where
+        Bind: FnMut(&CurrentTask, P, &mut ServiceBindingScope) -> Result<(), anyhow::Error>,
+    {
+        // Synchronously tear down any bindings whose channels have already closed or whose backing
+        // entries have been removed or replaced so a restarted instance never races against a
+        // pending `OnSignals` or `REMOVE_FILE` wakeup.
+        Self::cleanup_stale_bindings_locked(state, current_task);
 
-    fn bind_prepared_locked(
-        state: &mut DriverState<Bind, ServiceWatcherInner<S>>,
-        system_task: &CurrentTask,
-        instance: &InstanceEntry<S>,
-        prepared: P,
-    ) -> Option<(Vec<Arc<dyn MonitoredChannel>>, oneshot::Receiver<()>)> {
-        // Synchronously tear down any bindings whose channels have already closed or whose service
-        // directory entries have been removed or replaced so a restarted provider instance never
-        // races against a pending `OnSignals` or `REMOVE_FILE` wakeup.
-        Self::cleanup_stale_bindings_locked(state, system_task);
-
-        if !instance.active.load(Ordering::Acquire)
+        if !instance_active.load(Ordering::Acquire)
             || state
                 .active_bindings
                 .iter()
-                .any(|binding| Arc::ptr_eq(&binding.instance_active, &instance.active))
+                .any(|binding| Arc::ptr_eq(&binding.instance_active, instance_active))
         {
             return None;
         }
 
         let mut scope = ServiceBindingScope::default();
-        if let Err(e) = (state.bind)(system_task, prepared, &mut scope) {
-            log_warn!("{}: failed to bind instance {}: {e:#}", S::SERVICE_NAME, instance.name);
-            scope.teardown(system_task);
+        if let Err(e) = (state.bind)(current_task, payload, &mut scope) {
+            on_err(e);
+            scope.teardown(current_task);
             return None;
         }
-        if !instance.active.load(Ordering::Acquire) {
-            scope.teardown(system_task);
+        if !instance_active.load(Ordering::Acquire) {
+            scope.teardown(current_task);
             return None;
         }
-        let (active, monitored) = scope.into_active_binding(instance.active.clone())?;
+        let (active, monitored) = scope.into_active_binding(instance_active.clone())?;
         state.active_bindings.push(active);
         monitored
     }
 
-    fn bind_prepared(
+    pub(crate) fn bind<P>(
         self: &Arc<Self>,
-        system_task: &CurrentTask,
-        instance: &InstanceEntry<S>,
-        prepared: P,
-    ) {
+        current_task: &CurrentTask,
+        instance_active: &Arc<LockGuarded<AtomicBool, W>>,
+        payload: P,
+        on_err: impl FnOnce(anyhow::Error),
+    ) where
+        Bind: FnMut(&CurrentTask, P, &mut ServiceBindingScope) -> Result<(), anyhow::Error>,
+    {
         let monitored_channels = {
             let mut state = self.state.lock();
-            Self::bind_prepared_locked(&mut state, system_task, instance, prepared)
+            Self::bind_locked(&mut state, current_task, instance_active, payload, on_err)
         };
-        system_task.trigger_delayed_releaser();
+        current_task.trigger_delayed_releaser();
         let Some((monitored_channels, cancel_rx)) = monitored_channels else {
             return;
         };
 
-        let kernel = system_task.kernel();
+        let kernel = current_task.kernel();
         let weak_kernel = kernel.weak_self.clone();
-        let weak_driver = Arc::downgrade(self);
+        let weak_subscriber = Arc::downgrade(self);
         kernel.kthreads.spawn_future(
             move || async move {
                 let peer_closed = {
@@ -422,12 +395,46 @@ where
                     matches!(select(cancel_rx, any_closed).await, Either::Right(_))
                 };
                 drop(monitored_channels);
-                if peer_closed && let Some(driver) = weak_driver.upgrade() {
-                    driver.cleanup_stale_bindings(&weak_kernel);
+                if peer_closed
+                    && let (Some(kernel), Some(subscriber)) =
+                        (weak_kernel.upgrade(), weak_subscriber.upgrade())
+                {
+                    subscriber.cleanup_stale_bindings(kernel.kthreads.system_task());
                 }
             },
             "service_watcher_disconnect_monitor",
         );
+    }
+}
+
+trait ServiceDriver<S: ServiceMarker>: Send + Sync {
+    fn handle_instance<'a>(
+        self: Arc<Self>,
+        weak_kernel: &'a Weak<Kernel>,
+        instance: InstanceEntry<S>,
+    ) -> BoxFuture<'a, ()>;
+
+    fn cleanup_stale_bindings(&self, weak_kernel: &Weak<Kernel>);
+}
+
+struct DriverEntry<S: ServiceMarker, P, Prepare, PrepareFut, Bind> {
+    prepare: Prepare,
+    subscriber: Arc<ScopedSubscriber<Bind, ServiceWatcherDriverStateLock, ServiceWatcherInner<S>>>,
+    _marker: PhantomData<fn(S, P, PrepareFut)>,
+}
+
+impl<S, P, Prepare, PrepareFut, Bind> DriverEntry<S, P, Prepare, PrepareFut, Bind>
+where
+    S: ServiceMarker<Proxy: Send + Sync + 'static>,
+    P: Send + 'static,
+    Prepare: Fn(Arc<S::Proxy>) -> PrepareFut + Send + Sync + 'static,
+    PrepareFut: Future<Output = Option<P>> + Send + 'static,
+    Bind: FnMut(&CurrentTask, P, &mut ServiceBindingScope) -> Result<(), anyhow::Error>
+        + Send
+        + 'static,
+{
+    fn new(prepare: Prepare, bind: Bind) -> Arc<Self> {
+        Arc::new(Self { prepare, subscriber: ScopedSubscriber::new(bind), _marker: PhantomData })
     }
 }
 
@@ -448,12 +455,35 @@ where
         instance: InstanceEntry<S>,
     ) -> BoxFuture<'a, ()> {
         Box::pin(async move {
-            self.prepare_and_bind_instance(weak_kernel, instance).await;
+            if !instance.active.load(Ordering::Acquire) || weak_kernel.strong_count() == 0 {
+                return;
+            }
+            let Some(prepared) = (self.prepare)(instance.proxy.clone()).await else {
+                return;
+            };
+            if let Some(kernel) = weak_kernel.upgrade()
+                && instance.active.load(Ordering::Acquire)
+            {
+                self.subscriber.bind(
+                    kernel.kthreads.system_task(),
+                    &instance.active,
+                    prepared,
+                    |e| {
+                        log_warn!(
+                            "{}: failed to bind instance {}: {e:#}",
+                            S::SERVICE_NAME,
+                            instance.name
+                        );
+                    },
+                );
+            }
         })
     }
 
     fn cleanup_stale_bindings(&self, weak_kernel: &Weak<Kernel>) {
-        DriverEntry::cleanup_stale_bindings(self, weak_kernel);
+        if let Some(kernel) = weak_kernel.upgrade() {
+            self.subscriber.cleanup_stale_bindings(kernel.kthreads.system_task());
+        }
     }
 }
 
