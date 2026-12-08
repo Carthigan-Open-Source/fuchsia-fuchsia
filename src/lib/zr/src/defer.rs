@@ -5,6 +5,9 @@
 /// A guard that executes an action when dropped, unless cancelled.
 ///
 /// This provides equivalent functionality to C++ `fit::deferred_action` and `fit::defer`.
+///
+/// Prefer [`core::mem::DropGuard`]: it owns the value the cleanup needs, and
+/// [`DropGuard::dismiss`](core::mem::DropGuard::dismiss) returns it.
 #[must_use = "if unused the deferred action will execute immediately"]
 pub struct Deferred<F: FnOnce()> {
     action: Option<F>,
@@ -45,6 +48,8 @@ impl<F: FnOnce()> Drop for Deferred<F> {
 ///
 /// If the returned guard is dropped, the closure `action` will be executed.
 /// Call [`Deferred::cancel`] on the returned guard to prevent execution.
+///
+/// Prefer [`core::mem::DropGuard`].
 #[inline]
 pub fn defer<F: FnOnce()>(action: F) -> Deferred<F> {
     Deferred::new(action)
