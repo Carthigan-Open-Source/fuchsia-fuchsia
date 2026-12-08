@@ -73,6 +73,11 @@ impl FsNodeCache {
         }
     }
 
+    pub fn get_node(&self, node_key: ino_t) -> Option<FsNodeHandle> {
+        let scope = RcuReadScope::new();
+        self.nodes.get(&scope, &node_key).and_then(WeakFsNodeHandle::upgrade)
+    }
+
     pub fn get_and_validate_or_create_node<V, C>(
         &self,
         node_key: ino_t,
@@ -84,14 +89,9 @@ impl FsNodeCache {
         C: FnOnce() -> Result<FsNodeHandle, Errno>,
     {
         // Optimistic check with RCU read lock.
-        {
-            let scope = RcuReadScope::new();
-            if let Some(weak_node) = self.nodes.get(&scope, &node_key) {
-                if let Some(node) = weak_node.upgrade() {
-                    if validate_fn(&node) {
-                        return Ok(node);
-                    }
-                }
+        if let Some(node) = self.get_node(node_key) {
+            if validate_fn(&node) {
+                return Ok(node);
             }
         }
 

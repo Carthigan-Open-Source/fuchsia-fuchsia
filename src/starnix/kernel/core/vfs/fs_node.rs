@@ -13,11 +13,11 @@ use crate::vfs::pipe::{Pipe, PipeHandle};
 use crate::vfs::rw_queue::{DynamicRwQueue, RwQueueReadGuard, RwQueueWriteGuard};
 use crate::vfs::socket::SocketHandle;
 use crate::vfs::{
-    CanonicalDirEntry, CheckAccessReason, DefaultDirEntryOps, DirEntry, DirEntryOps, FileObject,
-    FileObjectState, FileOps, FileSystem, FileSystemHandle, FileWriteGuardMode, FileWriteGuardRef,
-    FileWriteGuardState, FsLockDepType, FsStr, FsString, MAX_LFS_FILESIZE, MountInfo,
-    NamespaceNode, OPathOps, OpenAccessCheck, RecordLockCommand, RecordLockOwner, RecordLocks,
-    WeakFileHandle, inotify_hook,
+    CanonicalDirEntry, CheckAccessReason, DefaultDirEntryOps, DirEntry, DirEntryHandle,
+    DirEntryOps, FileObject, FileObjectState, FileOps, FileSystem, FileSystemHandle,
+    FileWriteGuardMode, FileWriteGuardRef, FileWriteGuardState, FsLockDepType, FsStr, FsString,
+    MAX_LFS_FILESIZE, MountInfo, NamespaceNode, OPathOps, OpenAccessCheck, RecordLockCommand,
+    RecordLockOwner, RecordLocks, WeakFileHandle, inotify_hook,
 };
 use atomic_bitflags::atomic_bitflags;
 use bitflags::bitflags;
@@ -1420,6 +1420,11 @@ impl FsNode {
         T: 'static,
     {
         self.ops().as_any().downcast_ref::<T>()
+    }
+
+    /// Returns the canonical live `DirEntry` for this directory node, if cached.
+    pub fn canonical_dir_entry(&self) -> Option<DirEntryHandle> {
+        self.canonical_dir_entry.lock().entry.upgrade()
     }
 
     pub fn on_file_closed(&self, file: &FileObjectState) {

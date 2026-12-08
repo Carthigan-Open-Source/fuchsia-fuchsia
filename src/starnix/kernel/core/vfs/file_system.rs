@@ -333,6 +333,11 @@ impl FileSystem {
         self.get_and_validate_or_create_node(node_key, |_| true, create_fn)
     }
 
+    /// Returns the cached `FsNode` for `node_key`, if one is still alive.
+    pub fn get_node(&self, node_key: ino_t) -> Option<FsNodeHandle> {
+        self.node_cache.get_node(node_key)
+    }
+
     /// Get a node that is validated with the callback, or create an FsNode for
     /// this file system.
     ///

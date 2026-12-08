@@ -53,6 +53,8 @@ use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
 
 const FUSE_DEFAULT_MAX_PAGES: u16 = 32;
+// Matches Linux FUSE_NAME_MAX.
+const FUSE_NAME_MAX: u32 = 1024;
 
 static FUSE_DEFAULT_MAX_WRITE: std::sync::LazyLock<u32> =
     std::sync::LazyLock::new(|| (FUSE_DEFAULT_MAX_PAGES as u32) * (*PAGE_SIZE as u32));
@@ -154,12 +156,12 @@ impl FileOps for DevFuse {
     fn write(
         &self,
         _file: &FileObject,
-        _current_task: &CurrentTask,
+        current_task: &CurrentTask,
         offset: usize,
         data: &mut dyn InputBuffer,
     ) -> Result<usize, Errno> {
         debug_assert!(offset == 0);
-        self.connection.lock().write(data)
+        self.connection.write(current_task, data)
     }
 
     fn wait_async(
@@ -241,7 +243,7 @@ pub fn new_fuse_fs(
 
     {
         let mut state = connection.lock();
-        state.connect();
+        state.connect(Arc::downgrade(&fs));
         state.execute_operation(
             current_task,
             FuseNode::from_node(&fs.root().node),
@@ -1298,6 +1300,12 @@ struct FuseDirEntry {
     valid_until: AtomicMonotonicInstant,
 }
 
+impl FuseDirEntry {
+    fn invalidate(&self) {
+        self.valid_until.store(zx::MonotonicInstant::INFINITE_PAST, Ordering::Relaxed);
+    }
+}
+
 impl DirEntryOps for FuseDirEntry {
     fn revalidate(
         &self,
@@ -1932,8 +1940,9 @@ enum FuseConnectionState {
     #[default]
     /// The /dev/fuse device has been opened, but the filesystem has not been mounted yet.
     Waiting,
-    /// The file system is mounted.
-    Connected,
+    /// The file system is mounted, holding a weak reference for daemon-to-kernel cache
+    /// invalidation notifications.
+    Connected(Weak<FileSystem>),
     /// The file system has been unmounted.
     Disconnected,
 }
@@ -1985,6 +1994,42 @@ impl FuseConnection {
             .configuration
             .map(|c| c.max_write_size())
             .unwrap_or(*FUSE_DEFAULT_MAX_WRITE as usize)
+    }
+
+    fn write(
+        &self,
+        current_task: &CurrentTask,
+        data: &mut dyn InputBuffer,
+    ) -> Result<usize, Errno> {
+        let fs = {
+            let state = self.lock();
+            match &state.state {
+                FuseConnectionState::Waiting => return error!(EPERM),
+                FuseConnectionState::Disconnected => return error!(ENODEV),
+                FuseConnectionState::Connected(fs) => fs.clone(),
+            }
+        };
+        // Drop `FuseConnectionStateLock` before copying from userspace (which may fault) or taking
+        // VFS locks (lookups acquire `FuseDirEntryChildrenLevel` before
+        // `FuseConnectionStateLock`).
+        let header: uapi::fuse_out_header = data.read_to_object()?;
+        let payload_size = (header.len as usize)
+            .checked_sub(std::mem::size_of::<uapi::fuse_out_header>())
+            .ok_or_else(|| errno!(EINVAL))?;
+        if payload_size > data.available() {
+            return error!(EINVAL);
+        }
+        if header.unique == 0 {
+            handle_fuse_notification(current_task, fs, header.error, payload_size, data)?;
+            return Ok(data.bytes_read());
+        }
+        let mut state = self.lock();
+        match &state.state {
+            FuseConnectionState::Waiting => return error!(EPERM),
+            FuseConnectionState::Disconnected => return error!(ENODEV),
+            FuseConnectionState::Connected(_) => {}
+        }
+        state.write_reply(header, payload_size, data)
     }
 }
 
@@ -2172,7 +2217,7 @@ impl FuseMutableState {
     }
 
     fn is_connected(&self) -> bool {
-        matches!(self.state, FuseConnectionState::Connected)
+        matches!(self.state, FuseConnectionState::Connected(_))
     }
 
     fn set_configuration(&mut self, configuration: FuseConfiguration) {
@@ -2182,9 +2227,9 @@ impl FuseMutableState {
         self.waiters.notify_value(CONFIGURATION_AVAILABLE_EVENT);
     }
 
-    fn connect(&mut self) {
+    fn connect(&mut self, fs: Weak<FileSystem>) {
         debug_assert!(matches!(self.state, FuseConnectionState::Waiting));
-        self.state = FuseConnectionState::Connected;
+        self.state = FuseConnectionState::Connected(fs);
     }
 
     /// Disconnect the mount. Happens on unmount. Every filesystem operation will fail with
@@ -2311,23 +2356,12 @@ impl FuseMutableState {
         message.serialize(data)
     }
 
-    fn write(&mut self, data: &mut dyn InputBuffer) -> Result<usize, Errno> {
-        match self.state {
-            FuseConnectionState::Waiting => return error!(EPERM),
-            FuseConnectionState::Disconnected => return error!(ENODEV),
-            _ => {}
-        }
-        let header: uapi::fuse_out_header = data.read_to_object()?;
-        let payload_size = (header.len as usize)
-            .checked_sub(std::mem::size_of::<uapi::fuse_out_header>())
-            .ok_or_else(|| errno!(EINVAL))?;
-        if payload_size > data.available() {
-            return error!(EINVAL);
-        }
-        if header.unique == 0 {
-            track_stub!(TODO("https://fxbug.dev/322873416"), "Fuse notification from userspace");
-            return error!(ENOTSUP);
-        }
+    fn write_reply(
+        &mut self,
+        header: uapi::fuse_out_header,
+        payload_size: usize,
+        data: &mut dyn InputBuffer,
+    ) -> Result<usize, Errno> {
         if header.error <= -1000 || header.error > 0 {
             return error!(EINVAL);
         }
@@ -2413,6 +2447,79 @@ impl FuseMutableState {
 
     fn clear_released_passthrough_fds(&mut self) {
         self.registered_passthrough.retain(|_, s| s.strong_count() > 0);
+    }
+}
+
+fn handle_fuse_notification(
+    current_task: &CurrentTask,
+    fs: Weak<FileSystem>,
+    code: i32,
+    payload_size: usize,
+    data: &mut dyn InputBuffer,
+) -> Result<(), Errno> {
+    if payload_size != data.available() {
+        return error!(EINVAL);
+    }
+    match u32::try_from(code) {
+        Ok(uapi::fuse_notify_code_FUSE_NOTIFY_INVAL_INODE) => {
+            if payload_size != std::mem::size_of::<uapi::fuse_notify_inval_inode_out>() {
+                return error!(EINVAL);
+            }
+            let out: uapi::fuse_notify_inval_inode_out = data.read_to_object()?;
+            let fs = fs.upgrade().ok_or_else(|| errno!(ENOENT))?;
+            let node = fs.get_node(out.ino).ok_or_else(|| errno!(ENOENT))?;
+            // Non-passthrough Starnix FUSE has no page cache (passthrough VMOs stay coherent with
+            // the lower filesystem), so `out.off` and `out.len` need no page invalidation.
+            FuseNode::from_node(&node).invalidate_attributes();
+            Ok(())
+        }
+        Ok(uapi::fuse_notify_code_FUSE_NOTIFY_INVAL_ENTRY) => {
+            let header_size = std::mem::size_of::<uapi::fuse_notify_inval_entry_out>();
+            if payload_size < header_size {
+                return error!(EINVAL);
+            }
+            let out: uapi::fuse_notify_inval_entry_out = data.read_to_object()?;
+            if out.namelen > FUSE_NAME_MAX {
+                return error!(ENAMETOOLONG);
+            }
+            let name_len = out.namelen as usize;
+            if payload_size != header_size + name_len + 1 {
+                return error!(EINVAL);
+            }
+            let buf = data.read_to_vec_exact(name_len + 1)?;
+            // Drop the trailing terminator byte included in `FUSE_NOTIFY_INVAL_ENTRY` framing.
+            let name: &FsStr = (&buf[..name_len]).into();
+            let fs = fs.upgrade().ok_or_else(|| errno!(ENOENT))?;
+            let parent_dir = if out.parent == FUSE_ROOT_ID_U64 {
+                fs.root().clone()
+            } else {
+                let parent_node = fs.get_node(out.parent).ok_or_else(|| errno!(ENOENT))?;
+                if !parent_node.is_dir() {
+                    return error!(ENOTDIR);
+                }
+                parent_node.canonical_dir_entry().ok_or_else(|| errno!(ENOENT))?
+            };
+            let child = parent_dir.lookup_cached_child(name).ok_or_else(|| errno!(ENOENT))?;
+            FuseNode::from_node(&parent_dir.node).invalidate_attributes();
+            if let Some(ops) = child.downcast_ops::<FuseDirEntry>() {
+                ops.invalidate();
+            }
+            if out.flags & uapi::FUSE_EXPIRE_ONLY == 0 {
+                // Note: `evict_subtree` acquires descendant `children` write locks (unlike Linux
+                // `d_invalidate`), which can deadlock if a daemon thread serving a lookup inside
+                // `child` synchronously notifies `INVAL_ENTRY` without `FUSE_EXPIRE_ONLY`.
+                parent_dir.evict_matching_child(name, child, &current_task.kernel().mounts);
+            }
+            Ok(())
+        }
+        Ok(
+            c
+            @ uapi::fuse_notify_code_FUSE_NOTIFY_POLL..uapi::fuse_notify_code_FUSE_NOTIFY_CODE_MAX,
+        ) => {
+            track_stub!(TODO("https://fxbug.dev/322873416"), "Fuse notification from userspace", c);
+            error!(ENOTSUP)
+        }
+        _ => error!(EINVAL),
     }
 }
 

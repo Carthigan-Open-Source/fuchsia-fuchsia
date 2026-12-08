@@ -59,6 +59,10 @@
 constexpr uint32_t kFuseSetXAttrExt = static_cast<uint32_t>(FUSE_SETXATTR_EXT);
 constexpr size_t kFuseExtSetXAttrInSize = 16;
 
+#ifndef FUSE_EXPIRE_ONLY
+#define FUSE_EXPIRE_ONLY (1 << 0)
+#endif  // FUSE_EXPIRE_ONLY
+
 #define OK_OR_RETURN(x) \
   {                     \
     auto result = (x);  \
@@ -4628,4 +4632,225 @@ TEST_F(FuseServerTest, FsyncAndFdatasyncIgnoreEnosys) {
   EXPECT_EQ(fdatasync(subdir_fd.get()), 0) << strerror(errno);
   EXPECT_EQ(server->fsync_calls(), 3);
   EXPECT_EQ(server->fsyncdir_calls(), 3);
+}
+
+namespace {
+
+ssize_t SendNotifyInvalEntry(int fuse_fd, uint64_t parent, std::string_view name, uint32_t flags) {
+  std::vector<uint8_t> buf(sizeof(fuse_out_header) + sizeof(fuse_notify_inval_entry_out) +
+                           name.size() + 1);
+  fuse_out_header header = {
+      .len = static_cast<uint32_t>(buf.size()),
+      .error = FUSE_NOTIFY_INVAL_ENTRY,
+      .unique = 0,
+  };
+  // Older sysroot <linux/fuse.h> names the flags field `padding`.
+  struct NotifyInvalEntryOut {
+    uint64_t parent;
+    uint32_t namelen;
+    uint32_t flags;
+  } out = {
+      .parent = parent,
+      .namelen = static_cast<uint32_t>(name.size()),
+      .flags = flags,
+  };
+  static_assert(sizeof(NotifyInvalEntryOut) == sizeof(fuse_notify_inval_entry_out));
+  memcpy(buf.data(), &header, sizeof(header));
+  memcpy(buf.data() + sizeof(header), &out, sizeof(out));
+  memcpy(buf.data() + sizeof(header) + sizeof(out), name.data(), name.size());
+  buf.back() = '\0';
+  return HANDLE_EINTR(write(fuse_fd, buf.data(), buf.size()));
+}
+
+}  // namespace
+
+TEST_F(FuseServerTest, NotifyInvalEntryEvictsCachedDentryAndParentAttrs) {
+  auto server = std::make_shared<FuseServer>();
+  auto dir = server->fs().AddDirAtRoot("dir");
+  dir->SetEntryValidDuration(std::numeric_limits<uint64_t>::max());
+  dir->SetAttrValidDuration(std::numeric_limits<uint64_t>::max());
+  dir->SetPermissions(0755);
+
+  auto root_file = server->fs().AddFileAtRoot("root_file");
+  root_file->SetEntryValidDuration(std::numeric_limits<uint64_t>::max());
+  root_file->SetAttrValidDuration(std::numeric_limits<uint64_t>::max());
+
+  auto sub_file = server->fs().AddFileAt(dir, "sub_file");
+  sub_file->SetEntryValidDuration(std::numeric_limits<uint64_t>::max());
+  sub_file->SetAttrValidDuration(std::numeric_limits<uint64_t>::max());
+
+  ASSERT_TRUE(Mount(server));
+
+  std::string dir_path = GetMountDir() + "/dir";
+  std::string root_file_path = GetMountDir() + "/root_file";
+  std::string sub_file_path = dir_path + "/sub_file";
+
+  struct stat st = {};
+  ASSERT_THAT(stat(dir_path.c_str(), &st), SyscallSucceeds());
+  const uint64_t dir_nodeid = st.st_ino;
+  EXPECT_EQ(st.st_mode & 0777u, 0755u);
+
+  ASSERT_THAT(stat(root_file_path.c_str(), &st), SyscallSucceeds());
+  ASSERT_THAT(stat(sub_file_path.c_str(), &st), SyscallSucceeds());
+
+  // Remove both files out-of-band on the daemon side and change parent dir permissions.
+  // Because entry_valid and attr_valid are infinite, cached entries remain visible until notified.
+  ASSERT_TRUE(server->fs().RootDir()->RemoveChild("root_file"));
+  ASSERT_TRUE(dir->RemoveChild("sub_file"));
+  dir->SetPermissions(0700);
+  ASSERT_THAT(stat(root_file_path.c_str(), &st), SyscallSucceeds());
+  ASSERT_THAT(stat(sub_file_path.c_str(), &st), SyscallSucceeds());
+
+  const ssize_t root_expected = static_cast<ssize_t>(
+      sizeof(fuse_out_header) + sizeof(fuse_notify_inval_entry_out) + sizeof("root_file"));
+  EXPECT_EQ(SendNotifyInvalEntry(server->fuse_fd().get(), FUSE_ROOT_ID, "root_file", 0),
+            root_expected)
+      << strerror(errno);
+  EXPECT_THAT(stat(root_file_path.c_str(), &st), SyscallFailsWithErrno(ENOENT));
+
+  const ssize_t sub_expected = static_cast<ssize_t>(
+      sizeof(fuse_out_header) + sizeof(fuse_notify_inval_entry_out) + sizeof("sub_file"));
+  EXPECT_EQ(SendNotifyInvalEntry(server->fuse_fd().get(), dir_nodeid, "sub_file", 0), sub_expected)
+      << strerror(errno);
+  EXPECT_THAT(stat(sub_file_path.c_str(), &st), SyscallFailsWithErrno(ENOENT));
+
+  // Parent directory cached attributes must also have been invalidated.
+  ASSERT_THAT(stat(dir_path.c_str(), &st), SyscallSucceeds());
+  EXPECT_EQ(st.st_mode & 0777u, 0700u);
+
+  // Recreating the evicted filename with O_CREAT | O_EXCL must now succeed.
+  fbl::unique_fd created(open(sub_file_path.c_str(), O_CREAT | O_EXCL | O_RDWR, 0644));
+  ASSERT_TRUE(created.is_valid()) << strerror(errno);
+}
+
+TEST_F(FuseServerTest, NotifyInvalEntryExpireOnlyRevalidates) {
+  auto server = std::make_shared<FuseServer>();
+  auto dir = server->fs().AddDirAtRoot("dir");
+  dir->SetEntryValidDuration(std::numeric_limits<uint64_t>::max());
+  auto file = server->fs().AddFileAt(dir, "expire_file");
+  file->SetEntryValidDuration(std::numeric_limits<uint64_t>::max());
+  file->SetAttrValidDuration(std::numeric_limits<uint64_t>::max());
+
+  ASSERT_TRUE(Mount(server));
+
+  std::string dir_path = GetMountDir() + "/dir";
+  std::string file_path = dir_path + "/expire_file";
+  struct stat st = {};
+  ASSERT_THAT(stat(dir_path.c_str(), &st), SyscallSucceeds());
+  const uint64_t dir_nodeid = st.st_ino;
+  ASSERT_THAT(stat(file_path.c_str(), &st), SyscallSucceeds());
+
+  ASSERT_TRUE(dir->RemoveChild("expire_file"));
+  ASSERT_THAT(stat(file_path.c_str(), &st), SyscallSucceeds());
+
+  // Expiring `dir` with FUSE_EXPIRE_ONLY forces revalidation without evicting its cached children
+  // (unlike flags == 0, which evicts the subtree and would make `file_path` fail with ENOENT).
+  const ssize_t dir_expected = static_cast<ssize_t>(
+      sizeof(fuse_out_header) + sizeof(fuse_notify_inval_entry_out) + sizeof("dir"));
+  EXPECT_EQ(SendNotifyInvalEntry(server->fuse_fd().get(), FUSE_ROOT_ID, "dir", FUSE_EXPIRE_ONLY),
+            dir_expected)
+      << strerror(errno);
+  EXPECT_THAT(stat(file_path.c_str(), &st), SyscallSucceeds());
+
+  // Expiring `expire_file` forces revalidation, which now sees it was removed.
+  const ssize_t file_expected = static_cast<ssize_t>(
+      sizeof(fuse_out_header) + sizeof(fuse_notify_inval_entry_out) + sizeof("expire_file"));
+  EXPECT_EQ(
+      SendNotifyInvalEntry(server->fuse_fd().get(), dir_nodeid, "expire_file", FUSE_EXPIRE_ONLY),
+      file_expected)
+      << strerror(errno);
+  EXPECT_THAT(stat(file_path.c_str(), &st), SyscallFailsWithErrno(ENOENT));
+}
+
+TEST_F(FuseServerTest, NotifyInvalEntryErrors) {
+  auto server = std::make_shared<FuseServer>();
+  auto dir = server->fs().AddDirAtRoot("dir");
+  dir->SetEntryValidDuration(std::numeric_limits<uint64_t>::max());
+  auto file = server->fs().AddFileAt(dir, "file");
+  file->SetEntryValidDuration(std::numeric_limits<uint64_t>::max());
+
+  ASSERT_TRUE(Mount(server));
+
+  struct stat st = {};
+  ASSERT_THAT(stat((GetMountDir() + "/dir").c_str(), &st), SyscallSucceeds());
+  const uint64_t dir_nodeid = st.st_ino;
+  ASSERT_THAT(stat((GetMountDir() + "/dir/file").c_str(), &st), SyscallSucceeds());
+  const uint64_t file_nodeid = st.st_ino;
+
+  const int fd = server->fuse_fd().get();
+  EXPECT_THAT(SendNotifyInvalEntry(fd, dir_nodeid, "missing", 0), SyscallFailsWithErrno(ENOENT));
+  EXPECT_THAT(SendNotifyInvalEntry(fd, 999999, "file", 0), SyscallFailsWithErrno(ENOENT));
+  EXPECT_THAT(SendNotifyInvalEntry(fd, file_nodeid, "x", 0), SyscallFailsWithErrno(ENOTDIR));
+  EXPECT_THAT(SendNotifyInvalEntry(fd, dir_nodeid, std::string(1025, 'a'), 0),
+              SyscallFailsWithErrno(ENAMETOOLONG));
+
+  fuse_out_header truncated = {
+      .len = sizeof(fuse_out_header),
+      .error = FUSE_NOTIFY_INVAL_ENTRY,
+      .unique = 0,
+  };
+  EXPECT_THAT(HANDLE_EINTR(write(fd, &truncated, sizeof(truncated))),
+              SyscallFailsWithErrno(EINVAL));
+  fuse_out_header invalid_code = {
+      .len = sizeof(fuse_out_header),
+      .error = 0,
+      .unique = 0,
+  };
+  EXPECT_THAT(HANDLE_EINTR(write(fd, &invalid_code, sizeof(invalid_code))),
+              SyscallFailsWithErrno(EINVAL));
+}
+
+TEST_F(FuseServerTest, NotifyInvalInodeInvalidatesCachedAttributes) {
+  auto server = std::make_shared<FuseServer>();
+  auto file = server->fs().AddFileAtRoot("file");
+  file->SetEntryValidDuration(std::numeric_limits<uint64_t>::max());
+  file->SetAttrValidDuration(std::numeric_limits<uint64_t>::max());
+  file->SetSize(123);
+
+  ASSERT_TRUE(Mount(server));
+
+  std::string path = GetMountDir() + "/file";
+  struct stat st = {};
+  ASSERT_THAT(stat(path.c_str(), &st), SyscallSucceeds());
+  const uint64_t nodeid = st.st_ino;
+  EXPECT_EQ(st.st_size, 123);
+
+  // Update size out-of-band; cached attributes keep reporting the old size until invalidated.
+  file->SetSize(456);
+  ASSERT_THAT(stat(path.c_str(), &st), SyscallSucceeds());
+  EXPECT_EQ(st.st_size, 123);
+
+  struct {
+    fuse_out_header header;
+    fuse_notify_inval_inode_out out;
+  } msg = {
+      .header = {
+          .len = sizeof(msg),
+          .error = FUSE_NOTIFY_INVAL_INODE,
+          .unique = 0,
+      },
+      .out = {
+          .ino = nodeid,
+          .off = 0,
+          .len = 0,
+      },
+  };
+  ASSERT_EQ(HANDLE_EINTR(write(server->fuse_fd().get(), &msg, sizeof(msg))),
+            static_cast<ssize_t>(sizeof(msg)))
+      << strerror(errno);
+
+  ASSERT_THAT(stat(path.c_str(), &st), SyscallSucceeds());
+  EXPECT_EQ(st.st_size, 456);
+
+  msg.out.ino = 999999;
+  EXPECT_THAT(HANDLE_EINTR(write(server->fuse_fd().get(), &msg, sizeof(msg))),
+              SyscallFailsWithErrno(ENOENT));
+
+  fuse_out_header short_msg = {
+      .len = sizeof(short_msg),
+      .error = FUSE_NOTIFY_INVAL_INODE,
+      .unique = 0,
+  };
+  EXPECT_THAT(HANDLE_EINTR(write(server->fuse_fd().get(), &short_msg, sizeof(short_msg))),
+              SyscallFailsWithErrno(EINVAL));
 }

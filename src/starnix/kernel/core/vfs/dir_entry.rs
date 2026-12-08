@@ -22,6 +22,7 @@ use starnix_sync::{
     DirEntryChildrenLevel, DirEntryChildrenRecursiveLevel, DynamicLockDepRwLock,
     FuseDirEntryChildrenLevel, LockDepGuard, LockDepWriteGuard, allow_subclass,
 };
+use starnix_uapi::as_any::AsAny;
 use starnix_uapi::auth::CAP_FOWNER;
 use starnix_uapi::errors::{EEXIST, ENOENT, Errno};
 use starnix_uapi::file_mode::{Access, FileMode};
@@ -68,7 +69,7 @@ pub enum RevalidateResult {
     Destroy,
 }
 
-pub trait DirEntryOps: Send + Sync + 'static {
+pub trait DirEntryOps: Send + Sync + AsAny + 'static {
     /// Revalidate the [`DirEntry`], if needed.
     ///
     /// Most filesystems don't need to do any revalidations because they are "local"
@@ -1390,6 +1391,24 @@ impl DirEntry {
         callback(&children)
     }
 
+    /// Returns this entry's [`DirEntryOps`] as `&T`, or `None` if the downcast fails.
+    pub fn downcast_ops<T: 'static>(&self) -> Option<&T> {
+        self.ops.as_ref().as_any().downcast_ref::<T>()
+    }
+
+    /// Returns the live cached child with the given name without consulting the filesystem.
+    pub fn lookup_cached_child(&self, name: &FsStr) -> Option<DirEntryHandle> {
+        self.children.read().get(name).and_then(Weak::upgrade)
+    }
+
+    /// Evicts `child` (and any cached descendants) if it is still cached under `name`, without
+    /// marking it `IS_DEAD` or firing deletion notifications.
+    pub fn evict_matching_child(&self, name: &FsStr, child: DirEntryHandle, mounts: &Mounts) {
+        if self.remove_matching_child(name, &child) {
+            child.evict(mounts);
+        }
+    }
+
     /// Remove the child with the given name from the children cache.  The child must not have any
     /// mounts.
     pub fn remove_child(&self, name: &FsStr, mounts: &Mounts) {
@@ -1525,9 +1544,7 @@ impl DirEntry {
                         // The cached child is stale. Evict it from caches without marking it
                         // `IS_DEAD` or firing deletion notifications, so `create_fn` provides a
                         // fresh entry.
-                        if self.remove_matching_child(name, &child) {
-                            child.evict(&current_task.kernel().mounts);
-                        }
+                        self.evict_matching_child(name, child, &current_task.kernel().mounts);
                     }
                     RevalidateResult::Destroy => {
                         // The cached child is no longer valid. Destroy it so that `create_fn`
