@@ -121,7 +121,6 @@ cc_test_executable("aml-uart-test-bin") {
     "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_cpp",
     "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_cpp_testing",
     "//sdk/lib/driver/fake-platform-device/cpp",
-    "//sdk/lib/driver/power/cpp/testing",
     "//sdk/lib/driver/testing/cpp",
     "//src/devices/testing/fake-mmio-reg",
     "//src/lib/ddk",

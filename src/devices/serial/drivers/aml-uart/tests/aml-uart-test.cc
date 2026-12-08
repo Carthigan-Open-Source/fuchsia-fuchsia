@@ -3,15 +3,11 @@
 // found in the LICENSE file.
 
 #include <fidl/fuchsia.hardware.platform.device/cpp/fidl.h>
-#include <fidl/fuchsia.hardware.power/cpp/fidl.h>
 #include <fidl/fuchsia.hardware.serial/cpp/fidl.h>
-#include <fidl/fuchsia.power.broker/cpp/fidl.h>
-#include <fidl/fuchsia.power.broker/cpp/markers.h>
 #include <fidl/fuchsia.power.system/cpp/fidl.h>
 #include <fidl/fuchsia.power.system/cpp/test_base.h>
 #include <lib/ddk/metadata.h>
 #include <lib/driver/fake-platform-device/cpp/fake-pdev.h>
-#include <lib/driver/power/cpp/testing/fake_element_control.h>
 #include <lib/driver/testing/cpp/driver_test.h>
 #include <lib/syslog/cpp/macros.h>
 
@@ -107,41 +103,6 @@ class FakeSystemActivityGovernor
   fidl::ServerBindingGroup<fuchsia_power_system::ActivityGovernor> bindings_;
   std::unordered_map<zx_handle_t, LeaseToken> active_wake_leases_;
   std::vector<std::unique_ptr<async::WaitOnce>> wait_once_tasks_;
-};
-
-class FakeLeaseControl : public fidl::Server<fuchsia_power_broker::LeaseControl> {
- public:
-  void WatchStatus(fuchsia_power_broker::LeaseControlWatchStatusRequest& request,
-                   WatchStatusCompleter::Sync& completer) override {
-    completer.Reply(lease_status_);
-  }
-
-  void handle_unknown_method(fidl::UnknownMethodMetadata<fuchsia_power_broker::LeaseControl> md,
-                             fidl::UnknownMethodCompleter::Sync& completer) override {}
-
-  fuchsia_power_broker::LeaseStatus lease_status_ = fuchsia_power_broker::LeaseStatus::kSatisfied;
-};
-
-class FakeLessor : public fidl::Server<fuchsia_power_broker::Lessor> {
- public:
-  void Lease(fuchsia_power_broker::LessorLeaseRequest& request,
-             LeaseCompleter::Sync& completer) override {
-    auto lease_control_endpoints = fidl::CreateEndpoints<fuchsia_power_broker::LeaseControl>();
-    lease_control_binding_.emplace(
-        fdf::Dispatcher::GetCurrent()->async_dispatcher(),
-        std::move(lease_control_endpoints->server), &lease_control_,
-        [this](fidl::UnbindInfo info) mutable { lease_requested_ = false; });
-    lease_requested_ = true;
-    completer.Reply(fit::success(std::move(lease_control_endpoints->client)));
-  }
-
-  void handle_unknown_method(fidl::UnknownMethodMetadata<fuchsia_power_broker::Lessor> md,
-                             fidl::UnknownMethodCompleter::Sync& completer) override {}
-
- private:
-  bool lease_requested_ = false;
-  FakeLeaseControl lease_control_;
-  std::optional<fidl::ServerBinding<fuchsia_power_broker::LeaseControl>> lease_control_binding_;
 };
 
 class Environment : public fdf_testing::Environment {
