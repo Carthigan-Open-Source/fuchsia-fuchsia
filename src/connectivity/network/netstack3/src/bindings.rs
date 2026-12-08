@@ -77,8 +77,8 @@ use util::{ConversionContext, IntoFidl as _};
 
 use devices::{
     BindingId, BlackholeDeviceInfo, DeviceIdAndName, DeviceSpecificInfo, Devices,
-    DynamicCommonInfo, DynamicEthernetInfo, DynamicNetdeviceInfo, EthernetInfo, LoopbackInfo,
-    PureIpDeviceInfo, StaticCommonInfo, StaticNetdeviceInfo, TxTaskState,
+    DynamicCommonInfo, DynamicEthernetInfo, DynamicNetdeviceInfo, EthernetInfo, IpsecDeviceInfo,
+    LoopbackInfo, PureIpDeviceInfo, StaticCommonInfo, StaticNetdeviceInfo, TxTaskState,
 };
 use interfaces_watcher::{InterfaceEventProducer, InterfaceProperties, InterfaceUpdate};
 use multicast_admin::{MulticastAdminEventSinks, MulticastAdminWorkers};
@@ -625,6 +625,7 @@ impl DeviceLayerStateTypes for BindingsCtx {
     type PureIpDeviceState = PureIpDeviceInfo;
     type DeviceIdentifier = DeviceIdAndName;
     type BlackholeDeviceState = BlackholeDeviceInfo;
+    type IpsecDeviceState = IpsecDeviceInfo;
 }
 
 impl TxMetadataBindingsTypes for BindingsCtx {

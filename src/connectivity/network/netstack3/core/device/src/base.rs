@@ -443,6 +443,9 @@ pub trait DeviceLayerStateTypes: InstantContext + FilterBindingsTypes {
     /// The state associated with blackhole devices.
     type BlackholeDeviceState: Send + Sync + DeviceClassMatcher<Self::DeviceClass>;
 
+    /// The state associated with IPsec devices.
+    type IpsecDeviceState: Send + Sync + DeviceClassMatcher<Self::DeviceClass>;
+
     /// An opaque identifier that is available from both strong and weak device
     /// references.
     type DeviceIdentifier: Send + Sync + Debug + Display + DeviceIdAndNameMatcher;

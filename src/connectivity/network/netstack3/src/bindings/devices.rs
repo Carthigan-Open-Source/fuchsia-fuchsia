@@ -413,7 +413,15 @@ impl TxTask {
         max_suspension_drain_frames: usize,
     ) -> Result<!, TxTaskError> {
         let Self { ctx, device_id, watcher, task_state, power_dependency_token } = self;
-        tx_task(ctx, device_id, watcher, task_state, power_dependency_token, max_suspension_drain_frames).await
+        tx_task(
+            ctx,
+            device_id,
+            watcher,
+            task_state,
+            power_dependency_token,
+            max_suspension_drain_frames,
+        )
+        .await
     }
 }
 
@@ -1050,6 +1058,18 @@ impl DeviceClassMatcher<fidl_fuchsia_net_interfaces::PortClass> for BlackholeDev
                 false
             }
         }
+    }
+}
+
+/// IPsec device information.
+// TODO(https://fxbug.dev/577474319): Hold device information once bindings
+// can create IPsec devices.
+#[derive(Debug)]
+pub(crate) enum IpsecDeviceInfo {}
+
+impl DeviceClassMatcher<fidl_fuchsia_net_interfaces::PortClass> for IpsecDeviceInfo {
+    fn device_class_matches(&self, _port_class: &fidl_fuchsia_net_interfaces::PortClass) -> bool {
+        match *self {}
     }
 }
 

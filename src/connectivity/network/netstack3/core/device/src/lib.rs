@@ -27,6 +27,7 @@ mod internal {
     pub(super) mod ethernet;
     pub(super) mod gro;
     pub(super) mod id;
+    pub(super) mod ipsec;
     pub(super) mod loopback;
     pub(super) mod pure_ip;
     pub(super) mod queue;
@@ -55,6 +56,14 @@ pub mod ethernet {
     };
     pub use crate::internal::id::{
         EthernetDeviceId, EthernetPrimaryDeviceId, EthernetWeakDeviceId,
+    };
+}
+
+/// IPsec devices.
+pub mod ipsec {
+    pub use crate::internal::ipsec::{
+        IpsecDevice, IpsecDeviceCounters, IpsecDeviceCreationProperties, IpsecDeviceId,
+        IpsecDeviceState, IpsecPrimaryDeviceId, IpsecWeakDeviceId,
     };
 }
 

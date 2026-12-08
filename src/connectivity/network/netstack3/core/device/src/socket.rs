@@ -1148,6 +1148,7 @@ mod testutil {
         type LoopbackDeviceState = ();
         type PureIpDeviceState = ();
         type BlackholeDeviceState = ();
+        type IpsecDeviceState = ();
         type DeviceIdentifier = MonotonicIdentifier;
     }
 

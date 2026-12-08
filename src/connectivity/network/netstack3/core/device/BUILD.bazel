@@ -29,6 +29,7 @@ _COMMON_SRCS = [
     "src/ethernet.rs",
     "src/gro.rs",
     "src/id.rs",
+    "src/ipsec.rs",
     "src/lib.rs",
     "src/loopback.rs",
     "src/pure_ip.rs",

@@ -1556,6 +1556,7 @@ impl DeviceLayerStateTypes for FakeBindingsCtx {
     type LoopbackDeviceState = ();
     type EthernetDeviceState = ();
     type BlackholeDeviceState = ();
+    type IpsecDeviceState = ();
     type PureIpDeviceState = ();
     type DeviceIdentifier = MonotonicIdentifier;
 }
