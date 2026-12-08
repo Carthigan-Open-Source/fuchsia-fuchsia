@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -84,9 +85,11 @@ class InvalidatedSidTestSuite : public ::testing::Test {
       EXPECT_THAT(write(client_socket.get(), &msg, sizeof(msg)),
                   SyscallSucceedsWithValue(sizeof(msg)));
 
-      // Step F: Wait for parent to shut down the socket to release us.
-      char buf[1];
-      EXPECT_THAT(read(client_socket.get(), buf, sizeof(buf)), SyscallSucceedsWithValue(0));
+      // Step F: Wait for parent to close the socket without issuing any SELinux-checked syscalls
+      // after Step E that could race past SENTINEL_START into the first test.
+      struct pollfd pfd = {.fd = client_socket.get(), .events = 0, .revents = 0};
+      EXPECT_THAT(HANDLE_EINTR(poll(&pfd, 1, -1)), SyscallSucceedsWithValue(1));
+      EXPECT_EQ(pfd.revents, POLLHUP);
     });
 
     // 3. Accept connection from child and verify initial peer security context.
