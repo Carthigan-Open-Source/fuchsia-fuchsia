@@ -268,13 +268,6 @@
         },
         {
             "bug": "https://fxbug.dev/584376026",
-            "path": "src/sys/lib/config_encoder/BUILD.bazel",
-            "targets": [
-                "config_encoder"
-            ]
-        },
-        {
-            "bug": "https://fxbug.dev/584376026",
             "path": "src/sys/pkg/bin/system-update-configurator/BUILD.bazel",
             "targets": [
                 "lib"
