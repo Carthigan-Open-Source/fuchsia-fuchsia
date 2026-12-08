@@ -56,7 +56,8 @@ impl<T: ReadBytes + WriteBytes> Heap<T> {
     fn init_header(&mut self) -> Result<(), Error> {
         let header_index =
             self.allocate_block(inspect_format::utils::order_to_size(constants::HEADER_ORDER))?;
-        let heap_current_size = self.current_size_bytes;
+        let heap_current_size =
+            u32::try_from(self.current_size_bytes).map_err(|_| Error::HeapMaxSizeReached)?;
         self.container
             .block_at_unchecked_mut::<Reserved>(header_index)
             .become_inspect_header(heap_current_size)?;

@@ -675,6 +675,10 @@ mod tests {
     use assert_matches::assert_matches;
     use inspect_format::{BlockAccessorMutExt, Header, WriteBytes};
 
+    const PAGE_SIZE: u32 = constants::PAGE_SIZE_BYTES as u32;
+    const MAX_VMO_SIZE: u32 = constants::MAX_VMO_SIZE as u32;
+    const BLOB_HEADER_SIZE: u32 = BLOB_HEADER_SIZE_BYTES as u32;
+
     #[cfg(target_os = "fuchsia")]
     macro_rules! get_snapshot {
         ($container:ident, $storage:expr, $callback:expr) => {
@@ -708,8 +712,8 @@ mod tests {
 
     #[fuchsia::test]
     fn test_string_reference_short_total_length() -> Result<(), Error> {
-        let size = 4096;
-        let (mut container, storage) = Container::read_and_write(size).unwrap();
+        let size: u32 = 4096;
+        let (mut container, storage) = Container::read_and_write(size as usize).unwrap();
         let _ = Block::free(
             &mut container,
             BlockIndex::HEADER,
@@ -734,8 +738,8 @@ mod tests {
 
     #[fuchsia::test]
     fn scan() -> Result<(), Error> {
-        let size = 4096;
-        let (mut container, storage) = Container::read_and_write(size).unwrap();
+        let size: u32 = 4096;
+        let (mut container, storage) = Container::read_and_write(size as usize).unwrap();
         let _ = Block::free(
             &mut container,
             BlockIndex::HEADER,
@@ -826,8 +830,8 @@ mod tests {
 
     #[fuchsia::test]
     fn invalid_pending_write() -> Result<(), Error> {
-        let size = 4096;
-        let (mut container, storage) = Container::read_and_write(size).unwrap();
+        let size: u32 = 4096;
+        let (mut container, storage) = Container::read_and_write(size as usize).unwrap();
         let mut header = Block::free(
             &mut container,
             BlockIndex::HEADER,
@@ -850,8 +854,8 @@ mod tests {
 
     #[fuchsia::test]
     fn invalid_magic_number() -> Result<(), Error> {
-        let size = 4096;
-        let (mut container, storage) = Container::read_and_write(size).unwrap();
+        let size: u32 = 4096;
+        let (mut container, storage) = Container::read_and_write(size as usize).unwrap();
         let mut header = Block::free(
             &mut container,
             BlockIndex::HEADER,
@@ -867,8 +871,8 @@ mod tests {
 
     #[fuchsia::test]
     fn invalid_generation_count() -> Result<(), Error> {
-        let size = 4096;
-        let (mut container, storage) = Container::read_and_write(size).unwrap();
+        let size: u32 = 4096;
+        let (mut container, storage) = Container::read_and_write(size as usize).unwrap();
         let _ = Block::free(
             &mut container,
             BlockIndex::HEADER,
@@ -902,8 +906,8 @@ mod tests {
 
     #[fuchsia::test]
     fn snapshot_frozen_vmo() -> Result<(), Error> {
-        let size = 4096;
-        let (mut container, parent_storage) = Container::read_and_write(size).unwrap();
+        let size: u32 = 4096;
+        let (mut container, parent_storage) = Container::read_and_write(size as usize).unwrap();
         let _ = Block::free(
             &mut container,
             BlockIndex::HEADER,
@@ -933,7 +937,7 @@ mod tests {
         };
         assert!(matches!(snapshot.buffer, BackingBuffer::Container(_)));
 
-        let (mut container2, storage2) = Container::read_and_write(size).unwrap();
+        let (mut container2, storage2) = Container::read_and_write(size as usize).unwrap();
         let _ = Block::free(
             &mut container2,
             BlockIndex::HEADER,
@@ -954,8 +958,8 @@ mod tests {
     #[cfg(target_os = "fuchsia")]
     #[fuchsia::test]
     fn snapshot_frozen_mutable_vmo_fails() -> Result<(), Error> {
-        let size = 4096;
-        let (mut container, storage) = Container::read_and_write(size).unwrap();
+        let size: u32 = 4096;
+        let (mut container, storage) = Container::read_and_write(size as usize).unwrap();
         let _ = Block::free(
             &mut container,
             BlockIndex::HEADER,
@@ -985,7 +989,7 @@ mod tests {
             BlockIndex::EMPTY,
         )?
         .become_reserved()
-        .become_inspect_header(constants::PAGE_SIZE_BYTES)?;
+        .become_inspect_header(PAGE_SIZE)?;
 
         let snapshot = get_snapshot!(container, storage, || {})?;
         assert_eq!(snapshot.buffer.len(), constants::PAGE_SIZE_BYTES);
@@ -1004,7 +1008,7 @@ mod tests {
             BlockIndex::EMPTY,
         )?
         .become_reserved()
-        .become_inspect_header(constants::MAX_VMO_SIZE)?;
+        .become_inspect_header(MAX_VMO_SIZE)?;
 
         let snapshot = get_snapshot!(container, storage, || {})?;
         assert_eq!(snapshot.buffer.len(), size);
@@ -1014,8 +1018,8 @@ mod tests {
 
     #[fuchsia::test]
     fn snapshot_vmo_with_very_large_vmo() -> Result<(), Error> {
-        let size = 2 * constants::MAX_VMO_SIZE;
-        let (mut container, storage) = Container::read_and_write(size).unwrap();
+        let size: u32 = 2 * MAX_VMO_SIZE;
+        let (mut container, storage) = Container::read_and_write(size as usize).unwrap();
         let _ = Block::free(
             &mut container,
             BlockIndex::HEADER,
@@ -1033,8 +1037,8 @@ mod tests {
 
     #[fuchsia::test]
     fn snapshot_frozen_vmo_with_very_large_vmo() -> Result<(), Error> {
-        let size = 2 * constants::MAX_VMO_SIZE;
-        let (mut container, parent_storage) = Container::read_and_write(size).unwrap();
+        let size: u32 = 2 * MAX_VMO_SIZE;
+        let (mut container, parent_storage) = Container::read_and_write(size as usize).unwrap();
         let _ = Block::free(
             &mut container,
             BlockIndex::HEADER,
@@ -1074,7 +1078,7 @@ mod tests {
         let (mut container, storage) = Container::read_and_write(size).unwrap();
         let mut header = Block::free(&mut container, BlockIndex::HEADER, 0, BlockIndex::EMPTY)?
             .become_reserved()
-            .become_inspect_header(constants::PAGE_SIZE_BYTES)?;
+            .become_inspect_header(PAGE_SIZE)?;
         header.set_order(0)?;
 
         let snapshot = get_snapshot!(container, storage, || {})?;
@@ -1085,8 +1089,8 @@ mod tests {
 
     #[fuchsia::test]
     fn valid_main_vmo_does_not_snapshot_with_blob_vmo_method() -> Result<(), Error> {
-        let size = 4096;
-        let (mut container, storage) = Container::read_and_write(size).unwrap();
+        let size: u32 = 4096;
+        let (mut container, storage) = Container::read_and_write(size as usize).unwrap();
         let _ = Block::free(
             &mut container,
             BlockIndex::HEADER,
@@ -1108,8 +1112,8 @@ mod tests {
 
     #[fuchsia::test]
     fn valid_blob_vmo_does_not_snapshot_with_main_vmo_method() -> Result<(), Error> {
-        let size = 4096;
-        let (mut container, storage) = Container::read_and_write(size).unwrap();
+        let size: u32 = 4096;
+        let (mut container, storage) = Container::read_and_write(size as usize).unwrap();
         let _ = Block::free(
             &mut container,
             BlockIndex::HEADER,
@@ -1134,7 +1138,7 @@ mod tests {
     fn blob_payload_strips_header_and_page_padding() -> Result<(), Error> {
         let allocated_size = constants::PAGE_SIZE_BYTES;
         let payload = b"non_aligned_payload";
-        let logical_size = BLOB_HEADER_SIZE_BYTES + payload.len();
+        let logical_size: u32 = BLOB_HEADER_SIZE + payload.len() as u32;
         let (mut container, parent_storage) = Container::read_and_write(allocated_size).unwrap();
 
         // Fill the entire 4 KiB page with sentinel bytes first so any leaked padding is caught.
@@ -1187,8 +1191,8 @@ mod tests {
         // alignment, so all the logic from the test above that deals with page alignment
         // padding has been dropped for clarity.
         let payload = b"payload";
-        let size = BLOB_HEADER_SIZE_BYTES + payload.len();
-        let (mut container, ()) = Container::read_and_write(size).unwrap();
+        let size: u32 = BLOB_HEADER_SIZE + payload.len() as u32;
+        let (mut container, ()) = Container::read_and_write(size as usize).unwrap();
 
         let _ = Block::free(
             &mut container,
@@ -1233,7 +1237,7 @@ mod tests {
             BlockIndex::EMPTY,
         )?
         .become_reserved()
-        .become_blob_header(BLOB_HEADER_SIZE_BYTES)?;
+        .become_blob_header(BLOB_HEADER_SIZE)?;
         let source = get_source!(container, storage);
         let snapshot = Snapshot::try_from_blob_vmo(&source)?;
         assert!(snapshot.blob_payload()?.is_empty());
@@ -1253,7 +1257,7 @@ mod tests {
             BlockIndex::EMPTY,
         )?
         .become_reserved()
-        .become_inspect_header(constants::PAGE_SIZE_BYTES)?;
+        .become_inspect_header(PAGE_SIZE)?;
         let source = get_source!(container, storage);
         let snapshot = Snapshot::try_from(&source)?;
         assert_matches!(snapshot.blob_payload(), Err(ReaderError::InvalidVmo));
@@ -1284,9 +1288,10 @@ mod tests {
 
     #[fuchsia::test]
     fn snapshot_frozen_blob_vmo_does_not_clamp_to_max_vmo_size() -> Result<(), Error> {
-        let allocated_size = constants::MAX_VMO_SIZE + constants::PAGE_SIZE_BYTES;
+        let allocated_size: u32 = MAX_VMO_SIZE + PAGE_SIZE;
         let tail = b"beyond_max_vmo_size";
-        let (mut container, parent_storage) = Container::read_and_write(allocated_size).unwrap();
+        let (mut container, parent_storage) =
+            Container::read_and_write(allocated_size as usize).unwrap();
         let _ = Block::free(
             &mut container,
             BlockIndex::HEADER,
@@ -1295,7 +1300,7 @@ mod tests {
         )?
         .become_reserved()
         .become_blob_header(allocated_size)?;
-        container.copy_from_slice_at(allocated_size - tail.len(), tail);
+        container.copy_from_slice_at(allocated_size as usize - tail.len(), tail);
         let _ = container.block_at_unchecked_mut::<Header>(BlockIndex::HEADER).freeze();
 
         #[cfg(target_os = "fuchsia")]
@@ -1316,7 +1321,7 @@ mod tests {
         };
 
         assert_matches!(snapshot.buffer, BackingBuffer::Container(_));
-        assert_eq!(snapshot.buffer.len(), allocated_size);
+        assert_eq!(snapshot.buffer.len(), allocated_size as usize);
         let payload = snapshot.blob_payload()?;
         assert_eq!(&payload[payload.len() - tail.len()..], tail);
 
@@ -1329,7 +1334,7 @@ mod tests {
             Container::read_and_write(constants::PAGE_SIZE_BYTES).unwrap();
         let mut header = Block::free(&mut container, BlockIndex::HEADER, 0, BlockIndex::EMPTY)?
             .become_reserved()
-            .become_blob_header(constants::PAGE_SIZE_BYTES)?;
+            .become_blob_header(PAGE_SIZE)?;
         header.set_order(0)?;
 
         let source = get_source!(container, storage);
@@ -1349,7 +1354,7 @@ mod tests {
             BlockIndex::EMPTY,
         )?
         .become_reserved()
-        .become_blob_header(2 * constants::PAGE_SIZE_BYTES)?;
+        .become_blob_header(2 * PAGE_SIZE)?;
         let source = get_source!(container, storage);
         let snapshot = Snapshot::try_from_blob_vmo(&source)?;
         assert_matches!(snapshot.blob_payload(), Err(ReaderError::InvalidVmo));

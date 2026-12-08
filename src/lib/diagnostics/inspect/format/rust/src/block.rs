@@ -706,7 +706,7 @@ impl<T: Deref<Target = Q> + DerefMut<Target = Q>, Q: WriteBytes + ReadBytes> Blo
     fn become_header_with_magic(
         mut self,
         magic: u32,
-        size: usize,
+        size: u32,
     ) -> Result<Block<T, Header>, Error> {
         self.index = BlockIndex::HEADER;
         HeaderFields::set_order(&mut self, constants::HEADER_ORDER);
@@ -716,20 +716,19 @@ impl<T: Deref<Target = Q> + DerefMut<Target = Q>, Q: WriteBytes + ReadBytes> Blo
         PayloadFields::set_value(&mut self, 0);
         let mut this =
             Block { index: self.index, container: self.container, _phantom: PhantomData };
-        // Safety: a valid `size` is smaller than a u32
-        this.set_vmo_size(size.try_into().unwrap())?;
+        this.set_vmo_size(size)?;
         Ok(this)
     }
 
     /// Initializes a regular Inspect VMO HEADER block with the standard Inspect
     /// magic number ("INSP", `HEADER_MAGIC_NUMBER`).
-    pub fn become_inspect_header(self, size: usize) -> Result<Block<T, Header>, Error> {
+    pub fn become_inspect_header(self, size: u32) -> Result<Block<T, Header>, Error> {
         self.become_header_with_magic(constants::HEADER_MAGIC_NUMBER, size)
     }
 
     /// Initializes a Blob VMO HEADER block with the Blob magic number
     /// ("BLOB", `BLOB_HEADER_MAGIC_NUMBER`).
-    pub fn become_blob_header(self, size: usize) -> Result<Block<T, Header>, Error> {
+    pub fn become_blob_header(self, size: u32) -> Result<Block<T, Header>, Error> {
         self.become_header_with_magic(constants::BLOB_HEADER_MAGIC_NUMBER, size)
     }
 
@@ -1198,6 +1197,8 @@ mod tests {
     use super::*;
     use crate::{Container, CopyBytes};
 
+    const HEADER_BLOCK_SIZE: u32 = (constants::MIN_ORDER_SIZE * 2) as u32;
+
     macro_rules! assert_8_bytes {
         ($container:ident, $offset:expr, $expected:expr) => {
             let slice = $container.get_slice_at($offset, 8).unwrap();
@@ -1327,16 +1328,14 @@ mod tests {
     #[fuchsia::test]
     fn test_become_inspect_header() {
         let (mut container, _storage) =
-            Container::read_and_write(constants::MIN_ORDER_SIZE * 2).unwrap();
-        let block = get_reserved(&mut container)
-            .become_inspect_header(constants::MIN_ORDER_SIZE * 2)
-            .unwrap();
+            Container::read_and_write(HEADER_BLOCK_SIZE as usize).unwrap();
+        let block = get_reserved(&mut container).become_inspect_header(HEADER_BLOCK_SIZE).unwrap();
         assert_eq!(block.block_type(), Some(BlockType::Header));
         assert_eq!(*block.index(), 0);
         assert_eq!(block.order(), constants::HEADER_ORDER);
         assert_eq!(block.magic_number(), constants::HEADER_MAGIC_NUMBER);
         assert_eq!(block.version(), constants::HEADER_VERSION_NUMBER);
-        assert_eq!(block.vmo_size().unwrap().unwrap() as usize, constants::MIN_ORDER_SIZE * 2);
+        assert_eq!(block.vmo_size().unwrap(), Some(HEADER_BLOCK_SIZE));
         assert_8_bytes!(container, 0, [0x01, 0x02, 0x02, 0x00, 0x49, 0x4e, 0x53, 0x50]);
         assert_8_bytes!(container, 8, [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
         assert_8_bytes!(container, 16, [0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
@@ -1348,15 +1347,14 @@ mod tests {
     #[fuchsia::test]
     fn test_become_blob_header() {
         let (mut container, _storage) =
-            Container::read_and_write(constants::MIN_ORDER_SIZE * 2).unwrap();
-        let block =
-            get_reserved(&mut container).become_blob_header(constants::MIN_ORDER_SIZE * 2).unwrap();
+            Container::read_and_write(HEADER_BLOCK_SIZE as usize).unwrap();
+        let block = get_reserved(&mut container).become_blob_header(HEADER_BLOCK_SIZE).unwrap();
         assert_eq!(block.block_type(), Some(BlockType::Header));
         assert_eq!(*block.index(), 0);
         assert_eq!(block.order(), constants::HEADER_ORDER);
         assert_eq!(block.magic_number(), constants::BLOB_HEADER_MAGIC_NUMBER);
         assert_eq!(block.version(), constants::HEADER_VERSION_NUMBER);
-        assert_eq!(block.vmo_size().unwrap().unwrap() as usize, constants::MIN_ORDER_SIZE * 2);
+        assert_eq!(block.vmo_size().unwrap(), Some(HEADER_BLOCK_SIZE));
         assert_8_bytes!(container, 0, [0x01, 0x02, 0x02, 0x00, 0x42, 0x4c, 0x4f, 0x42]);
         assert_8_bytes!(container, 8, [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
         assert_8_bytes!(container, 16, [0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
@@ -1368,10 +1366,8 @@ mod tests {
     #[fuchsia::test]
     fn test_header_without_size() {
         let (mut container, _storage) =
-            Container::read_and_write(constants::MIN_ORDER_SIZE * 2).unwrap();
-        let block = get_reserved(&mut container)
-            .become_inspect_header(constants::MIN_ORDER_SIZE * 2)
-            .unwrap();
+            Container::read_and_write(HEADER_BLOCK_SIZE as usize).unwrap();
+        let block = get_reserved(&mut container).become_inspect_header(HEADER_BLOCK_SIZE).unwrap();
         assert_eq!(block.order(), constants::HEADER_ORDER);
         assert!(block.vmo_size().unwrap().is_some());
 
@@ -1396,7 +1392,7 @@ mod tests {
     #[fuchsia::test]
     fn test_parse_header_wrong_block_type() {
         let (mut container, _storage) =
-            Container::read_and_write(constants::MIN_ORDER_SIZE * 2).unwrap();
+            Container::read_and_write(HEADER_BLOCK_SIZE as usize).unwrap();
         let _ = get_reserved(&mut container);
         assert!(Block::parse_inspect_header(&container).is_none());
         assert!(Block::parse_blob_header(&container).is_none());
@@ -1405,10 +1401,8 @@ mod tests {
     #[fuchsia::test]
     fn test_parse_header_invalid_version() {
         let (mut container, _storage) =
-            Container::read_and_write(constants::MIN_ORDER_SIZE * 2).unwrap();
-        let _ = get_reserved(&mut container)
-            .become_inspect_header(constants::MIN_ORDER_SIZE * 2)
-            .unwrap();
+            Container::read_and_write(HEADER_BLOCK_SIZE as usize).unwrap();
+        let _ = get_reserved(&mut container).become_inspect_header(HEADER_BLOCK_SIZE).unwrap();
 
         // Version <= HEADER_VERSION_NUMBER (e.g. V1) is still accepted for backwards
         // compatibility with older V1 format writers (https://fxbug.dev/577950742).
@@ -1429,10 +1423,9 @@ mod tests {
     #[fuchsia::test]
     fn test_parse_header_invalid_magic() {
         let (mut container, _storage) =
-            Container::read_and_write(constants::MIN_ORDER_SIZE * 2).unwrap();
-        let mut block = get_reserved(&mut container)
-            .become_inspect_header(constants::MIN_ORDER_SIZE * 2)
-            .unwrap();
+            Container::read_and_write(HEADER_BLOCK_SIZE as usize).unwrap();
+        let mut block =
+            get_reserved(&mut container).become_inspect_header(HEADER_BLOCK_SIZE).unwrap();
         block.set_magic(0x1234_5678);
         assert!(Block::parse_inspect_header(&container).is_none());
         assert!(Block::parse_blob_header(&container).is_none());
@@ -1441,10 +1434,8 @@ mod tests {
     #[fuchsia::test]
     fn test_freeze_thaw_header() {
         let (mut container, _storage) =
-            Container::read_and_write(constants::MIN_ORDER_SIZE * 2).unwrap();
-        let block = get_reserved(&mut container)
-            .become_inspect_header(constants::MIN_ORDER_SIZE * 2)
-            .unwrap();
+            Container::read_and_write(HEADER_BLOCK_SIZE as usize).unwrap();
+        let block = get_reserved(&mut container).become_inspect_header(HEADER_BLOCK_SIZE).unwrap();
         assert_eq!(block.block_type(), Some(BlockType::Header));
         assert_eq!(*block.index(), 0);
         assert_eq!(block.order(), constants::HEADER_ORDER);
@@ -1479,10 +1470,8 @@ mod tests {
         struct Unaligned(u8, [u8; 32]);
 
         let (mut container, _storage) =
-            Container::read_and_write(constants::MIN_ORDER_SIZE * 2).unwrap();
-        let _ = get_reserved(&mut container)
-            .become_inspect_header(constants::MIN_ORDER_SIZE * 2)
-            .unwrap();
+            Container::read_and_write(HEADER_BLOCK_SIZE as usize).unwrap();
+        let _ = get_reserved(&mut container).become_inspect_header(HEADER_BLOCK_SIZE).unwrap();
 
         let mut unaligned = Unaligned(0, [0; 32]);
         assert_eq!(unaligned.0, 0);
@@ -1507,8 +1496,8 @@ mod tests {
     #[should_panic]
     fn test_cant_unlock_locked_header() {
         let (mut container, _storage) =
-            Container::read_and_write(constants::MIN_ORDER_SIZE * 2).unwrap();
-        let mut block = get_header(&mut container, constants::MIN_ORDER_SIZE * 2);
+            Container::read_and_write(HEADER_BLOCK_SIZE as usize).unwrap();
+        let mut block = get_header(&mut container, HEADER_BLOCK_SIZE);
         // Can't unlock unlocked header.
         block.unlock();
     }
@@ -1517,8 +1506,8 @@ mod tests {
     #[should_panic]
     fn test_cant_lock_locked_header() {
         let (mut container, _storage) =
-            Container::read_and_write(constants::MIN_ORDER_SIZE * 2).unwrap();
-        let mut block = get_header(&mut container, constants::MIN_ORDER_SIZE * 2);
+            Container::read_and_write(HEADER_BLOCK_SIZE as usize).unwrap();
+        let mut block = get_header(&mut container, HEADER_BLOCK_SIZE);
         block.lock();
         // Can't lock locked header.
         let mut block = container.block_at_unchecked_mut::<Header>(BlockIndex::HEADER);
@@ -1531,7 +1520,7 @@ mod tests {
         // set payload bytes to max u64 value. Ensure we cannot lock
         // and after unlocking, the value is zero.
         let (mut container, _storage) =
-            Container::read_and_write(constants::MIN_ORDER_SIZE * 2).unwrap();
+            Container::read_and_write(HEADER_BLOCK_SIZE as usize).unwrap();
         container.set_value(8, u64::MAX).unwrap();
         let mut block = container.block_at_unchecked_mut::<Header>(BlockIndex::HEADER);
         block.lock();
@@ -1540,8 +1529,8 @@ mod tests {
     #[fuchsia::test]
     fn test_lock_unlock_header() {
         let (mut container, _storage) =
-            Container::read_and_write(constants::MIN_ORDER_SIZE * 2).unwrap();
-        let mut block = get_header(&mut container, constants::MIN_ORDER_SIZE * 2);
+            Container::read_and_write(HEADER_BLOCK_SIZE as usize).unwrap();
+        let mut block = get_header(&mut container, HEADER_BLOCK_SIZE);
         block.lock();
         assert!(block.is_locked());
         assert_eq!(block.unlocked_generation_count(), None);
@@ -1575,8 +1564,8 @@ mod tests {
     #[fuchsia::test]
     fn test_header_vmo_size() {
         let (mut container, _storage) =
-            Container::read_and_write(constants::MIN_ORDER_SIZE * 2).unwrap();
-        let mut block = get_header(&mut container, constants::MIN_ORDER_SIZE * 2);
+            Container::read_and_write(HEADER_BLOCK_SIZE as usize).unwrap();
+        let mut block = get_header(&mut container, HEADER_BLOCK_SIZE);
         assert!(block.set_vmo_size(constants::DEFAULT_VMO_SIZE_BYTES.try_into().unwrap()).is_ok());
         assert_8_bytes!(container, 0, [0x01, 0x02, 0x02, 0x00, 0x49, 0x4e, 0x53, 0x50]);
         assert_8_bytes!(container, 8, [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
@@ -2160,7 +2149,7 @@ mod tests {
         assert_eq!(*block.parent_index(), 4);
     }
 
-    fn get_header(container: &mut Container, size: usize) -> Block<&mut Container, Header> {
+    fn get_header(container: &mut Container, size: u32) -> Block<&mut Container, Header> {
         get_reserved(container).become_inspect_header(size).unwrap()
     }
 

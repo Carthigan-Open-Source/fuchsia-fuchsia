@@ -48,7 +48,7 @@ impl BlobBuffer {
 
         // Even though `usize` is u64, we store `logical_size` in the "BLOB" header's u32 `vmo_size`
         // field anyway, so verify `logical_size` can be represented as a `u32`.
-        let _ =
+        let logical_size_u32 =
             u32::try_from(logical_size).map_err(|_| Error::BlockSizeTooBig(payload_size_bytes))?;
 
         // If necessary, we could add another check for maximum size of a BlobProperty VMO.
@@ -81,7 +81,7 @@ impl BlobBuffer {
             BlockIndex::EMPTY,
         )?
         .become_reserved()
-        .become_blob_header(logical_size)?;
+        .become_blob_header(logical_size_u32)?;
 
         Ok(Self { container, storage, payload_size_bytes })
     }
