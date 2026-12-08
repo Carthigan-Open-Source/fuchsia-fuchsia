@@ -141,7 +141,7 @@ uint32_t EncodeUtf16CodePoint(uint32_t code_point, uint16_t* tgt, size_t tgt_len
     return 0;
   }
 
-  // TODO: this only works with single-byte UTF8 characters.
+  // TODO(https://fxbug.dev/592193132): encode code points above U+FFFF as surrogate pairs.
   if (tgt_len > offset) {
     tgt[offset] = static_cast<uint16_t>(code_point);
   }
@@ -210,7 +210,7 @@ zx_status_t utf8_to_utf16(const uint8_t* src, size_t src_len, uint16_t* dst, siz
   while (rd < src_len) {
     uint32_t code_point = src[rd++];
 
-    // TODO: should correctly process multibyte characters here.
+    // TODO(https://fxbug.dev/592192935): should correctly process multibyte characters here.
     wr += EncodeUtf16CodePoint(code_point, dst, *dst_len, wr);
   }
 
