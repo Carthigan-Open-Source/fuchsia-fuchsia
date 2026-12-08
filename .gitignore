@@ -288,6 +288,8 @@ tables_generator_tests_*.txt
 !/third_party/PyMonsoon
 !/third_party/libpcap
 /third_party/libpcap/src
+!/third_party/arm64-semantics
+!/third_party/arm64-semantics/**/Cargo.toml
 
 /tmp/
 /vendor/
