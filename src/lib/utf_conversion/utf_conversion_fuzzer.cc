@@ -2,11 +2,10 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <lib/utf_conversion/utf_conversion.h>
 #include <zircon/assert.h>
 
 #include <cstdint>
-
-#include "src/lib/utf_conversion/utf_conversion.h"
 
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t* Data, size_t Size) {
   if (Size == 0) {

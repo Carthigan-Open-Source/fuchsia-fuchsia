@@ -2,6 +2,10 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+config("includes") {
+  include_dirs = [ "include" ]
+}
+
 if (!is_kernel) {
   import("//build/fuzz.gni")
   import("//build/testing/host_test.gni")
@@ -73,8 +77,9 @@ import("//build/tools/bazel2gn/bazel_migration.gni")
 
 static_library("utf_conversion") {
   sources = [ "utf_conversion.cc" ]
-  public = [ "utf_conversion.h" ]
+  public = [ "include/lib/utf_conversion/utf_conversion.h" ]
   deps = [ "//sdk/lib/stdcompat" ]
+  public_configs = [ ":includes" ]
   visibility = [
     ":*",
     "//src/devices/usb/drivers/usb-bus:*",

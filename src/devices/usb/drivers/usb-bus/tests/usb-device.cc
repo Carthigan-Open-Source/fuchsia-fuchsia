@@ -12,6 +12,7 @@
 #include <lib/fit/defer.h>
 #include <lib/fit/function.h>
 #include <lib/sync/completion.h>
+#include <lib/utf_conversion/utf_conversion.h>
 #include <lib/zx/clock.h>
 #include <lib/zx/thread.h>
 #include <lib/zx/time.h>
@@ -31,7 +32,6 @@
 #include <zxtest/zxtest.h>
 
 #include "src/devices/usb/drivers/usb-bus/tests/common.h"
-#include "src/lib/utf_conversion/utf_conversion.h"
 
 namespace fdescriptor = fuchsia_hardware_usb_descriptor;
 

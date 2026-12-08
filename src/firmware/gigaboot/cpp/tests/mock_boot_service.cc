@@ -5,13 +5,13 @@
 #include "mock_boot_service.h"
 
 #include <lib/cksum.h>
+#include <lib/utf_conversion/utf_conversion.h>
 
 #include <span>
 
 #include "efi/protocol/managed-network.h"
 #include "efi/protocol/simple-network.h"
 #include "efi/system-table.h"
-#include "src/lib/utf_conversion/utf_conversion.h"
 
 efi_loaded_image_protocol* gEfiLoadedImage = nullptr;
 efi_system_table* gEfiSystemTable = nullptr;

@@ -8,6 +8,7 @@
 #include <errno.h>
 #include <inttypes.h>
 #include <lib/cksum.h>
+#include <lib/utf_conversion/utf_conversion.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -30,7 +31,6 @@
 #include <mbr/mbr.h>
 #include <safemath/checked_math.h>
 
-#include "src/lib/utf_conversion/utf_conversion.h"
 #include "src/lib/uuid/uuid.h"
 #include "src/storage/lib/block_client/cpp/block_device.h"
 #include "src/storage/lib/block_client/cpp/reader_writer.h"

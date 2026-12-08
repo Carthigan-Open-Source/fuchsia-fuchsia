@@ -13,6 +13,7 @@
 #include <lib/driver/logging/cpp/logger.h>
 #include <lib/fit/defer.h>
 #include <lib/fpromise/promise.h>
+#include <lib/utf_conversion/utf_conversion.h>
 #include <lib/zx/time.h>
 #include <stdio.h>
 #include <zircon/status.h>
@@ -26,8 +27,6 @@
 #include <fbl/alloc_checker.h>
 #include <fbl/auto_lock.h>
 #include <usb/usb.h>
-
-#include "src/lib/utf_conversion/utf_conversion.h"
 
 namespace fdescriptor = fuchsia_hardware_usb_descriptor;
 
