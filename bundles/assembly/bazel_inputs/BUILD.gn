@@ -205,11 +205,11 @@ group("usb_policy_starnix") {
 }
 
 group("network_drivers_boot") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/connectivity/ethernet/drivers/ethernet/netdevice-migration:package" ]
+  deps = []
 }
 
 group("network_drivers_base") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/connectivity/ethernet/drivers/ethernet/netdevice-migration:package" ]
+  deps = []
 }
 
 group("usb_peripheral_drivers_boot") {
