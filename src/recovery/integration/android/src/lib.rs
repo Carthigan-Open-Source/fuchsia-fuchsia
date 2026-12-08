@@ -27,7 +27,7 @@ use fidl_fuchsia_testing as ftesting;
 use fuchsia_component_test::{Capability, ChildOptions, RealmBuilder, RealmInstance, Ref, Route};
 use fuchsia_sync::Mutex;
 use futures::channel::mpsc;
-use futures::{FutureExt as _, SinkExt as _, StreamExt as _};
+use futures::{FutureExt as _, StreamExt as _};
 use mock_reboot::MockRebootService;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -52,6 +52,12 @@ enum AdbEvent {
 enum UsbPeripheralEvent {
     ClearFunctions,
     SetConfiguration(Vec<Vec<fperipheral::FunctionDescriptor>>),
+}
+
+#[derive(Debug)]
+enum FactoryResetEvent {
+    Request(FactoryResetRequest),
+    Closed,
 }
 
 struct TestEnvBuilder {
@@ -108,7 +114,7 @@ impl TestEnvBuilder {
             Ok(())
         })));
 
-        let (factory_reset_sender, factory_reset_receiver) = mpsc::channel(1);
+        let (factory_reset_sender, factory_reset_receiver) = mpsc::unbounded();
         let (adb_event_sender, adb_event_receiver) = mpsc::unbounded();
         let (usb_event_sender, usb_event_receiver) = mpsc::unbounded();
         let (input_reader_sender, input_reader_receiver) = mpsc::unbounded();
@@ -145,11 +151,13 @@ impl TestEnvBuilder {
             },
             "svc" => vfs::pseudo_directory! {
                 FactoryResetMarker::PROTOCOL_NAME => vfs::service::host(move |mut stream: FactoryResetRequestStream| {
-                    let mut factory_reset_sender = factory_reset_sender.clone();
+                    let factory_reset_sender = factory_reset_sender.clone();
                     async move {
                         while let Some(Ok(request)) = stream.next().await {
-                            factory_reset_sender.send(request).await.unwrap();
+                            let _ = factory_reset_sender
+                                .unbounded_send(FactoryResetEvent::Request(request));
                         }
+                        let _ = factory_reset_sender.unbounded_send(FactoryResetEvent::Closed);
                     }
                 }),
                 AdminMarker::PROTOCOL_NAME => vfs::service::host(move |stream| {
@@ -466,7 +474,7 @@ struct TestEnv {
     realm: RealmInstance,
     mount_called: Arc<AtomicU32>,
     reboot_receiver: mpsc::UnboundedReceiver<ShutdownOptions>,
-    factory_reset_receiver: mpsc::Receiver<FactoryResetRequest>,
+    factory_reset_receiver: mpsc::UnboundedReceiver<FactoryResetEvent>,
     adb_event_receiver: mpsc::UnboundedReceiver<AdbEvent>,
     usb_event_receiver: mpsc::UnboundedReceiver<UsbPeripheralEvent>,
     blob_mount_receiver: mpsc::UnboundedReceiver<RecoveryMountSystemBlobVolumeResponder>,
@@ -493,7 +501,17 @@ impl TestEnv {
     }
 
     async fn wait_for_factory_reset_request(&mut self) -> FactoryResetRequest {
-        self.factory_reset_receiver.next().await.expect("wait for factory reset request")
+        match self.factory_reset_receiver.next().await.expect("wait for factory reset request") {
+            FactoryResetEvent::Request(request) => request,
+            FactoryResetEvent::Closed => panic!("factory reset channel closed before request"),
+        }
+    }
+
+    async fn wait_for_factory_reset_closed(&mut self) {
+        match self.factory_reset_receiver.next().await.expect("wait for factory reset closed") {
+            FactoryResetEvent::Closed => {}
+            other => panic!("expected factory reset close, got {other:?}"),
+        }
     }
 
     async fn wait_for_adb_system_type(&mut self) -> fadb::SystemType {
@@ -553,6 +571,18 @@ impl TestEnv {
         }
     }
 
+    async fn set_pressed_buttons(&mut self, pressed_buttons: Vec<finput::ConsumerControlButton>) {
+        self.send_input_reports(vec![finput::InputReport {
+            event_time: Some(0),
+            consumer_control: Some(finput::ConsumerControlInputReport {
+                pressed_buttons: Some(pressed_buttons),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }])
+        .await;
+    }
+
     async fn press_button(&mut self, button: finput::ConsumerControlButton) {
         let make_report = |pressed_buttons| finput::InputReport {
             event_time: Some(0),
@@ -574,6 +604,57 @@ async fn test_wipe_data() {
             responder.send(zx::sys::ZX_OK).unwrap();
         }
     }
+}
+
+#[fuchsia::test]
+async fn test_wipe_data_failure_returns_to_menu() {
+    let mut env = TestEnvBuilder::new().recovery_args("--wipe_data\n").build().await;
+    match env.wait_for_factory_reset_request().await {
+        FactoryResetRequest::Reset { responder } => {
+            responder.send(zx::sys::ZX_ERR_INTERNAL).unwrap();
+        }
+    }
+    env.wait_for_factory_reset_closed().await;
+    env.flush_recovery_executor().await;
+    assert!(env.reboot_receiver.try_recv().is_err());
+
+    // `TaskDone` restores the visible main menu at "Reboot system now".
+    env.press_button(finput::ConsumerControlButton::Power).await;
+
+    let reboot_options = env.wait_for_reboot().await;
+    assert_eq!(reboot_options.action, Some(ShutdownAction::Reboot));
+    assert_eq!(reboot_options.reasons, Some(vec![ShutdownReason::DeveloperRequest]));
+}
+
+#[fuchsia::test]
+async fn test_power_up_after_task_done_does_not_reboot() {
+    let mut env =
+        TestEnvBuilder::new().recovery_args("--sideload\n").hold_blob_mount().build().await;
+
+    assert_eq!(env.wait_for_adb_system_type().await, fadb::SystemType::Sideload);
+
+    let update_future = env.updater_proxy().update("https://fuchsia.com/ota_manifest");
+    let mount_responder = env.wait_for_blob_mount_request().await;
+
+    // Hold Power down while sideload is running, then release after `TaskDone` restores the
+    // main menu at "Reboot system now".
+    env.set_pressed_buttons(vec![finput::ConsumerControlButton::Power]).await;
+
+    mount_responder.send(Err(zx::Status::INTERNAL.into_raw())).unwrap();
+    let () = update_future.await.unwrap();
+    assert_eq!(env.wait_for_adb_system_type().await, fadb::SystemType::Recovery);
+    env.wait_for_adb_state_controller_closed().await;
+    env.flush_recovery_executor().await;
+
+    env.set_pressed_buttons(vec![]).await;
+    env.flush_recovery_executor().await;
+    assert!(env.reboot_receiver.try_recv().is_err());
+
+    // A full Power press on the restored menu still selects "Reboot system now".
+    env.press_button(finput::ConsumerControlButton::Power).await;
+    let reboot_options = env.wait_for_reboot().await;
+    assert_eq!(reboot_options.action, Some(ShutdownAction::Reboot));
+    assert_eq!(reboot_options.reasons, Some(vec![ShutdownReason::DeveloperRequest]));
 }
 
 #[fuchsia::test]
@@ -626,8 +707,11 @@ async fn test_sideload_from_menu() {
     env.flush_recovery_executor().await;
     assert!(env.reboot_receiver.try_recv().is_err());
 
-    // Dismiss the update log screen back to the main menu, then select "Reboot system now".
-    env.press_button(finput::ConsumerControlButton::Power).await;
+    // `TaskDone` returns directly to the main menu with cursor still on
+    // "Apply update from ADB" (index 3); move up three times to "Reboot system now" (index 0).
+    env.press_button(finput::ConsumerControlButton::VolumeUp).await;
+    env.press_button(finput::ConsumerControlButton::VolumeUp).await;
+    env.press_button(finput::ConsumerControlButton::VolumeUp).await;
     env.press_button(finput::ConsumerControlButton::Power).await;
 
     let reboot_options = env.wait_for_reboot().await;
@@ -724,8 +808,11 @@ async fn test_sideload_timeout_from_menu() {
     assert_eq!(env.mount_called(), 0);
     assert!(env.reboot_receiver.try_recv().is_err());
 
-    // Dismiss the timeout screen back to the main menu, then select "Reboot system now".
-    env.press_button(finput::ConsumerControlButton::Power).await;
+    // `TaskDone` returns directly to the main menu with cursor still on
+    // "Apply update from ADB" (index 3); move up three times to "Reboot system now" (index 0).
+    env.press_button(finput::ConsumerControlButton::VolumeUp).await;
+    env.press_button(finput::ConsumerControlButton::VolumeUp).await;
+    env.press_button(finput::ConsumerControlButton::VolumeUp).await;
     env.press_button(finput::ConsumerControlButton::Power).await;
 
     let reboot_options = env.wait_for_reboot().await;
@@ -771,18 +858,16 @@ async fn test_power_button_count_resets_on_other_button() {
     }
 
     // Time out the sideload wait to prove the sideload task was not cancelled by a premature
-    // reboot, and that `TaskDone` resets the consecutive power count before confirmation.
+    // reboot. `TaskDone` returns directly to the main menu; navigate to Sideload, reset the
+    // power-key count with VolumeDown, and verify 7 consecutive Power presses do reboot.
     let fake_clock = env.fake_clock_control();
     fast_forward_fake_clock(&fake_clock).await;
     assert_eq!(env.wait_for_adb_system_type().await, fadb::SystemType::Recovery);
     fake_clock.pause().await.expect("pause fake clock");
     env.wait_for_adb_state_controller_closed().await;
     env.flush_recovery_executor().await;
+    assert!(env.reboot_receiver.try_recv().is_err());
 
-    // Pressing Power once on the timeout confirmation screen should dismiss back to the main menu
-    // rather than hitting 7 consecutive presses and rebooting; then move down to Sideload, enter
-    // Sideload again, reset with VolumeDown, and verify 7 consecutive Power presses do reboot.
-    env.press_button(finput::ConsumerControlButton::Power).await;
     env.press_button(finput::ConsumerControlButton::VolumeDown).await;
     env.press_button(finput::ConsumerControlButton::VolumeDown).await;
     env.press_button(finput::ConsumerControlButton::VolumeDown).await;
@@ -839,9 +924,8 @@ async fn test_power_button_ignored_during_sideload_update() {
     env.flush_recovery_executor().await;
     assert!(env.reboot_receiver.try_recv().is_err());
 
-    // Dismiss the failed-update screen back to the main menu, re-enter Sideload, reset with
-    // VolumeDown, and verify power-key reboot works again and only one reboot was ever sent.
-    env.press_button(finput::ConsumerControlButton::VolumeDown).await;
+    // Re-enter Sideload directly from the restored main menu, reset with VolumeDown, and verify
+    // power-key reboot works again and only one reboot was ever sent.
     env.press_button(finput::ConsumerControlButton::VolumeDown).await;
     env.press_button(finput::ConsumerControlButton::VolumeDown).await;
     env.press_button(finput::ConsumerControlButton::VolumeDown).await;

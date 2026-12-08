@@ -63,6 +63,15 @@ enum PowerKeyRebootState {
     Disabled,
 }
 
+enum Screen {
+    /// Interactive menu (main menu or confirmation submenu) with any status logs shown below.
+    Menu(Menu),
+    /// Full-screen status log output for an active operation (sideload, wipe, or shutdown).
+    Logs,
+    /// Full-screen centered status message with input disabled (for example, "Erasing").
+    Message(&'static str),
+}
+
 struct RecoveryAppAssistant {
     display_rotation: DisplayRotation,
     touch_screen_enabled: bool,
@@ -145,11 +154,9 @@ struct RecoveryViewAssistant {
     build_info: String,
     fastboot_info: String,
     scene: Option<Scene>,
-    menu: Menu,
-    logs: Option<Vec<String>>,
+    screen: Screen,
+    logs: Vec<String>,
     wheel_diff: i32,
-    message: Option<String>,
-    waiting_for_confirmation: bool,
     // tuple of touch contact id, start location, current location
     active_contact: Option<(input::touch::ContactId, IntPoint, IntPoint)>,
     touch_screen_enabled: bool,
@@ -157,12 +164,11 @@ struct RecoveryViewAssistant {
     sideload_request_sender: Arc<Mutex<Option<oneshot::Sender<UpdaterRequest>>>>,
     exposed_dir: Arc<vfs::directory::simple::Simple>,
     svc_dir: Arc<vfs::directory::simple::Simple>,
-    main_menu_items: &'static [menu::MenuItem],
-    main_menu_message: Option<String>,
+    main_menu: Menu,
     usb_mode: Rc<Cell<usb::UsbMode>>,
-    show_text: bool,
     power_key_reboot_state: Rc<Cell<PowerKeyRebootState>>,
-    sideload_task: Option<fasync::Task<()>>,
+    active_task: Option<(u64, fasync::Task<()>)>,
+    next_task_id: u64,
     usb_mode_sender: mpsc::UnboundedSender<usb::UsbMode>,
 }
 
@@ -223,11 +229,12 @@ impl RecoveryViewAssistant {
         let platform_version = read_build_info("platform_version");
         let build_info = format!("{product}/{board}:{product_version}/{platform_version}");
         let fastboot_info = format_fastboot_info(&product, &board, serial_number);
-        let menu = Menu::new(if usb_mode.get() == usb::UsbMode::Fastboot {
-            menu::FASTBOOT_MENU
+        let main_menu = Menu::new(menu::MAIN_MENU);
+        let initial_menu = if usb_mode.get() == usb::UsbMode::Fastboot {
+            Menu::new(menu::FASTBOOT_MENU)
         } else {
-            menu::MAIN_MENU
-        });
+            main_menu.clone()
+        };
 
         let mut assistant = RecoveryViewAssistant {
             view_sender,
@@ -236,25 +243,22 @@ impl RecoveryViewAssistant {
             build_info,
             fastboot_info,
             scene: None,
-            menu,
-            logs: None,
+            screen: Screen::Menu(initial_menu),
+            logs: Vec::new(),
             wheel_diff: 0,
-            message: None,
-            waiting_for_confirmation: false,
             active_contact: None,
             touch_screen_enabled,
             vertical_margin,
             sideload_request_sender,
             exposed_dir,
             svc_dir,
-            main_menu_items: menu::MAIN_MENU,
-            main_menu_message: None,
+            main_menu,
             usb_mode,
-            show_text: true,
             power_key_reboot_state: Rc::new(Cell::new(PowerKeyRebootState::Enabled {
                 consecutive_power_keys: 0,
             })),
-            sideload_task: None,
+            active_task: None,
+            next_task_id: 0,
             usb_mode_sender,
         };
 
@@ -281,7 +285,7 @@ impl RecoveryViewAssistant {
     fn log(&mut self, log: impl Into<String>) {
         let log = log.into();
         log::info!("log: {log}");
-        self.logs.get_or_insert_default().push(log);
+        self.logs.push(log);
 
         self.request_render();
     }
@@ -303,20 +307,51 @@ impl RecoveryViewAssistant {
         }
     }
 
+    fn set_screen(&mut self, screen: Screen) {
+        self.screen = screen;
+        self.active_task = None;
+        self.active_contact = None;
+        self.reset_power_key_count();
+        self.request_render();
+    }
+
+    /// Replaces the active background task, cancelling any prior one and dropping its stale result.
+    fn spawn_task(
+        &mut self,
+        fut: impl std::future::Future<Output = Option<RecoveryMessages>> + 'static,
+    ) {
+        let id = self.next_task_id;
+        self.next_task_id = self.next_task_id.wrapping_add(1);
+        let view_sender = self.view_sender.clone();
+        let task = fasync::Task::local(async move {
+            if let Some(message) = fut.await {
+                view_sender
+                    .queue_message(RecoveryMessages::TaskResult { id, message: Box::new(message) });
+            }
+        });
+        self.active_task = Some((id, task));
+    }
+
+    fn start_shutdown(&mut self, action: ShutdownAction, log_msg: &str) {
+        self.disable_power_key_reboot();
+        self.set_screen(Screen::Logs);
+        self.log(log_msg);
+        self.view_sender.queue_message(RecoveryMessages::Shutdown { action });
+    }
+
     fn on_menu_select(&mut self) {
-        match self.menu.current_item() {
-            menu::MenuItem::Reboot => {
-                self.disable_power_key_reboot();
-                self.log("Rebooting...");
-                let action = ShutdownAction::Reboot;
-                self.view_sender.queue_message(RecoveryMessages::Shutdown { action });
-            }
-            menu::MenuItem::RebootBootloader => {
-                self.disable_power_key_reboot();
-                self.log("Rebooting to bootloader...");
-                let action = ShutdownAction::RebootToBootloader;
-                self.view_sender.queue_message(RecoveryMessages::Shutdown { action });
-            }
+        let Screen::Menu(menu) = &self.screen else {
+            return;
+        };
+        let item = *menu.current_item();
+        if menu.items() == self.main_menu.items() {
+            self.main_menu = menu.clone();
+            self.main_menu.set_active(false);
+        }
+        match item {
+            menu::MenuItem::Reboot => self.start_shutdown(ShutdownAction::Reboot, "Rebooting..."),
+            menu::MenuItem::RebootBootloader => self
+                .start_shutdown(ShutdownAction::RebootToBootloader, "Rebooting to bootloader..."),
             menu::MenuItem::EnterFastboot => {
                 self.enter_fastboot();
             }
@@ -324,23 +359,22 @@ impl RecoveryViewAssistant {
                 self.enter_recovery();
             }
             menu::MenuItem::PowerOff => {
-                self.disable_power_key_reboot();
-                self.log("Powering off...");
-                let action = ShutdownAction::Poweroff;
-                self.view_sender.queue_message(RecoveryMessages::Shutdown { action });
+                self.start_shutdown(ShutdownAction::Poweroff, "Powering off...")
             }
             menu::MenuItem::Sideload => {
                 self.sideload(/*auto_reboot=*/ false);
             }
             menu::MenuItem::WipeData => {
-                self.menu = Menu::new(menu::WIPE_DATA_MENU);
-                self.message = Some("Wipe all user data?\n  THIS CAN NOT BE UNDONE!".to_string());
-                self.request_render();
+                self.set_screen(Screen::Menu(Menu::with_message(
+                    menu::WIPE_DATA_MENU,
+                    "Wipe all user data?\n  THIS CAN NOT BE UNDONE!",
+                )));
             }
             menu::MenuItem::WipeDataCancel => {
                 self.restore_main_menu();
             }
             menu::MenuItem::WipeDataConfirm => {
+                self.set_screen(Screen::Logs);
                 self.view_sender.queue_message(RecoveryMessages::WipeData);
             }
         }
@@ -359,14 +393,95 @@ impl RecoveryViewAssistant {
     }
 
     fn restore_main_menu(&mut self) {
-        if self.in_fastboot() {
-            self.menu = Menu::new(menu::FASTBOOT_MENU);
-            self.message = None;
+        let menu = if self.in_fastboot() {
+            Menu::new(menu::FASTBOOT_MENU)
         } else {
-            self.menu = Menu::new(self.main_menu_items);
-            self.message = self.main_menu_message.clone();
+            self.main_menu.clone()
+        };
+        self.set_screen(Screen::Menu(menu));
+    }
+
+    fn handle_recovery_message(&mut self, message: RecoveryMessages) {
+        match message {
+            RecoveryMessages::Log(log) => {
+                self.log(log);
+            }
+            RecoveryMessages::ReplaceLastLog(log) => {
+                if let Some(last) = self.logs.last_mut() {
+                    *last = log;
+                } else {
+                    self.logs.push(log);
+                }
+                self.request_render();
+            }
+            RecoveryMessages::TaskResult { id, message } => {
+                if self.active_task.as_ref().is_some_and(|(active_id, _)| *active_id == id) {
+                    self.active_task = None;
+                    self.handle_recovery_message(*message);
+                }
+            }
+            RecoveryMessages::TaskDone => {
+                self.power_key_reboot_state
+                    .set(PowerKeyRebootState::Enabled { consecutive_power_keys: 0 });
+                self.restore_main_menu();
+            }
+            RecoveryMessages::Sideload { auto_reboot } => {
+                let view_sender = self.view_sender.clone();
+                let sideload_request_sender = Arc::clone(&self.sideload_request_sender);
+                let exposed_dir = Arc::clone(&self.exposed_dir);
+                let svc_dir = Arc::clone(&self.svc_dir);
+                let power_key_reboot_state = Rc::clone(&self.power_key_reboot_state);
+                self.spawn_task(async move {
+                    if let Err(e) = run_sideload(
+                        auto_reboot,
+                        &view_sender,
+                        &sideload_request_sender,
+                        exposed_dir,
+                        svc_dir,
+                        &power_key_reboot_state,
+                    )
+                    .await
+                    {
+                        log::error!("{e:#}");
+                        view_sender.queue_message(RecoveryMessages::Log(format!("{e:#}")));
+                    }
+                    Some(if auto_reboot {
+                        RecoveryMessages::Shutdown { action: ShutdownAction::Reboot }
+                    } else {
+                        RecoveryMessages::TaskDone
+                    })
+                });
+            }
+            RecoveryMessages::Shutdown { action } => {
+                self.disable_power_key_reboot();
+                self.set_screen(Screen::Logs);
+                let view_sender = self.view_sender.clone();
+                self.spawn_task(async move {
+                    if let Err(e) = power::shutdown(action).await {
+                        view_sender.queue_message(RecoveryMessages::Log(format!(
+                            "Failed to send shutdown message: {e:#}"
+                        )));
+                        Some(RecoveryMessages::TaskDone)
+                    } else {
+                        None
+                    }
+                });
+            }
+            RecoveryMessages::WipeData => {
+                self.log("Wiping data...");
+                let view_sender = self.view_sender.clone();
+                self.spawn_task(async move {
+                    if let Err(e) = fdr::factory_data_reset().await {
+                        view_sender.queue_message(RecoveryMessages::Log(format!(
+                            "Failed to factory data reset: {e:#}"
+                        )));
+                        Some(RecoveryMessages::TaskDone)
+                    } else {
+                        None
+                    }
+                });
+            }
         }
-        self.request_render();
     }
 }
 
@@ -402,22 +517,20 @@ impl ViewAssistant for RecoveryViewAssistant {
         Some(self.scene.get_or_insert_with(|| {
             let mut builder =
                 SceneBuilder::new().background_color(BG_COLOR).round_scene_corners(true);
-            if !self.show_text {
-                if let Some(message) = &self.message {
-                    builder.group().stack().expand().center().contents(|builder| {
-                        builder.text(
-                            self.font_face.clone(),
-                            message.as_str(),
-                            28.0 * scale,
-                            Point::zero(),
-                            TextFacetOptions {
-                                color: Color::white(),
-                                horizontal_alignment: TextHorizontalAlignment::Center,
-                                ..TextFacetOptions::default()
-                            },
-                        );
-                    });
-                }
+            if let Screen::Message(message) = self.screen {
+                builder.group().stack().expand().center().contents(|builder| {
+                    builder.text(
+                        self.font_face.clone(),
+                        message,
+                        28.0 * scale,
+                        Point::zero(),
+                        TextFacetOptions {
+                            color: Color::white(),
+                            horizontal_alignment: TextHorizontalAlignment::Center,
+                            ..TextFacetOptions::default()
+                        },
+                    );
+                });
                 return builder.build();
             }
 
@@ -489,7 +602,86 @@ impl ViewAssistant for RecoveryViewAssistant {
                         .main_align(MainAxisAlignment::Start)
                         .cross_align(CrossAxisAlignment::Start)
                         .contents(|builder| {
-                            if let Some(logs) = &self.logs {
+                            if let Screen::Menu(menu) = &self.screen {
+                                if let Some(message) = menu.message() {
+                                    builder
+                                        .group()
+                                        .row()
+                                        .max_size()
+                                        .cross_align(CrossAxisAlignment::Start)
+                                        .contents(|builder| {
+                                            // padding on the left of the message
+                                            builder.space(size2(size.width * 0.1, text_size));
+                                            builder.text(
+                                                self.font_face.clone(),
+                                                message,
+                                                text_size,
+                                                Point::zero(),
+                                                TextFacetOptions {
+                                                    color: MESSAGE_COLOR,
+                                                    horizontal_alignment:
+                                                        TextHorizontalAlignment::Left,
+                                                    max_width: Some(size.width * 0.8),
+                                                    ..TextFacetOptions::default()
+                                                },
+                                            );
+                                        });
+                                }
+
+                                let menu_item_height = 30.0 * scale;
+
+                                for item in menu.items() {
+                                    builder.group().stack().contents(|builder| {
+                                        builder
+                                            .group()
+                                            .row()
+                                            .max_size()
+                                            .cross_align(CrossAxisAlignment::Start)
+                                            .contents(|builder| {
+                                                // padding on the left of the menu text
+                                                builder.space(size2(
+                                                    size.width * 0.1,
+                                                    menu_item_height,
+                                                ));
+                                                builder.text(
+                                                    self.font_face.clone(),
+                                                    item.title(),
+                                                    text_size,
+                                                    Point::zero(),
+                                                    TextFacetOptions {
+                                                        horizontal_alignment:
+                                                            TextHorizontalAlignment::Left,
+                                                        vertical_alignment:
+                                                            TextVerticalAlignment::Center,
+                                                        color: if menu.current_item() == item {
+                                                            MENU_SELECTED_COLOR
+                                                        } else {
+                                                            MENU_COLOR
+                                                        },
+                                                        max_width: Some(size.width * 0.8),
+                                                        ..TextFacetOptions::default()
+                                                    },
+                                                );
+                                            });
+
+                                        let rect_size = size2(size.width, menu_item_height);
+                                        if menu.current_item() == item {
+                                            builder.rectangle(
+                                                rect_size,
+                                                if menu.is_active() {
+                                                    MENU_ACTIVE_BG_COLOR
+                                                } else {
+                                                    MENU_COLOR
+                                                },
+                                            );
+                                        } else {
+                                            builder.space(rect_size);
+                                        }
+                                    });
+                                }
+                            }
+
+                            if !self.logs.is_empty() {
                                 builder
                                     .group()
                                     .row()
@@ -500,7 +692,7 @@ impl ViewAssistant for RecoveryViewAssistant {
                                         builder.space(size2(size.width * 0.1, text_size));
                                         builder.text(
                                             self.font_face.clone(),
-                                            &logs.join("\n"),
+                                            &self.logs.join("\n"),
                                             text_size,
                                             Point::zero(),
                                             TextFacetOptions {
@@ -511,81 +703,6 @@ impl ViewAssistant for RecoveryViewAssistant {
                                             },
                                         );
                                     });
-                                return;
-                            }
-
-                            if let Some(message) = &self.message {
-                                builder
-                                    .group()
-                                    .row()
-                                    .max_size()
-                                    .cross_align(CrossAxisAlignment::Start)
-                                    .contents(|builder| {
-                                        // padding on the left of the message
-                                        builder.space(size2(size.width * 0.1, text_size));
-                                        builder.text(
-                                            self.font_face.clone(),
-                                            message.as_str(),
-                                            text_size,
-                                            Point::zero(),
-                                            TextFacetOptions {
-                                                color: MESSAGE_COLOR,
-                                                horizontal_alignment: TextHorizontalAlignment::Left,
-                                                max_width: Some(size.width * 0.8),
-                                                ..TextFacetOptions::default()
-                                            },
-                                        );
-                                    });
-                            }
-
-                            let menu_item_height = 30.0 * scale;
-
-                            for item in self.menu.items() {
-                                builder.group().stack().contents(|builder| {
-                                    builder
-                                        .group()
-                                        .row()
-                                        .max_size()
-                                        .cross_align(CrossAxisAlignment::Start)
-                                        .contents(|builder| {
-                                            // padding on the left of the menu text
-                                            builder
-                                                .space(size2(size.width * 0.1, menu_item_height));
-                                            builder.text(
-                                                self.font_face.clone(),
-                                                item.title(),
-                                                text_size,
-                                                Point::zero(),
-                                                TextFacetOptions {
-                                                    horizontal_alignment:
-                                                        TextHorizontalAlignment::Left,
-                                                    vertical_alignment:
-                                                        TextVerticalAlignment::Center,
-                                                    color: if self.menu.current_item() == item {
-                                                        MENU_SELECTED_COLOR
-                                                    } else {
-                                                        MENU_COLOR
-                                                    },
-                                                    max_width: Some(size.width * 0.8),
-                                                    ..TextFacetOptions::default()
-                                                },
-                                            );
-                                        });
-
-                                    let rect_size = size2(size.width, menu_item_height);
-                                    if self.menu.current_item() == item {
-                                        builder.rectangle(
-                                            rect_size,
-                                            if self.menu.is_active() {
-                                                MENU_ACTIVE_BG_COLOR
-                                            } else {
-                                                MENU_COLOR
-                                            },
-                                        );
-                                    } else {
-                                        builder.space(rect_size);
-                                    }
-                                });
                             }
                         });
                 },
@@ -604,17 +721,17 @@ impl ViewAssistant for RecoveryViewAssistant {
         if matches!(mouse_event.phase, input::mouse::Phase::Wheel(_)) {
             self.reset_power_key_count();
         }
-        if self.logs.is_some() || !self.show_text {
+        let Screen::Menu(menu) = &mut self.screen else {
             return Ok(());
-        }
+        };
         match mouse_event.phase {
             input::mouse::Phase::Wheel(vector) => {
                 self.wheel_diff += vector.y;
                 if self.wheel_diff > 80 {
-                    self.menu.move_up();
+                    menu.move_up();
                     self.request_render();
                 } else if self.wheel_diff < -80 {
-                    self.menu.move_down();
+                    menu.move_down();
                     self.request_render();
                 }
             }
@@ -635,7 +752,7 @@ impl ViewAssistant for RecoveryViewAssistant {
         if !touch_event.contacts.is_empty() {
             self.reset_power_key_count();
         }
-        if self.logs.is_some() || !self.show_text {
+        if !matches!(self.screen, Screen::Menu(_)) {
             return Ok(());
         }
         match *touch_event.contacts {
@@ -673,15 +790,19 @@ impl ViewAssistant for RecoveryViewAssistant {
                     let x = delta.x.abs() as f32;
                     let y = delta.y.abs() as f32;
                     if y > context.size.height * 0.4 && y > x * 2.0 {
-                        if delta.y > 0 {
-                            self.menu.move_down();
-                        } else {
-                            self.menu.move_up();
+                        if let Screen::Menu(menu) = &mut self.screen {
+                            if delta.y > 0 {
+                                menu.move_down();
+                            } else {
+                                menu.move_up();
+                            }
+                            self.request_render();
                         }
-                        self.request_render();
                     } else if x > context.size.width * 0.4 && x > y * 2.0 {
-                        self.menu.set_active(true);
-                        self.on_menu_select();
+                        if let Screen::Menu(menu) = &mut self.screen {
+                            menu.set_active(true);
+                            self.on_menu_select();
+                        }
                     }
                 }
                 self.active_contact = None;
@@ -706,13 +827,7 @@ impl ViewAssistant for RecoveryViewAssistant {
                 {
                     let consecutive_power_keys = consecutive_power_keys + 1;
                     if consecutive_power_keys >= CONSECUTIVE_POWER_KEYS_FOR_REBOOT {
-                        self.disable_power_key_reboot();
-                        self.waiting_for_confirmation = false;
-                        self.sideload_task = None;
-                        self.log("Rebooting...");
-                        self.view_sender.queue_message(RecoveryMessages::Shutdown {
-                            action: ShutdownAction::Reboot,
-                        });
+                        self.start_shutdown(ShutdownAction::Reboot, "Rebooting...");
                         return Ok(());
                     }
                     self.power_key_reboot_state
@@ -725,128 +840,47 @@ impl ViewAssistant for RecoveryViewAssistant {
             self.reset_power_key_count();
         }
 
-        if !self.show_text {
+        let Screen::Menu(menu) = &mut self.screen else {
             return Ok(());
-        }
-        if self.logs.is_some() {
-            if self.waiting_for_confirmation
-                && consumer_control_event.phase == input::consumer_control::Phase::Up
-            {
-                self.waiting_for_confirmation = false;
-                self.logs = None;
-                self.restore_main_menu();
-            }
-            return Ok(());
-        }
+        };
         match consumer_control_event {
             input::consumer_control::Event {
                 button: ConsumerControlButton::Power,
                 phase: input::consumer_control::Phase::Down,
             } => {
-                self.menu.set_active(true);
+                menu.set_active(true);
                 self.request_render();
             }
             input::consumer_control::Event {
                 button: ConsumerControlButton::Function | ConsumerControlButton::VolumeDown,
                 phase: input::consumer_control::Phase::Up,
             } => {
-                self.menu.move_down();
+                menu.move_down();
                 self.request_render();
             }
             input::consumer_control::Event {
                 button: ConsumerControlButton::VolumeUp,
                 phase: input::consumer_control::Phase::Up,
             } => {
-                self.menu.move_up();
+                menu.move_up();
                 self.request_render();
             }
             input::consumer_control::Event {
                 button: ConsumerControlButton::Power,
                 phase: input::consumer_control::Phase::Up,
-            } => self.on_menu_select(),
+            } => {
+                if menu.is_active() {
+                    self.on_menu_select();
+                }
+            }
             _ => return Ok(()),
         }
         Ok(())
     }
 
     fn handle_message(&mut self, message: carnelian::Message) {
-        let Ok(message) = message.downcast::<RecoveryMessages>() else {
-            return;
-        };
-        match *message {
-            RecoveryMessages::Log(log) => {
-                self.log(log);
-            }
-            RecoveryMessages::ReplaceLastLog(log) => {
-                let logs = self.logs.get_or_insert_default();
-                if let Some(last) = logs.last_mut() {
-                    *last = log;
-                } else {
-                    logs.push(log);
-                }
-                self.request_render();
-            }
-            RecoveryMessages::TaskDone => {
-                self.waiting_for_confirmation = true;
-                self.power_key_reboot_state
-                    .set(PowerKeyRebootState::Enabled { consecutive_power_keys: 0 });
-            }
-            RecoveryMessages::Sideload { auto_reboot } => {
-                let view_sender = self.view_sender.clone();
-                let sideload_request_sender = Arc::clone(&self.sideload_request_sender);
-                let exposed_dir = Arc::clone(&self.exposed_dir);
-                let svc_dir = Arc::clone(&self.svc_dir);
-                let power_key_reboot_state = Rc::clone(&self.power_key_reboot_state);
-                self.sideload_task = Some(fasync::Task::local(async move {
-                    if let Err(e) = run_sideload(
-                        auto_reboot,
-                        &view_sender,
-                        &sideload_request_sender,
-                        exposed_dir,
-                        svc_dir,
-                        &power_key_reboot_state,
-                    )
-                    .await
-                    {
-                        log::error!("{e:#}");
-                        view_sender.queue_message(RecoveryMessages::Log(format!("{e:#}")));
-                    }
-                    view_sender.queue_message(if auto_reboot {
-                        RecoveryMessages::Shutdown { action: ShutdownAction::Reboot }
-                    } else {
-                        RecoveryMessages::TaskDone
-                    });
-                }));
-            }
-            RecoveryMessages::Shutdown { action } => {
-                self.disable_power_key_reboot();
-                self.waiting_for_confirmation = false;
-                self.sideload_task = None;
-                let view_sender = self.view_sender.clone();
-                fasync::Task::local(async move {
-                    if let Err(e) = power::shutdown(action).await {
-                        view_sender.queue_message(RecoveryMessages::Log(format!(
-                            "Failed to send shutdown message: {e:#}"
-                        )));
-                        view_sender.queue_message(RecoveryMessages::TaskDone);
-                    }
-                })
-                .detach();
-            }
-            RecoveryMessages::WipeData => {
-                self.waiting_for_confirmation = false;
-                self.log("Wiping data...");
-                let view_sender = self.view_sender.clone();
-                fasync::Task::local(async move {
-                    if let Err(e) = fdr::factory_data_reset().await {
-                        view_sender.queue_message(RecoveryMessages::Log(format!(
-                            "Failed to factory data reset: {e:#}"
-                        )));
-                        view_sender.queue_message(RecoveryMessages::TaskDone);
-                    }
-                })
-                .detach();
-            }
+        if let Ok(message) = message.downcast::<RecoveryMessages>() {
+            self.handle_recovery_message(*message);
         }
     }
 }
@@ -855,13 +889,13 @@ impl RecoveryActionHandler for RecoveryViewAssistant {
     fn wipe_data(&mut self) {
         // We immediately start the wipe data flow in this case without user intervention.
         log::info!("Starting factory data reset...");
-        self.show_text = false;
-        self.message = Some("Erasing".to_string());
-        self.handle_message(carnelian::make_message(RecoveryMessages::WipeData))
+        self.set_screen(Screen::Message("Erasing"));
+        self.handle_recovery_message(RecoveryMessages::WipeData);
     }
 
     fn sideload(&mut self, auto_reboot: bool) {
         log::info!("Preparing to sideload (auto_reboot={auto_reboot}).");
+        self.set_screen(Screen::Logs);
         self.log(
             "Now send the package you want to apply to the device with \
 \"adb sideload <filename>\"...",
@@ -880,8 +914,7 @@ impl RecoveryActionHandler for RecoveryViewAssistant {
             if reason.is_some() { "\nReason: " } else { "" },
             reason.unwrap_or("")
         );
-        self.main_menu_message = Some(msg);
-        self.main_menu_items = menu::PROMPT_WIPE_DATA_MENU;
+        self.main_menu = Menu::with_message(menu::PROMPT_WIPE_DATA_MENU, msg);
         self.restore_main_menu();
     }
 
@@ -898,6 +931,7 @@ impl RecoveryActionHandler for RecoveryViewAssistant {
 enum RecoveryMessages {
     Log(String),
     ReplaceLastLog(String),
+    TaskResult { id: u64, message: Box<RecoveryMessages> },
     TaskDone,
     Shutdown { action: ShutdownAction },
     Sideload { auto_reboot: bool },

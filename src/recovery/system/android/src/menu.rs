@@ -47,19 +47,29 @@ impl MenuItem {
     }
 }
 
+#[derive(Clone)]
 pub struct Menu {
     items: &'static [MenuItem],
     current_index: usize,
     is_active: bool,
+    message: Option<String>,
 }
 
 impl Menu {
     pub fn new(items: &'static [MenuItem]) -> Menu {
-        Menu { items, current_index: 0, is_active: false }
+        Menu { items, current_index: 0, is_active: false, message: None }
+    }
+
+    pub fn with_message(items: &'static [MenuItem], message: impl Into<String>) -> Menu {
+        Menu { items, current_index: 0, is_active: false, message: Some(message.into()) }
     }
 
     pub fn items(&self) -> &[MenuItem] {
         &self.items
+    }
+
+    pub fn message(&self) -> Option<&str> {
+        self.message.as_deref()
     }
 
     pub fn current_item(&self) -> &MenuItem {
