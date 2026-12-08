@@ -44,6 +44,18 @@ struct MockEndpointState {
     vmos: HashMap<u64, zx::Vmo>,
 }
 
+fn resolve_mock_vmo(info: fusb_endpoint::VmoInfo) -> (u64, zx::Vmo) {
+    let id = info.id.expect("VmoInfo missing id");
+    let vmo = match (info.vmo, info.size) {
+        (Some(supplied), None) => supplied,
+        (None, Some(size)) => zx::Vmo::create(size).expect("create vmo"),
+        other => {
+            panic!("VmoInfo for id {id} must set exactly one of vmo or size: {other:?}")
+        }
+    };
+    (id, vmo)
+}
+
 async fn run_mock_endpoint(
     mut stream: fusb_endpoint::EndpointRequestStream,
     state: Arc<Mutex<MockEndpointState>>,
@@ -67,9 +79,7 @@ async fn run_mock_endpoint(
                 let mut vmos = vec![];
                 let mut state_lock = state.lock().unwrap();
                 for info in vmo_ids {
-                    let id = info.id.unwrap();
-                    let size = info.size.unwrap();
-                    let vmo = zx::Vmo::create(size).unwrap();
+                    let (id, vmo) = resolve_mock_vmo(info);
                     let dup = vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
                     state_lock.vmos.insert(id, vmo);
                     vmos.push(fusb_endpoint::VmoHandle {
@@ -219,11 +229,11 @@ async fn test_loopback() {
     let ep_in_proxy = ep_in_client.into_proxy();
     let ep_out_proxy = ep_out_client.into_proxy();
 
-    let mut vmos_registered = false;
+    let mut registered_vmo_count = 0;
     let _tasks = run_loopback(
         ep_in_proxy,
         ep_out_proxy,
-        &mut vmos_registered,
+        &mut registered_vmo_count,
         u64::from(MaxPacketSize::HIGH_SPEED_BULK.max_packet_bytes()),
         Rc::new(RefCell::new(ScatterGatherConfig::default())),
         PipeType::Bulk,
@@ -592,10 +602,11 @@ async fn test_source_sink() {
     let ep_in_proxy = ep_in_client.into_proxy();
     let ep_out_proxy = ep_out_client.into_proxy();
 
-    let mut vmos_registered = false;
-    let _tasks = run_source_sink(ep_in_proxy, ep_out_proxy, &mut vmos_registered, PipeType::Bulk)
-        .await
-        .unwrap();
+    let mut registered_vmo_count = 0;
+    let _tasks =
+        run_source_sink(ep_in_proxy, ep_out_proxy, &mut registered_vmo_count, PipeType::Bulk)
+            .await
+            .unwrap();
 
     // Await setup events: ep_out registered (1), ep_in registered (1),
     // ep_out queued initial request (1), ep_in queued initial request (1)
@@ -1147,9 +1158,9 @@ async fn test_source_sink_disconnect_terminates_pumps() {
     let ep_in_proxy = ep_in_client.into_proxy();
     let ep_out_proxy = ep_out_client.into_proxy();
 
-    let mut vmos_registered = false;
+    let mut registered_vmo_count = 0;
     let (sink_task, source_task) =
-        run_source_sink(ep_in_proxy, ep_out_proxy, &mut vmos_registered, PipeType::Bulk)
+        run_source_sink(ep_in_proxy, ep_out_proxy, &mut registered_vmo_count, PipeType::Bulk)
             .await
             .unwrap();
 
@@ -1218,11 +1229,11 @@ async fn test_loopback_cancellation() {
     let ep_in_proxy = ep_in_client.into_proxy();
     let ep_out_proxy = ep_out_client.into_proxy();
 
-    let mut vmos_registered = false;
+    let mut registered_vmo_count = 0;
     let (read_task, _write_task, _requeue_rx) = run_loopback(
         ep_in_proxy,
         ep_out_proxy,
-        &mut vmos_registered,
+        &mut registered_vmo_count,
         u64::from(MaxPacketSize::HIGH_SPEED_BULK.max_packet_bytes()),
         Rc::new(RefCell::new(ScatterGatherConfig::default())),
         PipeType::Bulk,
@@ -1318,11 +1329,11 @@ async fn test_loopback_cancellation() {
 async fn test_transfer_size_exceeds_vmo_size() {
     let (ep_in_client, _ep_in_server) = create_endpoints::<fusb_endpoint::EndpointMarker>();
     let (ep_out_client, _ep_out_server) = create_endpoints::<fusb_endpoint::EndpointMarker>();
-    let mut vmos_registered = false;
+    let mut registered_vmo_count = 0;
     let res = run_loopback(
         ep_in_client.into_proxy(),
         ep_out_client.into_proxy(),
-        &mut vmos_registered,
+        &mut registered_vmo_count,
         DEFAULT_VMO_SIZE + 1,
         Rc::new(RefCell::new(ScatterGatherConfig::default())),
         PipeType::Bulk,
@@ -2172,10 +2183,9 @@ async fn test_cleanup_endpoints_cancels_and_disables_before_unregistering_vmos()
                             let vmos: Vec<fusb_endpoint::VmoHandle> = vmo_ids
                                 .into_iter()
                                 .map(|info| {
-                                    let vmo = zx::Vmo::create(info.size.expect("vmo size"))
-                                        .expect("create vmo");
+                                    let (id, vmo) = resolve_mock_vmo(info);
                                     fusb_endpoint::VmoHandle {
-                                        id: info.id,
+                                        id: Some(id),
                                         vmo: Some(vmo),
                                         ..Default::default()
                                     }
@@ -2590,16 +2600,16 @@ async fn test_interrupt_source_sink() {
         scope.clone(),
     ));
 
-    let mut vmos_registered = false;
+    let mut registered_vmo_count = 0;
     let _tasks = run_source_sink(
         ep_in_client.into_proxy(),
         ep_out_client.into_proxy(),
-        &mut vmos_registered,
+        &mut registered_vmo_count,
         PipeType::Interrupt,
     )
     .await
     .unwrap();
-    assert!(vmos_registered);
+    assert_eq!(registered_vmo_count, PipeType::Interrupt.queue_depth());
 
     assert_eq!(event_out_rx.next().await, Some(MockEvent::VmoRegistered));
     assert_eq!(event_out_rx.next().await, Some(MockEvent::RequestQueued));
@@ -3191,7 +3201,7 @@ async fn test_interrupt_register_vmos_failure_rolls_back_bulk() {
     assert_eq!(device.speed, None);
     for pipe in device.pipes() {
         assert!(pipe.tasks.is_none(), "{:?} tasks still running", pipe.pipe_type);
-        assert!(!pipe.vmos_registered, "{:?} VMOs still registered", pipe.pipe_type);
+        assert_eq!(pipe.registered_vmo_count, 0, "{:?} VMOs still registered", pipe.pipe_type);
     }
 
     let steps = steps.lock().unwrap().clone();
@@ -3471,4 +3481,214 @@ async fn test_bulk_only_device() {
     recorded.lock().unwrap().disabled.clear();
     assert_eq!(proxy.set_configured(false, fusb_descriptor::UsbSpeed::High).await.unwrap(), Ok(()));
     assert_eq!(recorded.lock().unwrap().disabled, vec![TEST_EP_IN_ADDR, TEST_EP_OUT_ADDR]);
+}
+
+#[fuchsia::test]
+async fn test_register_vmo_infos_unregisters_on_partial_or_invalid_response() {
+    let cases: &[(&str, u64, usize, &[Option<u64>], bool, &[u64])] = &[
+        ("partial_count", 1, 4, &[Some(1), Some(2)], true, &[1, 2]),
+        ("id_mismatch", 10, 2, &[Some(10), Some(99)], true, &[10, 99]),
+        ("missing_vmo", 1, 2, &[Some(1), Some(2)], false, &[1, 2]),
+    ];
+
+    for &(name, base_id, count, returned_ids, include_all_vmos, expected_rollback) in cases {
+        let (ep_client, ep_server) = create_endpoints::<fusb_endpoint::EndpointMarker>();
+        let unregistered = Arc::new(Mutex::new(Vec::<Vec<u64>>::new()));
+        let unregistered_clone = unregistered.clone();
+        let returned_ids = returned_ids.to_vec();
+
+        let _server = fasync::Task::local(async move {
+            let mut stream = ep_server.into_stream();
+            while let Ok(Some(req)) = stream.try_next().await {
+                match req {
+                    fusb_endpoint::EndpointRequest::UnregisterVmos { vmo_ids, responder } => {
+                        unregistered_clone.lock().unwrap().push(vmo_ids);
+                        let _ = responder.send(&[], &[]);
+                    }
+                    fusb_endpoint::EndpointRequest::RegisterVmos { responder, .. } => {
+                        let handles = returned_ids
+                            .iter()
+                            .enumerate()
+                            .map(|(i, &id)| {
+                                let vmo = if include_all_vmos || i == 0 {
+                                    Some(zx::Vmo::create(4096).unwrap())
+                                } else {
+                                    None
+                                };
+                                fusb_endpoint::VmoHandle { id, vmo, ..Default::default() }
+                            })
+                            .collect();
+                        let _ = responder.send(handles);
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let result = register_vmos(&ep_client.into_proxy(), VmoId::new(base_id), count, 4096).await;
+        assert_eq!(result, Err(Status::INTERNAL), "case {name}");
+
+        let calls = unregistered.lock().unwrap();
+        assert_eq!(
+            calls.len(),
+            2,
+            "case {name}: expected pre-cleanup and rollback UnregisterVmos calls, got {calls:?}"
+        );
+        assert_eq!(calls[1], expected_rollback, "case {name}");
+    }
+}
+
+#[fuchsia::test]
+async fn test_register_vmo_infos_with_client_supplied_vmos() {
+    let (ep_client, ep_server) = create_endpoints::<fusb_endpoint::EndpointMarker>();
+    let state = Arc::new(Mutex::new(MockEndpointState::default()));
+    let (_comp_tx, comp_rx) = mpsc::unbounded();
+    let (event_tx, mut event_rx) = mpsc::unbounded();
+    let scope = Arc::new(fasync::Scope::new_with_name("test_client_supplied_vmos"));
+
+    scope.spawn_local(run_mock_endpoint(
+        ep_server.into_stream(),
+        state.clone(),
+        comp_rx,
+        event_tx,
+        scope.clone(),
+    ));
+
+    let proxy = ep_client.into_proxy();
+    let vmo_a = zx::Vmo::create(4096).unwrap();
+    let vmo_b = zx::Vmo::create(4096).unwrap();
+    vmo_a.write(b"alpha", 0).unwrap();
+    vmo_b.write(b"bravo", 0).unwrap();
+    let koid_a = vmo_a.koid().unwrap();
+    let koid_b = vmo_b.koid().unwrap();
+
+    // Pass out-of-order IDs to verify register_vmo_infos derives expected IDs from `vmo_infos`
+    // and returns handles sorted by ID.
+    let vmo_infos = vec![
+        fusb_endpoint::VmoInfo {
+            id: Some(20),
+            vmo: Some(vmo_b.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap()),
+            ..Default::default()
+        },
+        fusb_endpoint::VmoInfo {
+            id: Some(10),
+            vmo: Some(vmo_a.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap()),
+            ..Default::default()
+        },
+    ];
+    let registered = register_vmo_infos(&proxy, vmo_infos).await.expect("register_vmo_infos");
+    assert_eq!(event_rx.next().await, Some(MockEvent::VmoRegistered));
+    assert_eq!(registered.len(), 2);
+    assert_eq!(registered[0].koid().unwrap(), koid_a);
+    assert_eq!(registered[1].koid().unwrap(), koid_b);
+
+    let mut buf = [0u8; 5];
+    registered[0].read(&mut buf, 0).unwrap();
+    assert_eq!(&buf, b"alpha");
+    registered[1].read(&mut buf, 0).unwrap();
+    assert_eq!(&buf, b"bravo");
+
+    // Verify missing and duplicate IDs in `vmo_infos` are rejected up front.
+    assert_eq!(
+        register_vmo_infos(
+            &proxy,
+            vec![fusb_endpoint::VmoInfo { id: None, size: Some(4096), ..Default::default() }],
+        )
+        .await,
+        Err(Status::INVALID_ARGS)
+    );
+    assert_eq!(
+        register_vmo_infos(
+            &proxy,
+            vec![
+                fusb_endpoint::VmoInfo { id: Some(5), size: Some(4096), ..Default::default() },
+                fusb_endpoint::VmoInfo { id: Some(5), size: Some(4096), ..Default::default() },
+            ],
+        )
+        .await,
+        Err(Status::INVALID_ARGS)
+    );
+}
+
+#[test]
+fn test_sg_region_clamping_boundaries() {
+    let make_completion = |regions: Vec<(u64, u64)>| fusb_endpoint::Completion {
+        request: Some(fusb_request::Request {
+            data: Some(
+                regions
+                    .into_iter()
+                    .map(|(offset, size)| fusb_request::BufferRegion {
+                        buffer: Some(fusb_request::Buffer::VmoId(1)),
+                        offset: Some(offset),
+                        size: Some(size),
+                        ..Default::default()
+                    })
+                    .collect(),
+            ),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    let mut scratch = vec![ScatterGatherRegion { offset: 99, size: 99 }];
+
+    // Missing request data clears the scratch buffer.
+    compute_out_actual_regions(&fusb_endpoint::Completion::default(), 512, 4096, &mut scratch);
+    assert!(scratch.is_empty());
+
+    // Zero actual_bytes yields empty output.
+    let c = make_completion(vec![(0, 1024)]);
+    compute_out_actual_regions(&c, 0, 4096, &mut scratch);
+    assert!(scratch.is_empty());
+
+    // Partial tail across multiple regions, skipping zero-size regions.
+    let c = make_completion(vec![(100, 0), (200, 300), (1000, 500), (2000, 500)]);
+    compute_out_actual_regions(&c, 450, 4096, &mut scratch);
+    assert_eq!(
+        scratch,
+        vec![
+            ScatterGatherRegion { offset: 200, size: 300 },
+            ScatterGatherRegion { offset: 1000, size: 150 },
+        ]
+    );
+
+    // Region straddling vmo_size is clamped to `vmo_size - offset`, and offset >= vmo_size stops.
+    let c = make_completion(vec![(3800, 500), (4096, 200), (0, 100)]);
+    compute_out_actual_regions(&c, 1000, 4096, &mut scratch);
+    assert_eq!(scratch, vec![ScatterGatherRegion { offset: 3800, size: 296 }]);
+
+    // actual_bytes exceeding vmo_size is capped at vmo_size.
+    let c = make_completion(vec![(0, 8192)]);
+    compute_out_actual_regions(&c, 8192, 4096, &mut scratch);
+    assert_eq!(scratch, vec![ScatterGatherRegion { offset: 0, size: 4096 }]);
+
+    // Empty in_regions defaults to [0, payload_len.min(vmo_size)).
+    let default_sg = ScatterGatherConfig::default();
+    compute_in_target_regions(&default_sg, 0, 4096, &mut scratch);
+    assert!(scratch.is_empty());
+    compute_in_target_regions(&default_sg, 6000, 4096, &mut scratch);
+    assert_eq!(scratch, vec![ScatterGatherRegion { offset: 0, size: 4096 }]);
+
+    // Configured in_regions: clamped to both total region capacity and vmo_size boundary.
+    let sg = ScatterGatherConfig {
+        in_regions: vec![
+            ScatterGatherRegion { offset: 512, size: 0 },
+            ScatterGatherRegion { offset: 1024, size: 1000 },
+            ScatterGatherRegion { offset: 3900, size: 500 },
+            ScatterGatherRegion { offset: 5000, size: 500 },
+        ],
+        ..Default::default()
+    };
+    compute_in_target_regions(&sg, 3000, 4096, &mut scratch);
+    assert_eq!(
+        scratch,
+        vec![
+            ScatterGatherRegion { offset: 1024, size: 1000 },
+            ScatterGatherRegion { offset: 3900, size: 196 },
+        ]
+    );
+
+    // Payload smaller than first region clamps cleanly and reuses the same scratch Vec.
+    compute_in_target_regions(&sg, 250, 4096, &mut scratch);
+    assert_eq!(scratch, vec![ScatterGatherRegion { offset: 1024, size: 250 }]);
 }

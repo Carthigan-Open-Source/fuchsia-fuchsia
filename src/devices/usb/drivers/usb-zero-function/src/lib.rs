@@ -234,7 +234,7 @@ struct PipeState {
     ep_in_addr: EndpointAddress,
     ep_out: fusb_endpoint::EndpointProxy,
     ep_out_addr: EndpointAddress,
-    vmos_registered: bool,
+    registered_vmo_count: usize,
     tasks: Option<EndpointTaskPair>,
     requeue_rx: Option<mpsc::UnboundedReceiver<usize>>,
     sg_config: Rc<RefCell<ScatterGatherConfig>>,
@@ -248,7 +248,7 @@ impl PipeState {
             ep_in_addr: eps.ep_in_addr,
             ep_out: eps.ep_out,
             ep_out_addr: eps.ep_out_addr,
-            vmos_registered: false,
+            registered_vmo_count: 0,
             tasks: None,
             requeue_rx: None,
             sg_config: Rc::new(RefCell::new(ScatterGatherConfig::default())),
@@ -264,7 +264,7 @@ impl PipeState {
     }
 
     fn is_active(&self) -> bool {
-        self.vmos_registered || self.tasks.is_some()
+        self.registered_vmo_count > 0 || self.tasks.is_some()
     }
 }
 
@@ -674,7 +674,8 @@ impl UsbZeroFunctionDevice {
             }
             pipe.requeue_rx = None;
         }
-        let was_active = self.is_configured || had_tasks || self.pipes().any(|p| p.vmos_registered);
+        let was_active =
+            self.is_configured || had_tasks || self.pipes().any(|p| p.registered_vmo_count > 0);
         self.is_configured = false;
         if was_active {
             for pipe in self.pipes() {
@@ -717,11 +718,11 @@ impl UsbZeroFunctionDevice {
             }
         }
         for pipe in self.pipes_mut() {
-            if pipe.vmos_registered {
-                let depth = pipe.pipe_type.queue_depth();
-                unregister_vmos(&pipe.ep_in, USB_ZERO_IN_VMO_ID, depth).await;
-                unregister_vmos(&pipe.ep_out, USB_ZERO_OUT_VMO_ID, depth).await;
-                pipe.vmos_registered = false;
+            if pipe.registered_vmo_count > 0 {
+                let count = pipe.registered_vmo_count;
+                unregister_vmos(&pipe.ep_in, USB_ZERO_IN_VMO_ID, count).await;
+                unregister_vmos(&pipe.ep_out, USB_ZERO_OUT_VMO_ID, count).await;
+                pipe.registered_vmo_count = 0;
             }
         }
         if was_active {
@@ -820,7 +821,7 @@ impl UsbZeroFunctionDevice {
                 TestMode::SourceSink => run_source_sink(
                     pipe.ep_in.clone(),
                     pipe.ep_out.clone(),
-                    &mut pipe.vmos_registered,
+                    &mut pipe.registered_vmo_count,
                     pipe.pipe_type,
                 )
                 .await
@@ -834,7 +835,7 @@ impl UsbZeroFunctionDevice {
                     run_loopback(
                         pipe.ep_in.clone(),
                         pipe.ep_out.clone(),
-                        &mut pipe.vmos_registered,
+                        &mut pipe.registered_vmo_count,
                         transfer_size,
                         pipe.sg_config.clone(),
                         pipe.pipe_type,
@@ -1261,33 +1262,58 @@ async fn unregister_vmos(ep: &fusb_endpoint::EndpointProxy, base_id: VmoId, coun
     let _ = ep.unregister_vmos(&raw_ids).await;
 }
 
+async fn register_vmo_infos(
+    ep: &fusb_endpoint::EndpointProxy,
+    vmo_infos: Vec<fusb_endpoint::VmoInfo>,
+) -> Result<Vec<zx::Vmo>, Status> {
+    let mut expected_ids: Vec<u64> = vmo_infos
+        .iter()
+        .map(|info| info.id.ok_or(Status::INVALID_ARGS))
+        .collect::<Result<_, _>>()?;
+    expected_ids.sort_unstable();
+    if expected_ids.windows(2).any(|w| w[0] == w[1]) {
+        return Err(Status::INVALID_ARGS);
+    }
+    if !expected_ids.is_empty() {
+        let _ = ep.unregister_vmos(&expected_ids).await;
+    }
+
+    let mut response = ep.register_vmos(vmo_infos).await.map_err(|e| {
+        warn!("FIDL error: {:?}", e);
+        Status::INTERNAL
+    })?;
+    if response.len() == expected_ids.len() {
+        response.sort_by_key(|h| h.id);
+        let valid_ids =
+            response.iter().zip(&expected_ids).all(|(h, &expected)| h.id == Some(expected));
+        if valid_ids && let Some(vmos) = response.iter_mut().map(|h| h.vmo.take()).collect() {
+            return Ok(vmos);
+        }
+    }
+    let registered_ids: Vec<u64> = response.iter().filter_map(|h| h.id).collect();
+    warn!(
+        "RegisterVmos returned invalid response: expected {} VMOs, got {} handles (ids {:?})",
+        expected_ids.len(),
+        response.len(),
+        registered_ids
+    );
+    if !registered_ids.is_empty() {
+        let _ = ep.unregister_vmos(&registered_ids).await;
+    }
+    Err(Status::INTERNAL)
+}
+
 async fn register_vmos(
     ep: &fusb_endpoint::EndpointProxy,
     base_id: VmoId,
     count: usize,
     size: u64,
 ) -> Result<Vec<zx::Vmo>, Status> {
-    unregister_vmos(ep, base_id, count).await;
-
     let end = base_id.checked_add(count as u64).expect("VMO ID range overflow");
     let vmo_infos: Vec<_> = (base_id.get()..end.get())
         .map(|id| fusb_endpoint::VmoInfo { id: Some(id), size: Some(size), ..Default::default() })
         .collect();
-
-    let mut response = ep.register_vmos(vmo_infos).await.map_err(|e| {
-        warn!("FIDL error: {:?}", e);
-        Status::INTERNAL
-    })?;
-    if response.len() != count {
-        return Err(Status::INTERNAL);
-    }
-    response.sort_by_key(|h| h.id);
-    for (i, h) in response.iter().enumerate() {
-        if h.id.map(VmoId::new) != base_id.checked_add(i as u64) {
-            return Err(Status::INTERNAL);
-        }
-    }
-    response.into_iter().map(|mut h| h.vmo.take().ok_or(Status::INTERNAL)).collect()
+    register_vmo_infos(ep, vmo_infos).await
 }
 
 fn make_request(
@@ -1424,7 +1450,7 @@ fn spawn_endpoint_pump_ring(
 async fn run_source_sink(
     ep_in: fusb_endpoint::EndpointProxy,
     ep_out: fusb_endpoint::EndpointProxy,
-    vmos_registered: &mut bool,
+    registered_vmo_count: &mut usize,
     pipe_type: PipeType,
 ) -> Result<(fasync::Task<()>, fasync::Task<()>), Status> {
     info!("Starting source/sink loop ({:?})", pipe_type);
@@ -1440,7 +1466,7 @@ async fn run_source_sink(
             return Err(e);
         }
     };
-    *vmos_registered = true;
+    *registered_vmo_count = depth;
 
     for vmo_in in &vmos_in {
         if let Err(e) = vmo_in.op_range(zx::VmoOp::CACHE_CLEAN, 0, vmo_size) {
@@ -1591,7 +1617,7 @@ fn map_vmos(vmos: Vec<zx::Vmo>, size: u64, flags: zx::VmarFlags) -> Result<Vec<M
 async fn run_loopback(
     ep_in: fusb_endpoint::EndpointProxy,
     ep_out: fusb_endpoint::EndpointProxy,
-    vmos_registered: &mut bool,
+    registered_vmo_count: &mut usize,
     transfer_size: u64,
     sg_config: Rc<RefCell<ScatterGatherConfig>>,
     pipe_type: PipeType,
@@ -1631,7 +1657,7 @@ async fn run_loopback(
                 return Err(e);
             }
         };
-    *vmos_registered = true;
+    *registered_vmo_count = depth;
 
     let (requeue_tx, requeue_rx) = mpsc::unbounded();
     let (read_task, write_task) = spawn_loopback_pair(
@@ -1697,6 +1723,70 @@ fn release_in_slot(
     }
 }
 
+fn clamp_sg_regions(
+    regions: impl IntoIterator<Item = ScatterGatherRegion>,
+    max_bytes: u64,
+    vmo_size: u64,
+    out: &mut Vec<ScatterGatherRegion>,
+) {
+    out.clear();
+    let mut remaining = max_bytes.min(vmo_size);
+    for r in regions {
+        if remaining == 0 {
+            break;
+        }
+        if r.offset >= vmo_size {
+            break;
+        }
+        let avail = vmo_size - r.offset;
+        let chunk = remaining.min(r.size).min(avail);
+        if chunk > 0 {
+            out.push(ScatterGatherRegion { offset: r.offset, size: chunk });
+            remaining -= chunk;
+        }
+    }
+}
+
+fn compute_out_actual_regions(
+    c: &fusb_endpoint::Completion,
+    actual_bytes: u64,
+    vmo_size: u64,
+    out: &mut Vec<ScatterGatherRegion>,
+) {
+    let Some(regions) = c.request.as_ref().and_then(|req| req.data.as_ref()) else {
+        out.clear();
+        return;
+    };
+    clamp_sg_regions(
+        regions.iter().map(|r| ScatterGatherRegion {
+            offset: r.offset.unwrap_or(0),
+            size: r.size.unwrap_or(0),
+        }),
+        actual_bytes,
+        vmo_size,
+        out,
+    );
+}
+
+fn compute_in_target_regions(
+    sg: &ScatterGatherConfig,
+    payload_len: u64,
+    vmo_size: u64,
+    out: &mut Vec<ScatterGatherRegion>,
+) {
+    let write_len = payload_len.min(vmo_size);
+    if write_len == 0 {
+        out.clear();
+        return;
+    }
+    if sg.in_regions.is_empty() {
+        out.clear();
+        out.push(ScatterGatherRegion { offset: 0, size: write_len });
+        return;
+    }
+    clamp_sg_regions(sg.in_regions.iter().copied(), write_len, vmo_size, out);
+}
+
 fn spawn_loopback_pair(
     ep_in: fusb_endpoint::EndpointProxy,
     ep_out: fusb_endpoint::EndpointProxy,
@@ -1734,6 +1824,7 @@ fn spawn_loopback_pair(
 
     let read_task = fasync::Task::local(async move {
         let mut recycled_bufs: Vec<Vec<u8>> = Vec::with_capacity(count_out);
+        let mut out_actual: Vec<ScatterGatherRegion> = Vec::new();
 
         while let Ok(Some(event)) = event_stream.try_next().await {
             match event {
@@ -1796,27 +1887,18 @@ fn spawn_loopback_pair(
                                 .unwrap_or_else(|| Vec::with_capacity(buffer_size as usize));
                             buf.clear();
 
-                            let mut remaining = std::cmp::min(
-                                c.transfer_size.unwrap_or(0) as usize,
-                                mapped_out[idx].size(),
+                            compute_out_actual_regions(
+                                &c,
+                                c.transfer_size.unwrap_or(0),
+                                mapped_out[idx].size() as u64,
+                                &mut out_actual,
                             );
-                            if let Some(regions) =
-                                c.request.as_ref().and_then(|req| req.data.as_ref())
-                            {
-                                for r in regions {
-                                    if remaining == 0 {
-                                        break;
-                                    }
-                                    let offset = r.offset.unwrap_or(0) as usize;
-                                    let size = r.size.unwrap_or(0) as usize;
-                                    let Some(avail) = mapped_out[idx].size().checked_sub(offset)
-                                    else {
-                                        break;
-                                    };
-                                    let take = remaining.min(size).min(avail);
-                                    mapped_out[idx].read_slice(offset, take, &mut buf);
-                                    remaining -= take;
-                                }
+                            for r in &out_actual {
+                                mapped_out[idx].read_slice(
+                                    r.offset as usize,
+                                    r.size as usize,
+                                    &mut buf,
+                                );
                             }
 
                             // Exert backpressure if write_task is busy: awaits when tx channel is full
@@ -1857,6 +1939,7 @@ fn spawn_loopback_pair(
         let mut event_stream = ep_in_clone.take_event_stream();
         let mut free_slots: VecDeque<usize> = (0..count_in).collect();
         let mut zlp_slots: VecDeque<usize> = VecDeque::new();
+        let mut in_target: Vec<ScatterGatherRegion> = Vec::new();
 
         enum Action {
             Data(Option<Vec<u8>>),
@@ -1884,32 +1967,20 @@ fn spawn_loopback_pair(
                     let req = if is_zlp {
                         zlp_slots.push_back(slot);
                         make_sg_request(vmo_id, &[], sg.in_short_zlp, pipe_type)
-                    } else if sg.in_regions.is_empty() {
-                        let write_len = std::cmp::min(data.len(), mapped.size());
-                        mapped.write_slice(0, &data[..write_len]);
-                        make_sg_request(
-                            vmo_id,
-                            &[ScatterGatherRegion { offset: 0, size: write_len as u64 }],
-                            sg.in_short_zlp,
-                            pipe_type,
-                        )
                     } else {
-                        let total_in_cap: usize =
-                            sg.in_regions.iter().map(|r| r.size as usize).sum();
-                        let write_len = data.len().min(total_in_cap).min(mapped.size());
-                        let mut active_regions = Vec::new();
+                        compute_in_target_regions(
+                            &sg,
+                            data.len() as u64,
+                            mapped.size() as u64,
+                            &mut in_target,
+                        );
                         let mut copied = 0usize;
-                        for r in &sg.in_regions {
-                            if copied >= write_len {
-                                break;
-                            }
-                            let chunk = (write_len - copied).min(r.size as usize);
+                        for r in &in_target {
+                            let chunk = r.size as usize;
                             mapped.write_slice(r.offset as usize, &data[copied..copied + chunk]);
-                            active_regions
-                                .push(ScatterGatherRegion { offset: r.offset, size: chunk as u64 });
                             copied += chunk;
                         }
-                        make_sg_request(vmo_id, &active_regions, sg.in_short_zlp, pipe_type)
+                        make_sg_request(vmo_id, &in_target, sg.in_short_zlp, pipe_type)
                     };
 
                     // Recycle data buffer back to read_task
