@@ -464,20 +464,25 @@ impl InputEventsRelayHandle {
         self.num_devices.load(Ordering::Acquire)
     }
 
-    /// Updates or inserts metadata (such as device name and input ID) for a uinput device.
+    /// Updates or inserts metadata (such as device name, input ID, and physical location) for a
+    /// uinput device.
     pub(crate) fn update_uinput_device(
         &self,
         device_id: DeviceId,
         input_id: uapi::input_id,
         name: String,
+        phys: Option<String>,
     ) {
         let mut device_infos = self.device_infos.lock();
         if let Some(info) = device_infos.get(&device_id) {
             let mut locked_info = info.lock();
             locked_info.input_id = input_id;
             locked_info.name = name;
+            if let Some(phys) = phys.filter(|p| !p.is_empty()) {
+                locked_info.phys = Some(phys);
+            }
         } else {
-            device_infos.insert(device_id, InputDeviceInfo::new(input_id, name));
+            device_infos.insert(device_id, InputDeviceInfo::new_with_phys(input_id, name, phys));
         }
     }
 

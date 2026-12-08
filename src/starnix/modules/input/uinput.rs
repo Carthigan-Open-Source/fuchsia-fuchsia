@@ -26,7 +26,7 @@ use starnix_syscalls::{SUCCESS, SyscallArg, SyscallResult};
 
 use starnix_uapi::errors::Errno;
 use starnix_uapi::open_flags::OpenFlags;
-use starnix_uapi::user_address::UserRef;
+use starnix_uapi::user_address::{UserCString, UserRef};
 use starnix_uapi::{device_id, errno, error, uapi};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -39,6 +39,7 @@ const UINPUT_VERSION: u32 = 5;
 const DEFAULT_TOUCHSCREEN_WIDTH: i32 = 1280;
 const DEFAULT_TOUCHSCREEN_HEIGHT: i32 = 800;
 const DEFAULT_UINPUT_DEVICE_NAME: &str = "starnix_uinput";
+const MAX_PHYS_LEN: usize = fidl_fuchsia_input_report::MAX_NAME_LENGTH as usize;
 
 #[derive(Clone)]
 enum DeviceId {
@@ -101,6 +102,7 @@ struct UinputDeviceMutableState {
     enabled_evbits: BitVec,
     input_id: Option<uapi::input_id>,
     name: Option<String>,
+    phys: Option<String>,
     created_device: CreatedDevice,
     x_range: Option<Range>,
     y_range: Option<Range>,
@@ -145,6 +147,7 @@ impl UinputDeviceFile {
                 enabled_evbits: BitVec::from_elem(uapi::EV_CNT as usize, false),
                 input_id: None,
                 name: None,
+                phys: None,
                 created_device: CreatedDevice::None,
                 x_range: None,
                 y_range: None,
@@ -159,7 +162,7 @@ impl UinputDeviceFile {
     fn ui_set_evbit(&self, arg: SyscallArg) -> Result<SyscallResult, Errno> {
         let evbit: u32 = arg.into();
         match evbit {
-            uapi::EV_KEY | uapi::EV_ABS => {
+            uapi::EV_SYN | uapi::EV_KEY | uapi::EV_ABS => {
                 let mut inner = self.inner.lock();
                 if !matches!(inner.created_device, CreatedDevice::None) {
                     return error!(EINVAL);
@@ -172,6 +175,42 @@ impl UinputDeviceFile {
                 error!(EPERM)
             }
         }
+    }
+
+    /// UI_SET_PHYS sets the physical location string (`phys`) for the uinput device.
+    ///
+    /// Setting an empty string clears `phys` to `None` (falling back to `starnix/<name>` via
+    /// [`crate::InputDeviceInfo::effective_phys`]). This intentionally diverges from Linux, where
+    /// `UI_SET_PHYS("")` yields `""`, because `InputDeviceInfo` and
+    /// `fuchsia.ui.test.input.Registry` treat empty `physical_location` as absent.
+    fn ui_set_phys(
+        &self,
+        current_task: &CurrentTask,
+        user_phys: UserCString,
+    ) -> Result<SyscallResult, Errno> {
+        // Check `created_device` before reading userspace so `UI_SET_PHYS` after `UI_DEV_CREATE`
+        // returns `EINVAL` before `EFAULT` (matching Linux). Drop `UinputDeviceStateLock` before
+        // `read_c_string_to_vec` to avoid holding it across userspace page faults, then re-lock
+        // and re-check against concurrent `ui_dev_create_inner()`.
+        {
+            let inner = self.inner.lock();
+            if !matches!(inner.created_device, CreatedDevice::None) {
+                return error!(EINVAL);
+            }
+        }
+
+        let phys_bytes = current_task
+            .read_c_string_to_vec(user_phys, MAX_PHYS_LEN + 1)
+            .map_err(|e| if e == errno!(ENAMETOOLONG) { errno!(EINVAL) } else { e })?;
+        let phys_str = std::str::from_utf8(&phys_bytes).map_err(|_| errno!(EINVAL))?;
+        let phys = (!phys_str.is_empty()).then(|| phys_str.to_string());
+
+        let mut inner = self.inner.lock();
+        if !matches!(inner.created_device, CreatedDevice::None) {
+            return error!(EINVAL);
+        }
+        inner.phys = phys;
+        Ok(SUCCESS)
     }
 
     /// UI_ABS_SETUP caller pass in event codes and min and max value for
@@ -279,7 +318,7 @@ impl UinputDeviceFile {
         // Takes `registry` arg so we can manually inject a mock registry in unit tests.
         registry: Option<futinput::RegistrySynchronousProxy>,
     ) -> Result<SyscallResult, Errno> {
-        let (input_id, device_type, name, x_range, y_range) = {
+        let (input_id, device_type, name, phys, x_range, y_range) = {
             let inner = self.inner.lock();
             if !matches!(inner.created_device, CreatedDevice::None) {
                 return error!(EINVAL);
@@ -290,7 +329,7 @@ impl UinputDeviceFile {
                 None => return error!(EINVAL),
             };
             let name = inner.name.clone().unwrap_or_else(|| DEFAULT_UINPUT_DEVICE_NAME.to_string());
-            (input_id, device_type, name, inner.x_range, inner.y_range)
+            (input_id, device_type, name, inner.phys.clone(), inner.x_range, inner.y_range)
         };
 
         let proxy = match registry {
@@ -301,6 +340,17 @@ impl UinputDeviceFile {
             }
         };
 
+        let device_information = fidl_fuchsia_input_report::DeviceInformation {
+            vendor_id: Some(input_id.vendor as u32),
+            product_id: Some(input_id.product as u32),
+            version: Some(input_id.version as u32),
+            product_name: Some(name.clone()),
+            ..Default::default()
+        };
+        let physical_location = phys.clone().filter(|p| !p.is_empty());
+        let bus_type = (input_id.bustype != 0)
+            .then(|| fidl_fuchsia_input::BusType::from_primitive_allow_unknown(input_id.bustype));
+
         let (created_device, device_id) = match device_type {
             DeviceId::Keyboard => {
                 let (key_client, key_server) =
@@ -310,6 +360,9 @@ impl UinputDeviceFile {
                 let register_res = proxy.register_keyboard_and_get_device_info(
                     RegistryRegisterKeyboardAndGetDeviceInfoRequest {
                         device: Some(key_server),
+                        device_information: Some(device_information),
+                        physical_location,
+                        bus_type,
                         ..Default::default()
                     },
                     zx::MonotonicInstant::INFINITE,
@@ -360,6 +413,9 @@ impl UinputDeviceFile {
                         min_y: min_y.into(),
                         max_y: max_y.into(),
                     }),
+                    device_information: Some(device_information),
+                    physical_location,
+                    bus_type,
                     ..Default::default()
                 };
 
@@ -404,32 +460,16 @@ impl UinputDeviceFile {
             inner.created_device = created_device;
         }
 
-        // NOTE: The UI test registry often broadcasts `OnDeviceChanged(Added)` to
-        // `input_event_relay.rs` before `register_*_and_get_device_info` returns
-        // `device_id` here. When this happens, `register_and_add_device` initializes
-        // `/dev/input/eventX` and broadcasts the `KOBJECT_ADD` uevent with fallback IDs
-        // (`TOUCH_INPUT_ID` / `KEYBOARD_INPUT_ID` and `"starnix_touch"` / `"starnix_buttons"`).
-        //
-        // This is safe for synchronous callers that open the device node after `UI_DEV_CREATE`
-        // returns, because both paths share an `Arc<LockDepMutex<InputDeviceInfo, ...>>`,
-        // allowing `update_uinput_device` to overwrite those fallbacks before userspace opens
-        // the device node.
-        //
-        // However, there is a race window for asynchronous watchers (such as `ueventd`,
-        // `libinput`, or Android's `EventHub` reacting directly to the `KOBJECT_ADD` uevent
-        // or an inotify event on `/dev/input`): if they open `/dev/input/eventX` and query
-        // `EVIOCGID` or `EVIOCGNAME` before `update_uinput_device` executes below, they may
-        // observe the fallback IDs and names.
-        //
-        // TODO(https://fxbug.dev/502662433): Update `fuchsia.ui.test.input.Registry` so that
-        // caller-provided device metadata (e.g. name, input_id) can be passed during initial
-        // registration. This will allow `OnDeviceChanged(Added)` to immediately carry the
-        // correct metadata and eliminate the race window for asynchronous uevent watchers.
+        // Device metadata (`device_information`, `physical_location`, and `bus_type`) is passed
+        // atomically in `register_*_and_get_device_info`, so `OnDeviceChanged(Added)` immediately
+        // carries the caller-provided metadata. Still call `update_uinput_device` to ensure
+        // `device_infos` reflects exact uinput values (including zero-valued `input_id` fields)
+        // and for environments without an active relay listener.
         //
         // Device metadata in `device_infos` remains alive until the device is removed via
         // `OnDeviceChanged(Removed)`, preventing race conditions where an early `UI_DEV_DESTROY`
         // could cause an in-flight addition to lose its metadata.
-        self.input_relay_handle.update_uinput_device(device_id, input_id, name);
+        self.input_relay_handle.update_uinput_device(device_id, input_id, name, phys);
         new_device();
 
         Ok(SUCCESS)
@@ -484,13 +524,11 @@ impl FileOps for UinputDeviceFile {
             uapi::UI_GET_VERSION => self.ui_get_version(current_task, arg.into()),
             uapi::UI_SET_EVBIT => self.ui_set_evbit(arg),
             uapi::UI_ABS_SETUP => self.ui_abs_setup(current_task, arg.into()),
+            uapi::UI_SET_PHYS => self.ui_set_phys(current_task, arg.into()),
             // `fuchsia.ui.test.input.Registry` does not use some uinput ioctl
             // request, just ignore the request and return SUCCESS, even args
             // is invalid.
-            uapi::UI_SET_KEYBIT
-            | uapi::UI_SET_ABSBIT
-            | uapi::UI_SET_PHYS
-            | uapi::UI_SET_PROPBIT => Ok(SUCCESS),
+            uapi::UI_SET_KEYBIT | uapi::UI_SET_ABSBIT | uapi::UI_SET_PROPBIT => Ok(SUCCESS),
             uapi::UI_DEV_SETUP => self.ui_dev_setup(current_task, arg.into()),
             uapi::UI_DEV_CREATE => self.ui_dev_create(current_task),
             uapi::UI_DEV_DESTROY => self.ui_dev_destroy(current_task),
@@ -576,6 +614,7 @@ mod test {
     use super::*;
     use crate::{EventProxyMode, start_input_relays_for_test};
     use futures::TryStreamExt;
+    use starnix_core::mm::MemoryAccessor;
     use starnix_core::testing::{map_memory, spawn_kernel_and_run};
     use starnix_core::vfs::FileHandle;
     use starnix_uapi::user_address::UserAddress;
@@ -609,6 +648,7 @@ mod test {
         (dev, file_object)
     }
 
+    #[test_case(uapi::EV_SYN, vec![uapi::EV_SYN as usize] => Ok(SUCCESS))]
     #[test_case(uapi::EV_KEY, vec![uapi::EV_KEY as usize] => Ok(SUCCESS))]
     #[test_case(uapi::EV_ABS, vec![uapi::EV_ABS as usize] => Ok(SUCCESS))]
     #[test_case(uapi::EV_REL, vec![] => error!(EPERM))]
@@ -765,6 +805,7 @@ mod test {
                 device_id,
                 updated_input_id,
                 updated_name.clone(),
+                None,
             );
 
             // Verify that the existing InputDeviceInfoHandle was updated in-place without LockDep
@@ -870,11 +911,20 @@ mod test {
         .await;
     }
 
-    fn spawn_mock_registry() -> (
+    #[derive(Clone, Debug, Default, PartialEq)]
+    struct CapturedMetadata {
+        device_information: Option<fidl_fuchsia_input_report::DeviceInformation>,
+        physical_location: Option<String>,
+        bus_type: Option<fidl_fuchsia_input::BusType>,
+    }
+
+    fn spawn_mock_registry_with_metadata() -> (
         futinput::RegistrySynchronousProxy,
         std::thread::JoinHandle<()>,
         Arc<std::sync::atomic::AtomicBool>,
         Arc<starnix_sync::Mutex<Option<DisplayDimensions>>>,
+        Arc<starnix_sync::Mutex<Option<CapturedMetadata>>>,
+        Arc<starnix_sync::Mutex<Option<CapturedMetadata>>>,
     ) {
         let (client, server) = fidl::endpoints::create_endpoints::<futinput::RegistryMarker>();
         let proxy = client.into_sync_proxy();
@@ -882,6 +932,10 @@ mod test {
         let received_flag = received_request.clone();
         let captured_display_dimensions = Arc::new(starnix_sync::Mutex::new(None));
         let dimensions_slot = captured_display_dimensions.clone();
+        let captured_keyboard_metadata = Arc::new(starnix_sync::Mutex::new(None));
+        let keyboard_metadata_slot = captured_keyboard_metadata.clone();
+        let captured_touchscreen_metadata = Arc::new(starnix_sync::Mutex::new(None));
+        let touchscreen_metadata_slot = captured_touchscreen_metadata.clone();
         let handle = std::thread::spawn(move || {
             let mut executor = fuchsia_async::LocalExecutor::default();
             executor.run_singlethreaded(async move {
@@ -898,6 +952,11 @@ mod test {
                                 Some(CoordinateUnit::RegisteredDimensions)
                             );
                             *dimensions_slot.lock() = payload.display_dimensions;
+                            *touchscreen_metadata_slot.lock() = Some(CapturedMetadata {
+                                device_information: payload.device_information,
+                                physical_location: payload.physical_location,
+                                bus_type: payload.bus_type,
+                            });
                             let _ = responder.send(
                                 futinput::RegistryRegisterTouchScreenAndGetDeviceInfoResponse {
                                     device_id: Some(101),
@@ -906,9 +965,14 @@ mod test {
                             );
                         }
                         futinput::RegistryRequest::RegisterKeyboardAndGetDeviceInfo {
+                            payload,
                             responder,
-                            ..
                         } => {
+                            *keyboard_metadata_slot.lock() = Some(CapturedMetadata {
+                                device_information: payload.device_information,
+                                physical_location: payload.physical_location,
+                                bus_type: payload.bus_type,
+                            });
                             let _ = responder.send(
                                 futinput::RegistryRegisterKeyboardAndGetDeviceInfoResponse {
                                     device_id: Some(102),
@@ -921,6 +985,24 @@ mod test {
                 }
             });
         });
+        (
+            proxy,
+            handle,
+            received_request,
+            captured_display_dimensions,
+            captured_keyboard_metadata,
+            captured_touchscreen_metadata,
+        )
+    }
+
+    fn spawn_mock_registry() -> (
+        futinput::RegistrySynchronousProxy,
+        std::thread::JoinHandle<()>,
+        Arc<std::sync::atomic::AtomicBool>,
+        Arc<starnix_sync::Mutex<Option<DisplayDimensions>>>,
+    ) {
+        let (proxy, handle, received_request, captured_display_dimensions, _, _) =
+            spawn_mock_registry_with_metadata();
         (proxy, handle, received_request, captured_display_dimensions)
     }
 
@@ -1332,6 +1414,284 @@ mod test {
                 SyscallArg::from(user_dev_setup.ptr() as u64),
             );
             assert_eq!(r, error!(EINVAL));
+
+            // UI_SET_PHYS after create must return EINVAL (both non-null and NULL).
+            let phys_addr = map_memory(current_task, UserAddress::default(), 64);
+            current_task.write_memory(phys_addr, b"late-phys\0").expect("write");
+            let r = dev.ioctl(
+                &file_object,
+                current_task,
+                uapi::UI_SET_PHYS,
+                SyscallArg::from(phys_addr.ptr() as u64),
+            );
+            assert_eq!(r, error!(EINVAL));
+            let r =
+                dev.ioctl(&file_object, current_task, uapi::UI_SET_PHYS, SyscallArg::from(0u64));
+            assert_eq!(r, error!(EINVAL));
+
+            std::mem::drop(dev);
+            std::mem::drop(file_object);
+            let _ = join_handle.join();
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn ui_set_phys_valid_and_errors() {
+        spawn_kernel_and_run(async move |current_task| {
+            let (dev, file_object) = new_kernel_objects(current_task).await;
+
+            // 1. Set a valid phys string.
+            let phys_addr = map_memory(current_task, UserAddress::default(), 512);
+            current_task.write_memory(phys_addr, b"usb-00:14.0-1/input0\0").expect("write");
+            let r = dev.ioctl(
+                &file_object,
+                current_task,
+                uapi::UI_SET_PHYS,
+                SyscallArg::from(phys_addr.ptr() as u64),
+            );
+            assert_eq!(r, Ok(SUCCESS));
+            assert_eq!(dev.inner.lock().phys, Some("usb-00:14.0-1/input0".to_string()));
+
+            // 2. NULL returns EFAULT and preserves existing phys (matching Linux strndup_user).
+            let r =
+                dev.ioctl(&file_object, current_task, uapi::UI_SET_PHYS, SyscallArg::from(0u64));
+            assert_eq!(r, error!(EFAULT));
+            assert_eq!(dev.inner.lock().phys, Some("usb-00:14.0-1/input0".to_string()));
+
+            // 3. Empty string clears phys.
+            current_task.write_memory(phys_addr, b"\0").expect("write");
+            let r = dev.ioctl(
+                &file_object,
+                current_task,
+                uapi::UI_SET_PHYS,
+                SyscallArg::from(phys_addr.ptr() as u64),
+            );
+            assert_eq!(r, Ok(SUCCESS));
+            assert_eq!(dev.inner.lock().phys, None);
+
+            // 4. Exact MAX_PHYS_LEN (256-byte) string succeeds.
+            let mut max_len = vec![b'a'; MAX_PHYS_LEN];
+            max_len.push(0);
+            current_task.write_memory(phys_addr, &max_len).expect("write");
+            let r = dev.ioctl(
+                &file_object,
+                current_task,
+                uapi::UI_SET_PHYS,
+                SyscallArg::from(phys_addr.ptr() as u64),
+            );
+            assert_eq!(r, Ok(SUCCESS));
+            assert_eq!(dev.inner.lock().phys, Some("a".repeat(MAX_PHYS_LEN)));
+
+            // 5. Invalid pointer returns EFAULT and preserves existing phys.
+            current_task.write_memory(phys_addr, b"kept/0\0").expect("write");
+            assert_eq!(
+                dev.ioctl(
+                    &file_object,
+                    current_task,
+                    uapi::UI_SET_PHYS,
+                    SyscallArg::from(phys_addr.ptr() as u64),
+                ),
+                Ok(SUCCESS)
+            );
+            let r = dev.ioctl(
+                &file_object,
+                current_task,
+                uapi::UI_SET_PHYS,
+                SyscallArg::from(0xdeadbeefu64),
+            );
+            assert_eq!(r, error!(EFAULT));
+            assert_eq!(dev.inner.lock().phys, Some("kept/0".to_string()));
+
+            // 6. Overly long string (> MAX_PHYS_LEN) returns EINVAL.
+            let mut too_long = vec![b'x'; MAX_PHYS_LEN + 1];
+            too_long.push(0);
+            current_task.write_memory(phys_addr, &too_long).expect("write");
+            let r = dev.ioctl(
+                &file_object,
+                current_task,
+                uapi::UI_SET_PHYS,
+                SyscallArg::from(phys_addr.ptr() as u64),
+            );
+            assert_eq!(r, error!(EINVAL));
+            assert_eq!(dev.inner.lock().phys, Some("kept/0".to_string()));
+
+            // 7. Invalid UTF-8 returns EINVAL.
+            current_task.write_memory(phys_addr, &[0xff, 0xfe, 0x00]).expect("write");
+            let r = dev.ioctl(
+                &file_object,
+                current_task,
+                uapi::UI_SET_PHYS,
+                SyscallArg::from(phys_addr.ptr() as u64),
+            );
+            assert_eq!(r, error!(EINVAL));
+            assert_eq!(dev.inner.lock().phys, Some("kept/0".to_string()));
+        })
+        .await;
+    }
+
+    #[test_case(None; "absent_phys")]
+    #[test_case(Some(String::new()); "empty_phys")]
+    #[::fuchsia::test]
+    async fn ui_dev_create_omits_zero_bustype_and_empty_phys(phys: Option<String>) {
+        spawn_kernel_and_run(async move |current_task| {
+            let (dev, file_object) = new_kernel_objects(current_task).await;
+            let _guard = ensure_uinput_running_lock();
+            let (proxy, join_handle, _, _, keyboard_metadata, _) =
+                spawn_mock_registry_with_metadata();
+
+            let input_id =
+                uapi::input_id { bustype: 0, vendor: 0x18d1, product: 0x5678, version: 1 };
+            {
+                let mut inner = dev.inner.lock();
+                inner.input_id = Some(input_id);
+                inner.name = Some("zero_bus_kbd".to_string());
+                inner.phys = phys;
+                inner.enabled_evbits.set(uapi::EV_SYN as usize, true);
+                inner.enabled_evbits.set(uapi::EV_KEY as usize, true);
+            }
+
+            let r = dev.ui_dev_create_inner(Some(proxy));
+            assert_eq!(r, Ok(SUCCESS));
+
+            let captured = keyboard_metadata.lock().clone().expect("keyboard request captured");
+            assert_eq!(
+                captured,
+                CapturedMetadata {
+                    device_information: Some(fidl_fuchsia_input_report::DeviceInformation {
+                        vendor_id: Some(0x18d1),
+                        product_id: Some(0x5678),
+                        version: Some(1),
+                        product_name: Some("zero_bus_kbd".to_string()),
+                        ..Default::default()
+                    }),
+                    physical_location: None,
+                    bus_type: None,
+                }
+            );
+
+            {
+                let device_infos = dev.input_relay_handle.device_infos.lock();
+                let info = device_infos.get(&102).expect("device info found").lock();
+                assert_eq!(info.name, "zero_bus_kbd");
+                assert_eq!(info.input_id, input_id);
+                assert_eq!(info.phys, None);
+            }
+
+            std::mem::drop(dev);
+            std::mem::drop(file_object);
+            let _ = join_handle.join();
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn ui_dev_create_keyboard_passes_atomic_metadata() {
+        spawn_kernel_and_run(async move |current_task| {
+            let (dev, file_object) = new_kernel_objects(current_task).await;
+            let _guard = ensure_uinput_running_lock();
+            let (proxy, join_handle, _, _, keyboard_metadata, _) =
+                spawn_mock_registry_with_metadata();
+
+            let input_id = uapi::input_id {
+                bustype: uapi::BUS_USB as u16,
+                vendor: 0x18d1,
+                product: 0x4242,
+                version: 7,
+            };
+            {
+                let mut inner = dev.inner.lock();
+                inner.input_id = Some(input_id);
+                inner.name = Some("atomic_kbd".to_string());
+                inner.phys = Some("virt-kbd/0".to_string());
+                inner.enabled_evbits.set(uapi::EV_SYN as usize, true);
+                inner.enabled_evbits.set(uapi::EV_KEY as usize, true);
+            }
+
+            let r = dev.ui_dev_create_inner(Some(proxy));
+            assert_eq!(r, Ok(SUCCESS));
+
+            let captured = keyboard_metadata.lock().clone().expect("keyboard request captured");
+            assert_eq!(
+                captured,
+                CapturedMetadata {
+                    device_information: Some(fidl_fuchsia_input_report::DeviceInformation {
+                        vendor_id: Some(0x18d1),
+                        product_id: Some(0x4242),
+                        version: Some(7),
+                        product_name: Some("atomic_kbd".to_string()),
+                        ..Default::default()
+                    }),
+                    physical_location: Some("virt-kbd/0".to_string()),
+                    bus_type: Some(fidl_fuchsia_input::BusType::Usb),
+                }
+            );
+
+            {
+                let device_infos = dev.input_relay_handle.device_infos.lock();
+                let info = device_infos.get(&102).expect("device info found").lock();
+                assert_eq!(info.name, "atomic_kbd");
+                assert_eq!(info.input_id, input_id);
+                assert_eq!(info.phys, Some("virt-kbd/0".to_string()));
+            }
+
+            std::mem::drop(dev);
+            std::mem::drop(file_object);
+            let _ = join_handle.join();
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn ui_dev_create_touchscreen_passes_atomic_metadata() {
+        spawn_kernel_and_run(async move |current_task| {
+            let (dev, file_object) = new_kernel_objects(current_task).await;
+            let _guard = ensure_uinput_running_lock();
+            let (proxy, join_handle, _, _, _, touchscreen_metadata) =
+                spawn_mock_registry_with_metadata();
+
+            let input_id = uapi::input_id {
+                bustype: uapi::BUS_VIRTUAL as u16,
+                vendor: 0x18d1,
+                product: 0x1234,
+                version: 2,
+            };
+            {
+                let mut inner = dev.inner.lock();
+                inner.input_id = Some(input_id);
+                inner.name = Some("atomic_touch".to_string());
+                inner.phys = Some("virt-touch/0".to_string());
+                inner.enabled_evbits.set(uapi::EV_SYN as usize, true);
+                inner.enabled_evbits.set(uapi::EV_ABS as usize, true);
+            }
+
+            let r = dev.ui_dev_create_inner(Some(proxy));
+            assert_eq!(r, Ok(SUCCESS));
+
+            let captured =
+                touchscreen_metadata.lock().clone().expect("touchscreen request captured");
+            assert_eq!(
+                captured,
+                CapturedMetadata {
+                    device_information: Some(fidl_fuchsia_input_report::DeviceInformation {
+                        vendor_id: Some(0x18d1),
+                        product_id: Some(0x1234),
+                        version: Some(2),
+                        product_name: Some("atomic_touch".to_string()),
+                        ..Default::default()
+                    }),
+                    physical_location: Some("virt-touch/0".to_string()),
+                    bus_type: Some(fidl_fuchsia_input::BusType::Virtual),
+                }
+            );
+
+            {
+                let device_infos = dev.input_relay_handle.device_infos.lock();
+                let info = device_infos.get(&101).expect("device info found").lock();
+                assert_eq!(info.name, "atomic_touch");
+                assert_eq!(info.input_id, input_id);
+                assert_eq!(info.phys, Some("virt-touch/0".to_string()));
+            }
 
             std::mem::drop(dev);
             std::mem::drop(file_object);

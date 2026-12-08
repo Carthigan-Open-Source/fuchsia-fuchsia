@@ -10,10 +10,12 @@
 #include <sys/ioctl.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <iterator>
 #include <set>
 #include <string>
 #include <vector>
@@ -22,6 +24,7 @@
 #include <linux/input.h>
 #include <linux/uinput.h>
 
+#include "src/lib/files/file.h"
 #include "src/starnix/tests/syscalls/cpp/test_helper.h"
 
 namespace {
@@ -76,7 +79,10 @@ TEST_F(UinputTest, UiGetVersion) {
 }
 
 TEST_F(UinputTest, UiSetEvbit) {
-  int res = ioctl(uinput_fd_.get(), UI_SET_EVBIT, EV_KEY);
+  int res = ioctl(uinput_fd_.get(), UI_SET_EVBIT, EV_SYN);
+  EXPECT_EQ(res, 0);
+
+  res = ioctl(uinput_fd_.get(), UI_SET_EVBIT, EV_KEY);
   EXPECT_EQ(res, 0);
 
   res = ioctl(uinput_fd_.get(), UI_SET_EVBIT, EV_ABS);
@@ -491,6 +497,162 @@ TEST_F(UinputTest, VirtualKeyboardNavigationKeys) {
   }
 
   EXPECT_EQ(ioctl(uinput_fd_.get(), UI_DEV_DESTROY), 0) << strerror(errno);
+  uinput_fd_.reset();
+  EXPECT_TRUE(test_helper::WaitForDevicesRemoved(ls_before));
+}
+
+void VerifyCreatedUinputPhysAndSingleNode(fbl::unique_fd* uinput_fd, const uinput_setup& usetup,
+                                          const char* expected_phys) {
+  auto ls_before = test_helper::ListDirectory("/dev/input").value_or(std::set<std::string>{});
+
+  int res = ioctl(uinput_fd->get(), UI_DEV_CREATE);
+  ASSERT_EQ(res, 0) << strerror(errno);
+
+  auto diff = test_helper::WaitForDevice(ls_before);
+  ASSERT_EQ(diff.size(), 1u);
+
+  const std::string new_device_name = diff[0];
+  EXPECT_EQ(new_device_name.substr(0, std::string("event").length()), "event");
+
+  {
+    auto new_device_fd = fbl::unique_fd(open(("/dev/input/" + new_device_name).c_str(), O_RDWR));
+    ASSERT_TRUE(new_device_fd.is_valid()) << strerror(errno);
+
+    char phys_buf[256]{};
+    res = ioctl(new_device_fd.get(), EVIOCGPHYS(sizeof(phys_buf)), phys_buf);
+    ASSERT_GT(res, 0) << strerror(errno);
+    EXPECT_EQ(std::string(phys_buf), expected_phys);
+
+    input_id got_input_id{};
+    res = ioctl(new_device_fd.get(), EVIOCGID, &got_input_id);
+    EXPECT_EQ(res, 0);
+    EXPECT_EQ(got_input_id.bustype, usetup.id.bustype);
+    EXPECT_EQ(got_input_id.vendor, usetup.id.vendor);
+    EXPECT_EQ(got_input_id.product, usetup.id.product);
+  }
+
+  std::string sysfs_phys;
+  // Linux exposes phys under device/phys, while Starnix nests eventN directly under inputN
+  // (../phys).
+  const std::string device_phys_path = "/sys/class/input/" + new_device_name + "/device/phys";
+  const std::string parent_phys_path = "/sys/class/input/" + new_device_name + "/../phys";
+  ASSERT_TRUE(files::ReadFileToString(device_phys_path, &sysfs_phys) ||
+              files::ReadFileToString(parent_phys_path, &sysfs_phys))
+      << "Failed to read sysfs phys from " << device_phys_path << " or " << parent_phys_path;
+  EXPECT_EQ(sysfs_phys, std::string(expected_phys) + "\n");
+
+  // Verify no duplicate /dev/input/eventX node was created.
+  auto ls_after = test_helper::ListDirectory("/dev/input");
+  ASSERT_TRUE(ls_after.is_ok());
+  std::vector<std::string> after_diff;
+  std::set_difference(ls_after->begin(), ls_after->end(), ls_before.begin(), ls_before.end(),
+                      std::back_inserter(after_diff));
+  EXPECT_EQ(after_diff.size(), 1u);
+
+  res = ioctl(uinput_fd->get(), UI_DEV_DESTROY);
+  ASSERT_EQ(res, 0);
+  uinput_fd->reset();
+  EXPECT_TRUE(test_helper::WaitForDevicesRemoved(ls_before));
+}
+
+TEST_F(UinputTest, UiSetPhysEviocgphysAndSingleNode) {
+  const char kPhys[] = "virt-input/uinput0";
+  int res = ioctl(uinput_fd_.get(), UI_SET_PHYS, kPhys);
+  ASSERT_EQ(res, 0) << strerror(errno);
+
+  res = ioctl(uinput_fd_.get(), UI_SET_EVBIT, EV_SYN);
+  ASSERT_EQ(res, 0) << strerror(errno);
+  res = ioctl(uinput_fd_.get(), UI_SET_EVBIT, EV_KEY);
+  ASSERT_EQ(res, 0) << strerror(errno);
+
+  uinput_setup usetup{.id = {.bustype = BUS_USB, .vendor = GOOGLE_VENDOR_ID, .product = 6}};
+  strcpy(usetup.name, "PhysExampleDevice");
+  res = ioctl(uinput_fd_.get(), UI_DEV_SETUP, &usetup);
+  ASSERT_EQ(res, 0) << strerror(errno);
+
+  ASSERT_NO_FATAL_FAILURE(VerifyCreatedUinputPhysAndSingleNode(&uinput_fd_, usetup, kPhys));
+}
+
+TEST_F(UinputTest, UiSetPhysTouchscreenEviocgphysAndSingleNode) {
+  const char kPhys[] = "virt-touch/uinput0";
+  int res = ioctl(uinput_fd_.get(), UI_SET_PHYS, kPhys);
+  ASSERT_EQ(res, 0) << strerror(errno);
+
+  res = ioctl(uinput_fd_.get(), UI_SET_EVBIT, EV_SYN);
+  ASSERT_EQ(res, 0) << strerror(errno);
+  res = ioctl(uinput_fd_.get(), UI_SET_EVBIT, EV_ABS);
+  ASSERT_EQ(res, 0) << strerror(errno);
+
+  uinput_abs_setup uabs_x{};
+  uabs_x.code = ABS_MT_POSITION_X;
+  uabs_x.absinfo.maximum = 1001;
+  res = ioctl(uinput_fd_.get(), UI_ABS_SETUP, &uabs_x);
+  ASSERT_EQ(res, 0) << strerror(errno);
+
+  uinput_abs_setup uabs_y{};
+  uabs_y.code = ABS_MT_POSITION_Y;
+  uabs_y.absinfo.maximum = 1002;
+  res = ioctl(uinput_fd_.get(), UI_ABS_SETUP, &uabs_y);
+  ASSERT_EQ(res, 0) << strerror(errno);
+
+  uinput_setup usetup{.id = {.bustype = BUS_VIRTUAL, .vendor = GOOGLE_VENDOR_ID, .product = 9}};
+  strcpy(usetup.name, "PhysTouchscreenDevice");
+  res = ioctl(uinput_fd_.get(), UI_DEV_SETUP, &usetup);
+  ASSERT_EQ(res, 0) << strerror(errno);
+
+  ASSERT_NO_FATAL_FAILURE(VerifyCreatedUinputPhysAndSingleNode(&uinput_fd_, usetup, kPhys));
+}
+
+TEST_F(UinputTest, UiSetPhysNullReturnsEfault) {
+  const char kPhys[] = "virt-input/initial";
+  int res = ioctl(uinput_fd_.get(), UI_SET_PHYS, kPhys);
+  ASSERT_EQ(res, 0) << strerror(errno);
+
+  res = ioctl(uinput_fd_.get(), UI_SET_PHYS, nullptr);
+  EXPECT_EQ(res, -1);
+  EXPECT_EQ(errno, EFAULT);
+
+  res = ioctl(uinput_fd_.get(), UI_SET_PHYS, reinterpret_cast<const char*>(0xdeadbeef));
+  EXPECT_EQ(res, -1);
+  EXPECT_EQ(errno, EFAULT);
+
+  // Verify the failed ioctl calls preserved the previously set phys string.
+  res = ioctl(uinput_fd_.get(), UI_SET_EVBIT, EV_SYN);
+  ASSERT_EQ(res, 0) << strerror(errno);
+  res = ioctl(uinput_fd_.get(), UI_SET_EVBIT, EV_KEY);
+  ASSERT_EQ(res, 0) << strerror(errno);
+
+  uinput_setup usetup{.id = {.bustype = BUS_VIRTUAL, .vendor = GOOGLE_VENDOR_ID, .product = 7}};
+  strcpy(usetup.name, "PreservedPhysDevice");
+  res = ioctl(uinput_fd_.get(), UI_DEV_SETUP, &usetup);
+  ASSERT_EQ(res, 0) << strerror(errno);
+
+  ASSERT_NO_FATAL_FAILURE(VerifyCreatedUinputPhysAndSingleNode(&uinput_fd_, usetup, kPhys));
+}
+
+TEST_F(UinputTest, UiSetPhysAfterCreateReturnsEinval) {
+  uinput_setup usetup{.id = {.bustype = BUS_USB, .vendor = GOOGLE_VENDOR_ID, .product = 8}};
+  strcpy(usetup.name, "AfterCreatePhysDevice");
+  int res = ioctl(uinput_fd_.get(), UI_DEV_SETUP, &usetup);
+  ASSERT_EQ(res, 0);
+
+  auto ls_before = test_helper::ListDirectory("/dev/input").value_or(std::set<std::string>{});
+  res = ioctl(uinput_fd_.get(), UI_DEV_CREATE);
+  ASSERT_EQ(res, 0);
+
+  auto diff = test_helper::WaitForDevice(ls_before);
+  ASSERT_EQ(diff.size(), 1u);
+
+  res = ioctl(uinput_fd_.get(), UI_SET_PHYS, "late-phys");
+  EXPECT_EQ(res, -1);
+  EXPECT_EQ(errno, EINVAL);
+
+  res = ioctl(uinput_fd_.get(), UI_SET_PHYS, nullptr);
+  EXPECT_EQ(res, -1);
+  EXPECT_EQ(errno, EINVAL);
+
+  res = ioctl(uinput_fd_.get(), UI_DEV_DESTROY);
+  ASSERT_EQ(res, 0);
   uinput_fd_.reset();
   EXPECT_TRUE(test_helper::WaitForDevicesRemoved(ls_before));
 }
