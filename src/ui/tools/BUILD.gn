@@ -2,7 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/components.gni")
+import("//build/bazel/bazel_fuchsia_package.gni")
 
 group("scenic") {
   deps = [
@@ -23,9 +23,6 @@ group("tests") {
 
 # Non-component tools contains the names of shell command tools that do not
 # have any CMX.
-non_component_tools = [ "input" ]
-foreach(tool, non_component_tools) {
-  fuchsia_package(tool) {
-    deps = [ tool ]
-  }
+bazel_fuchsia_package("input") {
+  bazel_config = "fuchsia_platform"
 }
