@@ -40,7 +40,6 @@ if (is_fuchsia) {
   zx_library("dev-operation") {
     sources = [ "alloc_checker.cc" ]
     public = [
-      "include/lib/operation/ethernet.h",
       "include/lib/operation/helpers/algorithm.h",
       "include/lib/operation/helpers/alloc_checker.h",
       "include/lib/operation/helpers/intrusive_container_node_utils.h",
@@ -70,7 +69,6 @@ if (is_fuchsia) {
   zx_library("dev-operation-dfv2-compat-logging") {
     sources = [ "alloc_checker.cc" ]
     public = [
-      "include/lib/operation/ethernet.h",
       "include/lib/operation/helpers/algorithm.h",
       "include/lib/operation/helpers/alloc_checker.h",
       "include/lib/operation/helpers/intrusive_container_node_utils.h",
