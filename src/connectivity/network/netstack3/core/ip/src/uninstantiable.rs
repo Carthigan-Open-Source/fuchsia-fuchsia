@@ -16,7 +16,7 @@ use crate::internal::device::Ipv6LinkLayerAddr;
 use crate::internal::path_mtu::{PmtuDstAddr, PmtuHandler, PmtuSrcAddr};
 use crate::internal::socket::{
     DeviceIpSocketHandler, IpSock, IpSockCreationError, IpSockSendError, IpSocketArgs,
-    IpSocketHandler, MmsError, RouteResolutionOptions, TransportGsoInfo,
+    IpSocketHandler, MmsError, RouteResolutionOptions, SendAndRouteOptions, TransportGsoInfo,
 };
 
 impl<I: IpExt, C, P: DeviceIdContext<AnyDevice>> BaseTransportIpContext<I, C>
@@ -41,31 +41,31 @@ impl<I: IpExt, C, P: DeviceIdContext<AnyDevice>> BaseTransportIpContext<I, C>
 impl<I: IpExt + FilterIpExt, BC: TxMetadataBindingsTypes, P: DeviceIdContext<AnyDevice>>
     IpSocketHandler<I, BC> for UninstantiableWrapper<P>
 {
-    fn new_ip_socket<O>(
+    fn new_ip_socket(
         &mut self,
         _ctx: &mut BC,
-        _args: IpSocketArgs<'_, Self::DeviceId, I, O>,
+        _args: IpSocketArgs<'_, Self::DeviceId, I, dyn RouteResolutionOptions<I> + '_>,
     ) -> Result<IpSock<I, Self::WeakDeviceId>, IpSockCreationError> {
         self.uninstantiable_unreachable()
     }
 
-    fn send_ip_packet<S, O>(
+    fn send_ip_packet<S>(
         &mut self,
         _ctx: &mut BC,
         _socket: &IpSock<I, Self::WeakDeviceId>,
         _body: S,
         _gso_info: Option<TransportGsoInfo>,
-        _options: &O,
+        _options: &dyn SendAndRouteOptions<I>,
         _tx_metadata: BC::TxMetadata,
     ) -> Result<(), IpSockSendError> {
         self.uninstantiable_unreachable()
     }
 
-    fn confirm_reachable<O>(
+    fn confirm_reachable(
         &mut self,
         _bindings_ctx: &mut BC,
         _socket: &IpSock<I, Self::WeakDeviceId>,
-        _options: &O,
+        _options: &dyn RouteResolutionOptions<I>,
     ) {
         self.uninstantiable_unreachable()
     }
@@ -86,11 +86,11 @@ impl<I: Ip, BC, P> PmtuHandler<I, BC> for UninstantiableWrapper<P> {
 impl<I: IpLayerIpExt, C, P: DeviceIpSocketHandler<I, C>> DeviceIpSocketHandler<I, C>
     for UninstantiableWrapper<P>
 {
-    fn get_mms<O: RouteResolutionOptions<I>>(
+    fn get_mms(
         &mut self,
         _bindings_ctx: &mut C,
         _ip_sock: &IpSock<I, Self::WeakDeviceId>,
-        _options: &O,
+        _options: &dyn RouteResolutionOptions<I>,
     ) -> Result<Mms, MmsError> {
         self.uninstantiable_unreachable()
     }

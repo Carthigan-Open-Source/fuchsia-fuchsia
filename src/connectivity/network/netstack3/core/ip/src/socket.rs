@@ -44,7 +44,7 @@ use crate::internal::types::{InternalForwarding, ResolvedRoute, RoutableIpAddr};
 use crate::{HopLimits, NextHop};
 
 /// The arguments used for creating an [`IpSock`]
-pub struct IpSocketArgs<'a, D: StrongDeviceIdentifier, I: IpExt, O> {
+pub struct IpSocketArgs<'a, D: StrongDeviceIdentifier, I: IpExt, O: ?Sized> {
     /// The device the socket is bound to.
     pub device: Option<EitherDeviceId<&'a D, &'a D::Weak>>,
     /// The local IP to use for the connection. One is selected if not provided
@@ -56,6 +56,18 @@ pub struct IpSocketArgs<'a, D: StrongDeviceIdentifier, I: IpExt, O> {
     pub proto: I::Proto,
     /// Additional IP layer options.
     pub options: &'a O,
+}
+
+impl<'a, D: StrongDeviceIdentifier, I: IpExt>
+    IpSocketArgs<'a, D, I, dyn SendAndRouteOptions<I> + 'a>
+{
+    /// Narrows the options to the ones used for route resolution.
+    pub fn into_route_resolution(
+        self,
+    ) -> IpSocketArgs<'a, D, I, dyn RouteResolutionOptions<I> + 'a> {
+        let Self { device, local_ip, remote_ip, proto, options } = self;
+        IpSocketArgs { device, local_ip, remote_ip, proto, options }
+    }
 }
 
 /// Generic Segmentation Offload (GSO) metadata provided by the transport layer
@@ -110,13 +122,11 @@ pub trait IpSocketHandler<I: IpExt + FilterIpExt, BC: TxMetadataBindingsTypes>:
     /// `new_ip_socket` returns an error if no route to the remote was found in
     /// the forwarding table or if the given local IP address is not valid for
     /// the found route.
-    fn new_ip_socket<O>(
+    fn new_ip_socket(
         &mut self,
         bindings_ctx: &mut BC,
-        args: IpSocketArgs<'_, Self::DeviceId, I, O>,
-    ) -> Result<IpSock<I, Self::WeakDeviceId>, IpSockCreationError>
-    where
-        O: RouteResolutionOptions<I>;
+        args: IpSocketArgs<'_, Self::DeviceId, I, dyn RouteResolutionOptions<I> + '_>,
+    ) -> Result<IpSock<I, Self::WeakDeviceId>, IpSockCreationError>;
 
     /// Sends an IP packet on a socket.
     ///
@@ -136,32 +146,30 @@ pub trait IpSocketHandler<I: IpExt + FilterIpExt, BC: TxMetadataBindingsTypes>:
     /// must return `Some`.
     ///
     /// If the socket is currently unroutable, an error is returned.
-    fn send_ip_packet<S, O>(
+    fn send_ip_packet<S>(
         &mut self,
         bindings_ctx: &mut BC,
         socket: &IpSock<I, Self::WeakDeviceId>,
         body: S,
         gso_info: Option<TransportGsoInfo>,
-        options: &O,
+        options: &dyn SendAndRouteOptions<I>,
         tx_metadata: BC::TxMetadata,
     ) -> Result<(), IpSockSendError>
     where
         S: TransportPacketSerializer<I>,
-        S::Buffer: BufferMut,
-        O: SendOptions<I> + RouteResolutionOptions<I>;
+        S::Buffer: BufferMut;
 
     /// Confirms the provided IP socket destination is reachable.
     ///
     /// Implementations must retrieve the next hop given the provided
     /// IP socket and confirm neighbor reachability for the resolved target
     /// device.
-    fn confirm_reachable<O>(
+    fn confirm_reachable(
         &mut self,
         bindings_ctx: &mut BC,
         socket: &IpSock<I, Self::WeakDeviceId>,
-        options: &O,
-    ) where
-        O: RouteResolutionOptions<I>;
+        options: &dyn RouteResolutionOptions<I>,
+    );
 
     /// Creates a temporary IP socket and sends a single packet on it.
     ///
@@ -189,21 +197,20 @@ pub trait IpSocketHandler<I: IpExt + FilterIpExt, BC: TxMetadataBindingsTypes>:
     /// The body is sent behind a [`DynTransportSerializer`], which reduces
     /// code generation cost compared to sending with a concrete serializer at
     /// the expense of some runtime overhead.
-    fn send_oneshot_ip_packet_with_dyn_fallible_serializer<S, E, F, O>(
+    fn send_oneshot_ip_packet_with_dyn_fallible_serializer<S, E, F>(
         &mut self,
         bindings_ctx: &mut BC,
-        args: IpSocketArgs<'_, Self::DeviceId, I, O>,
+        args: IpSocketArgs<'_, Self::DeviceId, I, dyn SendAndRouteOptions<I> + '_>,
         tx_metadata: BC::TxMetadata,
         get_body_from_src_ip: F,
     ) -> Result<(), SendOneShotIpPacketError<E>>
     where
         S: DynamicTransportSerializer<I>,
         F: FnOnce(IpDeviceAddr<I::Addr>) -> Result<S, E>,
-        O: SendOptions<I> + RouteResolutionOptions<I>,
     {
         let options = args.options;
         let tmp = self
-            .new_ip_socket(bindings_ctx, args)
+            .new_ip_socket(bindings_ctx, args.into_route_resolution())
             .map_err(|err| SendOneShotIpPacketError::CreateAndSendError { err: err.into() })?;
         let mut packet = get_body_from_src_ip(*tmp.local_ip())
             .map_err(SendOneShotIpPacketError::SerializeError)?;
@@ -220,17 +227,16 @@ pub trait IpSocketHandler<I: IpExt + FilterIpExt, BC: TxMetadataBindingsTypes>:
 
     /// Like [`IpSocketHandler::send_oneshot_ip_packet_with_dyn_fallible_serializer`],
     /// but with a non-fallible serializer.
-    fn send_oneshot_ip_packet_with_dyn_serializer<S, F, O>(
+    fn send_oneshot_ip_packet_with_dyn_serializer<S, F>(
         &mut self,
         bindings_ctx: &mut BC,
-        args: IpSocketArgs<'_, Self::DeviceId, I, O>,
+        args: IpSocketArgs<'_, Self::DeviceId, I, dyn SendAndRouteOptions<I> + '_>,
         tx_metadata: BC::TxMetadata,
         get_body_from_src_ip: F,
     ) -> Result<(), IpSockCreateAndSendError>
     where
         S: DynamicTransportSerializer<I>,
         F: FnOnce(IpDeviceAddr<I::Addr>) -> S,
-        O: SendOptions<I> + RouteResolutionOptions<I>,
     {
         self.send_oneshot_ip_packet_with_dyn_fallible_serializer(
             bindings_ctx,
@@ -339,11 +345,11 @@ pub trait DeviceIpSocketHandler<I: IpExt, BC>: DeviceIdContext<AnyDevice> {
     ///
     /// This corresponds to the GET_MAXSIZES call described in:
     /// https://www.rfc-editor.org/rfc/rfc1122#section-3.4
-    fn get_mms<O: RouteResolutionOptions<I>>(
+    fn get_mms(
         &mut self,
         bindings_ctx: &mut BC,
         ip_sock: &IpSock<I, Self::WeakDeviceId>,
-        options: &O,
+        options: &dyn RouteResolutionOptions<I>,
     ) -> Result<Mms, MmsError>;
 }
 
@@ -506,14 +512,11 @@ where
     CC: IpSocketContext<I, BC> + CounterContext<IpCounters<I>> + UseIpSocketHandlerBlanket,
     CC::DeviceId: netstack3_base::InterfaceProperties<BC::DeviceClass>,
 {
-    fn new_ip_socket<O>(
+    fn new_ip_socket(
         &mut self,
         bindings_ctx: &mut BC,
-        args: IpSocketArgs<'_, Self::DeviceId, I, O>,
-    ) -> Result<IpSock<I, CC::WeakDeviceId>, IpSockCreationError>
-    where
-        O: RouteResolutionOptions<I>,
-    {
+        args: IpSocketArgs<'_, Self::DeviceId, I, dyn RouteResolutionOptions<I> + '_>,
+    ) -> Result<IpSock<I, CC::WeakDeviceId>, IpSockCreationError> {
         let IpSocketArgs { device, local_ip, remote_ip, proto, options } = args;
         let device = device
             .as_ref()
@@ -536,31 +539,28 @@ where
         Ok(new_ip_socket(device, resolved_route, remote_ip, proto))
     }
 
-    fn send_ip_packet<S, O>(
+    fn send_ip_packet<S>(
         &mut self,
         bindings_ctx: &mut BC,
         ip_sock: &IpSock<I, CC::WeakDeviceId>,
         body: S,
         gso_info: Option<TransportGsoInfo>,
-        options: &O,
+        options: &dyn SendAndRouteOptions<I>,
         tx_metadata: BC::TxMetadata,
     ) -> Result<(), IpSockSendError>
     where
         S: TransportPacketSerializer<I>,
         S::Buffer: BufferMut,
-        O: SendOptions<I> + RouteResolutionOptions<I>,
     {
         send_ip_packet(self, bindings_ctx, ip_sock, body, gso_info, options, tx_metadata)
     }
 
-    fn confirm_reachable<O>(
+    fn confirm_reachable(
         &mut self,
         bindings_ctx: &mut BC,
         socket: &IpSock<I, CC::WeakDeviceId>,
-        options: &O,
-    ) where
-        O: RouteResolutionOptions<I>,
-    {
+        options: &dyn RouteResolutionOptions<I>,
+    ) {
         let bound_device = socket.device().and_then(|weak| weak.upgrade());
         let bound_device = bound_device.as_ref();
         let bound_address = Some((*socket.local_ip()).into());
@@ -846,13 +846,21 @@ where
     IpSock { definition }
 }
 
-fn send_ip_packet<I, S, BC, CC, O>(
+/// The options used to send packets on IP sockets.
+///
+/// The IP socket API takes options as trait objects so that it isn't
+/// instantiated for every options type.
+pub trait SendAndRouteOptions<I: IpExt>: SendOptions<I> + RouteResolutionOptions<I> {}
+
+impl<I: IpExt, O: SendOptions<I> + RouteResolutionOptions<I>> SendAndRouteOptions<I> for O {}
+
+fn send_ip_packet<I, S, BC, CC>(
     core_ctx: &mut CC,
     bindings_ctx: &mut BC,
     socket: &IpSock<I, CC::WeakDeviceId>,
     mut body: S,
     gso_info: Option<TransportGsoInfo>,
-    options: &O,
+    options: &dyn SendAndRouteOptions<I>,
     tx_metadata: BC::TxMetadata,
 ) -> Result<(), IpSockSendError>
 where
@@ -862,7 +870,6 @@ where
     BC: IpSocketBindingsContext<CC::DeviceId>,
     CC: IpSocketContext<I, BC> + CounterContext<IpCounters<I>>,
     CC::DeviceId: netstack3_base::InterfaceProperties<BC::DeviceClass>,
-    O: SendOptions<I> + RouteResolutionOptions<I>,
 {
     trace_duration!("ip::send_packet");
 
@@ -1186,11 +1193,11 @@ where
     BC: IpSocketBindingsContext<CC::DeviceId>,
     CC: IpDeviceMtuContext<I> + IpSocketContext<I, BC> + UseDeviceIpSocketHandlerBlanket,
 {
-    fn get_mms<O: RouteResolutionOptions<I>>(
+    fn get_mms(
         &mut self,
         bindings_ctx: &mut BC,
         ip_sock: &IpSock<I, Self::WeakDeviceId>,
-        options: &O,
+        options: &dyn RouteResolutionOptions<I>,
     ) -> Result<Mms, MmsError> {
         let IpSockDefinition { remote_ip, local_ip, device, proto: _ } = &ip_sock.definition;
         let device = device
@@ -1697,24 +1704,21 @@ pub(crate) mod testutil {
         FakeCoreCtx<State, Meta, D>:
             SendFrameContext<BC, SendIpPacketMeta<I, Self::DeviceId, SpecifiedAddr<I::Addr>>>,
     {
-        fn new_ip_socket<O>(
+        fn new_ip_socket(
             &mut self,
             _bindings_ctx: &mut BC,
-            args: IpSocketArgs<'_, Self::DeviceId, I, O>,
-        ) -> Result<IpSock<I, Self::WeakDeviceId>, IpSockCreationError>
-        where
-            O: RouteResolutionOptions<I>,
-        {
+            args: IpSocketArgs<'_, Self::DeviceId, I, dyn RouteResolutionOptions<I> + '_>,
+        ) -> Result<IpSock<I, Self::WeakDeviceId>, IpSockCreationError> {
             self.state.fake_ip_socket_ctx_mut().new_ip_socket(args)
         }
 
-        fn send_ip_packet<S, O>(
+        fn send_ip_packet<S>(
             &mut self,
             bindings_ctx: &mut BC,
             socket: &IpSock<I, Self::WeakDeviceId>,
             body: S,
             _gso_info: Option<TransportGsoInfo>,
-            options: &O,
+            options: &dyn SendAndRouteOptions<I>,
             // NB: Tx metadata plumbing is not supported for fake socket
             // contexts. Drop at the end of the scope.
             _tx_meta: BC::TxMetadata,
@@ -1722,7 +1726,6 @@ pub(crate) mod testutil {
         where
             S: TransportPacketSerializer<I>,
             S::Buffer: BufferMut,
-            O: SendOptions<I> + RouteResolutionOptions<I>,
         {
             let meta = self.state.fake_ip_socket_ctx_mut().resolve_send_meta(socket, options)?;
             self.send_frame(bindings_ctx, meta, body).or_else(
@@ -1730,11 +1733,11 @@ pub(crate) mod testutil {
             )
         }
 
-        fn confirm_reachable<O>(
+        fn confirm_reachable(
             &mut self,
             _bindings_ctx: &mut BC,
             _socket: &IpSock<I, Self::WeakDeviceId>,
-            _options: &O,
+            _options: &dyn RouteResolutionOptions<I>,
         ) {
         }
     }
@@ -2105,13 +2108,10 @@ pub(crate) mod testutil {
                 .collect()
         }
 
-        fn new_ip_socket<O>(
+        fn new_ip_socket(
             &mut self,
-            args: IpSocketArgs<'_, D, I, O>,
-        ) -> Result<IpSock<I, D::Weak>, IpSockCreationError>
-        where
-            O: RouteResolutionOptions<I>,
-        {
+            args: IpSocketArgs<'_, D, I, dyn RouteResolutionOptions<I> + '_>,
+        ) -> Result<IpSock<I, D::Weak>, IpSockCreationError> {
             let IpSocketArgs { device, local_ip, remote_ip, proto, options } = args;
             let device = device
                 .as_ref()
@@ -2179,14 +2179,11 @@ pub(crate) mod testutil {
             })
         }
 
-        fn resolve_send_meta<O>(
+        fn resolve_send_meta(
             &mut self,
             socket: &IpSock<I, D::Weak>,
-            options: &O,
-        ) -> Result<SendIpPacketMeta<I, D, SpecifiedAddr<I::Addr>>, IpSockSendError>
-        where
-            O: SendOptions<I> + RouteResolutionOptions<I>,
-        {
+            options: &dyn SendAndRouteOptions<I>,
+        ) -> Result<SendIpPacketMeta<I, D, SpecifiedAddr<I::Addr>>, IpSockSendError> {
             let IpSockDefinition { remote_ip, local_ip, device, proto } = &socket.definition;
             let device = device
                 .as_ref()

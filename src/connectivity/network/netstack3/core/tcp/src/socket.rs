@@ -6023,7 +6023,7 @@ mod tests {
     use netstack3_ip::nud::testutil::FakeLinkResolutionNotifier;
     use netstack3_ip::socket::testutil::{FakeDeviceConfig, FakeDualStackIpSocketCtx};
     use netstack3_ip::socket::{
-        IpSockSendError, MmsError, RouteResolutionOptions, SendOptions, TransportGsoInfo,
+        IpSockSendError, MmsError, RouteResolutionOptions, SendAndRouteOptions, TransportGsoInfo,
     };
     use netstack3_ip::testutil::DualStackSendIpPacketMeta;
     use netstack3_ip::{
@@ -6449,15 +6449,12 @@ mod tests {
         D: FakeStrongDeviceId,
         BC: TcpTestBindingsTypes<D>,
     {
-        fn get_mms<O>(
+        fn get_mms(
             &mut self,
             _bindings_ctx: &mut BC,
             _ip_sock: &IpSock<I, Self::WeakDeviceId>,
-            _options: &O,
-        ) -> Result<Mms, MmsError>
-        where
-            O: RouteResolutionOptions<I>,
-        {
+            _options: &dyn RouteResolutionOptions<I>,
+        ) -> Result<Mms, MmsError> {
             Ok(Mms::from_mtu::<I>(self.link_mtu, 0).unwrap())
         }
     }
@@ -6502,30 +6499,26 @@ mod tests {
     impl<I: TcpTestIpExt, D: FakeStrongDeviceId, BC: TcpTestBindingsTypes<D>> IpSocketHandler<I, BC>
         for TcpCoreCtx<D, BC>
     {
-        fn new_ip_socket<O>(
+        fn new_ip_socket(
             &mut self,
             bindings_ctx: &mut BC,
-            args: IpSocketArgs<'_, Self::DeviceId, I, O>,
-        ) -> Result<IpSock<I, Self::WeakDeviceId>, IpSockCreationError>
-        where
-            O: RouteResolutionOptions<I>,
-        {
+            args: IpSocketArgs<'_, Self::DeviceId, I, dyn RouteResolutionOptions<I> + '_>,
+        ) -> Result<IpSock<I, Self::WeakDeviceId>, IpSockCreationError> {
             IpSocketHandler::<I, BC>::new_ip_socket(&mut self.ip_socket_ctx, bindings_ctx, args)
         }
 
-        fn send_ip_packet<S, O>(
+        fn send_ip_packet<S>(
             &mut self,
             bindings_ctx: &mut BC,
             socket: &IpSock<I, Self::WeakDeviceId>,
             body: S,
             gso_info: Option<TransportGsoInfo>,
-            options: &O,
+            options: &dyn SendAndRouteOptions<I>,
             tx_meta: BC::TxMetadata,
         ) -> Result<(), IpSockSendError>
         where
             S: TransportPacketSerializer<I>,
             S::Buffer: BufferMut,
-            O: SendOptions<I> + RouteResolutionOptions<I>,
         {
             self.sent_gso_info.push(gso_info);
             self.ip_socket_ctx.send_ip_packet(
@@ -6538,14 +6531,12 @@ mod tests {
             )
         }
 
-        fn confirm_reachable<O>(
+        fn confirm_reachable(
             &mut self,
             bindings_ctx: &mut BC,
             socket: &IpSock<I, Self::WeakDeviceId>,
-            options: &O,
-        ) where
-            O: RouteResolutionOptions<I>,
-        {
+            options: &dyn RouteResolutionOptions<I>,
+        ) {
             self.ip_socket_ctx.confirm_reachable(bindings_ctx, socket, options)
         }
     }

@@ -2705,7 +2705,7 @@ mod tests {
     };
     use crate::internal::socket::testutil::{FakeDeviceConfig, FakeIpSocketCtx};
     use crate::internal::socket::{
-        IpSock, IpSockCreationError, IpSockSendError, IpSocketHandler, SendOptions,
+        IpSock, IpSockCreationError, IpSockSendError, IpSocketHandler, SendAndRouteOptions,
         TransportGsoInfo,
     };
     use crate::socket::RouteResolutionOptions;
@@ -3091,30 +3091,26 @@ mod tests {
     }
 
     impl<I: IcmpTestIpExt> IpSocketHandler<I, FakeIcmpBindingsCtx<I>> for FakeIcmpCoreCtx<I> {
-        fn new_ip_socket<O>(
+        fn new_ip_socket(
             &mut self,
             bindings_ctx: &mut FakeIcmpBindingsCtx<I>,
-            args: IpSocketArgs<'_, Self::DeviceId, I, O>,
-        ) -> Result<IpSock<I, Self::WeakDeviceId>, IpSockCreationError>
-        where
-            O: RouteResolutionOptions<I>,
-        {
+            args: IpSocketArgs<'_, Self::DeviceId, I, dyn RouteResolutionOptions<I> + '_>,
+        ) -> Result<IpSock<I, Self::WeakDeviceId>, IpSockCreationError> {
             self.ip_socket_ctx.new_ip_socket(bindings_ctx, args)
         }
 
-        fn send_ip_packet<S, O>(
+        fn send_ip_packet<S>(
             &mut self,
             bindings_ctx: &mut FakeIcmpBindingsCtx<I>,
             socket: &IpSock<I, Self::WeakDeviceId>,
             body: S,
             gso_info: Option<TransportGsoInfo>,
-            options: &O,
+            options: &dyn SendAndRouteOptions<I>,
             tx_meta: FakeTxMetadata,
         ) -> Result<(), IpSockSendError>
         where
             S: TransportPacketSerializer<I>,
             S::Buffer: BufferMut,
-            O: SendOptions<I> + RouteResolutionOptions<I>,
         {
             self.ip_socket_ctx.send_ip_packet(
                 bindings_ctx,
@@ -3126,14 +3122,12 @@ mod tests {
             )
         }
 
-        fn confirm_reachable<O>(
+        fn confirm_reachable(
             &mut self,
             bindings_ctx: &mut FakeIcmpBindingsCtx<I>,
             socket: &IpSock<I, Self::WeakDeviceId>,
-            options: &O,
-        ) where
-            O: RouteResolutionOptions<I>,
-        {
+            options: &dyn RouteResolutionOptions<I>,
+        ) {
             self.ip_socket_ctx.confirm_reachable(bindings_ctx, socket, options)
         }
     }
