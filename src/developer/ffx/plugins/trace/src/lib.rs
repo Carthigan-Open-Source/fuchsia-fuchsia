@@ -19,6 +19,7 @@ use fho::{Deferred, FfxMain, FfxTool, bug, deferred};
 use futures::future::{Future, FutureExt as _};
 use prettytable::format::FormatBuilder;
 use prettytable::{Table, row};
+use safe_string::TermSafe;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use std::io::{Stdin, stdin};
@@ -461,10 +462,15 @@ impl TraceTool {
                 categories
                     .into_iter()
                     .map(|category| {
+                        let name = TermSafe::from_str_escaped(&category.name);
                         if !category.description.is_empty() {
-                            format!("{} ({})", category.name, category.description)
+                            format!(
+                                "{} ({})",
+                                name,
+                                TermSafe::from_str_escaped(&category.description)
+                            )
                         } else {
-                            category.name
+                            name.into_inner()
                         }
                     })
                     .collect(),
@@ -490,7 +496,13 @@ impl TraceTool {
             writer.machine(&TraceOutput::ListProviders(providers))?;
         } else {
             writer.line("Trace providers:")?;
-            print_grid(&mut writer, providers.into_iter().map(|provider| provider.name).collect())?;
+            print_grid(
+                &mut writer,
+                providers
+                    .into_iter()
+                    .map(|provider| TermSafe::from_str_escaped(&provider.name).into_inner())
+                    .collect(),
+            )?;
         }
         Ok(())
     }
@@ -992,21 +1004,43 @@ where
 {
     let bucket = upload::resolve_bucket(cli_bucket, context);
     let viewer_base = upload::resolve_viewer_url(context);
-    writer.line(format!("Uploading trace to gs://{}...", bucket))?;
+    writer.line(format!("Uploading trace to gs://{}...", TermSafe::from_str_escaped(&bucket)))?;
     match uploader(file_path.to_path_buf(), bucket, viewer_base).await {
         Ok(url) => {
             writer.line("Trace uploaded successfully!")?;
             writer.line("")?;
             writer.line("View in Perfetto Trace Viewer:")?;
-            writer.line(format!("  {}", url))?;
+            writer.line(format!("  {}", TermSafe::from_str_escaped(&url)))?;
             Ok((Some(url), None))
         }
         Err(e) => {
-            let warning = format!("Warning: Failed to upload trace to GCS: {e:#}");
-            writer.line(&warning)?;
-            Ok((None, Some(warning)))
+            let raw_warning = format!("Warning: Failed to upload trace to GCS: {e:#}");
+            if !writer.is_machine() {
+                writer.line(escape_error_lines(&raw_warning))?;
+            }
+            Ok((None, Some(raw_warning)))
         }
     }
+}
+
+/// Escapes terminal control characters other than `'\n'` so intentional multi-line guidance (such
+/// as `gcloud auth` remediation steps) keeps its line breaks while ANSI/CR/C0/DEL/C1 sequences are
+/// neutralized.
+///
+/// Note: `'\n'` is passed through unescaped to preserve static multi-line instructions in `upload`.
+fn escape_error_lines(s: &str) -> std::borrow::Cow<'_, str> {
+    if !s.chars().any(|c| safe_string::is_control_character(c) && c != '\n') {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len() + 5);
+    for c in s.chars() {
+        if c != '\n' && safe_string::is_control_character(c) {
+            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{}", c.escape_default()));
+        } else {
+            out.push(c);
+        }
+    }
+    std::borrow::Cow::Owned(out)
 }
 
 async fn trace_upload_impl<F, Fut>(
@@ -1031,7 +1065,7 @@ where
     }
     let bucket = upload::resolve_bucket(cli_bucket, context);
     let viewer_base = upload::resolve_viewer_url(context);
-    writer.line(format!("Uploading trace to gs://{}...", bucket))?;
+    writer.line(format!("Uploading trace to gs://{}...", TermSafe::from_str_escaped(&bucket)))?;
     match uploader(path.to_path_buf(), bucket, viewer_base).await {
         Ok(url) => {
             if writer.is_machine() {
@@ -1040,12 +1074,12 @@ where
                 writer.line("Trace uploaded successfully!")?;
                 writer.line("")?;
                 writer.line("View in Perfetto Trace Viewer:")?;
-                writer.line(format!("  {}", url))?;
+                writer.line(format!("  {}", TermSafe::from_str_escaped(&url)))?;
             }
             Ok(())
         }
         Err(e) => {
-            ffx_bail!("Failed to upload trace to GCS: {e:#}");
+            ffx_bail!("Failed to upload trace to GCS: {}", escape_error_lines(&format!("{e:#}")));
         }
     }
 }
@@ -1205,10 +1239,10 @@ async fn status(session_manager_proxy: SessionManagerProxy, writer: &mut Writer)
                     .unwrap_or_else(|| "infinite".to_string()),
                 status
                     .config
-                    .map(|c| c
-                        .categories
-                        .map(|cat| cat.join(","))
-                        .unwrap_or_else(|| "None".to_string()))
+                    .and_then(|c| c.categories)
+                    .map(|cat| {
+                        cat.iter().map(TermSafe::from_str_escaped).collect::<Vec<_>>().join(",")
+                    })
                     .unwrap_or_else(|| "None".to_string()),
                 trigger_status(status.triggers)
             )
@@ -1226,7 +1260,7 @@ fn trigger_status(triggers: Option<Vec<Trigger>>) -> String {
             .map(|t| {
                 format!(
                     "- {} : {}",
-                    t.alert.clone().unwrap_or_else(|| "".to_string()),
+                    TermSafe::from_str_escaped(t.alert.as_deref().unwrap_or_default()),
                     t.action.map(|a| format!("{a:?}")).unwrap_or_else(|| "".to_string())
                 )
             })
@@ -3619,5 +3653,234 @@ Triggers:
         ]);
         assert_eq!(cats, vec!["kernel:meta", "starnix:meta"]);
         assert!(warnings.is_empty());
+    }
+
+    #[fuchsia::test]
+    fn test_trigger_status_escapes_control_characters() {
+        let rendered = trigger_status(Some(vec![Trigger {
+            alert: Some("alert\x1b[31m\nfake\u{009b}H".to_string()),
+            action: None,
+            ..Default::default()
+        }]));
+        assert_eq!(rendered, "- alert\\u{1b}[31m\\nfake\\u{9b}H : ");
+    }
+
+    #[fuchsia::test]
+    async fn test_upload_and_print_escapes_human_and_keeps_raw_warning() {
+        let env = ffx_config::test_init().expect("test env");
+        let raw_err = "http err\x1b[31m\r\u{009b}H\nRun `gcloud auth login`\nline3\x07";
+        assert!(matches!(escape_error_lines("clean\nmulti-line"), std::borrow::Cow::Borrowed(_)));
+
+        let human_buf = TestBuffers::default();
+        let mut human_writer = Writer::new_test(None, &human_buf);
+        let (url, warning) = upload_and_print(
+            &env.context,
+            Path::new("/tmp/trace.fxt"),
+            Some("bkt\x1b[31m"),
+            &mut human_writer,
+            |_, _, _| async move { Err(anyhow!("{raw_err}")) },
+        )
+        .await
+        .expect("upload_and_print should return Ok with warning");
+        assert!(url.is_none());
+        assert_eq!(warning, Some(format!("Warning: Failed to upload trace to GCS: {raw_err}")));
+        let stdout = human_buf.into_stdout_str();
+        assert!(
+            !stdout.chars().any(|c| c.is_control() && c != '\n'),
+            "unexpected control character in human stdout: {stdout:?}"
+        );
+        assert!(stdout.contains("Uploading trace to gs://bkt\\u{1b}[31m...\n"));
+        assert!(
+            stdout
+                .contains("http err\\u{1b}[31m\\r\\u{9b}H\nRun `gcloud auth login`\nline3\\u{7}\n")
+        );
+
+        let ok_buf = TestBuffers::default();
+        let mut ok_writer = Writer::new_test(None, &ok_buf);
+        let raw_url = "https://example.com/\x1b[31mtrace";
+        let (ok_url, ok_warning) = upload_and_print(
+            &env.context,
+            Path::new("/tmp/trace.fxt"),
+            Some("bkt\x07"),
+            &mut ok_writer,
+            |_, _, _| async move { Ok(raw_url.to_string()) },
+        )
+        .await
+        .expect("upload_and_print ok");
+        assert_eq!(ok_url.as_deref(), Some(raw_url));
+        assert!(ok_warning.is_none());
+        let ok_stdout = ok_buf.into_stdout_str();
+        assert!(!ok_stdout.chars().any(|c| c.is_control() && c != '\n'));
+        assert!(ok_stdout.contains("  https://example.com/\\u{1b}[31mtrace\n"));
+
+        let json_buf = TestBuffers::default();
+        let mut json_writer = Writer::new_test(Some(Format::Json), &json_buf);
+        let (_, json_warning) = upload_and_print(
+            &env.context,
+            Path::new("/tmp/trace.fxt"),
+            Some("bucket"),
+            &mut json_writer,
+            |_, _, _| async move { Err(anyhow!("{raw_err}")) },
+        )
+        .await
+        .expect("upload_and_print in machine mode");
+        assert_eq!(
+            json_warning,
+            Some(format!("Warning: Failed to upload trace to GCS: {raw_err}"))
+        );
+        assert!(json_buf.into_stdout_str().is_empty());
+    }
+
+    #[fuchsia::test]
+    async fn test_trace_upload_impl_escapes_error() {
+        let env = ffx_config::test_init().expect("test env");
+        let buf = TestBuffers::default();
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let trace_path = temp_dir.path().join("trace.fxt");
+        std::fs::write(&trace_path, b"placeholder trace data").expect("write trace file");
+        let writer = Writer::new_test(None, &buf);
+        let err = trace_upload_impl(
+            &env.context,
+            trace_path.to_str().unwrap(),
+            Some("bkt\x1b[31m"),
+            writer,
+            |_, _, _| async move { Err(anyhow!("bad\x1b[2J\x07\nretry\r\u{009b}H")) },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Failed to upload trace to GCS: bad\\u{1b}[2J\\u{7}\nretry\\r\\u{9b}H"
+        );
+        assert!(buf.into_stdout_str().contains("gs://bkt\\u{1b}[31m..."));
+    }
+
+    #[fuchsia::test]
+    async fn test_status_escapes_categories_and_triggers() {
+        let client = fdomain_local::local_client_empty();
+        let proxy = fake_proxy(client, |req| match req {
+            tracing_controller::SessionManagerRequest::Status { responder } => {
+                responder
+                    .send(Ok(&TraceStatus {
+                        task_id: Some(7),
+                        config: Some(TraceConfig {
+                            categories: Some(vec![
+                                "cat\x1b[31m".to_string(),
+                                "other\nfake\u{009b}H".to_string(),
+                            ]),
+                            ..Default::default()
+                        }),
+                        triggers: Some(vec![Trigger {
+                            alert: Some("trig\r\x7f".to_string()),
+                            action: None,
+                            ..Default::default()
+                        }]),
+                        ..Default::default()
+                    }))
+                    .expect("should respond");
+            }
+            _ => unreachable!(),
+        });
+        let buf = TestBuffers::default();
+        let mut writer = Writer::new_test(None, &buf);
+        status(proxy, &mut writer).await.expect("status should succeed");
+        let out = buf.into_stdout_str();
+        assert!(
+            !out.chars().any(|c| c.is_control() && c != '\n'),
+            "unexpected control char in status output: {out:?}"
+        );
+        assert!(out.contains("Categories: cat\\u{1b}[31m,other\\nfake\\u{9b}H\n"));
+        assert!(out.contains("- trig\\r\\u{7f} : \n"));
+    }
+
+    #[fuchsia::test]
+    async fn test_list_categories_escapes_human_and_preserves_json() {
+        let env = ffx_config::test_init().expect("test env");
+        let make_tool = || {
+            let client = fdomain_local::local_client_empty();
+            let sm = fake_proxy(client, |req| match req {
+                tracing_controller::SessionManagerRequest::GetKnownCategories { responder } => {
+                    responder
+                        .send(&[
+                            KnownCategory {
+                                name: "cat\x1b[31m".to_string(),
+                                description: "desc\nfake".to_string(),
+                            },
+                            KnownCategory {
+                                name: "bare\u{009b}H".to_string(),
+                                description: String::new(),
+                            },
+                        ])
+                        .expect("should respond");
+                }
+                _ => unreachable!(),
+            });
+            TraceTool {
+                context: env.context.clone(),
+                cmd: TraceCommand { sub_cmd: TraceSubCommand::ListCategories(ListCategories {}) },
+                session_manager: fho::Deferred::from_output(Ok(sm)),
+                provisioner: fho::Deferred::from_output(Err(fho::user_error!("unused"))),
+            }
+        };
+
+        let cat_buf = TestBuffers::default();
+        make_tool().list_categories(Writer::new_test(None, &cat_buf)).await.unwrap();
+        let cat_out = cat_buf.into_stdout_str();
+        assert!(!cat_out.chars().any(|c| c.is_control() && c != '\n'));
+        assert!(cat_out.contains("cat\\u{1b}[31m (desc\\nfake)"));
+        assert!(cat_out.contains("bare\\u{9b}H"));
+
+        let cat_json_buf = TestBuffers::default();
+        make_tool()
+            .list_categories(Writer::new_test(Some(Format::Json), &cat_json_buf))
+            .await
+            .unwrap();
+        let cat_json: serde_json::Value =
+            serde_json::from_str(&cat_json_buf.into_stdout_str()).unwrap();
+        assert_eq!(cat_json[0]["name"], "bare\u{009b}H");
+        assert_eq!(cat_json[1]["name"], "cat\x1b[31m");
+        assert_eq!(cat_json[1]["description"], "desc\nfake");
+    }
+
+    #[fuchsia::test]
+    async fn test_list_providers_escapes_human_and_preserves_json() {
+        let env = ffx_config::test_init().expect("test env");
+        let make_tool = || {
+            let client = fdomain_local::local_client_empty();
+            let sm = fake_proxy(client, |req| match req {
+                tracing_controller::SessionManagerRequest::GetProviders { responder } => {
+                    responder
+                        .send(&[ProviderInfo {
+                            id: Some(1),
+                            pid: Some(2),
+                            name: Some("prov\x1b[2J\r\x7f".to_string()),
+                            ..Default::default()
+                        }])
+                        .expect("should respond");
+                }
+                _ => unreachable!(),
+            });
+            TraceTool {
+                context: env.context.clone(),
+                cmd: TraceCommand { sub_cmd: TraceSubCommand::ListProviders(ListProviders {}) },
+                session_manager: fho::Deferred::from_output(Ok(sm)),
+                provisioner: fho::Deferred::from_output(Err(fho::user_error!("unused"))),
+            }
+        };
+
+        let prov_buf = TestBuffers::default();
+        make_tool().list_providers(Writer::new_test(None, &prov_buf)).await.unwrap();
+        let prov_out = prov_buf.into_stdout_str();
+        assert!(!prov_out.chars().any(|c| c.is_control() && c != '\n'));
+        assert!(prov_out.contains("prov\\u{1b}[2J\\r\\u{7f}"));
+
+        let prov_json_buf = TestBuffers::default();
+        make_tool()
+            .list_providers(Writer::new_test(Some(Format::Json), &prov_json_buf))
+            .await
+            .unwrap();
+        let prov_json: serde_json::Value =
+            serde_json::from_str(&prov_json_buf.into_stdout_str()).unwrap();
+        assert_eq!(prov_json[0]["name"], "prov\x1b[2J\r\x7f");
     }
 }
