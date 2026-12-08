@@ -561,7 +561,7 @@ assembly_input_bundle(
         },
         {
             "set": "bootfs",
-            "package_target": "//bundles/assembly/bazel_inputs/src/connectivity/ethernet/drivers/asix-88772b:package",
+            "package_target": "//src/connectivity/ethernet/drivers/asix-88772b:package",
             "driver_components": ["meta/asix-88772b.cm"],
         },
     ],

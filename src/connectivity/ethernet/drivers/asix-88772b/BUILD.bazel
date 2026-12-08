@@ -1,0 +1,72 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load(
+    "//build/bazel/rules/drivers:deprecated_legacy_dfv1.bzl",
+    "deprecated_do_not_use_legacy_dfv1_cc_driver",
+    "deprecated_do_not_use_legacy_dfv1_driver_component",
+)
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "asix-88772b-dml",
+    dml = "meta/asix-88772b.dml",
+    driver_name = "asix-88772b",
+    includes = ["//sdk/lib/driver/dml:usb_constants"],
+)
+
+driver_bind_bytecode(
+    name = "ethernet_ax88772b_bind",
+    bind_output = "asix-88772b.bindbc",
+    dml = ":asix-88772b-dml",
+    deps = ["//src/devices/bind/fuchsia.usb"],
+)
+
+deprecated_do_not_use_legacy_dfv1_cc_driver(
+    name = "asix-88772b-driver",
+    srcs = [
+        "asix-88772b.cc",
+        "asix-88772b.h",
+    ],
+    build_flags = [
+        "//build/config:all_source",
+        "//build/config/fuchsia:enable_zircon_asserts",
+    ],
+    output_name = "asix-88772b",
+    deps = [
+        "//sdk/banjo/fuchsia.hardware.ethernet:fuchsia.hardware.ethernet_banjo_c",
+        "//sdk/banjo/fuchsia.hardware.ethernet:fuchsia.hardware.ethernet_banjo_cpp",
+        "//sdk/banjo/fuchsia.hardware.usb:fuchsia.hardware.usb_banjo_c",
+        "//sdk/banjo/fuchsia.hardware.usb:fuchsia.hardware.usb_banjo_cpp",
+        "//sdk/banjo/fuchsia.hardware.usb.request:fuchsia.hardware.usb.request_banjo_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_cpp",
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
+        "//src/devices/lib/driver",
+        "//src/devices/usb/lib/usb",
+        "//src/lib/ddk",
+        "//zircon/system/ulib/sync",
+    ],
+)
+
+deprecated_do_not_use_legacy_dfv1_driver_component(
+    name = "asix-88772b",
+    dml = ":asix-88772b-dml",
+    visibility = ["//build/bazel/rules/drivers:__pkg__"],
+    deps = [
+        ":asix-88772b-driver",
+        ":ethernet_ax88772b_bind",
+    ],
+)
+
+fx_package(
+    name = "package",
+    package_name = "asix-88772b",
+    components = [":asix-88772b"],
+    package_repository_name = "fuchsia.com",
+    visibility = ["//bundles/assembly:__subpackages__"],
+)

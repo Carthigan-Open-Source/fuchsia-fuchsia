@@ -8,7 +8,6 @@ group("tests") {
   deps = [
     "aml-ethernet:tests",
     "asix-88179:tests",
-    "asix-88772b:tests",
     "dwmac:tests",
     "ethernet:tests",
     "gvnic:tests",

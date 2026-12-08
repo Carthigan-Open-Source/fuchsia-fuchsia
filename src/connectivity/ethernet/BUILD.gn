@@ -8,7 +8,6 @@ group("drivers") {
     "drivers/aml-ethernet",
     "drivers/asix-88179",
     "drivers/asix-88179:fake-asix-88179",
-    "drivers/asix-88772b",
     "drivers/dwmac",
     "drivers/ethernet/netdevice-migration",
     "drivers/gvnic",
