@@ -3,7 +3,6 @@
 # found in the LICENSE file.
 
 import("//src/graphics/lib/magma/gnbuild/magma.gni")
-import("//src/graphics/lib/magma/include/virtio/virtmagma_debug.gni")
 
 source_set("virtmagma_headers") {
   sources = [
@@ -40,10 +39,6 @@ static_library("libmagma_virt") {
 
   # TODO(https://fxbug.dev/42085293): delete the below and fix compiler warnings
   configs += [ "//build/config:Wno-vla-cxx-extension" ]
-
-  if (virtmagma_debug) {
-    defines = [ "VIRTMAGMA_DEBUG=1" ]
-  }
 }
 
 # This target makes it easy to build libmagma_virt.a directly with ninja
@@ -65,9 +60,6 @@ action("magma_generic") {
                 root_build_dir),
     rebase_path(out_file, root_build_dir),
   ]
-  if (virtmagma_debug) {
-    args += [ "--debug" ]
-  }
   inputs = [
     "//src/graphics/lib/magma/include/magma/magma.json",
     "//src/graphics/lib/magma/src/libmagma_virt/magma.cc",

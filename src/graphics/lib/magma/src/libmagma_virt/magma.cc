@@ -24,10 +24,6 @@ static int get_default_fd() {
 }
 
 magma_status_t magma_poll(magma_poll_item_t* items, uint32_t count, uint64_t timeout_ns) {
-#if VIRTMAGMA_DEBUG
-  printf("%s\n", __PRETTY_FUNCTION__);
-#endif
-
   if (count == 0)
     return MAGMA_STATUS_OK;
 
@@ -91,10 +87,6 @@ magma_status_t magma_poll(magma_poll_item_t* items, uint32_t count, uint64_t tim
 
 magma_status_t magma_connection_execute_command(magma_connection_t connection, uint32_t context_id,
                                                 struct magma_command_descriptor* descriptor) {
-#if VIRTMAGMA_DEBUG
-  printf("%s\n", __PRETTY_FUNCTION__);
-#endif
-
   struct WireDescriptor {
     uint32_t resource_count;
     uint32_t command_buffer_count;
@@ -145,10 +137,6 @@ magma_status_t magma_connection_execute_command(magma_connection_t connection, u
 magma_status_t magma_connection_execute_inline_commands(
     magma_connection_t connection, uint32_t context_id, uint64_t command_count,
     magma_inline_command_buffer_t* command_buffers) {
-#if VIRTMAGMA_DEBUG
-  printf("%s\n", __PRETTY_FUNCTION__);
-#endif
-
   virtmagma_command_descriptor commands[command_count];
   for (uint64_t i = 0; i < command_count; i++) {
     commands[i] = {

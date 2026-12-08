@@ -11,11 +11,10 @@ import sys
 def usage():
     print(
         "Usage:\n"
-        "  magma_generic_cc_gen.py INPUT EXISTING OUTPUT [--debug]\n"
+        "  magma_generic_cc_gen.py INPUT EXISTING OUTPUT\n"
         "    INPUT    json file containing the magma interface definition\n"
         "    EXISTING cpp file implementing zero or more magma entrypoints\n"
         "    OUTPUT   destination path for the cpp file to generate\n"
-        "    --debug  optional flag to generate debug prints for entrypoints\n"
         "  Example: magma_generic_cc_gen.py magma.json magma.cc magma_generic.cc\n"
         '  Generates generic "glue" magma exports that directly translate between\n'
         "  magma commands and virtmagma structs. Does not generate implementations\n"
@@ -269,22 +268,12 @@ def generate_wrap(export):
 
 
 # Generate an implementation for an export
-def generate_export(export, gen_debug_prints):
+def generate_export(export):
     name = get_name(export)
     inputs, outputs = split_arguments(export)
     err = error_return(export)
     ret = generate_signature(export)
     ret += "{\n"
-    if gen_debug_prints:
-        ret += '    printf("%s\\n", __PRETTY_FUNCTION__);\n'
-        for argument in export["arguments"]:
-            ret += (
-                '    printf("'
-                + argument["name"]
-                + ' = %ld\\n", (uint64_t)'
-                + argument["name"]
-                + ");\n"
-            )
     wrap_code, needs_connection = generate_wrap(export)
 
     unwrap_code, last_wrapped_parameter = generate_unwrap(
@@ -316,16 +305,9 @@ def generate_export(export, gen_debug_prints):
 
 
 def main():
-    nargs = len(sys.argv)
-    debug = False
-    if nargs < 4 or nargs > 5:
+    if len(sys.argv) != 4:
         usage()
         return 2
-    if nargs == 5:
-        if sys.argv[4] != "--debug":
-            usage()
-            return 2
-        debug = True
     with open(sys.argv[1], "r") as file:
         with open(sys.argv[2], "r") as existing:
             with open(sys.argv[3], "w") as dest:
@@ -335,7 +317,7 @@ def main():
                 contents += codegen_warning() + "\n"
                 contents += includes() + "\n"
                 for export in exports:
-                    contents += generate_export(export, debug) + "\n"
+                    contents += generate_export(export) + "\n"
                 dest.write(contents)
 
 
