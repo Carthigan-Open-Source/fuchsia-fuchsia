@@ -14,14 +14,13 @@ use fidl_fuchsia_hardware_spi_businfo as fspi_businfo;
 use fidl_next::ServerEnd;
 use fidl_next::util::{Multiserver, multiserver};
 use fidl_next_fuchsia_hardware_pin as fpin;
-use fidl_next_fuchsia_hardware_platform_device as fpdev;
 use fidl_next_fuchsia_hardware_powerdomain as fpowerdomain;
 use fidl_next_fuchsia_hardware_spiimpl as fspi_impl;
 use fspi_businfo::SpiBusMetadata;
 use fuchsia_async as fasync;
 use fuchsia_component::server::ServiceFs;
 use fuchsia_inspect::Inspector;
-use futures::StreamExt;
+use futures::{StreamExt, try_join};
 use log::{error, info, warn};
 use pdev::{PdevExt, PlatformDevice};
 use serde::Deserialize;
@@ -59,22 +58,30 @@ struct DwSpiDriver {
 
 driver_register!(DwSpiDriver);
 
-impl DwSpiDriver {
-    async fn get_max_bus_clock(pdev: &fidl_next::Client<fpdev::Device>) -> u64 {
-        if let Ok(dict) = pdev.get_dictionary_metadata(SpiBusMetadata::SERIALIZABLE_NAME).await
-            && let Some(parsed) = dw_spi_metadata::SpiBusMetadata::parse(&dict, "")
-        {
-            return parsed.channels.into_iter().filter_map(|c| c.max_frequency_hz).min().unwrap_or(0)
-                as u64;
-        }
-        if let Ok(metadata) = pdev.get_typed_metadata::<SpiBusMetadata>().await {
-            let channels = metadata.channels.unwrap_or(vec![]);
-            channels.into_iter().filter_map(|c| c.max_frequency_hz).min().unwrap_or(0) as u64
-        } else {
+fn max_bus_clock_from_metadata(bytes: &[u8]) -> u64 {
+    if let Some(parsed) = dw_spi_metadata::SpiBusMetadata::parse_bytes(bytes) {
+        return u64::from(
+            parsed.channels.into_iter().filter_map(|c| c.max_frequency_hz).min().unwrap_or(0),
+        );
+    }
+    match fidl::unpersist::<SpiBusMetadata>(bytes) {
+        Ok(metadata) => u64::from(
+            metadata
+                .channels
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|c| c.max_frequency_hz)
+                .min()
+                .unwrap_or(0),
+        ),
+        Err(err) => {
+            warn!("Failed to parse SPI bus metadata: {err}");
             0
         }
     }
+}
 
+impl DwSpiDriver {
     fn connect_to_pin_states(
         context: &DriverContext,
         instance: &str,
@@ -149,20 +156,47 @@ impl Driver for DwSpiDriver {
         };
 
         let pdev = context.connect_to_pdev()?;
-        let interrupt = pdev
-            .get_interrupt_by_id(0, 0)
-            .await?
-            .map_err(|s| anyhow::Error::new(s).context("Failed to get interrupt"))?
-            .irq;
+        let interrupt_fut = async {
+            let irq = pdev
+                .get_interrupt_by_id(0, 0)
+                .await?
+                .map_err(|s| anyhow::Error::new(s).context("Failed to get interrupt"))?
+                .irq;
+            Ok::<_, DriverError>(irq)
+        };
+        let businfo_fut = async {
+            match MetadataServer::new(SpiBusMetadata::SERIALIZABLE_NAME)
+                .forward_from_pdev_next(&pdev)
+                .await
+            {
+                Ok(server) => Ok(Some(server)),
+                // Metadata must either be provided or not provided; other results are considered
+                // fatal errors.
+                Err(Status::NOT_FOUND) => Ok(None),
+                Err(e) => {
+                    error!("Failed to forward SPI bus metadata: {e}");
+                    Err(DriverError::from(e))
+                }
+            }
+        };
+        let config_fut = async {
+            let config: DwSpiConfig = pdev
+                .get_deserialized_metadata()
+                .await
+                .inspect_err(|e| {
+                    info!("dw-spi config was not provided ({e})");
+                })
+                .unwrap_or(DwSpiConfig { dw_spi_rx_sample_delay_ns: 0 });
+            Ok::<_, DriverError>(config)
+        };
+        let mmio_fut = pdev.map_mmio_by_id(0);
 
-        let max_bus_clock_hz = DwSpiDriver::get_max_bus_clock(&pdev).await;
-        let config: DwSpiConfig = pdev
-            .get_deserialized_metadata()
-            .await
-            .inspect_err(|e| {
-                info!("dw-spi config was not provided ({e})");
-            })
-            .unwrap_or(DwSpiConfig { dw_spi_rx_sample_delay_ns: 0 });
+        let (interrupt, businfo_server, config, mmio) =
+            try_join!(interrupt_fut, businfo_fut, config_fut, mmio_fut)?;
+        let max_bus_clock_hz = businfo_server
+            .as_ref()
+            .and_then(MetadataServer::persisted_metadata)
+            .map_or(0, max_bus_clock_from_metadata);
 
         let scope = fasync::Scope::new_with_name(Self::NAME);
 
@@ -175,7 +209,7 @@ impl Driver for DwSpiDriver {
         health_latch.set_inspect(health_inspect.clone());
 
         let device = DwSpiDevice::new(
-            pdev.map_mmio_by_id(0).await?,
+            mmio,
             cs_gpio,
             interrupt,
             DwSpiResources {
@@ -195,11 +229,11 @@ impl Driver for DwSpiDriver {
             DwSpiTiming { max_bus_clock_hz, rx_sample_delay_ns: config.dw_spi_rx_sample_delay_ns };
         let start_result = async {
             device.init(timing).await?;
-            Self::serve(&mut context, &pdev, &scope, &device).await
+            Self::serve(&mut context, businfo_server.as_ref(), &scope, &device).await
         }
         .await;
-        let (node, businfo_server) = match start_result {
-            Ok(v) => v,
+        let node = match start_result {
+            Ok(node) => node,
             Err(e) => {
                 // Release any power votes left held if init() or serve() failed after power_up().
                 if let Err(off_err) = device.power_off().await {
@@ -247,10 +281,10 @@ impl Driver for DwSpiDriver {
 impl DwSpiDriver {
     async fn serve(
         context: &mut DriverContext,
-        pdev: &fidl_next::Client<fpdev::Device>,
+        businfo_server: Option<&MetadataServer>,
         scope: &fasync::Scope,
         device: &DwSpiDevice,
-    ) -> Result<(Node, Option<MetadataServer>), DriverError> {
+    ) -> Result<Node, DriverError> {
         let mut outgoing = ServiceFs::new();
 
         let (server, dispatcher) = multiserver();
@@ -261,22 +295,10 @@ impl DwSpiDriver {
 
         let mut node_args = NodeBuilder::new(Self::NAME).add_offer(offer);
 
-        let businfo_server = MetadataServer::new(SpiBusMetadata::SERIALIZABLE_NAME)
-            .forward_from_pdev_next(pdev)
-            .await;
-        match businfo_server {
-            Ok(ref server) => {
-                if let Some(offer) = server.serve(&mut outgoing, scope.to_handle(), "default") {
-                    node_args = node_args.add_offer(offer);
-                }
-            }
-            // Metadata must either be provided or not provided; other results are considered fatal
-            // errors.
-            Err(e) if e == Status::NOT_FOUND => {}
-            Err(e) => {
-                error!("Failed to forward SPI bus metadata: {e}");
-                return Err(e.into());
-            }
+        if let Some(server) = businfo_server
+            && let Some(offer) = server.serve(&mut outgoing, scope.to_handle(), "default")
+        {
+            node_args = node_args.add_offer(offer);
         }
 
         let node = context.take_node()?;
@@ -287,7 +309,7 @@ impl DwSpiDriver {
 
         scope.spawn_local(dispatcher.run(device.clone()));
 
-        Ok((node, businfo_server.ok()))
+        Ok(node)
     }
 }
 

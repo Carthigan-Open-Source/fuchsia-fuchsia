@@ -2,13 +2,13 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use super::DwSpiDriver;
 use super::spi_device::{
     DIAG_LAST_POWER_UP_NS, DIAG_MAX_POWER_UP_NS, DIAG_POWER_DOWN_COUNT, DIAG_POWER_DOWN_FAILURES,
     DIAG_POWER_UP_COUNT, DIAG_POWER_UP_FAILURES, DIAG_POWER_UP_WAITS, DIAG_POWERED, DIAG_REASON,
     DIAG_TOTAL_POWER_UP_NS, DwSpiDevice, INTERRUPT_TIMEOUT, REASON_POWER_RELEASE_FAILED,
     REASON_POWER_UP_FAILED, registers,
 };
+use super::{DwSpiDriver, max_bus_clock_from_metadata};
 use fake_clock::FakeClock;
 use fake_gpio::FakeGpio;
 use fake_pdev::FakePDev;
@@ -144,6 +144,58 @@ async fn test_init() {
     assert!(!powerdomain.enabled());
     assert!(!clock_bus.enabled());
     assert!(!clock_regs.enabled());
+}
+
+#[fuchsia::test]
+fn test_max_bus_clock_from_metadata() {
+    let typed = fspi_businfo::SpiBusMetadata {
+        channels: Some(vec![
+            fspi_businfo::SpiChannel {
+                cs: Some(0),
+                max_frequency_hz: Some(30_000_000),
+                ..Default::default()
+            },
+            fspi_businfo::SpiChannel {
+                cs: Some(1),
+                max_frequency_hz: Some(15_000_000),
+                ..Default::default()
+            },
+        ]),
+        bus_id: Some(0),
+        ..Default::default()
+    };
+    let typed_bytes = fidl::persist(&typed).expect("Failed to serialize typed metadata");
+    assert_eq!(max_bus_clock_from_metadata(&typed_bytes), 15_000_000);
+
+    let dict = fmetadata::Dictionary {
+        entries: Some(vec![
+            fmetadata::DictionaryEntry {
+                key: "provider".to_string(),
+                value: fmetadata::DictionaryValue::Int64(1),
+            },
+            fmetadata::DictionaryEntry {
+                key: "channels._count".to_string(),
+                value: fmetadata::DictionaryValue::Int64(1),
+            },
+            fmetadata::DictionaryEntry {
+                key: "channels.0.cs".to_string(),
+                value: fmetadata::DictionaryValue::Int64(0),
+            },
+            fmetadata::DictionaryEntry {
+                key: "channels.0.id".to_string(),
+                value: fmetadata::DictionaryValue::Int64(1),
+            },
+            fmetadata::DictionaryEntry {
+                key: "channels.0.max_frequency_hz".to_string(),
+                value: fmetadata::DictionaryValue::Int64(25_000_000),
+            },
+        ]),
+        ..Default::default()
+    };
+    let dict_bytes = fidl::persist(&dict).expect("Failed to serialize dictionary metadata");
+    assert_eq!(max_bus_clock_from_metadata(&dict_bytes), 25_000_000);
+
+    assert_eq!(max_bus_clock_from_metadata(&[]), 0);
 }
 
 #[fuchsia::test]
