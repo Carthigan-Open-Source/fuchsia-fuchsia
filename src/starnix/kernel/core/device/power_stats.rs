@@ -787,6 +787,11 @@ mod tests {
     use vfs::directory::immutable::Simple;
     use zx::Peered as _;
 
+    /// Short RPC timeout for tests inducing an intentional `GetStats` timeout without waiting for
+    /// [`PROVIDER_TIMEOUT`]. Do not reuse for calls expected to complete over IPC or when a
+    /// server-side side effect must run before the timeout expires.
+    const TEST_FAST_TIMEOUT: zx::MonotonicDuration = zx::MonotonicDuration::from_millis(20);
+
     fn state(id: i32, entry_count: u32, total_time_ms: u64) -> fpowerstats::StateResidency {
         fpowerstats::StateResidency {
             id,
@@ -976,8 +981,7 @@ mod tests {
         // Keep `server` open without servicing requests so `GetStats` times out.
         let (proxy, server) = create_sync_proxy::<fpowerstats::DeviceMarker>();
         let provider = PowerStatsProvider::new("hung", ["a"], proxy);
-        let clock =
-            FakeClock::with_timeout(zx::BootInstant::get(), zx::MonotonicDuration::from_millis(20));
+        let clock = FakeClock::with_timeout(zx::BootInstant::get(), TEST_FAST_TIMEOUT);
 
         assert!(!provider.is_channel_closed());
         assert_eq!(provider.entity_stats_with_clock("a", &*clock), error!(EIO));
@@ -1195,6 +1199,10 @@ mod tests {
 
         fn set(&self, now: zx::BootInstant) {
             self.now_nanos.store(now.into_nanos(), Ordering::Relaxed);
+        }
+
+        fn set_timeout(&self, timeout: zx::MonotonicDuration) {
+            self.timeout_nanos.store(timeout.into_nanos(), Ordering::Relaxed);
         }
 
         fn advance(&self, duration: zx::BootDuration) {
@@ -1458,10 +1466,10 @@ mod tests {
             let dir = start_test_service_dir(kernel);
             let (mut announced_rx, mut disconnected_rx) = watch_provider_events(kernel);
 
-            let clock = FakeClock::with_timeout(
-                zx::BootInstant::get(),
-                zx::MonotonicDuration::from_millis(20),
-            );
+            // Use `PROVIDER_TIMEOUT` so the server reliably receives `GetStats` and simulates
+            // suspend before the first RPC times out, and so the post-TTL reconnect read is not
+            // raced against a short deadline on slow emulators.
+            let clock = FakeClock::at(zx::BootInstant::get());
             let (stop_reconnected_tx, stop_reconnected_rx) = oneshot::channel::<()>();
             let mut handle = add_timeout_then_reconnect_provider(
                 &dir,
@@ -1522,10 +1530,7 @@ mod tests {
             let dir = start_test_service_dir(kernel);
             let (mut announced_rx, mut disconnected_rx) = watch_provider_events(kernel);
 
-            let clock = FakeClock::with_timeout(
-                zx::BootInstant::get(),
-                zx::MonotonicDuration::from_millis(20),
-            );
+            let clock = FakeClock::with_timeout(zx::BootInstant::get(), TEST_FAST_TIMEOUT);
             let (stop_tx, stop_rx) = oneshot::channel::<()>();
             let mut handle = add_timeout_then_reconnect_provider(
                 &dir,
@@ -1548,6 +1553,7 @@ mod tests {
 
             // Connection 3 succeeds after the second backoff without re-querying `GetEntities`.
             clock.advance(STATS_CACHE_TTL);
+            clock.set_timeout(PROVIDER_TIMEOUT);
             assert_eq!(read_total_time_ms(&provider, "a", &clock).await, Ok(30));
             assert_eq!(handle.open_count.load(Ordering::Relaxed), 3);
             assert_eq!(handle.get_entities_count.load(Ordering::Relaxed), 1);
@@ -1568,10 +1574,7 @@ mod tests {
             let dir = start_test_service_dir(kernel);
             let (mut announced_rx, mut disconnected_rx) = watch_provider_events(kernel);
 
-            let clock = FakeClock::with_timeout(
-                zx::BootInstant::get(),
-                zx::MonotonicDuration::from_millis(20),
-            );
+            let clock = FakeClock::with_timeout(zx::BootInstant::get(), TEST_FAST_TIMEOUT);
             let mut handle = add_timeout_then_reconnect_provider(
                 &dir,
                 "removed_during_backoff",
@@ -1604,10 +1607,7 @@ mod tests {
             let dir = start_test_service_dir(kernel);
             let (mut announced_rx, mut disconnected_rx) = watch_provider_events(kernel);
 
-            let clock = FakeClock::with_timeout(
-                zx::BootInstant::get(),
-                zx::MonotonicDuration::from_millis(20),
-            );
+            let clock = FakeClock::with_timeout(zx::BootInstant::get(), TEST_FAST_TIMEOUT);
             let mut handle = add_timeout_then_reconnect_provider(
                 &dir,
                 "dying",
@@ -1624,6 +1624,7 @@ mod tests {
             // immediately, returning `EIO` and triggering fatal teardown without reconnecting
             // again.
             clock.advance(STATS_CACHE_TTL);
+            clock.set_timeout(PROVIDER_TIMEOUT);
             assert_eq!(read_total_time_ms(&provider, "a", &clock).await, error!(EIO));
             assert_eq!(disconnected_rx.next().await.as_deref(), Some("dying"));
             assert_eq!(handle.open_count.load(Ordering::Relaxed), 2);
@@ -1663,8 +1664,7 @@ mod tests {
 
             // Start a fast-timeout reader on channel 1; it times out first, clearing `proxy` to
             // `None` while the slow reader still holds channel 1 open.
-            let fast_clock =
-                FakeClock::with_timeout(base_time, zx::MonotonicDuration::from_millis(20));
+            let fast_clock = FakeClock::with_timeout(base_time, TEST_FAST_TIMEOUT);
             assert_eq!(read_total_time_ms(&provider, "a", &fast_clock).await, error!(EIO));
 
             // Advance past `STATS_CACHE_TTL` so a third reader lazily opens and installs
