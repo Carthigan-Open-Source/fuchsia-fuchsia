@@ -10,7 +10,7 @@ pub use legacy::{
     ObjectItemV63, ObjectKeyV54, ObjectKindV59, ObjectValueV56, ObjectValueV59, ObjectValueV62,
 };
 
-// TODO(https://fxbug.dev/42178223): need validation after deserialization.
+// TODO(https://fxbug.dev/294069602): need validation after deserialization.
 use crate::errors::FxfsError;
 use crate::log::error;
 use crate::lsm_tree::types::{

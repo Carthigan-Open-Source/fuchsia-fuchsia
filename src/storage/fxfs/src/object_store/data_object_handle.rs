@@ -855,7 +855,7 @@ impl<S: LocalHandleOwner> DataObjectHandle<S> {
                                 )
                             }
                             ObjectValue::Extent(ExtentValue::Some { .. }) => {
-                                // TODO(https://fxbug.dev/42066056): Maybe we should create
+                                // TODO(https://fxbug.dev/293965903): Maybe we should create
                                 // a new extent without checksums?
                                 bail!(
                                     "extent from ({},{}) which overlaps offset \

@@ -380,8 +380,8 @@ async fn write<S: LocalHandleOwner>(
     items: LayerSet<ObjectKey, ObjectValue>,
     handle: DataObjectHandle<S>,
 ) -> Result<(), Error> {
-    // TODO(https://fxbug.dev/42177407): Don't use the same code here for Journal and SuperBlock. They
-    // aren't the same things and it is already getting convoluted. e.g of diff stream content:
+    // TODO(https://fxbug.dev/293974662): Don't use the same code here for Journal and SuperBlock.
+    // They aren't the same things and it is already getting convoluted. e.g of diff stream content:
     //   Superblock:  (Magic, Ver, Header(Ver), Extent(Ver)*, SuperBlockRecord(Ver)*, ...)
     //   Journal:     (Ver, JournalRecord(Ver)*, RESET, Ver2, JournalRecord(Ver2)*, ...)
     // We should abstract away the checksum code and implement these separately.

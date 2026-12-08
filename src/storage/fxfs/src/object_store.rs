@@ -161,7 +161,7 @@ pub struct StoreInfoV52 {
     /// then get committed in an arbitrary order (or not at all).
     last_object_id: LastObjectIdInfo,
 
-    /// Object ids for layers.  TODO(https://fxbug.dev/42178036): need a layer of indirection here
+    /// Object ids for layers.  TODO(https://fxbug.dev/294067968): need a layer of indirection here
     /// so we can support snapshots.
     pub layers: Vec<u64>,
 
@@ -1042,7 +1042,7 @@ impl ObjectStore {
 
     /// Populates an inspect node with store statistics.
     pub fn record_data(self: &Arc<Self>, root: &fuchsia_inspect::Node) {
-        // TODO(https://fxbug.dev/42069513): Push-back or rate-limit to prevent DoS.
+        // TODO(https://fxbug.dev/293978046): Push-back or rate-limit to prevent DoS.
         root.record_bool("locked", self.is_locked());
         let counters = self.counters.lock();
         if let Some(store_info) = self.store_info() {

@@ -1292,10 +1292,10 @@ impl Allocator {
     }
 
     fn needs_sync(&self) -> bool {
-        // TODO(https://fxbug.dev/42178048): This will only trigger if *all* free space is taken up with
-        // committed deallocated bytes, but we might want to trigger a sync if we're low and there
-        // happens to be a lot of deallocated bytes as that might mean we can fully satisfy
-        // allocation requests.
+        // TODO(https://fxbug.dev/294064422): This will only trigger if *all* free space is taken
+        // up with committed deallocated bytes, but we might want to trigger a sync if we're low
+        // and there happens to be a lot of deallocated bytes as that might mean we can fully
+        // satisfy allocation requests.
         let inner = self.inner.lock();
         inner.unavailable_bytes().0 >= self.device_size
     }
@@ -1330,7 +1330,8 @@ impl Allocator {
                     root.record_uint("max_extent_size_bytes", this.max_extent_size_bytes);
                     root.record_uint("bytes_total", this.device_size);
                     let (allocated, reserved, used, unavailable) = {
-                        // TODO(https://fxbug.dev/42069513): Push-back or rate-limit to prevent DoS.
+                        // TODO(https://fxbug.dev/293978046): Push-back or rate-limit to prevent
+                        // DoS.
                         let inner = this.inner.lock();
                         (
                             inner.allocated_bytes().0,
@@ -1344,8 +1345,8 @@ impl Allocator {
                     root.record_uint("bytes_used", used);
                     root.record_uint("bytes_unavailable", unavailable);
 
-                    // TODO(https://fxbug.dev/42068224): Post-compute rather than manually computing
-                    // metrics.
+                    // TODO(https://fxbug.dev/300178931): Post-compute rather than manually
+                    // computing metrics.
                     if let Some(x) = round_div(100 * allocated, this.device_size) {
                         root.record_uint("bytes_allocated_percent", x);
                     }

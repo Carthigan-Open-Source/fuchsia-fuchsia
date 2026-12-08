@@ -1328,13 +1328,14 @@ impl VfsDirectory for FxDirectory {
                     Ok(iter) => iter,
                     Err(e) => {
                         error!(error:? = e; "Failed to iterate directory for watch");
-                        // TODO(https://fxbug.dev/42178164): This really should close the watcher connection
-                        // with an epitaph so that the watcher knows.
+                        // TODO(https://fxbug.dev/294073384): This really should close the watcher
+                        // connection with an epitaph so that the watcher knows.
                         return;
                     }
                 };
-                // TODO(https://fxbug.dev/42178165): It is possible that we'll duplicate entries that are added
-                // as we iterate over directories.  I suspect fixing this might be non-trivial.
+                // TODO(https://fxbug.dev/293966999): It is possible that we'll duplicate entries
+                // that are added as we iterate over directories.  I suspect fixing this might be
+                // non-trivial.
                 if !controller.send_event(&mut SingleNameEventProducer::existing(".")) {
                     return;
                 }
@@ -2070,7 +2071,7 @@ mod tests {
             close_file_checked(file).await;
         }
 
-        // TODO(https://fxbug.dev/42177353): Magic number; can we get this from fuchsia.io?
+        // TODO(https://fxbug.dev/294074415): Magic number; can we get this from fuchsia.io?
         const DIRENT_SIZE: u64 = 10; // inode: u64, size: u8, kind: u8
         const BUFFER_SIZE: u64 = DIRENT_SIZE + 2; // Enough space for a 2-byte name.
 

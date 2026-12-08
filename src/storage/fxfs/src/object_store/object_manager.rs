@@ -186,7 +186,7 @@ use std::sync::{Arc, OnceLock};
 // again that so that there's enough space for compactions, and then we need some spare for
 // overheads.
 //
-// TODO(https://fxbug.dev/42178158): We should come up with a better way of determining what the
+// TODO(https://fxbug.dev/294075733): We should come up with a better way of determining what the
 // multiplier should be here.  2x was too low, as it didn't cover any space for metadata.  4x might
 // be too much.
 pub const fn reserved_space_from_journal_usage(journal_usage: u64) -> u64 {
@@ -1410,7 +1410,8 @@ impl ObjectManager {
                         allocator_object_id,
                         tree_borrowed,
                     ) = {
-                        // TODO(https://fxbug.dev/42069513): Push-back or rate-limit to prevent DoS.
+                        // TODO(https://fxbug.dev/293978046): Push-back or rate-limit to prevent
+                        // DoS.
                         let inner = this.inner.read();
                         let metadata_reservation =
                             this.metadata_reservation.get().map(Reservation::amount);
@@ -1455,7 +1456,7 @@ impl ObjectManager {
                         });
                     }
 
-                    // TODO(https://fxbug.dev/42068224): Post-compute rather than manually
+                    // TODO(https://fxbug.dev/300178931): Post-compute rather than manually
                     // computing metrics.
                     if let Some(x) = round_div(100u64.saturating_mul(borrowed), required) {
                         root.record_uint("borrowed_to_required_reservation_percent", x);
