@@ -12,6 +12,7 @@ use netstack3_base::{DeviceIdContext, TxMetadata};
 use netstack3_device::pure_ip::{
     DynamicPureIpDeviceState, PureIpDevice, PureIpDeviceId, PureIpDeviceStateContext,
     PureIpDeviceTxQueueFrameMetadata, PureIpPrimaryDeviceId, PureIpWeakDeviceId,
+    StaticPureIpDeviceState,
 };
 use netstack3_device::queue::{
     DequeueState, TransmitDequeueContext, TransmitQueueCommon, TransmitQueueContext,
@@ -196,14 +197,20 @@ impl<BC: BindingsContext, L: LockBefore<crate::lock_ordering::PureIpDeviceDynami
         cb(&dynamic_state)
     }
 
-    fn with_pure_ip_state_mut<O, F: FnOnce(&mut DynamicPureIpDeviceState) -> O>(
+    fn with_pure_ip_state_mut<
+        O,
+        F: FnOnce(&StaticPureIpDeviceState, &mut DynamicPureIpDeviceState) -> O,
+    >(
         &mut self,
         device_id: &Self::DeviceId,
         cb: F,
     ) -> O {
         let mut state = integration::device_state(self, device_id);
-        let mut dynamic_state =
-            state.write_lock::<crate::lock_ordering::PureIpDeviceDynamicState>();
-        cb(&mut dynamic_state)
+        let (mut dynamic_state, locked) =
+            state.write_lock_and::<crate::lock_ordering::PureIpDeviceDynamicState>();
+        cb(
+            &locked.unlocked_access::<crate::lock_ordering::UnlockedState>().link.static_state,
+            &mut dynamic_state,
+        )
     }
 }

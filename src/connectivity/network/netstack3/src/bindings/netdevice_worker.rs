@@ -827,7 +827,7 @@ impl DeviceHandler {
                     };
                     let core_pure_ip_id = ctx.api().device::<PureIpDevice>().add_device(
                         devices::DeviceIdAndName { id: binding_id, name: name.clone() },
-                        PureIpDeviceCreationProperties { mtu: max_frame_size, tx_offload_spec },
+                        PureIpDeviceCreationProperties { max_mtu: max_frame_size, tx_offload_spec },
                         RawMetric(metric.unwrap_or(DEFAULT_INTERFACE_METRIC)),
                         info,
                         tx_allocator,

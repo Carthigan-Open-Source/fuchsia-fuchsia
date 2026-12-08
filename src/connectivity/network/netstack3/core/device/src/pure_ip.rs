@@ -60,8 +60,8 @@ pub enum PureIpDevice {}
 /// The parameters required to create a pure IP device.
 #[derive(Debug)]
 pub struct PureIpDeviceCreationProperties {
-    /// The MTU of the device.
-    pub mtu: Mtu,
+    /// The maximum MTU of the device.
+    pub max_mtu: Mtu,
     /// The checksum offload capabilities of the device.
     pub tx_offload_spec: netstack3_base::ChecksumOffloadSpec,
 }
@@ -94,8 +94,16 @@ pub struct PureIpHeaderParams {
     pub ip_version: IpVersion,
 }
 
+/// Static state for a pure IP device.
+pub struct StaticPureIpDeviceState {
+    /// The maximum MTU supported by the device.
+    pub(crate) max_mtu: Mtu,
+}
+
 /// State for a pure IP device.
 pub struct PureIpDeviceState<BT: DeviceLayerTypes> {
+    /// Immutable pure IP device state.
+    pub static_state: StaticPureIpDeviceState,
     /// The device's dynamic state.
     dynamic_state: RwLock<DynamicPureIpDeviceState, BT::RwLock>,
     /// The device's transmit queue.
@@ -137,14 +145,15 @@ impl DeviceStateSpec for PureIpDevice {
     >(
         _bindings_ctx: &mut BC,
         _self_id: CC::WeakDeviceId,
-        PureIpDeviceCreationProperties { mtu, tx_offload_spec }: Self::CreationProperties,
+        PureIpDeviceCreationProperties { max_mtu, tx_offload_spec }: Self::CreationProperties,
         tx_allocator: <Self as DeviceBufferSpec<BC>>::TxAllocator,
     ) -> Self::State<BC>
     where
         Self: DeviceBufferSpec<BC>,
     {
         PureIpDeviceState {
-            dynamic_state: RwLock::new(DynamicPureIpDeviceState { mtu }),
+            static_state: StaticPureIpDeviceState { max_mtu },
+            dynamic_state: RwLock::new(DynamicPureIpDeviceState { mtu: max_mtu }),
             tx_queue: TransmitQueue::new(tx_allocator, tx_offload_spec),
             counters: PureIpDeviceCounters::default(),
         }
@@ -183,9 +192,12 @@ pub trait PureIpDeviceStateContext: DeviceIdContext<PureIpDevice> {
         cb: F,
     ) -> O;
 
-    /// Calls the function with a mutable reference to the pure IP device's
-    /// dynamic state.
-    fn with_pure_ip_state_mut<O, F: FnOnce(&mut DynamicPureIpDeviceState) -> O>(
+    /// Calls the function with an immutable reference to the pure IP device's
+    /// static state and a mutable reference to its dynamic state.
+    fn with_pure_ip_state_mut<
+        O,
+        F: FnOnce(&StaticPureIpDeviceState, &mut DynamicPureIpDeviceState) -> O,
+    >(
         &mut self,
         device_id: &Self::DeviceId,
         cb: F,
@@ -377,12 +389,29 @@ pub fn get_mtu<CC: PureIpDeviceStateContext>(core_ctx: &mut CC, device_id: &CC::
 }
 
 /// Updates the MTU of the given [`PureIpDevice`].
+///
+/// If `new_mtu` exceeds the device's maximum MTU, the MTU is clamped to the
+/// maximum MTU.
 pub fn set_mtu<CC: PureIpDeviceStateContext>(
     core_ctx: &mut CC,
     device_id: &CC::DeviceId,
     new_mtu: Mtu,
 ) {
-    core_ctx.with_pure_ip_state_mut(device_id, |DynamicPureIpDeviceState { mtu }| *mtu = new_mtu)
+    core_ctx.with_pure_ip_state_mut(
+        device_id,
+        |StaticPureIpDeviceState { max_mtu }, DynamicPureIpDeviceState { mtu }| {
+            let new_mtu = if new_mtu > *max_mtu {
+                debug!(
+                    "MTU of {new_mtu:?} is greater than device {device_id:?}'s \
+                    max MTU of {max_mtu:?}, using device's max MTU instead"
+                );
+                *max_mtu
+            } else {
+                new_mtu
+            };
+            *mtu = new_mtu;
+        },
+    )
 }
 
 impl<BT: DeviceLayerTypes> OrderedLockAccess<DynamicPureIpDeviceState>

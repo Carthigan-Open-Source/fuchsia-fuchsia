@@ -47,7 +47,7 @@ use netstack3_base::{
 };
 use netstack3_core::device::{
     DeviceId, EthernetCreationProperties, EthernetDeviceId, EthernetLinkDevice,
-    MaxEthernetFrameSize,
+    MaxEthernetFrameSize, PureIpDevice, PureIpDeviceCreationProperties,
 };
 use netstack3_core::testutil::{
     Ctx, CtxPairExt as _, DEFAULT_INTERFACE_METRIC, DispatchedFrame, FakeBindingsCtx, FakeCtx,
@@ -1204,8 +1204,14 @@ fn test_sending_ipv6_packet_after_hop_limit_change() {
     inner_test(&mut ctx, &device_id, 30);
 }
 
-#[test]
-fn test_receiving_router_advertisement_mtu_option() {
+enum MtuOptionDevice {
+    Ethernet,
+    PureIp,
+}
+
+#[test_case(MtuOptionDevice::Ethernet; "ethernet")]
+#[test_case(MtuOptionDevice::PureIp; "pure_ip")]
+fn test_receiving_router_advertisement_mtu_option(device_kind: MtuOptionDevice) {
     fn packet_buf(src_ip: Ipv6Addr, dst_ip: Ipv6Addr, mtu: u32) -> Buf<Vec<u8>> {
         let options = &[NdpOptionBuilder::Mtu(mtu)];
         OptionSequenceBuilder::new(options.iter())
@@ -1229,18 +1235,31 @@ fn test_receiving_router_advertisement_mtu_option() {
 
     let mut ctx = FakeCtx::default();
     let hw_mtu = Mtu::new(5000);
-    let device = ctx
-        .core_api()
-        .device::<EthernetLinkDevice>()
-        .add_device_with_default_state(
-            EthernetCreationProperties {
-                tx_offload_spec: Default::default(),
-                mac: local_mac(),
-                max_frame_size: MaxEthernetFrameSize::from_mtu(hw_mtu).unwrap(),
-            },
-            DEFAULT_INTERFACE_METRIC,
-        )
-        .into();
+    let device: DeviceId<_> = match device_kind {
+        MtuOptionDevice::Ethernet => ctx
+            .core_api()
+            .device::<EthernetLinkDevice>()
+            .add_device_with_default_state(
+                EthernetCreationProperties {
+                    tx_offload_spec: Default::default(),
+                    mac: local_mac(),
+                    max_frame_size: MaxEthernetFrameSize::from_mtu(hw_mtu).unwrap(),
+                },
+                DEFAULT_INTERFACE_METRIC,
+            )
+            .into(),
+        MtuOptionDevice::PureIp => ctx
+            .core_api()
+            .device::<PureIpDevice>()
+            .add_device_with_default_state(
+                PureIpDeviceCreationProperties {
+                    max_mtu: hw_mtu,
+                    tx_offload_spec: Default::default(),
+                },
+                DEFAULT_INTERFACE_METRIC,
+            )
+            .into(),
+    };
     let src_mac = Mac::new([10, 11, 12, 13, 14, 15]);
     let src_ip = src_mac.to_ipv6_link_local().addr();
 

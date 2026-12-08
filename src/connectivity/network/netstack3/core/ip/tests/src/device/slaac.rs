@@ -250,7 +250,7 @@ fn no_link_local_address_for_interfaces_with_no_link_layer_addressing() {
         .add_device_with_default_state(
             PureIpDeviceCreationProperties {
                 tx_offload_spec: Default::default(),
-                mtu: Mtu::new(u16::MAX.into()),
+                max_mtu: Mtu::new(u16::MAX.into()),
             },
             DEFAULT_INTERFACE_METRIC,
         )

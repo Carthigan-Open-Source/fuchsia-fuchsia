@@ -78,7 +78,7 @@ pub mod pure_ip {
         DynamicPureIpDeviceState, PureIpDevice, PureIpDeviceCreationProperties, PureIpDeviceId,
         PureIpDeviceReceiveFrameMetadata, PureIpDeviceStateContext,
         PureIpDeviceTxQueueFrameMetadata, PureIpHeaderParams, PureIpPrimaryDeviceId,
-        PureIpWeakDeviceId, get_mtu, send_ip_frame, set_mtu,
+        PureIpWeakDeviceId, StaticPureIpDeviceState, get_mtu, send_ip_frame, set_mtu,
     };
 }
 

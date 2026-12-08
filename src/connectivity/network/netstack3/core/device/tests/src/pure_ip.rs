@@ -54,7 +54,7 @@ fn add_remove_pure_ip_device() {
     let mut ctx = FakeCtx::default();
     let mut device_api = ctx.core_api().device::<PureIpDevice>();
     let device = device_api.add_device_with_default_state(
-        PureIpDeviceCreationProperties { mtu: MTU, tx_offload_spec: Default::default() },
+        PureIpDeviceCreationProperties { max_mtu: MTU, tx_offload_spec: Default::default() },
         DEFAULT_INTERFACE_METRIC,
     );
     assert_matches!(device_api.remove_device(device), RemoveResourceResult::Removed(_));
@@ -67,7 +67,7 @@ fn update_tx_queue_config() {
     let mut ctx = FakeCtx::default();
     let mut device_api = ctx.core_api().device::<PureIpDevice>();
     let device = device_api.add_device_with_default_state(
-        PureIpDeviceCreationProperties { mtu: MTU, tx_offload_spec: Default::default() },
+        PureIpDeviceCreationProperties { max_mtu: MTU, tx_offload_spec: Default::default() },
         DEFAULT_INTERFACE_METRIC,
     );
     let mut tx_queue_api = ctx.core_api().transmit_queue::<PureIpDevice>();
@@ -78,7 +78,7 @@ fn update_tx_queue_config() {
 fn receive_frame<I: TestIpExt + IpExt>() {
     let mut ctx = FakeCtx::default();
     let base_device_id = ctx.core_api().device::<PureIpDevice>().add_device_with_default_state(
-        PureIpDeviceCreationProperties { mtu: MTU, tx_offload_spec: Default::default() },
+        PureIpDeviceCreationProperties { max_mtu: MTU, tx_offload_spec: Default::default() },
         DEFAULT_INTERFACE_METRIC,
     );
     let device_id: DeviceId<FakeBindingsCtx> = base_device_id.clone().into();
@@ -142,7 +142,7 @@ fn receive_frame<I: TestIpExt + IpExt>() {
 fn send_frame<I: TestIpExt + IpExt>(tx_queue_config: TransmitQueueConfiguration) {
     let mut ctx = FakeCtx::default();
     let device = ctx.core_api().device::<PureIpDevice>().add_device_with_default_state(
-        PureIpDeviceCreationProperties { mtu: MTU, tx_offload_spec: Default::default() },
+        PureIpDeviceCreationProperties { max_mtu: MTU, tx_offload_spec: Default::default() },
         DEFAULT_INTERFACE_METRIC,
     );
     ctx.test_api().enable_device(&device.clone().into());
@@ -230,7 +230,7 @@ fn available_to_socket_layer<I: TestIpExt + IpExt>() {
         .core_api()
         .device::<PureIpDevice>()
         .add_device_with_default_state(
-            PureIpDeviceCreationProperties { mtu: MTU, tx_offload_spec: Default::default() },
+            PureIpDeviceCreationProperties { max_mtu: MTU, tx_offload_spec: Default::default() },
             DEFAULT_INTERFACE_METRIC,
         )
         .into();
@@ -254,13 +254,18 @@ fn available_to_socket_layer<I: TestIpExt + IpExt>() {
 fn get_set_mtu() {
     const MTU1: Mtu = Mtu::new(1);
     const MTU2: Mtu = Mtu::new(2);
+    const MTU3: Mtu = Mtu::new(3);
 
     let mut ctx = FakeCtx::default();
     let device = ctx.core_api().device::<PureIpDevice>().add_device_with_default_state(
-        PureIpDeviceCreationProperties { mtu: MTU1, tx_offload_spec: Default::default() },
+        PureIpDeviceCreationProperties { max_mtu: MTU2, tx_offload_spec: Default::default() },
         DEFAULT_INTERFACE_METRIC,
     );
+    assert_eq!(pure_ip::get_mtu(&mut ctx.core_ctx(), &device), MTU2);
+    pure_ip::set_mtu(&mut ctx.core_ctx(), &device, MTU1);
     assert_eq!(pure_ip::get_mtu(&mut ctx.core_ctx(), &device), MTU1);
-    pure_ip::set_mtu(&mut ctx.core_ctx(), &device, MTU2);
+    // Regression test for https://fxbug.dev/587977849: setting a pure IP
+    // device's MTU above its initial maximum MTU clamps to the maximum MTU.
+    pure_ip::set_mtu(&mut ctx.core_ctx(), &device, MTU3);
     assert_eq!(pure_ip::get_mtu(&mut ctx.core_ctx(), &device), MTU2);
 }
