@@ -90,10 +90,7 @@ group("tests") {
 
 group("build-only") {
   testonly = true
-  deps = [
-    "bench:build-only",
-    "tests:build-only",
-  ]
+  deps = [ "bench:build-only" ]
 }
 
 group("benchmarks") {
@@ -287,6 +284,10 @@ fuchsia_component_manifest("archivist-for-embedding-manifest") {
 
 fuchsia_component("archivist-for-embedding-component") {
   cm_label = ":archivist-for-embedding-manifest"
+  visibility = [
+    ":*",
+    "//src/diagnostics/archivist/tests/stress-test:*",
+  ]
   deps = [ ":bin" ]
 }
 

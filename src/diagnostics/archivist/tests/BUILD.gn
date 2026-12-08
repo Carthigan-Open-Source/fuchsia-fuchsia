@@ -2,6 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+import("//build/bazel/bazel_test_suite.gni")
 import("//build/components.gni")
 
 group("tests") {
@@ -9,9 +10,10 @@ group("tests") {
   deps = [ "integration:tests" ]
 }
 
-group("build-only") {
-  testonly = true
-  deps = [ "stress-test:build-only" ]
+# Run by //bundles:stress-tests. It lives here because stress-test/ only
+# has a BUILD.bazel.
+bazel_test_suite("bazel_stress_tests") {
+  tests = [ "//src/diagnostics/archivist/tests/stress-test/..." ]
 }
 
 group("ctf-tests") {

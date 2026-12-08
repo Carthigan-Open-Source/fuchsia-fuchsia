@@ -235,6 +235,7 @@ fx_component_manifest(
 fx_component(
     name = "archivist-for-embedding-component",
     compiled_manifest = ":archivist-for-embedding-manifest",
+    visibility = ["//src/diagnostics/archivist/tests/stress-test:__pkg__"],
     deps = [":bin_packaged"],
 )
 
