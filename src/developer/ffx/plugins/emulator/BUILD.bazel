@@ -22,6 +22,7 @@ gn_ffx_test_data(
     ],
     visibility = [
         "//build/bazel/rules/host_tests:__pkg__",
+        "//src/developer/ffx:__pkg__",
         "//src/developer/ffx/build/tests:__pkg__",
     ],
 )

@@ -35,6 +35,8 @@ bazel_action("host_tests") {
   deps = [
     # Expose GN-built ffx and subtools for Bazel host tests (e.g. system-tests).
     "//src/developer/ffx:host_test_data_bazel_inputs($host_toolchain)",
+    "//src/storage/bin/fvm:bazel_input($host_toolchain)",
+    "//zircon/tools/zbi:bazel_input($host_toolchain)",
   ]
 
   copy_outputs = [
