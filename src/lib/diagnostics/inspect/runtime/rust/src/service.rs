@@ -243,7 +243,17 @@ mod tests {
     use fidl_fuchsia_inspect::{TreeNameIteratorMarker, TreeNameIteratorProxy, TreeProxy};
     use fuchsia_async::DurationExt;
     #[cfg(fuchsia_api_level_at_least = "HEAD")]
-    use fuchsia_inspect::reader::ReaderError;
+    use fuchsia_inspect::UintProperty;
+    #[cfg(fuchsia_api_level_at_least = "HEAD")]
+    use fuchsia_inspect::hierarchy::{HierarchyMatcher, MissingValueReason};
+    #[cfg(fuchsia_api_level_at_least = "HEAD")]
+    use fuchsia_inspect::reader::snapshot::SnapshotTree;
+    #[cfg(fuchsia_api_level_at_least = "HEAD")]
+    use fuchsia_inspect::reader::{
+        BlobFilter, BlobMatcher, DiagnosticsHierarchy, PartialNodeHierarchy, ReaderError, read,
+        read_with_timeout,
+    };
+    #[cfg(fuchsia_api_level_less_than = "HEAD")]
     use fuchsia_inspect::reader::{DiagnosticsHierarchy, PartialNodeHierarchy, read_with_timeout};
     use std::sync::Arc;
 
@@ -612,6 +622,310 @@ mod tests {
         release_tx.send(())?;
         let _blob = writer_thread.join().expect("writer thread panicked");
 
+        Ok(())
+    }
+
+    /// Builds a test [`Inspector`] mixing a regular property with external [`BlobProperty`] links
+    /// across root, static child, and lazy child nodes:
+    ///
+    /// ```text
+    /// root:
+    ///   count = 7 (Int)
+    ///   events = b"frozen_cow_payload!" (BlobProperty)
+    ///   power:
+    ///     ring = b"12345" (BlobProperty)
+    ///   lazy (lazy child):
+    ///     lazy_blob = b"lazy" (BlobProperty)
+    /// ```
+    #[cfg(fuchsia_api_level_at_least = "HEAD")]
+    fn test_blob_inspector() -> Inspector {
+        let inspector = Inspector::default();
+        inspector.root().record_int("count", 7);
+        inspector.root().record_blob_property("events", 19, |w| {
+            w.write_at(0, b"frozen_cow_payload!").unwrap();
+        });
+        let child = inspector.root().create_child("power");
+        child.record_blob_property("ring", 5, |w| {
+            w.write_at(0, b"12345").unwrap();
+        });
+        inspector.root().record(child);
+
+        inspector.root().record_lazy_child("lazy", || {
+            async move {
+                let lazy = Inspector::default();
+                lazy.root().record_blob_property("lazy_blob", 4, |w| {
+                    w.write_at(0, b"lazy").unwrap();
+                });
+                Ok(lazy)
+            }
+            .boxed()
+        });
+        inspector
+    }
+
+    #[cfg(fuchsia_api_level_at_least = "HEAD")]
+    #[fuchsia::test]
+    async fn read_tree_proxy_expands_blobs() -> Result<(), Error> {
+        let inspector = test_blob_inspector();
+        for pref in [
+            TreeServerSendPreference::default(),
+            TreeServerSendPreference::DeepCopy,
+            TreeServerSendPreference::Live,
+        ] {
+            let (_server, tree_proxy) = spawn_server_proxy(inspector.clone(), pref);
+            let hierarchy = read(&tree_proxy).await?;
+            assert!(hierarchy.missing.is_empty());
+            assert_data_tree!(hierarchy, root: {
+                count: 7i64,
+                events: b"frozen_cow_payload!".to_vec(),
+                power: {
+                    ring: b"12345".to_vec(),
+                },
+                lazy: {
+                    lazy_blob: b"lazy".to_vec(),
+                },
+            });
+        }
+        Ok(())
+    }
+
+    #[cfg(fuchsia_api_level_at_least = "HEAD")]
+    #[fuchsia::test]
+    async fn tree_proxy_blob_filter_allow_all() -> Result<(), Error> {
+        let inspector = test_blob_inspector();
+        for pref in [
+            TreeServerSendPreference::default(),
+            TreeServerSendPreference::DeepCopy,
+            TreeServerSendPreference::Live,
+        ] {
+            let (_server, tree_proxy) = spawn_server_proxy(inspector.clone(), pref);
+            let unfiltered_hierarchy: DiagnosticsHierarchy =
+                SnapshotTree::try_from_with_timeout_and_blob_filter(
+                    &tree_proxy,
+                    Duration::from_secs(5),
+                    &UintProperty::default(),
+                    BlobFilter::AllowAll,
+                )
+                .await?
+                .try_into()?;
+            assert!(unfiltered_hierarchy.missing.is_empty());
+            assert_data_tree!(unfiltered_hierarchy, root: {
+                count: 7i64,
+                events: b"frozen_cow_payload!".to_vec(),
+                power: {
+                    ring: b"12345".to_vec(),
+                },
+                lazy: {
+                    lazy_blob: b"lazy".to_vec(),
+                },
+            });
+        }
+        Ok(())
+    }
+
+    #[cfg(fuchsia_api_level_at_least = "HEAD")]
+    #[fuchsia::test]
+    async fn tree_proxy_blob_filter_intersect_allow_lists_empty() -> Result<(), Error> {
+        let inspector = test_blob_inspector();
+        for pref in [
+            TreeServerSendPreference::default(),
+            TreeServerSendPreference::DeepCopy,
+            TreeServerSendPreference::Live,
+        ] {
+            let (_server, tree_proxy) = spawn_server_proxy(inspector.clone(), pref);
+
+            // With no allowlist matchers (`BlobFilter::IntersectAllowLists(&[])`), all external
+            // blobs are skipped pre-fetch (matching `BlobFilter::DenyAll`).
+            let empty_intersect: DiagnosticsHierarchy =
+                SnapshotTree::try_from_with_timeout_and_blob_filter(
+                    &tree_proxy,
+                    Duration::from_secs(5),
+                    &UintProperty::default(),
+                    BlobFilter::IntersectAllowLists(&[]),
+                )
+                .await?
+                .try_into()?;
+            assert!(empty_intersect.missing.is_empty());
+            assert_data_tree!(empty_intersect, root: {
+                count: 7i64,
+                power: {},
+                lazy: {},
+            });
+        }
+        Ok(())
+    }
+
+    #[cfg(fuchsia_api_level_at_least = "HEAD")]
+    #[fuchsia::test]
+    async fn tree_proxy_blob_filter_intersect_allow_lists_matchers() -> Result<(), Error> {
+        let inspector = test_blob_inspector();
+        let allowlist =
+            HierarchyMatcher::from_selector_strs(["*:root:events", "*:root/power:ring"])?;
+        let client_matcher =
+            HierarchyMatcher::from_selector_strs(["*:root/power:ring", "*:root/lazy:lazy_blob"])?;
+
+        for pref in [
+            TreeServerSendPreference::default(),
+            TreeServerSendPreference::DeepCopy,
+            TreeServerSendPreference::Live,
+        ] {
+            let (_server, tree_proxy) = spawn_server_proxy(inspector.clone(), pref);
+
+            // - `power/ring` is allowed by BOTH `allowlist` and `client_matcher` -> fetched over
+            //   `OpenBlobChild` and expanded.
+            // - `events` is allowed by `allowlist` but NOT `client_matcher` -> skipped pre-fetch.
+            // - `lazy/lazy_blob` is allowed by `client_matcher` but NOT `allowlist` -> skipped
+            //   pre-fetch.
+            // - Non-blob properties (`count`) and lazy child nodes (`lazy`) are still loaded
+            //   because `BlobFilter` applies only to external blob links.
+            let filtered: DiagnosticsHierarchy =
+                SnapshotTree::try_from_with_timeout_and_blob_filter(
+                    &tree_proxy,
+                    Duration::from_secs(5),
+                    &UintProperty::default(),
+                    BlobFilter::IntersectAllowLists(&[
+                        BlobMatcher::from(&allowlist),
+                        BlobMatcher(&client_matcher),
+                    ]),
+                )
+                .await?
+                .try_into()?;
+            assert!(filtered.missing.is_empty());
+            assert_data_tree!(filtered, root: {
+                count: 7i64,
+                power: {
+                    ring: b"12345".to_vec(),
+                },
+                lazy: {},
+            });
+        }
+        Ok(())
+    }
+
+    #[cfg(fuchsia_api_level_at_least = "HEAD")]
+    #[fuchsia::test]
+    async fn tree_proxy_blob_filter_deny_all() -> Result<(), Error> {
+        let inspector = test_blob_inspector();
+        for pref in [
+            TreeServerSendPreference::default(),
+            TreeServerSendPreference::DeepCopy,
+            TreeServerSendPreference::Live,
+        ] {
+            let (_server, tree_proxy) = spawn_server_proxy(inspector.clone(), pref);
+
+            // `BlobFilter::DenyAll` skips all external blobs (`events`, `power/ring`, and
+            // `lazy/lazy_blob`) pre-fetch while preserving regular nodes and properties.
+            let no_blobs: DiagnosticsHierarchy =
+                SnapshotTree::try_from_with_timeout_and_blob_filter(
+                    &tree_proxy,
+                    Duration::from_secs(5),
+                    &UintProperty::default(),
+                    BlobFilter::DenyAll,
+                )
+                .await?
+                .try_into()?;
+            assert!(no_blobs.missing.is_empty());
+            assert_data_tree!(no_blobs, root: {
+                count: 7i64,
+                power: {},
+                lazy: {},
+            });
+        }
+        Ok(())
+    }
+
+    #[cfg(fuchsia_api_level_at_least = "HEAD")]
+    #[fuchsia::test]
+    async fn tree_proxy_blob_filter_skips_locked_unselected_blob() -> Result<(), Error> {
+        let inspector = Inspector::default();
+        let events_blob = inspector.root().create_blob_property("events", 19);
+        events_blob.write_at(0, b"frozen_cow_payload!")?;
+        let child = inspector.root().create_child("power");
+        child.record_blob_property("ring", 5, |w| {
+            w.write_at(0, b"12345").unwrap();
+        });
+        inspector.root().record(child);
+
+        // Hold an active write lock on `events` across all `TreeServerSendPreference` modes so any
+        // `OpenBlobChild("events-0")` IPC fails with `ZX_ERR_UNAVAILABLE`.
+        let (locked_tx, locked_rx) = futures::channel::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let writer_thread = std::thread::spawn(move || {
+            let _ = events_blob.atomic_write(|_| {
+                locked_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            });
+            events_blob
+        });
+        locked_rx.await?;
+
+        let matcher = HierarchyMatcher::from_selector_strs(["*:root/power:ring"])?;
+        for pref in [
+            TreeServerSendPreference::default(),
+            TreeServerSendPreference::DeepCopy,
+            TreeServerSendPreference::Live,
+        ] {
+            let (_server, tree_proxy) = spawn_server_proxy(inspector.clone(), pref);
+
+            // When `events` is selected (`BlobFilter::AllowAll`), `OpenBlobChild` hits the active
+            // write lock and records `MissingValueReason::LinkParseFailure` on `missing`.
+            let unfiltered_hierarchy: DiagnosticsHierarchy =
+                SnapshotTree::try_from_with_timeout_and_blob_filter(
+                    &tree_proxy,
+                    Duration::from_secs(5),
+                    &UintProperty::default(),
+                    BlobFilter::AllowAll,
+                )
+                .await?
+                .try_into()?;
+            assert_eq!(unfiltered_hierarchy.missing.len(), 1);
+            assert_eq!(unfiltered_hierarchy.missing[0].name, "events");
+            assert_eq!(
+                unfiltered_hierarchy.missing[0].reason,
+                MissingValueReason::LinkParseFailure
+            );
+            assert_data_tree!(unfiltered_hierarchy, root: {
+                power: {
+                    ring: b"12345".to_vec(),
+                },
+            });
+
+            // When `events` is excluded by `BlobFilter::IntersectAllowLists` or
+            // `BlobFilter::DenyAll`, it is skipped before sending `OpenBlobChild` and `missing`
+            // remains empty.
+            let filtered: DiagnosticsHierarchy =
+                SnapshotTree::try_from_with_timeout_and_blob_filter(
+                    &tree_proxy,
+                    Duration::from_secs(5),
+                    &UintProperty::default(),
+                    BlobFilter::IntersectAllowLists(&[BlobMatcher(&matcher)]),
+                )
+                .await?
+                .try_into()?;
+            assert!(filtered.missing.is_empty());
+            assert_data_tree!(filtered, root: {
+                power: {
+                    ring: b"12345".to_vec(),
+                },
+            });
+
+            let no_blobs: DiagnosticsHierarchy =
+                SnapshotTree::try_from_with_timeout_and_blob_filter(
+                    &tree_proxy,
+                    Duration::from_secs(5),
+                    &UintProperty::default(),
+                    BlobFilter::DenyAll,
+                )
+                .await?
+                .try_into()?;
+            assert!(no_blobs.missing.is_empty());
+            assert_data_tree!(no_blobs, root: {
+                power: {},
+            });
+        }
+
+        release_tx.send(())?;
+        let _events_blob = writer_thread.join().expect("writer thread panicked");
         Ok(())
     }
 

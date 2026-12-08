@@ -56,6 +56,7 @@ rustc_library("fuchsia-inspect") {
   sources += [
     "src/health.rs",
     "src/lib.rs",
+    "src/reader/blob_children_reader.rs",
     "src/reader/error.rs",
     "src/reader/mod.rs",
     "src/reader/readable_tree.rs",
