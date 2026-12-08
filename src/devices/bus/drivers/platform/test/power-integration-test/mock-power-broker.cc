@@ -11,6 +11,8 @@
 #include <lib/sys/cpp/outgoing_directory.h>
 #include <lib/syslog/cpp/macros.h>
 
+#include <memory>
+
 #include "lib/async/dispatcher.h"
 #include "lib/fit/internal/result.h"
 
@@ -22,13 +24,12 @@ using fdf_power::testing::FidlBoundServer;
 class PowerElement {
  public:
   explicit PowerElement(async_dispatcher_t* dispatcher,
-                        fidl::ServerEnd<fuchsia_power_broker::ElementControl> ec,
-                        fidl::ServerEnd<fuchsia_power_broker::Lessor> less)
-      : element_control_(dispatcher, std::move(ec)), lessor_(std::move(less)) {}
+                        fidl::ServerEnd<fuchsia_power_broker::ElementControl> ec)
+      : element_control_(
+            std::make_unique<FidlBoundServer<FakeElementControl>>(dispatcher, std::move(ec))) {}
 
  private:
-  FidlBoundServer<FakeElementControl> element_control_;
-  fidl::ServerEnd<fuchsia_power_broker::Lessor> lessor_;
+  std::unique_ptr<FidlBoundServer<FakeElementControl>> element_control_;
 };
 
 class Topology : public fidl::Server<fuchsia_power_broker::Topology>,
@@ -41,8 +42,9 @@ class Topology : public fidl::Server<fuchsia_power_broker::Topology>,
                   << req.element_name().value().c_str() << "'";
 
     ZX_ASSERT(dispatcher_ != nullptr);
-    clients_.emplace_back(dispatcher_, std::move(req.element_control().value()),
-                          std::move(req.lessor_channel().value()));
+    if (req.element_control().has_value()) {
+      clients_.emplace_back(dispatcher_, std::move(req.element_control().value()));
+    }
 
     std::string element_name(req.element_name().value().data(),
                              req.element_name().value().length());

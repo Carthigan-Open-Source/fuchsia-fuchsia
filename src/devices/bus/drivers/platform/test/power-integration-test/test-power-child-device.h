@@ -5,7 +5,6 @@
 #ifndef SRC_DEVICES_BUS_DRIVERS_PLATFORM_TEST_POWER_INTEGRATION_TEST_TEST_POWER_CHILD_DEVICE_H_
 #define SRC_DEVICES_BUS_DRIVERS_PLATFORM_TEST_POWER_INTEGRATION_TEST_TEST_POWER_CHILD_DEVICE_H_
 
-#include <fidl/fuchsia.power.broker/cpp/fidl.h>
 #include <lib/driver/component/cpp/driver_base2.h>
 
 namespace fake_child_device {
@@ -21,7 +20,6 @@ class FakeChild : public fdf::DriverBase2 {
  private:
   fidl::WireSyncClient<fuchsia_driver_framework::Node> node_;
   fidl::WireSyncClient<fuchsia_driver_framework::NodeController> controller_;
-  fidl::ClientEnd<fuchsia_power_broker::Lessor> lessor_;
 };
 }  // namespace fake_child_device
 

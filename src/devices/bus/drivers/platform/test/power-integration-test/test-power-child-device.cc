@@ -6,6 +6,7 @@
 
 #include <fidl/fuchsia.hardware.platform.device/cpp/fidl.h>
 #include <fidl/fuchsia.hardware.power/cpp/fidl.h>
+#include <fidl/fuchsia.power.broker/cpp/fidl.h>
 #include <lib/driver/component/cpp/driver_export2.h>
 #include <lib/driver/power/cpp/element-description-builder.h>
 #include <lib/driver/power/cpp/power-support.h>
@@ -63,8 +64,6 @@ zx::result<> FakeChild::Start(fdf::DriverContext context) {
     if (!add_result.is_ok()) {
       return zx::error(ZX_ERR_INTERNAL);
     }
-
-    lessor_ = std::move(description.lessor_client.value());
   }
   return zx::ok();
 }
