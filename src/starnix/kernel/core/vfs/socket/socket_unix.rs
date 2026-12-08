@@ -135,7 +135,8 @@ struct UnixSocketInner {
     ///
     /// Bound `SOCK_DGRAM` sockets stay `Disconnected` even when senders `connect()` to them, so
     /// `inner.peer()` is `None` (or points elsewhere). Tracking connected senders here lets
-    /// `read_and_append()`, `set_messages_capacity()`, and `close()` wake them on `POLLOUT`.
+    /// `with_write_space_notify()` (via `read_and_append()`, `read_seqpacket_or_eof()`, and
+    /// `set_messages_capacity()`) and `close()` wake them on `POLLOUT`.
     write_waiters: FxHashSet<WeakWaitQueue>,
 
     /// The address that this socket has been bound to, if it has been bound.
@@ -460,7 +461,8 @@ impl UnixSocket {
         LockedUnixSocketPair::lock(self, peer)
     }
 
-    fn is_listening(&self, _socket: &Socket) -> bool {
+    /// Returns whether this socket is currently listening for incoming connections.
+    pub fn is_listening(&self) -> bool {
         matches!(self.lock().state, UnixSocketState::Listening(_))
     }
 
@@ -472,18 +474,32 @@ impl UnixSocket {
         self.lock().receive_capacity = requested_capacity.clamp(SOCK_MIN_RCVBUF, SOCKET_MAX_SIZE);
     }
 
-    fn set_messages_capacity(&self, socket_type: SocketType, requested_capacity: usize) {
-        let targets = {
+    /// Runs `operation` while holding `self.lock()` and wakes peer/datagram `POLLOUT` waiters
+    /// after releasing the lock whenever the operation increased available queue capacity.
+    fn with_write_space_notify<R>(
+        &self,
+        socket_type: SocketType,
+        operation: impl FnOnce(&mut UnixSocketInner) -> R,
+    ) -> R {
+        let (result, targets) = {
             let mut inner = self.lock();
             let available_before = inner.messages.available_capacity();
-            inner.set_capacity(requested_capacity);
-            (inner.messages.available_capacity() > available_before)
+            let result = operation(&mut inner);
+            let targets = (inner.messages.available_capacity() > available_before)
                 .then(|| inner.take_write_space_targets(socket_type))
-                .flatten()
+                .flatten();
+            (result, targets)
         };
         if let Some(targets) = targets {
             self.notify_write_space(targets);
         }
+        result
+    }
+
+    fn set_messages_capacity(&self, socket_type: SocketType, requested_capacity: usize) {
+        self.with_write_space_notify(socket_type, |inner| {
+            inner.set_capacity(requested_capacity);
+        });
     }
 
     fn get_send_capacity(&self) -> usize {
@@ -596,8 +612,61 @@ impl UnixSocket {
         inner.bpf_program = program;
     }
 
-    fn peer_cred(&self) -> Option<ucred> {
-        self.lock().credentials.clone()
+    /// Returns the `SO_PEERCRED` credentials recorded on this socket: the peer's credentials for a
+    /// connected socket, or the listener's own credentials for a listening socket.
+    pub fn peer_cred(&self) -> Option<ucred> {
+        self.lock().credentials
+    }
+
+    fn resolve_security_state(current_task: &CurrentTask, read_info: &mut MessageReadInfo) {
+        if let Some(security_token) = read_info.security_state.take() {
+            if let Some(context) =
+                security::security_token_to_context_with_nul(current_task, security_token)
+            {
+                read_info
+                    .ancillary_data
+                    .push(AncillaryData::Unix(UnixControlData::Security(context.into())));
+            }
+        }
+    }
+
+    /// Non-blockingly reads a single `AF_UNIX` `SOCK_SEQPACKET` datagram or returns `Ok(None)` on
+    /// empty-queue peer EOF, distinguishing a 0-byte datagram (`Ok(Some(info))`) from peer
+    /// shutdown (`Ok(None)`).
+    ///
+    /// # Errors
+    /// - `EAFNOSUPPORT`: `socket` is not a `UnixSocket`.
+    /// - `EPROTOTYPE`: `socket` is not `SocketType::SeqPacket`.
+    /// - `EACCES`: denied by the LSM/SELinux `recvmsg` hook.
+    /// - `ENOTCONN`: the socket is not connected (e.g., unconnected or listening).
+    /// - `EAGAIN`: the queue is empty and the peer is still open.
+    /// - `ECONNRESET`: the peer closed with unread data pending (consumed once; subsequent reads
+    ///   return `Ok(None)`).
+    /// - `EFAULT`: copying the dequeued payload into `data` faulted (after waking `POLLOUT`).
+    pub fn read_seqpacket_or_eof(
+        socket: &Socket,
+        current_task: &CurrentTask,
+        data: &mut dyn OutputBuffer,
+    ) -> Result<Option<MessageReadInfo>, Errno> {
+        let unix_socket =
+            socket.downcast_socket::<UnixSocket>().ok_or_else(|| errno!(EAFNOSUPPORT))?;
+        if socket.socket_type != SocketType::SeqPacket {
+            return error!(EPROTOTYPE);
+        }
+        security::check_socket_recvmsg_access(current_task, socket)?;
+        // Wake the peer with POLLOUT whenever dequeuing freed queue capacity (even if the
+        // caller passed a 0-byte output buffer or failed while copying to userspace).
+        let result = unix_socket.with_write_space_notify(socket.socket_type, |inner| {
+            if !matches!(inner.state, UnixSocketState::Connected(_)) {
+                return error!(ENOTCONN);
+            }
+            inner.read_or_eof(data, socket.socket_type, SocketMessageFlags::empty())
+        });
+        let Some(mut read_info) = result? else {
+            return Ok(None);
+        };
+        Self::resolve_security_state(current_task, &mut read_info);
+        Ok(Some(read_info))
     }
 
     pub fn bind_socket_to_node(
@@ -855,28 +924,10 @@ impl SocketOps for UnixSocket {
         data: &mut dyn OutputBuffer,
         flags: SocketMessageFlags,
     ) -> Result<bool, Errno> {
-        let (result, targets) = {
-            let mut inner = self.lock();
-            let available_before = inner.messages.available_capacity();
-            let result = inner.read_and_append(read_info, data, socket.socket_type, flags);
-            let targets = (inner.messages.available_capacity() > available_before)
-                .then(|| inner.take_write_space_targets(socket.socket_type))
-                .flatten();
-            (result, targets)
-        };
-        if let Some(targets) = targets {
-            self.notify_write_space(targets);
-        }
-        let can_coalesce = result?;
-        if let Some(security_token) = read_info.security_state.take() {
-            if let Some(context) =
-                security::security_token_to_context_with_nul(current_task, security_token)
-            {
-                read_info
-                    .ancillary_data
-                    .push(AncillaryData::Unix(UnixControlData::Security(context.into())));
-            }
-        }
+        let can_coalesce = self.with_write_space_notify(socket.socket_type, |inner| {
+            inner.read_and_append(read_info, data, socket.socket_type, flags)
+        })?;
+        Self::resolve_security_state(current_task, read_info);
         Ok(can_coalesce)
     }
 
@@ -1284,7 +1335,7 @@ impl SocketOps for UnixSocket {
                 SO_ACCEPTCONN =>
                 {
                     #[allow(clippy::bool_to_int_with_if)]
-                    Ok(if self.is_listening(socket) { 1u32 } else { 0u32 }.to_ne_bytes().to_vec())
+                    Ok(if self.is_listening() { 1u32 } else { 0u32 }.to_ne_bytes().to_vec())
                 }
                 SO_SNDBUF => Ok((self.get_send_capacity() as socklen_t).to_ne_bytes().to_vec()),
                 SO_RCVBUF => Ok((self.get_receive_capacity() as socklen_t).to_ne_bytes().to_vec()),
@@ -1437,22 +1488,17 @@ impl UnixSocketInner {
         }
     }
 
-    /// Reads the the contents of this socket into `InputBuffer`.
+    /// Reads the contents of this socket into `data`, returning `Ok(None)` when the queue is empty
+    /// and the read half has been shut down (EOF).
     ///
     /// Will stop reading if a message with ancillary data is encountered (after the message with
     /// ancillary data has been read).
-    ///
-    /// # Parameters
-    /// - `data`: The `OutputBuffer` to write the data to.
-    ///
-    /// Returns the number of bytes that were read into the buffer, and any ancillary data that was
-    /// read from the socket.
-    fn read(
+    fn read_or_eof(
         &mut self,
         data: &mut dyn OutputBuffer,
         socket_type: SocketType,
         flags: SocketMessageFlags,
-    ) -> Result<MessageReadInfo, Errno> {
+    ) -> Result<Option<MessageReadInfo>, Errno> {
         // On Linux, `SOCK_SEQPACKET` reports and clears any pending socket error before
         // dequeuing buffered messages, whereas `SOCK_STREAM` drains buffered data first.
         if socket_type == SocketType::SeqPacket {
@@ -1478,6 +1524,7 @@ impl UnixSocketInner {
             if !self.is_read_shutdown {
                 return error!(EAGAIN);
             }
+            return Ok(None);
         }
 
         if self.passcred.is_enabled() {
@@ -1494,7 +1541,26 @@ impl UnixSocketInner {
             info.security_state = None;
         }
 
-        Ok(info)
+        Ok(Some(info))
+    }
+
+    /// Reads the contents of this socket into `data`.
+    ///
+    /// Will stop reading if a message with ancillary data is encountered (after the message with
+    /// ancillary data has been read).
+    ///
+    /// # Parameters
+    /// - `data`: The `OutputBuffer` to write the data to.
+    ///
+    /// Returns the number of bytes that were read into the buffer, and any ancillary data that was
+    /// read from the socket.
+    fn read(
+        &mut self,
+        data: &mut dyn OutputBuffer,
+        socket_type: SocketType,
+        flags: SocketMessageFlags,
+    ) -> Result<MessageReadInfo, Errno> {
+        self.read_or_eof(data, socket_type, flags).map(Option::unwrap_or_default)
     }
 
     fn read_and_append(
@@ -2573,51 +2639,48 @@ mod tests {
         .await;
     }
 
+    #[derive(Debug)]
+    struct FaultingOutputBuffer {
+        available: usize,
+    }
+
+    impl Buffer for FaultingOutputBuffer {
+        fn segments_count(&self) -> Result<usize, Errno> {
+            error!(ENOTSUP)
+        }
+
+        fn peek_each_segment(
+            &mut self,
+            _callback: &mut PeekBufferSegmentsCallback<'_>,
+        ) -> Result<(), Errno> {
+            error!(ENOTSUP)
+        }
+    }
+
+    impl OutputBuffer for FaultingOutputBuffer {
+        fn write_each(&mut self, _callback: &mut OutputBufferCallback<'_>) -> Result<usize, Errno> {
+            error!(EFAULT)
+        }
+
+        fn available(&self) -> usize {
+            self.available
+        }
+
+        fn bytes_written(&self) -> usize {
+            0
+        }
+
+        fn zero(&mut self) -> Result<usize, Errno> {
+            error!(EFAULT)
+        }
+
+        unsafe fn advance(&mut self, _length: usize) -> Result<(), Errno> {
+            error!(EFAULT)
+        }
+    }
+
     #[::fuchsia::test]
     async fn test_datagram_read_efault_wakes_pollout() {
-        #[derive(Debug)]
-        struct FaultingOutputBuffer {
-            available: usize,
-        }
-
-        impl Buffer for FaultingOutputBuffer {
-            fn segments_count(&self) -> Result<usize, Errno> {
-                error!(ENOTSUP)
-            }
-
-            fn peek_each_segment(
-                &mut self,
-                _callback: &mut PeekBufferSegmentsCallback<'_>,
-            ) -> Result<(), Errno> {
-                error!(ENOTSUP)
-            }
-        }
-
-        impl OutputBuffer for FaultingOutputBuffer {
-            fn write_each(
-                &mut self,
-                _callback: &mut OutputBufferCallback<'_>,
-            ) -> Result<usize, Errno> {
-                error!(EFAULT)
-            }
-
-            fn available(&self) -> usize {
-                self.available
-            }
-
-            fn bytes_written(&self) -> usize {
-                0
-            }
-
-            fn zero(&mut self) -> Result<usize, Errno> {
-                error!(EFAULT)
-            }
-
-            unsafe fn advance(&mut self, _length: usize) -> Result<(), Errno> {
-                error!(EFAULT)
-            }
-        }
-
         spawn_kernel_and_run(async |current_task| {
             let server = create_dgram_socket_with_capacity(current_task, SOCK_MIN_SNDBUF);
             let client = create_dgram_socket(current_task);
@@ -3323,6 +3386,389 @@ mod tests {
             assert!(
                 !receiver.query_events(current_task).expect("query").contains(FdEvents::POLLIN)
             );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_seqpacket_zero_byte_message_vs_eof() {
+        spawn_kernel_and_run(async |current_task| {
+            let (sender_file, receiver_file) = UnixSocket::new_pair(
+                current_task,
+                SocketDomain::Unix,
+                SocketType::SeqPacket,
+                OpenFlags::RDWR,
+            )
+            .expect("new_pair seqpacket");
+            let sender = Socket::get_from_file(&sender_file).expect("sender socket");
+            let receiver = Socket::get_from_file(&receiver_file).expect("receiver socket");
+
+            // Empty queue while the peer is still open must return EAGAIN.
+            let mut output_buffer = VecOutputBuffer::new(16);
+            assert_eq!(
+                UnixSocket::read_seqpacket_or_eof(receiver, current_task, &mut output_buffer)
+                    .map(|info| info.is_some()),
+                error!(EAGAIN)
+            );
+
+            // Reading a normal non-empty payload must return its byte counts and payload contents.
+            let mut payload_input = VecInputBuffer::new(b"hello");
+            assert_eq!(
+                sender
+                    .write(current_task, &mut payload_input, &mut None, &mut Vec::new())
+                    .expect("non-empty seqpacket write"),
+                5
+            );
+            assert!(
+                receiver
+                    .query_events(current_task)
+                    .expect("query_events after payload write")
+                    .contains(FdEvents::POLLIN)
+            );
+            let payload_frame =
+                UnixSocket::read_seqpacket_or_eof(receiver, current_task, &mut output_buffer)
+                    .expect("read non-empty frame")
+                    .expect("non-empty frame must be Some");
+            assert_eq!(payload_frame.bytes_read, 5);
+            assert_eq!(payload_frame.message_length, 5);
+            assert_eq!(output_buffer.data(), b"hello");
+            output_buffer.reset();
+            assert!(
+                !receiver
+                    .query_events(current_task)
+                    .expect("query_events after consuming non-empty frame")
+                    .contains(FdEvents::POLLIN)
+            );
+
+            // Reading a 0-byte frame while the peer remains open must return Some, clear POLLIN,
+            // and return EAGAIN on a subsequent read.
+            let mut empty_input = VecInputBuffer::new(&[]);
+            assert_eq!(
+                sender
+                    .write(current_task, &mut empty_input, &mut None, &mut Vec::new())
+                    .expect("0-byte seqpacket write while open"),
+                0
+            );
+            assert!(
+                receiver
+                    .query_events(current_task)
+                    .expect("query_events after open 0-byte write")
+                    .contains(FdEvents::POLLIN)
+            );
+            let open_frame =
+                UnixSocket::read_seqpacket_or_eof(receiver, current_task, &mut output_buffer)
+                    .expect("read open 0-byte frame")
+                    .expect("open 0-byte frame must be Some");
+            assert_eq!(open_frame.bytes_read, 0);
+            assert_eq!(open_frame.message_length, 0);
+            assert!(
+                !receiver
+                    .query_events(current_task)
+                    .expect("query_events after consuming open 0-byte frame")
+                    .contains(FdEvents::POLLIN)
+            );
+            assert_eq!(
+                UnixSocket::read_seqpacket_or_eof(receiver, current_task, &mut output_buffer)
+                    .map(|info| info.is_some()),
+                error!(EAGAIN)
+            );
+
+            // Queue another 0-byte frame and close the sender; first read returns Some(frame),
+            // second read returns Ok(None) for peer EOF.
+            let mut empty_input = VecInputBuffer::new(&[]);
+            assert_eq!(
+                sender
+                    .write(current_task, &mut empty_input, &mut None, &mut Vec::new())
+                    .expect("0-byte seqpacket write before close"),
+                0
+            );
+            assert!(
+                receiver
+                    .query_events(current_task)
+                    .expect("query_events")
+                    .contains(FdEvents::POLLIN)
+            );
+
+            sender.close(current_task);
+
+            let first =
+                UnixSocket::read_seqpacket_or_eof(receiver, current_task, &mut output_buffer)
+                    .expect("read queued 0-byte frame")
+                    .expect("0-byte frame must be Some");
+            assert_eq!(first.bytes_read, 0);
+            assert_eq!(first.message_length, 0);
+
+            let second =
+                UnixSocket::read_seqpacket_or_eof(receiver, current_task, &mut output_buffer)
+                    .expect("read subsequent EOF");
+            assert!(second.is_none());
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_seqpacket_read_or_eof_eafnosupport_for_non_unix() {
+        spawn_kernel_and_run(async |current_task| {
+            let non_unix_socket = Socket::new(
+                current_task,
+                SocketDomain::Vsock,
+                SocketType::SeqPacket,
+                SocketProtocol::default(),
+                false,
+            )
+            .expect("non-unix socket");
+            let mut output_buffer = VecOutputBuffer::new(16);
+            assert_eq!(
+                UnixSocket::read_seqpacket_or_eof(
+                    &non_unix_socket,
+                    current_task,
+                    &mut output_buffer
+                )
+                .map(|info| info.is_some()),
+                error!(EAFNOSUPPORT)
+            );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_seqpacket_read_or_eof_eprototype_for_non_seqpacket() {
+        spawn_kernel_and_run(async |current_task| {
+            for socket_type in [SocketType::Stream, SocketType::Datagram] {
+                let (_sender_file, receiver_file) = UnixSocket::new_pair(
+                    current_task,
+                    SocketDomain::Unix,
+                    socket_type,
+                    OpenFlags::RDWR,
+                )
+                .expect("new_pair non-seqpacket");
+                let receiver = Socket::get_from_file(&receiver_file).expect("receiver socket");
+                let mut output_buffer = VecOutputBuffer::new(16);
+                assert_eq!(
+                    UnixSocket::read_seqpacket_or_eof(receiver, current_task, &mut output_buffer)
+                        .map(|info| info.is_some()),
+                    error!(EPROTOTYPE)
+                );
+            }
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_seqpacket_read_or_eof_enotconn_when_unconnected_or_listening() {
+        spawn_kernel_and_run(async |current_task| {
+            let socket = Socket::new(
+                current_task,
+                SocketDomain::Unix,
+                SocketType::SeqPacket,
+                SocketProtocol::default(),
+                false,
+            )
+            .expect("unconnected seqpacket socket");
+            let unix_socket = downcast_socket_to_unix(&socket);
+            assert!(!unix_socket.is_listening());
+            let mut output_buffer = VecOutputBuffer::new(16);
+            assert_eq!(
+                UnixSocket::read_seqpacket_or_eof(&socket, current_task, &mut output_buffer)
+                    .map(|info| info.is_some()),
+                error!(ENOTCONN)
+            );
+
+            socket
+                .bind(current_task, SocketAddress::Unix(b"\0seqpacket_enotconn_listen".into()))
+                .expect("bind");
+            socket.listen(current_task, 4).expect("listen");
+            assert!(unix_socket.is_listening());
+            assert_eq!(
+                UnixSocket::read_seqpacket_or_eof(&socket, current_task, &mut output_buffer)
+                    .map(|info| info.is_some()),
+                error!(ENOTCONN)
+            );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_seqpacket_read_or_eof_notifies_peer_pollout_on_zero_byte_and_faulting_buffer() {
+        spawn_kernel_and_run(async |current_task| {
+            let (sender_file, receiver_file) = UnixSocket::new_pair(
+                current_task,
+                SocketDomain::Unix,
+                SocketType::SeqPacket,
+                OpenFlags::RDWR,
+            )
+            .expect("new_pair seqpacket");
+            let sender = Socket::get_from_file(&sender_file).expect("sender socket");
+            let receiver = Socket::get_from_file(&receiver_file).expect("receiver socket");
+
+            let mut non_empty_in = VecInputBuffer::new(b"frame");
+            assert_eq!(
+                sender
+                    .write(current_task, &mut non_empty_in, &mut None, &mut Vec::new())
+                    .expect("non-empty seqpacket write"),
+                5
+            );
+
+            let poll_waiter = Waiter::new();
+            let _canceler = sender.wait_async(
+                current_task,
+                &poll_waiter,
+                FdEvents::POLLOUT,
+                EventHandler::None,
+            );
+            assert_eq!(
+                poll_waiter.wait_until(current_task, zx::MonotonicInstant::ZERO),
+                error!(ETIMEDOUT)
+            );
+
+            // Passing a 0-byte output buffer copies 0 bytes, yet still dequeues the 5-byte frame
+            // and notifies the peer with POLLOUT.
+            let mut zero_out = VecOutputBuffer::new(0);
+            let info = UnixSocket::read_seqpacket_or_eof(receiver, current_task, &mut zero_out)
+                .expect("read truncated frame")
+                .expect("frame must be Some");
+            assert_eq!(info.bytes_read, 0);
+            assert_eq!(info.message_length, 5);
+            assert_eq!(poll_waiter.wait_until(current_task, zx::MonotonicInstant::ZERO), Ok(()));
+
+            // A faulting output buffer also pops the frame and frees queue capacity, so it must
+            // notify the peer with POLLOUT before propagating EFAULT.
+            let mut second_frame = VecInputBuffer::new(b"fault");
+            assert_eq!(
+                sender
+                    .write(current_task, &mut second_frame, &mut None, &mut Vec::new())
+                    .expect("second seqpacket write"),
+                5
+            );
+            let fault_waiter = Waiter::new();
+            let _fault_canceler = sender.wait_async(
+                current_task,
+                &fault_waiter,
+                FdEvents::POLLOUT,
+                EventHandler::None,
+            );
+            assert_eq!(
+                fault_waiter.wait_until(current_task, zx::MonotonicInstant::ZERO),
+                error!(ETIMEDOUT)
+            );
+
+            let mut faulting_output = FaultingOutputBuffer { available: 16 };
+            assert_eq!(
+                UnixSocket::read_seqpacket_or_eof(receiver, current_task, &mut faulting_output)
+                    .map(|info| info.is_some()),
+                error!(EFAULT)
+            );
+            assert_eq!(fault_waiter.wait_until(current_task, zx::MonotonicInstant::ZERO), Ok(()));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_seqpacket_read_or_eof_peer_close_with_unread_data_returns_econnreset() {
+        spawn_kernel_and_run(async |current_task| {
+            let (sender_file, receiver_file) = UnixSocket::new_pair(
+                current_task,
+                SocketDomain::Unix,
+                SocketType::SeqPacket,
+                OpenFlags::RDWR,
+            )
+            .expect("new_pair seqpacket");
+            let sender = Socket::get_from_file(&sender_file).expect("sender socket");
+            let receiver = Socket::get_from_file(&receiver_file).expect("receiver socket");
+
+            // Queue an unread non-empty frame on `sender`, then close `sender` so `receiver`
+            // observes ECONNRESET once followed by EOF (`Ok(None)`).
+            let mut unread_input = VecInputBuffer::new(b"unread");
+            assert_eq!(
+                receiver
+                    .write(current_task, &mut unread_input, &mut None, &mut Vec::new())
+                    .expect("non-empty seqpacket write"),
+                6
+            );
+            sender.close(current_task);
+
+            let mut output_buffer = VecOutputBuffer::new(16);
+            assert_eq!(
+                UnixSocket::read_seqpacket_or_eof(receiver, current_task, &mut output_buffer)
+                    .map(|info| info.is_some()),
+                error!(ECONNRESET)
+            );
+            assert!(
+                UnixSocket::read_seqpacket_or_eof(receiver, current_task, &mut output_buffer)
+                    .expect("EOF after ECONNRESET")
+                    .is_none()
+            );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_unix_socket_peer_cred_states() {
+        spawn_kernel_and_run(async |current_task| {
+            let expected_credentials = current_task.current_ucred();
+            let listener_socket = Socket::new(
+                current_task,
+                SocketDomain::Unix,
+                SocketType::SeqPacket,
+                SocketProtocol::default(),
+                false,
+            )
+            .expect("listener socket");
+            assert_eq!(downcast_socket_to_unix(&listener_socket).peer_cred(), None);
+
+            listener_socket
+                .bind(current_task, SocketAddress::Unix(b"\0unix_peer_cred_states".into()))
+                .expect("bind");
+            listener_socket.listen(current_task, 4).expect("listen");
+            let listener_credentials = downcast_socket_to_unix(&listener_socket)
+                .peer_cred()
+                .expect("listening socket must expose listener credentials");
+            assert_eq!(listener_credentials.pid, expected_credentials.pid);
+            assert_eq!(listener_credentials.uid, expected_credentials.uid);
+            assert_eq!(listener_credentials.gid, expected_credentials.gid);
+
+            let connecting_socket = Socket::new(
+                current_task,
+                SocketDomain::Unix,
+                SocketType::SeqPacket,
+                SocketProtocol::default(),
+                false,
+            )
+            .expect("connecting socket");
+            connecting_socket
+                .ops
+                .connect(
+                    &connecting_socket,
+                    current_task,
+                    SocketPeer::Handle(listener_socket.clone()),
+                )
+                .expect("connect");
+            let accepted_socket = listener_socket.accept(current_task).expect("accept");
+            for connected_socket in [&connecting_socket, &accepted_socket] {
+                let peer_credentials = downcast_socket_to_unix(connected_socket)
+                    .peer_cred()
+                    .expect("connected socket must expose peer credentials");
+                assert_eq!(peer_credentials.pid, expected_credentials.pid);
+                assert_eq!(peer_credentials.uid, expected_credentials.uid);
+                assert_eq!(peer_credentials.gid, expected_credentials.gid);
+            }
+
+            let (pair_left_file, pair_right_file) = UnixSocket::new_pair(
+                current_task,
+                SocketDomain::Unix,
+                SocketType::SeqPacket,
+                OpenFlags::RDWR,
+            )
+            .expect("new_pair seqpacket");
+            for pair_file in [&pair_left_file, &pair_right_file] {
+                let pair_socket = Socket::get_from_file(pair_file).expect("pair socket");
+                let peer_credentials = downcast_socket_to_unix(pair_socket)
+                    .peer_cred()
+                    .expect("socketpair socket must expose peer credentials");
+                assert_eq!(peer_credentials.pid, expected_credentials.pid);
+                assert_eq!(peer_credentials.uid, expected_credentials.uid);
+                assert_eq!(peer_credentials.gid, expected_credentials.gid);
+            }
         })
         .await;
     }
