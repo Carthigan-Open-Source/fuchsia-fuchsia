@@ -117,12 +117,12 @@ def rustdoc_compile_action(
     if hasattr(ctx.files, "markdown_css"):
         html_input_files.extend(ctx.files.markdown_css)
 
+    # Always disable `extra_rustc_flags_feature` on `cc_toolchain`: Rust links
+    # receive their default `build_flags()` linker flags from `rust_toolchain`
+    # (fast path) or `.final_build_flags` (opt-out path), so inheriting
+    # `cc_toolchain`'s shared feature would duplicate or leak C++ `ldflags`.
     extra_flags_feature = getattr(toolchain, "extra_rustc_flags_feature", "")
-    extra_disabled_features = (
-        [extra_flags_feature]
-        if extra_flags_feature and getattr(crate_info, "disable_extra_rustc_flags", False)
-        else []
-    )
+    extra_disabled_features = [extra_flags_feature] if extra_flags_feature else []
     cc_toolchain, feature_configuration = find_cc_toolchain(ctx, extra_disabled_features)
 
     dep_info, build_info, _ = collect_deps(

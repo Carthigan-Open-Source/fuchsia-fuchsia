@@ -1853,7 +1853,7 @@ def rustc_compile_action(
         # One or more of the transitive deps is a cc_library / cc_import
         extra_disabled_features = []
     extra_flags_feature = getattr(toolchain, "extra_rustc_flags_feature", "")
-    if extra_flags_feature and getattr(crate_info, "disable_extra_rustc_flags", False):
+    if extra_flags_feature:
         extra_disabled_features = extra_disabled_features + [extra_flags_feature]
     cc_toolchain, feature_configuration = find_cc_toolchain(ctx, extra_disabled_features)
     if not cc_toolchain or not _are_linkstamps_supported(feature_configuration = feature_configuration):

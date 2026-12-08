@@ -538,6 +538,25 @@ def _verify_rustc_action_argv_bin_impl(ctx):
                     ),
                 )
 
+    if ctx.attr.expected_default_response_flags:
+        resp_info = ctx.attr.target_under_test[_ExecResponseFileFlagsInfo]
+        if not resp_info.has_default_response_file:
+            failures.append(
+                "Expected emitted .rust_default_compile.build_flags on {}".format(
+                    ctx.attr.target_under_test.label,
+                ),
+            )
+        else:
+            for expected_flag in ctx.attr.expected_default_response_flags:
+                if expected_flag not in resp_info.default_flags:
+                    failures.append(
+                        "Expected flag {} in .rust_default_compile.build_flags for {}: {}".format(
+                            expected_flag,
+                            ctx.attr.target_under_test.label,
+                            resp_info.default_flags,
+                        ),
+                    )
+
     if failures:
         fail("Rustc argv assertion failed on {}:\n  {}".format(
             ctx.attr.target_under_test.label,
@@ -559,7 +578,7 @@ def _verify_rustc_action_argv_bin_impl(ctx):
     ]
 
 _verify_rustc_action_argv_bin = rule(
-    doc = "Asserts expected and unexpected substrings in a target's Rustc action argv.",
+    doc = "Asserts expected and unexpected substrings in a target's Rustc action argv and default response file.",
     implementation = _verify_rustc_action_argv_bin_impl,
     executable = True,
     attrs = {
@@ -567,10 +586,17 @@ _verify_rustc_action_argv_bin = rule(
             doc = "Substrings that must appear in at least one Rustc action argv entry.",
             default = [],
         ),
+        "expected_default_response_flags": attr.string_list(
+            doc = "Flags that must appear in the target's emitted .rust_default_compile.build_flags response file.",
+            default = [],
+        ),
         "target_under_test": attr.label(
             doc = "Rust target whose Rustc action argv is inspected.",
             mandatory = True,
-            aspects = [_collect_rustc_action_argv_aspect],
+            aspects = [
+                _collect_rustc_action_argv_aspect,
+                _collect_exec_response_file_flags_aspect,
+            ],
         ),
         "unexpected_argv_substrings": attr.string_list(
             doc = "Substrings that must not appear in any Rustc action argv entry.",
@@ -584,6 +610,7 @@ def verify_rustc_action_argv_test(
         target_under_test,
         *,
         expected_argv_substrings = [],
+        expected_default_response_flags = [],
         unexpected_argv_substrings = [],
         target_compatible_with = None,
         visibility = None):
@@ -593,6 +620,8 @@ def verify_rustc_action_argv_test(
         name: (string) Name of the generated host_test() target.
         target_under_test: (label) Rust target whose Rustc action argv is inspected.
         expected_argv_substrings: (list[string]) Substrings required in Rustc argv.
+        expected_default_response_flags: (list[string]) Exact flags required in
+            `.rust_default_compile.build_flags` when present.
         unexpected_argv_substrings: (list[string]) Substrings forbidden in Rustc argv.
         target_compatible_with: (Optional[list[string]]) Platform constraints.
             Defaults to HOST_OS_CONSTRAINTS.
@@ -609,6 +638,7 @@ def verify_rustc_action_argv_test(
         visibility = ["//visibility:private"],
         target_under_test = target_under_test,
         expected_argv_substrings = expected_argv_substrings,
+        expected_default_response_flags = expected_default_response_flags,
         unexpected_argv_substrings = unexpected_argv_substrings,
     )
     host_test(

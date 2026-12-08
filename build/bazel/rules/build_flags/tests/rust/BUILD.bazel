@@ -940,6 +940,45 @@ verify_build_flags_labels_test(
     unexpected_labels = ["//build/config:executable_config"],
 )
 
+# Verify Linux host Rust links get -Wl,-rpath=$ORIGIN/ once from Rust default
+# build_flags (rust_toolchain on the fast path, .rust_default_compile.build_flags
+# on the disable_build_flags opt-out path) without duplication from cc_toolchain.
+rustc_binary(
+    name = "check_host_linux_rpath_fast_path_bin",
+    srcs = ["check_exec_bin.rs"],
+    disable_clippy = True,
+    edition = "2024",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:linux"],
+)
+
+verify_rustc_action_argv_test(
+    name = "verify_host_linux_rpath_fast_path_argv",
+    expected_argv_substrings = ["-Clink-arg=-Wl,-rpath=$ORIGIN/"],
+    target_compatible_with = ["@platforms//os:linux"],
+    target_under_test = ":check_host_linux_rpath_fast_path_bin",
+    unexpected_argv_substrings = ["--codegen=link-arg=-Wl,-rpath=$ORIGIN/"],
+)
+
+rustc_binary(
+    name = "check_host_linux_rpath_opt_out_bin",
+    srcs = ["check_exec_bin.rs"],
+    disable_build_flags = ["//build/config:werror"],
+    disable_clippy = True,
+    edition = "2024",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:linux"],
+)
+
+verify_rustc_action_argv_test(
+    name = "verify_host_linux_rpath_opt_out_argv",
+    expected_argv_substrings = [".rust_default_compile.build_flags"],
+    expected_default_response_flags = ["-Clink-arg=-Wl,-rpath=$ORIGIN/"],
+    target_compatible_with = ["@platforms//os:linux"],
+    target_under_test = ":check_host_linux_rpath_opt_out_bin",
+    unexpected_argv_substrings = ["--codegen=link-arg=-Wl,-rpath=$ORIGIN/"],
+)
+
 host_rustc_test(
     name = "check_rustc_cdylib_link_deps_test",
     crate = ":check_rustc_cdylib_slow_path_lib",

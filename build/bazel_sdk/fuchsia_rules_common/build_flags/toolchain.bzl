@@ -385,10 +385,11 @@ rust_toolchain_with_build_flags = rule(
         ),
         "extra_rustc_flags_feature": attr.string(
             doc = (
-                "Feature name used to disable toolchain default flags on custom-flag targets. " +
+                "Feature name used to disable toolchain default flags on custom-flag targets " +
+                "and unconditionally disabled on cc_toolchain in find_cc_toolchain() calls. " +
                 "Intentionally defaults to BUILD_FLAGS_FEATURE_NAME (shared with cc_toolchain) " +
-                "so linking Rust targets that opt out do not receive default cxx_* link flags " +
-                "from cc_toolchain."
+                "so Rust links receive their default linker flags from rust_toolchain or " +
+                ".final_build_flags without duplicating or leaking default C++ ldflags from cc_toolchain."
             ),
             default = BUILD_FLAGS_FEATURE_NAME,
         ),

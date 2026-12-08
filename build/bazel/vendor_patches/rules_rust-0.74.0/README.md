@@ -36,10 +36,10 @@ upstream code paths** against the invariants below:
 
 1. **`find_cc_toolchain()` call sites:** Every compilation/lint/doc action that
    accepts `crate_info` (`rustc.bzl`, `rustdoc.bzl`, `clippy.bzl`, and any new
-   action rules) must append `toolchain.extra_rustc_flags_feature` to
-   `extra_disabled_features` whenever `crate_info.disable_extra_rustc_flags` is
-   `True`. Otherwise wrapped `rust_test` / `rustdoc` targets inherit Rust flag
-   opt-outs while still receiving unpruned `cc_toolchain` default link flags.
+   action rules) must unconditionally append non-empty
+   `toolchain.extra_rustc_flags_feature` to `extra_disabled_features`.
+   Otherwise both fast-path and opt-out Rust targets inherit or duplicate
+   C++ default `ldflags` from `cc_toolchain`.
 2. **New `rust_toolchain` flag/env attributes:** Classify new toolchain flag or
    env attributes as either unconditional (`extra_*`, `env`: always applied) or
    feature-gated defaults (`default_*`: omitted when `extra_rustc_flags_feature`

@@ -128,6 +128,17 @@ _EXTRA_TARGET_RUST_FLAGS = [
     # this flag, rustc passes -nodefaultlibs to clang++, stripping libc++ and
     # compiler-rt needed when linking C++ dependencies.
     "-Cdefault-linker-libraries",
+
+    # Because `-Cdefault-linker-libraries` makes Clang's Fuchsia driver
+    # implicitly link `--push-state --as-needed -lc++ -lm --pop-state`, pass
+    # `-fno-exceptions` so Clang selects the `noexcept/` multilib directory
+    # (noexcept libc++abi.so) instead of exceptions-enabled libc++abi.so, whose
+    # undefined `_Unwind_GetLanguageSpecificData` would otherwise extract static
+    # `libunwind.a` from rustlib into every Fuchsia Rust binary/cdylib. Placed
+    # here rather than in `cc_toolchain` default `ldflags` (now suppressed for
+    # Rust links) so both fast-path and `disable_build_flags` opt-out targets
+    # get it while remaining overridable by explicit `-Clink-arg=-fexceptions`.
+    "-Clink-arg=-fno-exceptions",
 ]
 
 filegroup(

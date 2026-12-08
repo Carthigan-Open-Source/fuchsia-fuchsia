@@ -452,21 +452,17 @@ def _cc_feature_suppression_test_impl(ctx):
         inherited_link_args = [a for a in inherited_argvs[0] if a.startswith("--codegen=link-arg=")]
         explicit_link_args = [a for a in explicit_argvs[0] if a.startswith("--codegen=link-arg=")]
 
-        dropped = [a for a in baseline_link_args if a not in inherited_link_args]
-        asserts.true(
+        asserts.equals(
             env,
-            len(dropped) > 0,
-            "Expected inherited extra_rustc_flags_feature suppression to drop at least one cc_toolchain link-arg from {} baseline ({}) vs inherited ({}).".format(
-                mnemonic,
-                baseline_link_args,
-                inherited_link_args,
-            ),
+            explicit_link_args,
+            baseline_link_args,
+            "Expected baseline {} cc_toolchain link-args to unconditionally suppress `extra_rustc_flags_feature` and match explicit `-fuchsia_default_build_flags`.".format(mnemonic),
         )
         asserts.equals(
             env,
             explicit_link_args,
             inherited_link_args,
-            "Expected inherited opt-out {} cc_toolchain link-args to match explicit `-fuchsia_default_build_flags` opt-out.".format(mnemonic),
+            "Expected inherited opt-out {} cc_toolchain link-args to match explicit `-fuchsia_default_build_flags`.".format(mnemonic),
         )
 
     if env.failures:
@@ -476,6 +472,45 @@ def _cc_feature_suppression_test_impl(ctx):
 _cc_feature_suppression_test = analysistest.make(
     _cc_feature_suppression_test_impl,
     config_settings = _MOCK_CC_FEATURE_TOOLCHAIN_CONFIG_SETTINGS,
+    extra_target_under_test_aspects = [_cc_feature_actions_aspect],
+    attrs = {
+        "mnemonic": attr.string(mandatory = True, doc = "Action mnemonic to inspect (`Rustc` or `Rustdoc`)."),
+    },
+)
+
+def _cc_feature_control_test_impl(ctx):
+    env = analysistest.begin(ctx)
+    target = analysistest.target_under_test(env)
+    info = target[_CcFeatureActionsInfo]
+    mnemonic = ctx.attr.mnemonic
+
+    baseline_argvs = info.baseline.get(mnemonic, [])
+    explicit_argvs = info.explicit.get(mnemonic, [])
+
+    asserts.equals(env, 1, len(baseline_argvs), "Expected 1 baseline control {} action.".format(mnemonic))
+    asserts.equals(env, 1, len(explicit_argvs), "Expected 1 explicit-opt-out control {} action.".format(mnemonic))
+
+    if baseline_argvs and explicit_argvs:
+        baseline_link_args = [a for a in baseline_argvs[0] if a.startswith("--codegen=link-arg=")]
+        explicit_link_args = [a for a in explicit_argvs[0] if a.startswith("--codegen=link-arg=")]
+        dropped = [a for a in baseline_link_args if a not in explicit_link_args]
+        asserts.true(
+            env,
+            len(dropped) > 0,
+            "Expected cc_toolchain fuchsia_default_build_flags to emit at least one link-arg on {} baseline ({}) vs explicit opt-out ({}).".format(
+                mnemonic,
+                baseline_link_args,
+                explicit_link_args,
+            ),
+        )
+
+    if env.failures:
+        fail("\n".join(env.failures))
+    return analysistest.end(env)
+
+_cc_feature_control_test = analysistest.make(
+    _cc_feature_control_test_impl,
+    config_settings = _MOCK_TOOLCHAIN_CONFIG_SETTINGS,
     extra_target_under_test_aspects = [_cc_feature_actions_aspect],
     attrs = {
         "mnemonic": attr.string(mandatory = True, doc = "Action mnemonic to inspect (`Rustc` or `Rustdoc`)."),
@@ -1678,6 +1713,13 @@ def rules_rust_flags_analysis_test_suite(name, *, visibility = None):
         visibility = ["//visibility:private"],
     )
 
+    _cc_feature_control_test(
+        name = "wrapped_test_cc_feature_control_test",
+        mnemonic = "Rustc",
+        target_under_test = ":mock_cc_feature_wrapped_test_triple",
+        visibility = ["//visibility:private"],
+    )
+
     rust_doc(
         name = "mock_cc_feature_baseline_doc_fixture",
         crate = ":mock_cc_feature_default_lib_fixture",
@@ -1711,6 +1753,13 @@ def rules_rust_flags_analysis_test_suite(name, *, visibility = None):
 
     _cc_feature_suppression_test(
         name = "rust_doc_cc_feature_suppression_test",
+        mnemonic = "Rustdoc",
+        target_under_test = ":mock_cc_feature_rust_doc_triple",
+        visibility = ["//visibility:private"],
+    )
+
+    _cc_feature_control_test(
+        name = "rust_doc_cc_feature_control_test",
         mnemonic = "Rustdoc",
         target_under_test = ":mock_cc_feature_rust_doc_triple",
         visibility = ["//visibility:private"],
@@ -1774,11 +1823,13 @@ def rules_rust_flags_analysis_test_suite(name, *, visibility = None):
             ":exec_proc_macro_crate_type_flags_test",
             ":external_rules_rust_cap_lints_test",
             ":nested_crate_group_wrapper_rust_analyzer_test",
+            ":rust_doc_cc_feature_control_test",
             ":rust_doc_cc_feature_suppression_test",
             ":rustc_exec_group_test",
             ":rustdoc_exec_group_test",
             ":rustdoc_test_exec_group_test",
             ":transition_wrapper_target_rust_analyzer_test",
+            ":wrapped_test_cc_feature_control_test",
             ":wrapped_test_cc_feature_suppression_test",
             ":wrapped_test_preserves_bf_and_toolchain_cargo_env_test",
             ":wrapped_test_preserves_crate_files_by_default_test",

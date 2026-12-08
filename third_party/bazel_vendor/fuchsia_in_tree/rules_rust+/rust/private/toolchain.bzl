@@ -769,7 +769,7 @@ rust_toolchain = rule(
             doc = "Extra flags to pass to rustc in non-exec configuration. Subject to location expansion with respect to the srcs of the `rust_std` attribute. Subject to Make variable expansion with respect to RUST_SYSROOT, RUST_SYSROOT_SHORT, RUSTC, etc.",
         ),
         "extra_rustc_flags_feature": attr.string(
-            doc = "Optional feature name that, when disabled on a target (e.g. `features = [\"-<name>\"]`), omits toolchain `default_rustc_flags_for_crate_types`, `default_exec_rustc_flags_for_crate_types`, and `default_rustc_env`, leaving unconditional `extra_*` and `env` active.",
+            doc = "Optional feature name always disabled on `cc_toolchain` in `find_cc_toolchain()` calls (preventing C++ default `ldflags` from duplicating or leaking into Rust links) and, when disabled on a target (e.g. `features = [\"-<name>\"]`), omits toolchain `default_rustc_flags_for_crate_types`, `default_exec_rustc_flags_for_crate_types`, and `default_rustc_env` while leaving unconditional `extra_*` and `env` active.",
         ),
         "extra_rustc_flags_for_crate_types": attr.string_list_dict(
             doc = "Extra flags to pass to rustc based on crate type",

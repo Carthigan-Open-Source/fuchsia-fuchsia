@@ -896,13 +896,17 @@ Adding `features = ["-fuchsia_default_build_flags"]` triggers
 `extra_rustc_flags_feature` on `rust_toolchain`, which omits
 `toolchain.default_rustc_flags_for_crate_types`,
 `toolchain.default_exec_rustc_flags_for_crate_types`, and
-`toolchain.default_rustc_env`. Unconditional non-`build_flags()` ABI/platform
+`toolchain.default_rustc_env`. Whenever `extra_rustc_flags_feature` is set on
+`rust_toolchain`, `@rules_rust` also unconditionally disables it on
+`cc_toolchain` in `find_cc_toolchain()` so fast-path Rust links do not inherit
+or duplicate C++ `ldflags` (such as `-Wl,-rpath=$ORIGIN/`). Unconditional non-`build_flags()` ABI/platform
 settings configured on `rust_toolchain` / `rust_toolchain_with_build_flags`
 in `build/bazel/toolchains/rust/rust.BUILD.bazel` (including
 `-Clink-arg=-Wno-unused-command-line-argument`, `-Cdefault-linker-libraries`,
-API-level `--cfg` flags, `toolchain.extra_*`, and `toolchain.env`
-(`RUST_BACKTRACE=1`)) remain active unconditionally on all targets without
-requiring a second toolchain type or re-serialization into response/env files.
+`-Clink-arg=-fno-exceptions`, API-level `--cfg` flags, `toolchain.extra_*`,
+and `toolchain.env` (`RUST_BACKTRACE=1`)) remain active unconditionally on all
+targets without requiring a second toolchain type or re-serialization into
+response/env files.
 
 ## Default `build_flags()` labels
 
