@@ -688,10 +688,8 @@ declare_args() {
           }
           dir = [
             "//zircon/kernel/bin",
-            "//zircon/kernel/arch/$_zircon_cpu/phys",
-            "//zircon/kernel/arch/$_zircon_cpu/phys/boot-shim",
             "//zircon/kernel/phys",
-            "//zircon/kernel/phys/boot-shim",
+            "//zircon/kernel/phys/bin/linux-$_zircon_cpu-boot-shim",
             "//zircon/kernel/phys/test",
           ]
         },
