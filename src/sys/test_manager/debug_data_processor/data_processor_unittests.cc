@@ -10,15 +10,15 @@
 #include <utility>
 
 #include <gtest/gtest.h>
-#include <src/lib/fxl/strings/string_printf.h>
-#include <src/lib/testing/loop_fixture/real_loop_fixture.h>
 
 #include "abstract_data_processor.h"
 #include "data_processor.h"
 #include "src/lib/files/directory.h"
 #include "src/lib/files/file.h"
 #include "src/lib/files/scoped_temp_dir.h"
+#include "src/lib/fxl/strings/string_printf.h"
 #include "src/lib/json_parser/json_parser.h"
+#include "src/lib/testing/loop_fixture/real_loop_fixture.h"
 
 class WriteSummaryFileTest : public gtest::RealLoopFixture {
  public:

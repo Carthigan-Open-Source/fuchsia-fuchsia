@@ -12,8 +12,6 @@ fx_cc_library(
     name = "converter",
     srcs = ["converter.cc"],
     hdrs = ["converter.h"],
-    # converter.cc uses angled workspace-root `#include <src/...>`.
-    copts = ["-I."],
     implementation_deps = [
         "//sdk/lib/syslog/cpp",
         "//src/lib/fxl",

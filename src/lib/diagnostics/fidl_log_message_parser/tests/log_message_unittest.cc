@@ -2,6 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include "src/lib/diagnostics/fidl_log_message_parser/log_message.h"
+
 #include <fidl/fuchsia.diagnostics/cpp/fidl.h>
 #include <fidl/fuchsia.logger/cpp/fidl.h>
 #include <lib/async-loop/cpp/loop.h>
@@ -15,13 +17,12 @@
 #include <string_view>
 
 #include <gtest/gtest.h>
-#include <src/lib/diagnostics/fidl_log_message_parser/log_message.h>
-#include <src/lib/fsl/vmo/strings.h>
-#include <src/lib/fxl/strings/string_printf.h>
 
 #include "lib/syslog/cpp/log_level.h"
 #include "src/lib/diagnostics/fidl_log_message_parser/test_support.h"
+#include "src/lib/fsl/vmo/strings.h"
 #include "src/lib/fxl/strings/join_strings.h"
+#include "src/lib/fxl/strings/string_printf.h"
 
 using fuchsia_diagnostics::FormattedContent;
 

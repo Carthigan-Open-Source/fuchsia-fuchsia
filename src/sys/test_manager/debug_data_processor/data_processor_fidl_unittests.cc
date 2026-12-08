@@ -11,10 +11,10 @@
 #include <utility>
 
 #include <gtest/gtest.h>
-#include <src/lib/fxl/strings/string_printf.h>
-#include <src/lib/testing/loop_fixture/real_loop_fixture.h>
 
 #include "data_processor_fidl.h"
+#include "src/lib/fxl/strings/string_printf.h"
+#include "src/lib/testing/loop_fixture/real_loop_fixture.h"
 #include "test_data_processor.h"
 
 namespace ftest_debug = fuchsia::test::debug;

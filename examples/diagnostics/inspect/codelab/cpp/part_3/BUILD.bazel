@@ -88,9 +88,6 @@ fx_cc_binary(
     name = "integration_test",
     testonly = True,
     srcs = ["tests/integration_test.cc"],
-    # Workspace-root angled include for examples/diagnostics/inspect/codelab/cpp/testing/integration_test.h.
-    # @bazel2gn:skip
-    copts = ["-I."],
     gn_output_name = "inspect_cpp_codelab_part_3_integration_test",
     visibility = ["//examples/diagnostics/inspect/codelab/cpp:__pkg__"],
     deps = [

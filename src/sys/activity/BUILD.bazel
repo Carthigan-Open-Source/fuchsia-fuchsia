@@ -41,10 +41,6 @@ fx_cc_library(
         "common.h",
         "state_machine_driver.h",
     ],
-    # activity_control_connection.h uses angled `#include <src/lib/fxl/macros.h>`;
-    # //build/config:default_include_dirs is intentionally empty in Bazel and
-    # Bazel's default `-iquote .` only searches quoted `#include "..."`.
-    copts = ["-I."],
     target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
         "//sdk/fidl/fuchsia.ui.activity.control:fuchsia.ui.activity.control_hlcpp",
@@ -63,9 +59,6 @@ fx_cc_library(
 fx_cc_binary(
     name = "activity_bin",
     srcs = ["main.cc"],
-    # Needed for angled `#include <src/lib/fxl/macros.h>` via activity_app.h
-    # (//build/config:default_include_dirs is empty in Bazel).
-    copts = ["-I."],
     tags = ["manual"],
     deps = [
         ":lib",
@@ -110,9 +103,6 @@ fx_cc_binary(
         "state_machine_driver_test.cc",
     ],
     build_flags = ["//build/config/lto:no-fat-lto-objects-linking"],
-    # Needed for angled `#include <src/lib/fxl/macros.h>` via activity_app.h
-    # (//build/config:default_include_dirs is empty in Bazel).
-    copts = ["-I."],
     tags = ["manual"],
     deps = [
         ":lib",

@@ -11,11 +11,6 @@ fx_cc_library(
     name = "fidl_log_message_parser",
     srcs = ["log_message.cc"],
     hdrs = ["log_message.h"],
-    # TODO(https://fxbug.dev/570694755): log_message.h uses angled
-    # workspace-root `#include <src/...>`, which GN resolves via root `-I.`
-    # while Bazel only adds `-iquote .`.
-    # @bazel2gn:skip
-    copts = ["-I."],
     implementation_deps = ["//zircon/system/ulib/zx"],
     target_compatible_with = ["@platforms//os:fuchsia"],
     visibility = [
@@ -42,11 +37,6 @@ fx_cc_library(
     testonly = True,
     srcs = ["test_support.cc"],
     hdrs = ["test_support.h"],
-    # TODO(https://fxbug.dev/570694755): test_support.cc includes log_message.h
-    # which uses angled workspace-root `#include <src/...>`, resolved via `-I.`
-    # in GN while Bazel only adds `-iquote .`.
-    # @bazel2gn:skip
-    copts = ["-I."],
     implementation_deps = [
         ":fidl_log_message_parser",
         "//src/lib/fsl",

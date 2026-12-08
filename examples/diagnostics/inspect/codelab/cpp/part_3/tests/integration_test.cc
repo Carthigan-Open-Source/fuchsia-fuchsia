@@ -2,9 +2,9 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#include <fuchsia/diagnostics/cpp/fidl.h>
+#include "examples/diagnostics/inspect/codelab/cpp/testing/integration_test.h"
 
-#include <examples/diagnostics/inspect/codelab/cpp/testing/integration_test.h>
+#include <fuchsia/diagnostics/cpp/fidl.h>
 
 class IntegrationTestPart3 : public codelab::testing::IntegrationTest {};
 

@@ -12,7 +12,8 @@
 #include <iterator>
 
 #include <gtest/gtest.h>
-#include <src/lib/diagnostics/fidl_log_message_parser/log_message.h>
+
+#include "src/lib/diagnostics/fidl_log_message_parser/log_message.h"
 
 const char* TAG = "integration_test";
 
@@ -22,9 +23,9 @@ void WriteLogs() {
   // WARNING: Test is sensitive to line numbers and file name.
   // These log lines are added to the top of the file to prevent changes to the test below from
   // changing the expected outputs.
-  FX_LOGS(INFO) << "Hello info";        // Line 25
-  FX_LOGS(WARNING) << "Hello warning";  // Line 26
-  FX_LOGS(ERROR) << "Hello error";      // Line 27
+  FX_LOGS(INFO) << "Hello info";        // Line 26
+  FX_LOGS(WARNING) << "Hello warning";  // Line 27
+  FX_LOGS(ERROR) << "Hello error";      // Line 28
 }
 
 std::vector<fuchsia_logger::LogMessage> GetLogs() {
@@ -96,7 +97,7 @@ TEST(fidl_log_message_parser, ConversionWorks) {
   EXPECT_GT(logs[0].time().get(), 0u);
   EXPECT_GT(logs[0].pid(), 0u);
   EXPECT_GT(logs[0].tid(), 0u);
-  EXPECT_EQ(logs[0].msg(), "[test.cc(25)] Hello info");
+  EXPECT_EQ(logs[0].msg(), "[test.cc(26)] Hello info");
   ASSERT_EQ(logs[0].tags().size(), 1u);
   EXPECT_EQ(logs[0].tags()[0], TAG);
   EXPECT_EQ(logs[0].severity(), static_cast<int8_t>(fuchsia_logger::LogLevelFilter::kInfo));
@@ -105,7 +106,7 @@ TEST(fidl_log_message_parser, ConversionWorks) {
   EXPECT_GT(logs[1].pid(), 0u);
   EXPECT_GT(logs[1].tid(), 0u);
   EXPECT_EQ(logs[1].msg(),
-            "[src/lib/diagnostics/fidl_log_message_parser/integration/test.cc(26)] Hello warning");
+            "[src/lib/diagnostics/fidl_log_message_parser/integration/test.cc(27)] Hello warning");
   ASSERT_EQ(logs[1].tags().size(), 1u);
   EXPECT_EQ(logs[1].tags()[0], TAG);
   EXPECT_EQ(logs[1].severity(), static_cast<int8_t>(fuchsia_logger::LogLevelFilter::kWarn));
@@ -114,7 +115,7 @@ TEST(fidl_log_message_parser, ConversionWorks) {
   EXPECT_GT(logs[2].pid(), 0u);
   EXPECT_GT(logs[2].tid(), 0u);
   EXPECT_EQ(logs[2].msg(),
-            "[src/lib/diagnostics/fidl_log_message_parser/integration/test.cc(27)] Hello error");
+            "[src/lib/diagnostics/fidl_log_message_parser/integration/test.cc(28)] Hello error");
   ASSERT_EQ(logs[2].tags().size(), 1u);
   EXPECT_EQ(logs[2].tags()[0], TAG);
   EXPECT_EQ(logs[2].severity(), static_cast<int8_t>(fuchsia_logger::LogLevelFilter::kError));

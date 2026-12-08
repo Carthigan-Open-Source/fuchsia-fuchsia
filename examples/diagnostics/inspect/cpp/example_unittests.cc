@@ -14,7 +14,8 @@
 #include <lib/inspect/testing/cpp/inspect.h>
 
 #include <gtest/gtest.h>
-#include <src/lib/testing/loop_fixture/real_loop_fixture.h>
+
+#include "src/lib/testing/loop_fixture/real_loop_fixture.h"
 
 using namespace inspect::testing;
 // [END test_imports]

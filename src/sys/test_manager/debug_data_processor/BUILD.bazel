@@ -93,8 +93,6 @@ fx_cc_test_binary(
         "data_processor_unittests.cc",
         "test_data_processor.h",
     ],
-    # Source files use angle-bracket includes for repo-root-relative paths.
-    copts = ["-I."],  # @bazel2gn:skip
     gn_output_name = "debug_data_processor_unittests",
     tags = ["manual"],
     deps = [

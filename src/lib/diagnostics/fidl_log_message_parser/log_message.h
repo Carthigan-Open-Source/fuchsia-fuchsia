@@ -17,7 +17,7 @@
 #include <string>
 #include <vector>
 
-#include <src/lib/diagnostics/log/message/rust/cpp-log-decoder/log_decoder.h>
+#include "src/lib/diagnostics/log/message/rust/cpp-log-decoder/log_decoder.h"
 
 namespace diagnostics::fidl_log_message_parser {
 

@@ -2,16 +2,16 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include "examples/diagnostics/inspect/codelab/cpp/testing/integration_test.h"
+
 #include <fuchsia/diagnostics/cpp/fidl.h>
 #include <lib/sys/cpp/service_directory.h>
-
-#include <examples/diagnostics/inspect/codelab/cpp/testing/integration_test.h>
 
 // [START include_json]
 #include <rapidjson/document.h>
 #include <rapidjson/pointer.h>
 // [END include_json]
-#include <src/lib/fsl/vmo/strings.h>
+#include "src/lib/fsl/vmo/strings.h"
 
 using ContentVector = std::vector<fuchsia::diagnostics::FormattedContent>;
 

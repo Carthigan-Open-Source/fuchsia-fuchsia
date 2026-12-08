@@ -20,10 +20,6 @@ package(default_applicable_licenses = ["//:license"])
 fx_cc_test_binary(
     name = "fidl_log_message_parser_test_bin",
     srcs = ["test.cc"],
-    # TODO(https://fxbug.dev/570694755): test.cc uses angled workspace-root
-    # `#include <src/...>`, which GN resolves via root `-I.` while Bazel only
-    # adds `-iquote .`.
-    copts = ["-I."],
     # Uses Fuchsia-only FIDL bindings (<fidl/fuchsia.diagnostics/cpp/fidl.h>,
     # <fidl/fuchsia.logger/cpp/fidl.h>) and //sdk/lib/component/incoming/cpp.
     target_compatible_with = ["@platforms//os:fuchsia"],
