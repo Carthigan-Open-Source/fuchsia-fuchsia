@@ -2748,7 +2748,7 @@ impl RunningOperationKind {
                 state.insert(self.opcode(), UNIMPLEMENTED_ACCESS_RESPONSE);
                 UNIMPLEMENTED_ACCESS_RESPONSE
             }
-            Self::Flush if errno == ENOSYS => {
+            Self::Flush | Self::Fsync { .. } if errno == ENOSYS => {
                 state.insert(self.opcode(), Ok(FuseResponse::None));
                 Ok(FuseResponse::None)
             }

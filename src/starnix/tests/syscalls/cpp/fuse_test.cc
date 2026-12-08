@@ -603,6 +603,16 @@ class FuseServer {
                                  reinterpret_cast<const char*>(in_payload) + sizeof(write_in)));
         break;
       }
+      case FUSE_FSYNCDIR:
+      case FUSE_FSYNC: {
+        if (message.size() < sizeof(fuse_in_header) + sizeof(fuse_fsync_in)) {
+          return WriteDataFreeResponse(in_header, -EINVAL);
+        }
+        struct fuse_fsync_in fsync_in = {};
+        memcpy(&fsync_in, in_payload, sizeof(fsync_in));
+        OK_OR_RETURN(HandleFsync(node, in_header, &fsync_in));
+        break;
+      }
       case FUSE_RELEASEDIR:
       case FUSE_RELEASE: {
         struct fuse_release_in release_in = {};
@@ -836,6 +846,12 @@ class FuseServer {
                                                const struct fuse_in_header& in_header,
                                                const struct fuse_flush_in* flush_in) {
     return WriteAckResponse(in_header);
+  }
+
+  virtual testing::AssertionResult HandleFsync(const std::shared_ptr<Node>& node,
+                                               const struct fuse_in_header& in_header,
+                                               const struct fuse_fsync_in* fsync_in) {
+    return WriteDataFreeResponse(in_header, -ENOSYS);
   }
 
   virtual testing::AssertionResult HandleRelease(const std::shared_ptr<Node>& node,
@@ -4504,4 +4520,112 @@ TEST_F(FuseServerTest, InvalidAttrRejectedWithEio) {
   EXPECT_THAT(
       fstatat64(AT_FDCWD, (GetMountDir() + "/root_nodeid").c_str(), &st, AT_SYMLINK_NOFOLLOW),
       SyscallFailsWithErrno(EIO));
+}
+
+TEST_F(FuseServerTest, FsyncAndFdatasyncIgnoreEnosys) {
+  class EnosysFsyncServer : public FuseServer {
+   public:
+    int fsync_calls() const { return fsync_calls_.load(std::memory_order_relaxed); }
+    int fsyncdir_calls() const { return fsyncdir_calls_.load(std::memory_order_relaxed); }
+    uint32_t last_fsync_flags() const { return last_fsync_flags_.load(std::memory_order_relaxed); }
+    void SetFsyncError(int err) { fsync_error_.store(err, std::memory_order_relaxed); }
+
+   protected:
+    testing::AssertionResult HandleFsync(const std::shared_ptr<Node>& node,
+                                         const struct fuse_in_header& in_header,
+                                         const struct fuse_fsync_in* fsync_in) override {
+      if (in_header.opcode == FUSE_FSYNC) {
+        fsync_calls_.fetch_add(1, std::memory_order_relaxed);
+      } else if (in_header.opcode == FUSE_FSYNCDIR) {
+        fsyncdir_calls_.fetch_add(1, std::memory_order_relaxed);
+      }
+      last_fsync_flags_.store(fsync_in->fsync_flags, std::memory_order_relaxed);
+      int err = fsync_error_.load(std::memory_order_relaxed);
+      if (err != 0) {
+        return WriteDataFreeResponse(in_header, err);
+      }
+      return FuseServer::HandleFsync(node, in_header, fsync_in);
+    }
+
+   private:
+    std::atomic_int fsync_calls_ = 0;
+    std::atomic_int fsyncdir_calls_ = 0;
+    std::atomic<uint32_t> last_fsync_flags_ = std::numeric_limits<uint32_t>::max();
+    std::atomic_int fsync_error_ = 0;
+  };
+
+  auto server = std::make_shared<EnosysFsyncServer>();
+  std::shared_ptr<File> file1 = server->fs().AddFileAtRoot("sync_enosys_file1");
+  ASSERT_TRUE(file1);
+  file1->SetPermissions(0666);
+  std::shared_ptr<File> file2 = server->fs().AddFileAtRoot("sync_enosys_file2");
+  ASSERT_TRUE(file2);
+  file2->SetPermissions(0666);
+  std::shared_ptr<Directory> subdir = server->fs().AddDirAtRoot("sync_enosys_dir");
+  ASSERT_TRUE(subdir);
+
+  ASSERT_TRUE(Mount(server));
+  server->WaitForInit();
+
+  const std::string path1 = GetMountDir() + "/sync_enosys_file1";
+  fbl::unique_fd fd1(open(path1.c_str(), O_RDWR));
+  ASSERT_TRUE(fd1.is_valid()) << strerror(errno);
+
+  const std::string path2 = GetMountDir() + "/sync_enosys_file2";
+  fbl::unique_fd fd2(open(path2.c_str(), O_RDWR));
+  ASSERT_TRUE(fd2.is_valid()) << strerror(errno);
+
+  fbl::unique_fd dir_fd(open(GetMountDir().c_str(), O_RDONLY | O_DIRECTORY));
+  ASSERT_TRUE(dir_fd.is_valid()) << strerror(errno);
+
+  const std::string subdir_path = GetMountDir() + "/sync_enosys_dir";
+  fbl::unique_fd subdir_fd(open(subdir_path.c_str(), O_RDONLY | O_DIRECTORY));
+  ASSERT_TRUE(subdir_fd.is_valid()) << strerror(errno);
+
+  // Non-ENOSYS errors propagate and are not cached on files or directories.
+  server->SetFsyncError(-EIO);
+  EXPECT_THAT(fsync(fd1.get()), SyscallFailsWithErrno(EIO));
+  EXPECT_EQ(server->fsync_calls(), 1);
+  EXPECT_EQ(server->fsyncdir_calls(), 0);
+  EXPECT_EQ(server->last_fsync_flags(), 0u);
+  EXPECT_THAT(fdatasync(fd1.get()), SyscallFailsWithErrno(EIO));
+  EXPECT_EQ(server->fsync_calls(), 2);
+  EXPECT_EQ(server->fsyncdir_calls(), 0);
+  EXPECT_EQ(server->last_fsync_flags(), static_cast<uint32_t>(FUSE_FSYNC_FDATASYNC));
+
+  EXPECT_THAT(fsync(dir_fd.get()), SyscallFailsWithErrno(EIO));
+  EXPECT_EQ(server->fsync_calls(), 2);
+  EXPECT_EQ(server->fsyncdir_calls(), 1);
+  EXPECT_EQ(server->last_fsync_flags(), 0u);
+  EXPECT_THAT(fdatasync(dir_fd.get()), SyscallFailsWithErrno(EIO));
+  EXPECT_EQ(server->fsync_calls(), 2);
+  EXPECT_EQ(server->fsyncdir_calls(), 2);
+  EXPECT_EQ(server->last_fsync_flags(), static_cast<uint32_t>(FUSE_FSYNC_FDATASYNC));
+
+  // Switch back to the default -ENOSYS handler.
+  server->SetFsyncError(0);
+  EXPECT_EQ(fsync(fd1.get()), 0) << strerror(errno);
+  EXPECT_EQ(server->fsync_calls(), 3);
+  EXPECT_EQ(server->fsyncdir_calls(), 2);
+
+  // Subsequent fsync/fdatasync calls across files on the same mount skip FUSE_FSYNC.
+  EXPECT_EQ(fsync(fd1.get()), 0) << strerror(errno);
+  EXPECT_EQ(fdatasync(fd1.get()), 0) << strerror(errno);
+  EXPECT_EQ(fsync(fd2.get()), 0) << strerror(errno);
+  EXPECT_EQ(fdatasync(fd2.get()), 0) << strerror(errno);
+  EXPECT_EQ(server->fsync_calls(), 3);
+  EXPECT_EQ(server->fsyncdir_calls(), 2);
+
+  // FUSE_FSYNCDIR ENOSYS is cached independently from FUSE_FSYNC.
+  EXPECT_EQ(fsync(dir_fd.get()), 0) << strerror(errno);
+  EXPECT_EQ(server->fsync_calls(), 3);
+  EXPECT_EQ(server->fsyncdir_calls(), 3);
+
+  // Subsequent fsync/fdatasync calls across directories on the same mount skip FUSE_FSYNCDIR.
+  EXPECT_EQ(fsync(dir_fd.get()), 0) << strerror(errno);
+  EXPECT_EQ(fdatasync(dir_fd.get()), 0) << strerror(errno);
+  EXPECT_EQ(fsync(subdir_fd.get()), 0) << strerror(errno);
+  EXPECT_EQ(fdatasync(subdir_fd.get()), 0) << strerror(errno);
+  EXPECT_EQ(server->fsync_calls(), 3);
+  EXPECT_EQ(server->fsyncdir_calls(), 3);
 }
