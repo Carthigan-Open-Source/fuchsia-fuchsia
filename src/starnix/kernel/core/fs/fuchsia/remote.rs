@@ -113,7 +113,6 @@ pub fn new_remote_fs(
         create_flags,
         NamespaceNodePurpose::DirectoryMount { read_only },
     )?;
-
     let subdir = if subdir.is_empty() { ".".to_string() } else { subdir };
     let mut subdir_options = options;
     subdir_options.source = subdir.into();
@@ -122,6 +121,9 @@ pub fn new_remote_fs(
 
 /// Create a filesystem to access the content of the fuchsia directory available
 /// at `options.source` inside `root`.
+///
+/// Read-only mounts enable negative dentry caching; callers mounting read-only must pass an
+/// immutable root (such as a package directory).
 pub fn new_remotefs_in_root(
     kernel: &Kernel,
     root: &fio::DirectorySynchronousProxy,
@@ -138,6 +140,9 @@ fn new_remotefs_in_root_with_lease(
     rights: fio::Flags,
     ns_lease: Option<NsMountLease>,
 ) -> Result<FileSystemHandle, Errno> {
+    // Enable negative caching for leased or read-only mounts (consistent with positive dcache,
+    // which assumes no out-of-band mutations on mounted namespace dirs).
+    let cache_negative_dentries = ns_lease.is_some() || !rights.contains(fio::PERM_WRITABLE);
     let root = syncio::directory_open_directory_async(
         root,
         std::str::from_utf8(&options.source)
@@ -145,7 +150,14 @@ fn new_remotefs_in_root_with_lease(
         rights,
     )
     .map_err(|e| errno!(EIO, format!("Failed to open root: {e}")))?;
-    RemoteFs::new_fs_with_lease(kernel, root.into_channel(), options, rights, ns_lease)
+    RemoteFs::new_fs_with_lease(
+        kernel,
+        root.into_channel(),
+        options,
+        rights,
+        ns_lease,
+        cache_negative_dentries,
+    )
 }
 
 pub struct RemoteFs<I> {
@@ -163,6 +175,9 @@ pub struct RemoteFs<I> {
 
     /// Whether casefolding is enabled for this mount via the `casefold` mount option.
     casefold: bool,
+
+    /// Whether this mount is exclusive or immutable, allowing negative dentry caching.
+    cache_negative_dentries: bool,
 
     name: &'static str,
 
@@ -251,6 +266,10 @@ impl<I: SyncIo> FileSystemOps for RemoteFs<I> {
 
     fn has_casefold_support(&self) -> bool {
         self.casefold
+    }
+
+    fn can_cache_negative_dentries(&self) -> bool {
+        self.cache_negative_dentries
     }
 
     fn rename(
@@ -564,7 +583,15 @@ impl<I: SyncIo> RemoteFs<I> {
         }
 
         Ok((
-            RemoteFs { use_remote_ids, root_io, root_rights, casefold, name, _ns_lease: None },
+            RemoteFs {
+                use_remote_ids,
+                root_io,
+                root_rights,
+                casefold,
+                cache_negative_dentries: false,
+                name,
+                _ns_lease: None,
+            },
             remote_node,
             node_info,
             node_id,
@@ -573,6 +600,14 @@ impl<I: SyncIo> RemoteFs<I> {
 
     pub(super) fn use_remote_ids(&self) -> bool {
         self.use_remote_ids
+    }
+
+    /// Configures whether the VFS may cache negative dentries for this filesystem.
+    ///
+    /// Must only be enabled before constructing [`FileSystem`] and only when the backing directory
+    /// is immutable or exclusively mutated through this mount.
+    pub fn set_cache_negative_dentries(&mut self, enabled: bool) {
+        self.cache_negative_dentries = enabled;
     }
 }
 
@@ -593,7 +628,7 @@ impl RemoteFs<RemoteIo> {
         options: FileSystemOptions,
         rights: fio::Flags,
     ) -> Result<FileSystemHandle, Errno> {
-        Self::new_fs_with_lease(kernel, root, options, rights, None)
+        Self::new_fs_with_lease(kernel, root, options, rights, None, false)
     }
 
     fn new_fs_with_lease(
@@ -602,9 +637,11 @@ impl RemoteFs<RemoteIo> {
         options: FileSystemOptions,
         rights: fio::Flags,
         ns_lease: Option<NsMountLease>,
+        cache_negative_dentries: bool,
     ) -> Result<FileSystemHandle, Errno> {
         let (mut remotefs, root_node, info, node_id) =
             RemoteFs::new(root, rights, &options, "remotefs")?;
+        remotefs.cache_negative_dentries = cache_negative_dentries;
         remotefs._ns_lease = ns_lease;
 
         if !rights.contains(fio::PERM_WRITABLE) {
@@ -2884,6 +2921,7 @@ mod test {
     use super::*;
     use crate::fs::tmpfs::TmpFs;
     use crate::mm::{DesiredAddress, MappingOptions, MemoryAccessorExt, PAGE_SIZE};
+    use crate::task::KernelFeatures;
     use crate::task::dynamic_thread_spawner::SpawnRequestBuilder;
     use crate::testing::*;
     use crate::vfs::buffers::{VecInputBuffer, VecOutputBuffer};
@@ -5565,6 +5603,124 @@ mod test {
         .await;
 
         server_task.await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_remote_fs_negative_cache() {
+        let (leased_client, leased_stream) = create_request_stream::<fio::DirectoryMarker>();
+        let leased_state = Arc::new(MockRemoteFs::default());
+        let leased_server = fasync::Task::spawn(Arc::clone(&leased_state).run(leased_stream));
+
+        let (unleased_client, unleased_stream) = create_request_stream::<fio::DirectoryMarker>();
+        let unleased_state = Arc::new(MockRemoteFs::default());
+        let unleased_server = fasync::Task::spawn(Arc::clone(&unleased_state).run(unleased_stream));
+
+        let (ro_client, mut ro_outer_stream) = create_request_stream::<fio::DirectoryMarker>();
+        let ro_state = Arc::new(MockRemoteFs::default());
+        let ro_state_clone = Arc::clone(&ro_state);
+        let ro_server = fasync::Task::spawn(async move {
+            if let Some(Ok(fio::DirectoryRequest::Open { object, .. })) =
+                ro_outer_stream.next().await
+            {
+                let inner_stream = ServerEnd::<fio::DirectoryMarker>::new(object).into_stream();
+                ro_state_clone.run(inner_stream).await;
+            }
+        });
+
+        spawn_kernel_with_features_and_run(
+            async move |current_task| {
+                let opts =
+                    || FileSystemOptions { source: FlyByteStr::new(b"."), ..Default::default() };
+                let rw = fio::PERM_READABLE | fio::PERM_WRITABLE;
+                let ro = fio::PERM_READABLE | fio::PERM_EXECUTABLE;
+
+                // Enabled RemoteFs caches ENOENT and skips pre-lookup on create.
+                let fs = RemoteFs::new_fs_with_lease(
+                    current_task.kernel(),
+                    leased_client.into_channel(),
+                    opts(),
+                    rw,
+                    None,
+                    true,
+                )
+                .expect("mount enabled remote fs");
+                let root = Namespace::new(fs).root();
+                for _ in 0..2 {
+                    assert_eq!(
+                        root.lookup_child(
+                            current_task,
+                            &mut LookupContext::default(),
+                            "missing".into()
+                        )
+                        .expect_err("expected ENOENT"),
+                        errno!(ENOENT)
+                    );
+                }
+                assert_eq!(*leased_state.open_paths.lock(), vec!["missing"]);
+                leased_state.open_paths.lock().clear();
+
+                let _created = root
+                    .create_node(
+                        current_task,
+                        "missing".into(),
+                        mode!(IFREG, 0o644),
+                        DeviceId::NONE,
+                    )
+                    .expect("create over negative entry");
+                assert_eq!(*leased_state.open_paths.lock(), vec!["missing"]);
+
+                // Default `RemoteFs::new_fs` (unleased component namespace dirs) stays opted out.
+                let unleased_fs = RemoteFs::new_fs(
+                    current_task.kernel(),
+                    unleased_client.into_channel(),
+                    opts(),
+                    rw,
+                )
+                .expect("mount unleased remote fs");
+                let unleased_root = Namespace::new(unleased_fs).root();
+                for _ in 0..2 {
+                    assert_eq!(
+                        unleased_root
+                            .lookup_child(
+                                current_task,
+                                &mut LookupContext::default(),
+                                "missing".into()
+                            )
+                            .expect_err("expected ENOENT"),
+                        errno!(ENOENT)
+                    );
+                }
+                assert_eq!(*unleased_state.open_paths.lock(), vec!["missing", "missing"]);
+
+                // Read-only `new_remotefs_in_root` (immutable package dirs) opts in.
+                let ro_proxy = fio::DirectorySynchronousProxy::new(ro_client.into_channel());
+                let ro_fs = new_remotefs_in_root(current_task.kernel(), &ro_proxy, opts(), ro)
+                    .expect("mount read-only remote fs");
+                let ro_root = Namespace::new(ro_fs).root();
+                ro_state.open_paths.lock().clear();
+                for _ in 0..2 {
+                    assert_eq!(
+                        ro_root
+                            .lookup_child(
+                                current_task,
+                                &mut LookupContext::default(),
+                                "missing".into()
+                            )
+                            .expect_err("expected ENOENT"),
+                        errno!(ENOENT)
+                    );
+                }
+                assert_eq!(*ro_state.open_paths.lock(), vec!["missing"]);
+            },
+            // Non-zero `dirent_cache_size` is required because `spawn_kernel_and_run` defaults it
+            // to 0, which disables negative dentry caching.
+            KernelFeatures { dirent_cache_size: 16, ..Default::default() },
+        )
+        .await;
+
+        leased_server.await;
+        unleased_server.await;
+        ro_server.await;
     }
 
     #[::fuchsia::test]

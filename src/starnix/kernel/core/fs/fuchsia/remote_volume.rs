@@ -104,6 +104,10 @@ impl<I: SyncIo> FileSystemOps for RemoteVolume<I> {
         self.remotefs.has_casefold_support()
     }
 
+    fn can_cache_negative_dentries(&self) -> bool {
+        true
+    }
+
     fn rename(
         &self,
         fs: &FileSystem,

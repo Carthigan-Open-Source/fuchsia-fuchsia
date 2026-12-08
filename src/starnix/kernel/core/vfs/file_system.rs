@@ -5,6 +5,7 @@
 use crate::device::kobject::Device;
 use crate::security;
 use crate::task::{CurrentTask, Kernel};
+use crate::vfs::dir_entry::DirEntryChildKey;
 use crate::vfs::fs_args::MountParams;
 use crate::vfs::fs_node_cache::FsNodeCache;
 use crate::vfs::{
@@ -29,7 +30,7 @@ use starnix_uapi::errors::Errno;
 use starnix_uapi::file_mode::mode;
 use starnix_uapi::mount_flags::{AtomicFileSystemFlags, FileSystemFlags};
 use starnix_uapi::{error, ino_t, statfs};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
@@ -153,6 +154,21 @@ impl FileSystemOptions {
 struct LruCache {
     capacity: usize,
     entries: LockDepMutex<LinkedHashMap<ArcKey<DirEntry>, ()>, FileSystemEntriesLock>,
+    /// FIFO queue of cached negative child keys `(parent_dir, key)` bounded by `capacity`. Stale
+    /// entries (for replaced, removed, or dropped dirs) are harmlessly skipped on eviction or
+    /// purge.
+    negative_entries:
+        LockDepMutex<VecDeque<(Weak<DirEntry>, DirEntryChildKey)>, FileSystemEntriesLock>,
+}
+
+fn remove_negative_entries_from_dirs(
+    entries: impl IntoIterator<Item = (Weak<DirEntry>, DirEntryChildKey)>,
+) {
+    for (weak_dir, key) in entries {
+        if let Some(dir) = weak_dir.upgrade() {
+            dir.remove_negative_child(&key);
+        }
+    }
 }
 
 /// The maximum number of entries `FileSystem::purge_old_entries` gives a second chance to in one
@@ -223,9 +239,11 @@ impl FileSystem {
             node_cache,
             dcache: match cache_mode {
                 CacheMode::Permanent => DirEntryCache::Permanent(Default::default()),
-                CacheMode::Cached(CacheConfig { capacity }) => {
-                    DirEntryCache::Lru(LruCache { capacity, entries: Default::default() })
-                }
+                CacheMode::Cached(CacheConfig { capacity }) => DirEntryCache::Lru(LruCache {
+                    capacity,
+                    entries: Default::default(),
+                    negative_entries: Default::default(),
+                }),
                 CacheMode::Uncached => DirEntryCache::Uncached,
             },
             security_state,
@@ -494,16 +512,19 @@ impl FileSystem {
     }
 
     /// Forgets the uses recorded for the entries in the cache, so that none of them gets a second
-    /// chance unless it is used again.
+    /// chance unless it is used again, and clears cached negative directory entries so locked
+    /// directories do not retain unusable negative entries in memory.
     ///
     /// Called when an encryption key is removed. Uses of entries in a locked directory are not
     /// recorded, so entries in directories that became locked must not keep the uses that were
     /// recorded while the directories were unlocked.
     pub fn forget_dir_entry_uses(&self) {
-        if let DirEntryCache::Lru(LruCache { entries, .. }) = &self.dcache {
+        if let DirEntryCache::Lru(LruCache { entries, negative_entries, .. }) = &self.dcache {
             for entry in entries.lock().keys() {
                 entry.clear_dcache_referenced();
             }
+            let negative = std::mem::take(&mut *negative_entries.lock());
+            remove_negative_entries_from_dirs(negative);
         }
     }
 
@@ -606,11 +627,51 @@ impl FileSystem {
         self.ops.stack_depth()
     }
 
+    /// Returns whether this filesystem has a non-empty LRU dentry cache and opts in to caching
+    /// negative directory entries (`ENOENT`).
+    pub(super) fn can_cache_negative_dentries(&self) -> bool {
+        matches!(self.dcache, DirEntryCache::Lru(ref l) if l.capacity > 0)
+            && self.ops.can_cache_negative_dentries()
+    }
+
+    /// Records a negative child key `(dir, key)` in the bounded FIFO queue. Returns `true` if
+    /// the queue now exceeds `LruCache::capacity` and the caller should call
+    /// [`Self::purge_old_negative_entries`] after releasing `children` locks.
+    pub(super) fn did_insert_negative_entry(
+        &self,
+        dir: &DirEntryHandle,
+        key: DirEntryChildKey,
+    ) -> bool {
+        let DirEntryCache::Lru(l) = &self.dcache else {
+            return false;
+        };
+        let mut negative = l.negative_entries.lock();
+        negative.push_back((Arc::downgrade(dir), key));
+        negative.len() > l.capacity
+    }
+
+    /// Evicts oldest negative entries while the queue exceeds `LruCache::capacity`.
+    /// Must be called with no `DirEntry::children` locks held.
+    pub(super) fn purge_old_negative_entries(&self) {
+        if let DirEntryCache::Lru(l) = &self.dcache {
+            let mut evicted = SmallVec::<[(Weak<DirEntry>, DirEntryChildKey); 4]>::new();
+            {
+                let mut negative = l.negative_entries.lock();
+                while negative.len() > l.capacity {
+                    evicted.push(negative.pop_front().unwrap());
+                }
+            }
+            remove_negative_entries_from_dirs(evicted);
+        }
+    }
+
     pub(super) fn purge_dcache(&self) {
         if let DirEntryCache::Lru(l) = &self.dcache {
             let entries = std::mem::take(&mut *l.entries.lock());
-            // Entries will get dropped here outside of the lock.
+            let negative = std::mem::take(&mut *l.negative_entries.lock());
+            // Drop positive entries first outside the lock so freed directories skip upgrade below.
             std::mem::drop(entries);
+            remove_negative_entries_from_dirs(negative);
         }
     }
 
@@ -709,6 +770,14 @@ pub trait FileSystemOps: AsAny + Send + Sync + 'static {
     /// Returns whether this filesystem supports POSIX.1e ACLs (`system.posix_acl_access` and
     /// `system.posix_acl_default`).
     fn supports_posix_acl(&self) -> bool {
+        false
+    }
+
+    /// Returns whether the VFS may cache negative directory entries (`ENOENT`) for this filesystem.
+    ///
+    /// Only return `true` for `CacheMode::Cached` filesystems with `DefaultDirEntryOps` whose
+    /// directory contents cannot change out of band.
+    fn can_cache_negative_dentries(&self) -> bool {
         false
     }
 

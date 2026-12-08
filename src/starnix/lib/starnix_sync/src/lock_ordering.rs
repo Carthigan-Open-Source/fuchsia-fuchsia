@@ -133,6 +133,7 @@ lock_ordering! {
     FsNodeCacheRecursiveLock => FsNodeInfoRecursiveLevel,
     FsNodeCacheRecursiveLock => SeLinuxQueryCacheResetLock,
     FsNodeFlockInfoLock => WaitQueueImplLock,
+    FsNodeInfoLevel => FileSystemEntriesLock,
     FsNodeInfoLevel => FsNodeCanonicalDirEntryLock,
     FsNodeInfoLevel => FsNodeWriteGuardStateLock,
     FsNodeInfoRecursiveLevel => FsNodeCanonicalDirEntryLock,

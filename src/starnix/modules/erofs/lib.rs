@@ -87,6 +87,10 @@ impl FileSystemOps for ErofsFileSystem {
         true
     }
 
+    fn can_cache_negative_dentries(&self) -> bool {
+        true
+    }
+
     fn statfs(&self, _fs: &FileSystem, _current_task: &CurrentTask) -> Result<statfs, Errno> {
         let mut stat = default_statfs(EROFS_SUPER_MAGIC_V1);
         let block_size = self.fs.block_size();
@@ -531,8 +535,9 @@ pub fn new_fs(
             from_status_like_fdio!(zx::Status::err_from_raw(e))
         })?;
 
-    let (remotefs, root_node, info, node_id) =
+    let (mut remotefs, root_node, info, node_id) =
         RemoteFs::new(root_client.into_channel(), fio::PERM_READABLE, &options, "erofs")?;
+    remotefs.set_cache_negative_dentries(true);
 
     let fs =
         FileSystem::new(kernel, CacheMode::Cached(kernel.fs_cache_config()), remotefs, options)?;

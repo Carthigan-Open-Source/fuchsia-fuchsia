@@ -51,6 +51,10 @@ impl FileSystemOps for ExtFilesystem {
         true
     }
 
+    fn can_cache_negative_dentries(&self) -> bool {
+        true
+    }
+
     fn statfs(&self, _fs: &FileSystem, _current_task: &CurrentTask) -> Result<statfs, Errno> {
         Ok(default_statfs(EXT4_SUPER_MAGIC))
     }

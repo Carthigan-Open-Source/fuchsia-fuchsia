@@ -187,6 +187,9 @@ impl FileSystemOps for RemoteBundle {
     fn is_storage_backed(&self) -> bool {
         true
     }
+    fn can_cache_negative_dentries(&self) -> bool {
+        true
+    }
     fn reconfigure(
         &self,
         fs: &FileSystem,
