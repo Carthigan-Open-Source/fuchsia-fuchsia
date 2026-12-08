@@ -8,7 +8,8 @@
 //! Broker without spinning up the full Power Broker component:
 //!
 //! - [`FakeTopology`] and [`FakeElement`]: serve `Topology::AddElement` and `Topology::Lease` with
-//!   explicit test-driven power level transitions.
+//!   explicit test-driven power level transitions, plus optional manual `LeaseToken` satisfaction
+//!   and drop waiting (see [`FakeTopology::with_auto_satisfy_leases`]).
 //! - [`FakeElementControl`] and [`BasicElementRunner`]: serve `ElementControl` and `ElementRunner`.
 //! - [`FakeLessor`] and [`FakeLeaseControl`]: serve standalone or element-attached `Lessor` and
 //!   hanging-get `LeaseControl` channels.
