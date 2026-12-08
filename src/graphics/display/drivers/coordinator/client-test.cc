@@ -107,7 +107,8 @@ class ClientTest : public ::testing::Test {
     auto [engine_client_end, engine_server_end] =
         fdf::Endpoints<fuchsia_hardware_display_engine::Engine>::Create();
     std::unique_ptr<EngineDriverClient> engine_driver_client =
-        std::make_unique<EngineDriverClientFidl>(std::move(engine_client_end));
+        std::make_unique<EngineDriverClientFidl>(std::move(engine_client_end),
+                                                 driver_dispatcher_->borrow());
 
     auto [listener_client_end, listener_server_end] =
         fidl::Endpoints<fuchsia_hardware_display::CoordinatorListener>::Create();
@@ -263,7 +264,8 @@ TEST(ClientWithMockEngineTest, SetBufferCollectionConstraintsEngineError) {
       fdf::Endpoints<fuchsia_hardware_display_engine::Engine>::Create();
   fdf::BindServer(engine_dispatcher->get(), std::move(engine_server_end), &mock_engine);
   std::unique_ptr<EngineDriverClient> engine_driver_client =
-      std::make_unique<EngineDriverClientFidl>(std::move(engine_client_end));
+      std::make_unique<EngineDriverClientFidl>(std::move(engine_client_end),
+                                               driver_dispatcher->borrow());
 
   MockCoordinatorListener mock_listener;
   auto [listener_client_end, listener_server_end] =

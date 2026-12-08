@@ -7,6 +7,7 @@
 
 #include <fidl/fuchsia.sysmem2/cpp/wire.h>
 #include <lib/driver/incoming/cpp/namespace.h>
+#include <lib/fdf/cpp/dispatcher.h>
 #include <lib/zx/result.h>
 #include <lib/zx/time.h>
 
@@ -36,8 +37,18 @@ class Controller;
 // [`fuchsia.hardware.display.engine/Engine`] FIDL interface.
 class EngineDriverClient {
  public:
+  // `incoming` must not be null.
+  //
+  // `dispatcher` must be running, and `Create()` must be called on it. Most
+  // methods of the returned instance block on the engine driver's reply, so
+  // `dispatcher` must allow synchronous calls.
+  //
+  // The returned instance must be used on `dispatcher`, and destroyed on
+  // `dispatcher` or after `dispatcher` has shut down. No method may be called
+  // once `dispatcher` has started shutting down; every call then fails a
+  // `ZX_ASSERT`.
   static zx::result<std::unique_ptr<EngineDriverClient>> Create(
-      std::shared_ptr<fdf::Namespace> incoming);
+      std::shared_ptr<fdf::Namespace> incoming, fdf::UnownedSynchronizedDispatcher dispatcher);
 
   EngineDriverClient() = default;
   EngineDriverClient(const EngineDriverClient&) = delete;

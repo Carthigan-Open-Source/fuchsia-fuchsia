@@ -31,7 +31,8 @@ zx::result<> CoordinatorDriver::Start(fdf::DriverContext context) {
   inspect::ComponentInspector component_inspector = context.CreateInspector(this, inspector);
 
   std::shared_ptr<fdf::Namespace> incoming_ptr(context.take_incoming());
-  auto create_engine_driver_client_result = EngineDriverClient::Create(incoming_ptr);
+  auto create_engine_driver_client_result =
+      EngineDriverClient::Create(incoming_ptr, driver_dispatcher()->borrow());
   if (create_engine_driver_client_result.is_error()) {
     fdf::error("Failed to create EngineDriverClient: {}", create_engine_driver_client_result);
     return create_engine_driver_client_result.take_error();

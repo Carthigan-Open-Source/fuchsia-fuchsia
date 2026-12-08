@@ -69,7 +69,8 @@ class Controller : public fidl::WireServer<fuchsia_hardware_display::Provider>,
   // coordinates the display state between clients and engine drivers runs on
   // `driver_dispatcher`.
   //
-  // `engine_driver_client` must not be null.
+  // `engine_driver_client` must not be null, and must be bound to
+  // `driver_dispatcher`.
   //
   // `driver_dispatcher` must be running until `PrepareStop()` is called.
   // `driver_dispatcher` must be shut down when `Stop()` is called.
@@ -81,7 +82,8 @@ class Controller : public fidl::WireServer<fuchsia_hardware_display::Provider>,
   // Creates a new coordinator Controller instance. It creates a new Inspector
   // which will be solely owned by the Controller instance.
   //
-  // `engine_driver_client` must not be null.
+  // `engine_driver_client` must not be null, and must be bound to
+  // `driver_dispatcher`.
   explicit Controller(std::unique_ptr<EngineDriverClient> engine_driver_client,
                       fdf::UnownedSynchronizedDispatcher driver_dispatcher,
                       inspect::Inspector inspector, uint32_t fallback_horizontal_size_mm,
@@ -212,6 +214,11 @@ class Controller : public fidl::WireServer<fuchsia_hardware_display::Provider>,
   // The engine driver client used for hardware operations.
   //
   // `engine_driver_client_` needs to outlive `displays_` and `clients_`.
+  //
+  // `~Controller()` must not call into `engine_driver_client_`, because it may
+  // run after `driver_dispatcher_` has shut down, when every engine call fails
+  // a `ZX_ASSERT`. `PrepareStop()` guarantees this, by destroying all clients
+  // and disposing of all displayed images while the dispatcher is running.
   std::unique_ptr<EngineDriverClient> engine_driver_client_;
 
   DisplayInfo::Map displays_;

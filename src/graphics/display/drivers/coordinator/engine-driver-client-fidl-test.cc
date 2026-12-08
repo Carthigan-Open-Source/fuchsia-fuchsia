@@ -9,6 +9,8 @@
 #include <lib/driver/testing/cpp/scoped_global_logger.h>
 #include <lib/zx/result.h>
 
+#include <optional>
+
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
@@ -30,17 +32,22 @@ class EngineDriverClientFidlTest : public ::testing::Test {
 
   fdf::ClientEnd<fuchsia_hardware_display_engine::Engine> Connect() {
     auto [client, server] = fdf::Endpoints<fuchsia_hardware_display_engine::Engine>::Create();
-    fdf::BindServer(dispatcher_->get(), std::move(server), &mock_);
+    fdf::BindServer(engine_dispatcher_->get(), std::move(server), &mock_);
     return std::move(client);
   }
 
  protected:
   fdf_testing::ScopedGlobalLogger logger_;
   fdf_testing::DriverRuntime driver_runtime_;
-  fdf::UnownedSynchronizedDispatcher dispatcher_{driver_runtime_.StartBackgroundDispatcher()};
+
+  // The client under test is bound to the foreground dispatcher, which runs on
+  // the test thread. The mock engine runs on a background dispatcher, so it can
+  // reply while a blocking call holds the test thread.
+  fdf::UnownedSynchronizedDispatcher engine_dispatcher_{
+      driver_runtime_.StartBackgroundDispatcher()};
 
   testing::MockEngineFidl mock_;
-  EngineDriverClientFidl fidl_client_{Connect()};
+  EngineDriverClientFidl fidl_client_{Connect(), driver_runtime_.GetForegroundDispatcher()};
 };
 
 TEST_F(EngineDriverClientFidlTest, CompleteCoordinatorConnection) {
@@ -66,6 +73,14 @@ TEST_F(EngineDriverClientFidlTest, CompleteCoordinatorConnection) {
   EXPECT_EQ(result.max_layer_count(), kEngineInfo.max_layer_count());
   EXPECT_EQ(result.max_connected_display_count(), kEngineInfo.max_connected_display_count());
   EXPECT_EQ(result.is_capture_supported(), kEngineInfo.is_capture_supported());
+}
+
+TEST_F(EngineDriverClientFidlTest, DestroyAfterDispatcherShutdown) {
+  std::optional<EngineDriverClientFidl> fidl_client;
+  fidl_client.emplace(Connect(), driver_runtime_.GetForegroundDispatcher());
+
+  driver_runtime_.ResetForegroundDispatcher(/*post_shutdown=*/[] {});
+  fidl_client.reset();
 }
 
 TEST_F(EngineDriverClientFidlTest, UnsetListener) {
@@ -245,12 +260,11 @@ TEST_F(EngineDriverClientFidlTest, CheckConfigurationOk) {
       .mode_id = display::ModeId(2),
       .color_conversion = display::ColorConversion({
           .preoffsets = {0.1f, 0.2f, 0.3f},
-          .coefficients =
-              {
-                  std::array<float, 3>{1.0f, 2.0f, 3.0f},
-                  std::array<float, 3>{4.0f, 5.0f, 6.0f},
-                  std::array<float, 3>{7.0f, 8.0f, 9.0f},
-              },
+          .coefficients = {
+              std::array<float, 3>{1.0f, 2.0f, 3.0f},
+              std::array<float, 3>{4.0f, 5.0f, 6.0f},
+              std::array<float, 3>{7.0f, 8.0f, 9.0f},
+          },
           .postoffsets = {0.4f, 0.5f, 0.6f},
       }),
       .layer_count = 1,
@@ -308,12 +322,11 @@ TEST_F(EngineDriverClientFidlTest, CheckConfigurationError) {
       .mode_id = display::ModeId(2),
       .color_conversion = display::ColorConversion({
           .preoffsets = {0.1f, 0.2f, 0.3f},
-          .coefficients =
-              {
-                  std::array<float, 3>{1.0f, 2.0f, 3.0f},
-                  std::array<float, 3>{4.0f, 5.0f, 6.0f},
-                  std::array<float, 3>{7.0f, 8.0f, 9.0f},
-              },
+          .coefficients = {
+              std::array<float, 3>{1.0f, 2.0f, 3.0f},
+              std::array<float, 3>{4.0f, 5.0f, 6.0f},
+              std::array<float, 3>{7.0f, 8.0f, 9.0f},
+          },
           .postoffsets = {0.4f, 0.5f, 0.6f},
       }),
       .layer_count = 1,
@@ -371,12 +384,11 @@ TEST_F(EngineDriverClientFidlTest, SubmitConfiguration) {
       .mode_id = display::ModeId(2),
       .color_conversion = display::ColorConversion({
           .preoffsets = {0.1f, 0.2f, 0.3f},
-          .coefficients =
-              {
-                  std::array<float, 3>{1.0f, 2.0f, 3.0f},
-                  std::array<float, 3>{4.0f, 5.0f, 6.0f},
-                  std::array<float, 3>{7.0f, 8.0f, 9.0f},
-              },
+          .coefficients = {
+              std::array<float, 3>{1.0f, 2.0f, 3.0f},
+              std::array<float, 3>{4.0f, 5.0f, 6.0f},
+              std::array<float, 3>{7.0f, 8.0f, 9.0f},
+          },
           .postoffsets = {0.4f, 0.5f, 0.6f},
       }),
       .layer_count = 1,

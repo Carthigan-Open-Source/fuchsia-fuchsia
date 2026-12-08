@@ -7,6 +7,7 @@
 
 #include <fidl/fuchsia.hardware.display.engine/cpp/driver/wire.h>
 #include <fidl/fuchsia.sysmem2/cpp/wire.h>
+#include <lib/fdf/cpp/dispatcher.h>
 #include <lib/zx/result.h>
 
 #include <cstdint>
@@ -25,11 +26,26 @@
 namespace display_coordinator {
 
 // C++ <-> FIDL bridge for a connection to a display engine driver.
+//
+// Instances are not thread-safe. An instance must be created and used on the
+// dispatcher passed to its constructor, and must be destroyed on that
+// dispatcher or after the dispatcher has shut down. Destruction after shutdown
+// is safe because dispatcher shutdown tears down the FIDL client's binding, so
+// the destructor has nothing left to unbind. `fdf::WireClient` checks these
+// threading rules in debug builds only.
+//
+// No method may be called once the dispatcher has started shutting down. The
+// FIDL client's binding is torn down then, so every call fails a `ZX_ASSERT`.
 class EngineDriverClientFidl : public EngineDriverClient {
  public:
   // `fidl_engine` must be valid.
+  //
+  // `dispatcher` must be running, and the constructor must be called on it. The
+  // FIDL client is bound to it. Most methods block on the engine driver's
+  // reply, so `dispatcher` must allow synchronous calls.
   explicit EngineDriverClientFidl(
-      fdf::ClientEnd<fuchsia_hardware_display_engine::Engine> fidl_engine);
+      fdf::ClientEnd<fuchsia_hardware_display_engine::Engine> fidl_engine,
+      fdf::UnownedSynchronizedDispatcher dispatcher);
 
   EngineDriverClientFidl(const EngineDriverClientFidl&) = delete;
   EngineDriverClientFidl& operator=(const EngineDriverClientFidl&) = delete;
@@ -70,7 +86,10 @@ class EngineDriverClientFidl : public EngineDriverClient {
                              zx::duration frame_interval) override;
 
  private:
-  fdf::WireSyncClient<fuchsia_hardware_display_engine::Engine> fidl_engine_;
+  // Bound to a dispatcher so that asynchronous engine calls and blocking calls
+  // can share one channel. The two kinds of call draw transaction IDs from
+  // disjoint ranges.
+  fdf::WireClient<fuchsia_hardware_display_engine::Engine> fidl_engine_;
 };
 
 }  // namespace display_coordinator
