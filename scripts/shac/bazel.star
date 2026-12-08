@@ -511,13 +511,9 @@ _bazel_migration_bazel2gn_overwrites = _make_bazel_lint_check(
 )
 
 # Reports an error when a BUILD.bazel file defines a rollup `test_suite()`.
-# Unchanged lines only get warnings until test suites added by changes that
-# raced with this check are gone.
-# TODO(https://fxbug.dev/585649932): Switch to "all".
 _bazel_no_test_suite_rollups = _make_bazel_lint_check(
     "bazel_no_test_suite_rollups",
     applies_to_globs = _BUILD_FILES,
-    enforcement = "unchanged_lines_warning_only",
 )
 
 # Reports an error when default_visibility in package() uses broad visibility
