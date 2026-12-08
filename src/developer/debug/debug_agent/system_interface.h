@@ -59,6 +59,9 @@ class SystemInterface {
   // Returns a string representation of the current system version.
   virtual std::string GetSystemVersion() = 0;
 
+  // Returns the KOID of the current debug_agent process, or ZX_KOID_INVALID if unavailable.
+  virtual zx_koid_t GetCurrentProcessKoid() const { return ZX_KOID_INVALID; }
+
   // Non-virtual helpers ---------------------------------------------------------------------------
   //
   // These all use the virtual interface above to implement their functionality.

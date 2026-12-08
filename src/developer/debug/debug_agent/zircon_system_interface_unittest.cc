@@ -4,6 +4,8 @@
 
 #include "src/developer/debug/debug_agent/zircon_system_interface.h"
 
+#include <lib/zx/process.h>
+
 #include <memory>
 #include <string_view>
 
@@ -325,6 +327,13 @@ TEST_F(ZirconSystemInterfaceTest, FilterMatchComponentsNonElf) {
   url_filter.pattern = kUrl;
 
   EXPECT_TRUE(debug_ipc::FilterMatches(url_filter, "", component_info));
+}
+
+TEST_F(ZirconSystemInterfaceTest, GetCurrentProcessKoid) {
+  ZirconSystemInterface system_interface;
+  zx_koid_t expected_koid = zircon::KoidForObject(*zx::process::self());
+  ASSERT_NE(expected_koid, ZX_KOID_INVALID);
+  EXPECT_EQ(system_interface.GetCurrentProcessKoid(), expected_koid);
 }
 
 }  // namespace

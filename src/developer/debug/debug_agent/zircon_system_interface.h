@@ -28,11 +28,13 @@ class ZirconSystemInterface final : public SystemInterface {
   ComponentManager& GetComponentManager() override;
   LimboProvider& GetLimboProvider() override { return limbo_provider_; }
   std::string GetSystemVersion() override;
+  zx_koid_t GetCurrentProcessKoid() const override { return current_process_koid_; }
 
   ZirconComponentManager& zircon_component_manager() { return component_manager_; }
 
  private:
   fidl::ClientEnd<fuchsia_io::Directory> svc_dir_;
+  zx_koid_t current_process_koid_ = ZX_KOID_INVALID;
   std::unique_ptr<ZirconJobHandle> root_job_;  // May be null.
   ZirconComponentManager component_manager_;
   ZirconLimboProvider limbo_provider_;

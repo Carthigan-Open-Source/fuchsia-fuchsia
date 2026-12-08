@@ -6,6 +6,7 @@
 
 #include "src/developer/debug/debug_agent/mock_process.h"
 #include "src/developer/debug/ipc/protocol.h"
+#include "src/developer/debug/shared/logging/logging.h"
 
 namespace debug_agent {
 
@@ -22,6 +23,8 @@ MockDebugAgentHarness::MockDebugAgentHarness(std::unique_ptr<MockSystemInterface
   debug_ipc::HelloReply reply;
   agent_.OnHello(request, &reply);
 }
+
+MockDebugAgentHarness::~MockDebugAgentHarness() { debug::LogBackend::Unset(); }
 
 MockProcess* MockDebugAgentHarness::AddProcess(zx_koid_t process_koid) {
   auto owning_process = std::make_unique<MockProcess>(debug_agent(), process_koid);

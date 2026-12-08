@@ -6,6 +6,7 @@
 #include "src/developer/debug/debug_agent/zircon_arch.h"
 #include "src/developer/debug/debug_agent/zircon_process_handle.h"
 #include "src/developer/debug/debug_agent/zircon_thread_handle.h"
+#include "src/developer/debug/debug_agent/zircon_utils.h"
 
 namespace debug_agent {
 
@@ -91,5 +92,7 @@ debug_ipc::ExceptionRecord ZirconExceptionHandle::GetRecord() const {
 uint64_t ZirconExceptionHandle::GetPid() const { return info_.pid; }
 
 uint64_t ZirconExceptionHandle::GetTid() const { return info_.tid; }
+
+uint64_t ZirconExceptionHandle::GetKoid() const { return zircon::KoidForObject(exception_); }
 
 }  // namespace debug_agent

@@ -6,6 +6,7 @@
 
 #include <lib/fit/result.h>
 
+#include <cstdint>
 #include <memory>
 
 #include "src/developer/debug/ipc/records.h"
@@ -62,6 +63,10 @@ class ExceptionHandle {
 
   // Returns the raw thread id from the low level exception object.
   virtual uint64_t GetTid() const = 0;
+
+  // Returns the kernel object id of the low level exception object, or ZX_KOID_INVALID if
+  // unavailable.
+  virtual uint64_t GetKoid() const = 0;
 };
 
 }  // namespace debug_agent

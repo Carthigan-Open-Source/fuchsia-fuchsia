@@ -39,6 +39,7 @@ class ZirconJobHandle final : public JobHandle, public debug::ZirconExceptionWat
   debug::MessageLoop::WatchHandle job_watch_handle_;
   JobExceptionObserver* exception_observer_ = nullptr;
   JobExceptionChannelType exception_channel_type_ = JobExceptionChannelType::kNone;
+  bool catch_exceptions_ = false;
 };
 
 }  // namespace debug_agent

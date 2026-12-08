@@ -25,6 +25,7 @@ class LinuxSystemInterface final : public SystemInterface {
   ComponentManager& GetComponentManager() override { return component_manager_; }
   LimboProvider& GetLimboProvider() override { return limbo_provider_; }
   std::string GetSystemVersion() override { return "Unknown"; }
+  zx_koid_t GetCurrentProcessKoid() const override;
 
  private:
   LinuxComponentManager component_manager_;

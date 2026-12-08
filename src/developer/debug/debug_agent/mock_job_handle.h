@@ -34,10 +34,12 @@ class MockJobHandle final : public JobHandle {
   // determine which JobExceptionObserver method to call; for the purposes of this mock, the caller
   // decides. Process starting and process name-changed notifications require a kDebugger channel
   // and will assert otherwise. Under RFC-0281, architectural and policy exceptions also arrive on
-  // job debugger channels, so kException asserts that a channel is attached (not kNone) and is
-  // ignored on kDebugger watches rather than forwarded to OnUnhandledException.
+  // job debugger channels, so kException asserts that a channel is attached (not kNone) and
+  // forwards to OnUnhandledException on kException watches or on kDebugger watches when
+  // catch_exceptions() is true.
   JobExceptionObserver* observer() const { return observer_; }
   JobExceptionChannelType observer_type() const { return observer_type_; }
+  bool catch_exceptions() const { return catch_exceptions_; }
 
   void OnException(std::unique_ptr<MockExceptionHandle> exception, MockJobExceptionInfo info);
 
@@ -55,14 +57,22 @@ class MockJobHandle final : public JobHandle {
   std::vector<std::unique_ptr<JobHandle>> GetChildJobs() const override;
   std::vector<std::unique_ptr<ProcessHandle>> GetChildProcesses() const override;
   debug::Status Attach(JobExceptionObserver* observer, AttachConfig config) override {
-    observer_ = observer;
-    observer_type_ = config.exception_channel_type;
+    if (!observer || config.exception_channel_type == JobExceptionChannelType::kNone) {
+      observer_ = observer;
+      observer_type_ = JobExceptionChannelType::kNone;
+      catch_exceptions_ = false;
+    } else {
+      observer_ = observer;
+      observer_type_ = config.exception_channel_type;
+      catch_exceptions_ = config.catch_exceptions;
+    }
     return debug::Status();
   }
 
   void AddChildJob(MockJobHandle job) { child_jobs_.push_back(std::move(job)); }
 
   void AddChildProcess(MockProcessHandle process) {
+    process.set_job_koid(job_koid_);
     child_processes_.push_back(std::move(process));
   }
 
@@ -73,8 +83,9 @@ class MockJobHandle final : public JobHandle {
   zx_koid_t job_koid_;
   std::string name_;
 
-  JobExceptionObserver* observer_;
-  JobExceptionChannelType observer_type_;
+  JobExceptionObserver* observer_ = nullptr;
+  JobExceptionChannelType observer_type_ = JobExceptionChannelType::kNone;
+  bool catch_exceptions_ = false;
 
   std::vector<MockJobHandle> child_jobs_;
   std::vector<MockProcessHandle> child_processes_;

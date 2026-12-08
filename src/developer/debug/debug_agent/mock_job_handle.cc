@@ -53,22 +53,31 @@ MockJobHandle* MockJobHandle::FindChildJob(zx_koid_t job_koid) {
 
 void MockJobHandle::OnException(std::unique_ptr<MockExceptionHandle> exception,
                                 MockJobExceptionInfo info) {
+  FX_CHECK(observer_);
   switch (info) {
-    case MockJobExceptionInfo::kProcessStarting: {
-      FX_CHECK(observer_type_ == JobExceptionChannelType::kDebugger);
-      auto process = exception->GetProcessHandle();
-      observer_->OnProcessStarting(std::move(process), std::move(exception));
-      break;
-    }
+    case MockJobExceptionInfo::kProcessStarting:
     case MockJobExceptionInfo::kProcessNameChanged: {
       FX_CHECK(observer_type_ == JobExceptionChannelType::kDebugger);
       auto process = exception->GetProcessHandle();
-      observer_->OnProcessNameChanged(std::move(process), std::move(exception));
+      if (!process) {
+        process = std::make_unique<MockProcessHandle>(exception->GetPid());
+      }
+      if (info == MockJobExceptionInfo::kProcessStarting) {
+        observer_->OnProcessStarting(std::move(process), std::move(exception));
+      } else {
+        observer_->OnProcessNameChanged(std::move(process), std::move(exception));
+      }
       break;
     }
     case MockJobExceptionInfo::kException:
       FX_CHECK(observer_type_ != JobExceptionChannelType::kNone);
-      if (observer_type_ == JobExceptionChannelType::kException) {
+      if (observer_type_ == JobExceptionChannelType::kException ||
+          (observer_type_ == JobExceptionChannelType::kDebugger && catch_exceptions_)) {
+        if (!exception->has_process_handle()) {
+          if (auto proc = FindProcess(exception->GetPid())) {
+            exception->set_process_handle(*static_cast<MockProcessHandle*>(proc.get()));
+          }
+        }
         observer_->OnUnhandledException(std::move(exception));
       }
       break;

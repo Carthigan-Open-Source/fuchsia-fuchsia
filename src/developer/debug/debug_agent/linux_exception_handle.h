@@ -40,6 +40,7 @@ class LinuxExceptionHandle : public ExceptionHandle {
   debug_ipc::ExceptionRecord GetRecord() const override;
   uint64_t GetPid() const override;
   uint64_t GetTid() const override;
+  uint64_t GetKoid() const override;
 
  private:
   // Moveable but not copyable.

@@ -31,6 +31,7 @@ class MockDebugAgentHarness {
  public:
   explicit MockDebugAgentHarness(std::unique_ptr<MockSystemInterface> system_interface =
                                      MockSystemInterface::CreateWithData());
+  ~MockDebugAgentHarness();
 
   DebugAgent* debug_agent() { return &agent_; }
 

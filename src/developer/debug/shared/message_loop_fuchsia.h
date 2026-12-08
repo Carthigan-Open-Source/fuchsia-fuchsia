@@ -106,9 +106,10 @@ class MessageLoopFuchsia : public MessageLoop {
     zx_koid_t job_koid;
     // When true, use the "JobDebugger" exception channel. The "JobDebugger" channel receives
     // process starting and name-changed events, and under RFC-0281 also receives architectural and
-    // policy exceptions before the normal job channel (which ZirconJobHandle ignores on kDebugger
-    // watches). When false, use the "normal" exception channel, which receives unhandled
-    // exceptions traveling up the job tree for this job.
+    // policy exceptions before the normal job channel. ZirconJobHandle ignores those non-start
+    // exceptions unless configured to catch them on the debugger watch. When false, use the
+    // "normal" exception channel, which receives unhandled exceptions traveling up the job tree for
+    // this job.
     bool use_debugger_channel;
     ZirconExceptionWatcher* watcher;
   };

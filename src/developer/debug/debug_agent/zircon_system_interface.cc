@@ -6,9 +6,11 @@
 
 #include <fidl/fuchsia.kernel/cpp/fidl.h>
 #include <lib/component/incoming/cpp/protocol.h>
+#include <lib/zx/process.h>
 
 #include "src/developer/debug/debug_agent/zircon_binary_launcher.h"
 #include "src/developer/debug/debug_agent/zircon_job_handle.h"
+#include "src/developer/debug/debug_agent/zircon_utils.h"
 #include "src/developer/debug/shared/logging/logging.h"
 
 namespace debug_agent {
@@ -36,7 +38,10 @@ zx::job GetRootZxJob() {
 }  // namespace
 
 ZirconSystemInterface::ZirconSystemInterface()
-    : svc_dir_(*component::OpenServiceRoot()), component_manager_(this), limbo_provider_(svc_dir_) {
+    : svc_dir_(*component::OpenServiceRoot()),
+      current_process_koid_(zircon::KoidForObject(*zx::process::self())),
+      component_manager_(this),
+      limbo_provider_(svc_dir_) {
   if (zx::job zx_root = GetRootZxJob(); zx_root.is_valid())
     root_job_ = std::make_unique<ZirconJobHandle>(std::move(zx_root));
 }

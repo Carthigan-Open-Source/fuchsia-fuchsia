@@ -120,8 +120,10 @@ Callers and implementations must preserve these invariants:
 - `DebuggedJob` and `AttachConfig` distinguish the exclusive `"job"` exception
   channel (crash exceptions) from the non-exclusive `"job debugger"` channel
   (`ZX_EXCP_PROCESS_STARTING`). Under RFC-0281, architectural and policy
-  exceptions also arrive on `"job debugger"` channels, and `ZirconJobHandle` and
-  `MockJobHandle` ignore them on `kDebugger` watches so downstream exception
+  exceptions also arrive on `"job debugger"` channels; `ZirconJobHandle` and
+  `MockJobHandle` forward them to `JobExceptionObserver::OnUnhandledException`
+  when `JobHandle::AttachConfig::catch_exceptions` is true (default `false`) and
+  otherwise leave them at `ZX_EXCEPTION_STATE_TRY_NEXT` so downstream exception
   channels handle them. Process attachment uses the process debugger exception
   channel instead.
 - `DebuggedProcess::DetachFromProcess()` calls

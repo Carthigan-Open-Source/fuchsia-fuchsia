@@ -48,6 +48,7 @@ debug::Status ZirconJobHandle::Attach(JobExceptionObserver* observer, AttachConf
     }
     exception_observer_ = observer;
     exception_channel_type_ = JobExceptionChannelType::kNone;
+    catch_exceptions_ = false;
     return debug::Status();
   }
 
@@ -77,31 +78,28 @@ debug::Status ZirconJobHandle::Attach(JobExceptionObserver* observer, AttachConf
   if (status.ok()) {
     exception_observer_ = observer;
     exception_channel_type_ = attach_config.exception_channel_type;
+    catch_exceptions_ = attach_config.catch_exceptions;
   } else if (!job_watch_handle_.watching()) {
     exception_channel_type_ = JobExceptionChannelType::kNone;
+    catch_exceptions_ = false;
   }
   return status;
 }
 
 void ZirconJobHandle::OnJobException(zx::exception exception, zx_exception_info_t exception_info) {
-  if (exception_channel_type_ != JobExceptionChannelType::kException &&
-      exception_info.type != ZX_EXCP_PROCESS_STARTING && exception_info.type != ZX_EXCP_USER) {
+  const bool forward_non_start_exceptions =
+      exception_channel_type_ == JobExceptionChannelType::kException ||
+      (exception_channel_type_ == JobExceptionChannelType::kDebugger && catch_exceptions_);
+  if (!forward_non_start_exceptions && exception_info.type != ZX_EXCP_PROCESS_STARTING &&
+      exception_info.type != ZX_EXCP_USER) {
     // Non-start exceptions also arrive on kDebugger job channels under RFC-0281. Leave them at
-    // default ZX_EXCEPTION_STATE_TRY_NEXT so downstream exception channels handle them.
+    // default ZX_EXCEPTION_STATE_TRY_NEXT when catch_exceptions_ is false so downstream exception
+    // channels handle them.
     return;
   }
-
-  zx::process process;
-  zx_status_t status = exception.get_process(&process);
-  if (status != ZX_OK) {
-    LOGS(Warn) << "Failed to get process " << exception_info.pid
-               << " from exception_info: " << zx_status_get_string(status);
-    return;
-  }
-  auto process_handle = std::make_unique<ZirconProcessHandle>(std::move(process));
 
   zx::thread thread;
-  status = exception.get_thread(&thread);
+  zx_status_t status = exception.get_thread(&thread);
   if (status != ZX_OK) {
     LOGS(Warn) << "Failed to get thread " << exception_info.tid
                << " from exception_info: " << zx_status_get_string(status);
@@ -117,21 +115,33 @@ void ZirconJobHandle::OnJobException(zx::exception exception, zx_exception_info_
     return;
   }
 
+  if (exception_info.type == ZX_EXCP_USER &&
+      report.context.synth_code != ZX_EXCP_USER_CODE_PROCESS_NAME_CHANGED) {
+    return;
+  }
+
+  std::unique_ptr<ZirconProcessHandle> process_handle;
+  if (exception_info.type == ZX_EXCP_PROCESS_STARTING || exception_info.type == ZX_EXCP_USER) {
+    zx::process process;
+    if (zx_status_t proc_status = exception.get_process(&process); proc_status != ZX_OK) {
+      LOGS(Warn) << "Failed to get process " << exception_info.pid
+                 << " from exception_info: " << zx_status_get_string(proc_status);
+      return;
+    }
+    process_handle = std::make_unique<ZirconProcessHandle>(std::move(process));
+  }
+
   auto exception_handle =
       std::make_unique<ZirconExceptionHandle>(std::move(exception), exception_info, report);
-
   if (exception_info.type == ZX_EXCP_PROCESS_STARTING) {
     exception_observer_->OnProcessStarting(std::move(process_handle), std::move(exception_handle));
   } else if (exception_info.type == ZX_EXCP_USER) {
-    if (report.context.synth_code == ZX_EXCP_USER_CODE_PROCESS_NAME_CHANGED) {
-      exception_observer_->OnProcessNameChanged(std::move(process_handle),
-                                                std::move(exception_handle));
-    }
+    exception_observer_->OnProcessNameChanged(std::move(process_handle),
+                                              std::move(exception_handle));
   } else {
-    FX_DCHECK(exception_channel_type_ == JobExceptionChannelType::kException);
-    // We got an exception that is traveling up the job tree, we intercept it here and report it to
-    // observers so we can report it to clients that explicitly attached to the job instead of the
-    // process itself.
+    FX_DCHECK(forward_non_start_exceptions);
+    // We got an architectural or policy exception on a kException or opted-in kDebugger job
+    // channel. Forward it to the observer for interactive or crash reporting.
     exception_observer_->OnUnhandledException(std::move(exception_handle));
   }
 }

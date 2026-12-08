@@ -74,8 +74,14 @@ class MockExceptionHandle : public ExceptionHandle {
 
   ~MockExceptionHandle() = default;
 
+  void set_process_handle(MockProcessHandle handle) { process_handle_ = std::move(handle); }
+  bool has_process_handle() const { return process_handle_.has_value(); }
+
   std::unique_ptr<ProcessHandle> GetProcessHandle() const override {
-    return std::make_unique<MockProcessHandle>(process_koid_);
+    if (process_handle_) {
+      return std::make_unique<MockProcessHandle>(*process_handle_);
+    }
+    return nullptr;
   }
 
   std::unique_ptr<ThreadHandle> GetThreadHandle() const override {
@@ -120,12 +126,17 @@ class MockExceptionHandle : public ExceptionHandle {
 
   debug_ipc::ExceptionRecord GetRecord() const override { return debug_ipc::ExceptionRecord(); }
 
+  void set_koid(uint64_t koid) { koid_ = koid; }
+
   uint64_t GetPid() const override { return process_koid_; }
   uint64_t GetTid() const override { return thread_koid_; }
+  uint64_t GetKoid() const override { return koid_; }
 
  private:
   uint64_t process_koid_ = ZX_KOID_INVALID;
   uint64_t thread_koid_ = ZX_KOID_INVALID;
+  uint64_t koid_ = ZX_KOID_INVALID;
+  std::optional<MockProcessHandle> process_handle_;
   std::optional<MockThreadHandle> thread_handle_;
   debug_ipc::ExceptionType type_ = debug_ipc::ExceptionType::kGeneral;
   Resolution resolution_ = Resolution::kTryNext;

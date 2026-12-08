@@ -4,6 +4,8 @@
 
 #include "src/developer/debug/debug_agent/linux_system_interface.h"
 
+#include <unistd.h>
+
 #include "src/developer/debug/debug_agent/linux_binary_launcher.h"
 #include "src/developer/debug/debug_agent/linux_job_handle.h"
 
@@ -28,6 +30,10 @@ std::unique_ptr<JobHandle> LinuxSystemInterface::GetRootJob() const {
 
 std::unique_ptr<BinaryLauncher> LinuxSystemInterface::GetLauncher() const {
   return std::make_unique<LinuxBinaryLauncher>();
+}
+
+zx_koid_t LinuxSystemInterface::GetCurrentProcessKoid() const {
+  return static_cast<zx_koid_t>(getpid());
 }
 
 }  // namespace debug_agent

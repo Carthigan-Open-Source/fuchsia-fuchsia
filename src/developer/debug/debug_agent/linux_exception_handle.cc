@@ -6,6 +6,7 @@
 
 #include <string.h>
 #include <zircon/errors.h>
+#include <zircon/types.h>
 
 #include "src/developer/debug/debug_agent/linux_arch.h"
 #include "src/developer/debug/debug_agent/linux_task.h"
@@ -81,4 +82,6 @@ uint64_t LinuxExceptionHandle::GetPid() const {
 }
 
 uint64_t LinuxExceptionHandle::GetTid() const { return task_->pid(); }
+
+uint64_t LinuxExceptionHandle::GetKoid() const { return ZX_KOID_INVALID; }
 }  // namespace debug_agent

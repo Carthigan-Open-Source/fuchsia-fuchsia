@@ -22,6 +22,8 @@ class MockSystemInterface final : public SystemInterface {
   MockLimboProvider& mock_limbo_provider() { return limbo_provider_; }
   MockComponentManager& mock_component_manager() { return component_manager_; }
 
+  void set_current_process_koid(zx_koid_t koid) { current_process_koid_ = koid; }
+
   // SystemInterface implementation:
   uint32_t GetNumCpus() const override { return 2; }
   uint64_t GetPhysicalMemory() const override { return 1073741824; }  // 1GB
@@ -30,6 +32,7 @@ class MockSystemInterface final : public SystemInterface {
   ComponentManager& GetComponentManager() override { return component_manager_; }
   LimboProvider& GetLimboProvider() override { return limbo_provider_; }
   std::string GetSystemVersion() override { return "Mock version"; }
+  zx_koid_t GetCurrentProcessKoid() const override { return current_process_koid_; }
 
   // Adds a new child job to the root job, with the given component info if provided.
   std::unique_ptr<JobHandle> AddJob(zx_koid_t koid,
@@ -96,6 +99,7 @@ class MockSystemInterface final : public SystemInterface {
   static std::unique_ptr<MockSystemInterface> CreateWithData();
 
  private:
+  zx_koid_t current_process_koid_ = ZX_KOID_INVALID;
   MockJobHandle root_job_;
   MockComponentManager component_manager_;
   MockLimboProvider limbo_provider_;
