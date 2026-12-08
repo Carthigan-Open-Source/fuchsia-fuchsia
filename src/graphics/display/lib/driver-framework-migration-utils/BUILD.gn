@@ -7,6 +7,5 @@ group("tests") {
   deps = [
     "dispatcher:tests",
     "logging:tests",
-    "namespace:tests",
   ]
 }
