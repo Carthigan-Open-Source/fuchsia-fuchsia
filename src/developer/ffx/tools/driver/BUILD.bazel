@@ -42,6 +42,7 @@ idk_ffx_tool(
     name = "ffx_driver_tool",
     srcs = ["src/main.rs"],
     category = "partner",
+    description = "Support driver development workflows",
     edition = "2024",
     idk_name = "ffx-driver",
     # Exposed for cross-tree end-to-end tests using :ffx_driver_tool_test_data.

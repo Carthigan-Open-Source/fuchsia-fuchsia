@@ -42,6 +42,7 @@ idk_ffx_tool(
     name = "ffx_coverage_tool",
     srcs = ["src/main.rs"],
     category = "partner",
+    description = "Show coverage from test outputs",
     edition = "2024",
     idk_name = "ffx-coverage",
     visibility = ["//sdk:__pkg__"],

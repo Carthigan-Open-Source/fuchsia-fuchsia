@@ -20,6 +20,7 @@ idk_ffx_tool(
     testonly = False,
     srcs = ["src/main.rs"],
     category = "partner",
+    description = "Display logs from a target device",
     edition = "2024",
     idk_name = "ffx-log",
     runtime_test_data = ["//tools/symbolizer:symbolizer_test_data"],

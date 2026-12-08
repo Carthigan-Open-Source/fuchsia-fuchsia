@@ -9,41 +9,45 @@ load("//build/bazel/rules/host:defs.bzl", "rustc_binary_host_tool")
 load("//build/bazel/rules/host_tests:host_test_data.bzl", "host_test_data_files")
 load("//src/developer/ffx/lib/version/build:ffx_apply_version.bzl", "ffx_apply_version")
 
-def _ffx_tool_metadata_impl(ctx):
+def _ffx_static_metadata_impl(ctx):
     output = ctx.actions.declare_file(ctx.attr.output_name)
 
-    args = ctx.actions.args()
-    args.add_all([
-        "--strict",
-        "--machine",
-        "raw",
-        "--log-output",
-        "/dev/null",
-        "--config",
-        "ffx.analytics.disabled=true,log.enabled=false",
-        "metadata",
-    ])
-    args.add(output)
-
-    ctx.actions.run(
-        executable = ctx.executable.tool,
-        arguments = [args],
-        outputs = [output],
-        mnemonic = "FfxToolMetadata",
-        progress_message = "Generating ffx tool metadata %s" % output.short_path,
+    # Write metadata statically instead of executing the subtool binary via
+    # `cfg = "exec"`, which previously forced a duplicate ~50-172 MB exec
+    # build of every ffx subtool. Parity with Rust `argh::CommandInfo` is
+    # enforced at compile time via FFX_SUBTOOL_NAME / FFX_SUBTOOL_DESCRIPTION
+    # in `fho::verify_subcommand_metadata!` / `fho::execute_tool!`.
+    metadata = {
+        "name": ctx.attr.subtool_name,
+        "description": ctx.attr.description,
+        "requires_fho": 0,
+        "fho_details": {
+            "version": 0,
+        },
+    }
+    ctx.actions.write(
+        output = output,
+        content = json.encode_indent(metadata, indent = "  ") + "\n",
     )
 
     return [DefaultInfo(files = depset([output]))]
 
-_ffx_tool_metadata = rule(
-    doc = "Runs the unversioned ffx subtool binary to emit its `<output_name>.json` metadata.",
-    implementation = _ffx_tool_metadata_impl,
+_ffx_static_metadata = rule(
+    doc = """Statically writes an ffx subtool's `<output_name>.json` metadata.
+
+    Emits the FHO v0 metadata JSON without executing the compiled subtool binary
+    under `cfg = "exec"`. Compile-time parity with `argh::CommandInfo` is
+    verified in Rust via `FFX_SUBTOOL_NAME` and `FFX_SUBTOOL_DESCRIPTION`.
+    """,
+    implementation = _ffx_static_metadata_impl,
     attrs = {
-        "tool": attr.label(
-            doc = "Unversioned ffx subtool binary.",
+        "subtool_name": attr.string(
+            doc = "Subcommand name recorded in the metadata JSON.",
             mandatory = True,
-            executable = True,
-            cfg = "exec",
+        ),
+        "description": attr.string(
+            doc = "One-line subcommand description recorded in the metadata JSON.",
+            mandatory = True,
         ),
         "output_name": attr.string(
             doc = "Filename of the emitted metadata JSON.",
@@ -56,11 +60,20 @@ def _ffx_tool_impl(
         name,
         binary_name,
         runtime_test_data,
+        description,
+        rustc_env,
         target_compatible_with,
         visibility,
         testonly,
         **kwargs):
+    if not description:
+        fail("`description` must be a non-empty string.")
+
     output_name = binary_name or name
+    resolved_subtool_name = output_name.removeprefix("ffx-")
+    if not resolved_subtool_name:
+        fail("`output_name` must produce a non-empty subtool name after stripping `ffx-`.")
+
     metadata_name = name + "_metadata"
     versioned_name = name + "_versioned"
     test_data_name = name + "_test_data"
@@ -68,18 +81,30 @@ def _ffx_tool_impl(
         target_compatible_with if target_compatible_with != None else HOST_OS_CONSTRAINTS
     )
 
+    # Pass declared metadata into rustc so `fho::verify_subcommand_metadata!` /
+    # `fho::execute_tool!` fails compilation if `argh::CommandInfo` drifts from
+    # the static JSON written by `_ffx_static_metadata`.
+    # `rules_rust` runs Make-variable expansion on `rustc_env` values containing
+    # `$` (e.g. `$FUCHSIA_DIR`), so escape `$` as `$$` for literal delivery.
+    metadata_env = {
+        "FFX_SUBTOOL_NAME": resolved_subtool_name.replace("$", "$$"),
+        "FFX_SUBTOOL_DESCRIPTION": description.replace("$", "$$"),
+    }
+
     rustc_binary_host_tool(
         name = name,
         binary_name = output_name + "_unversioned",
+        rustc_env = metadata_env if rustc_env == None else rustc_env | metadata_env,
         target_compatible_with = target_compatible_with,
         visibility = visibility,
         testonly = testonly,
         **kwargs
     )
 
-    _ffx_tool_metadata(
+    _ffx_static_metadata(
         name = metadata_name,
-        tool = ":" + name,
+        subtool_name = resolved_subtool_name,
+        description = description,
         output_name = output_name + ".json",
         target_compatible_with = subtarget_compatible_with,
         visibility = visibility,
@@ -113,9 +138,10 @@ ffx_tool = macro(
 
     To also include the tool in the IDK, use `idk_ffx_tool()` instead.
 
-    Wraps `rustc_binary_host_tool` to create an unversioned binary, generates its
-    subtool metadata JSON, applies version info to create the versioned binary,
-    and exposes host test data.
+    Wraps `rustc_binary_host_tool` to create an unversioned binary, statically
+    writes its subtool metadata JSON (verified against `argh::CommandInfo` at
+    compile time), applies version info to create the versioned binary, and
+    exposes host test data.
 
     Subtargets created by this macro:
 
@@ -144,6 +170,15 @@ ffx_tool = macro(
         "runtime_test_data": attr.label_list(
             doc = "Additional host test data targets required at runtime by tests using this subtool.",
             default = [],
+        ),
+        "description": attr.string(
+            doc = """One-line description of the subtool written into `<output_name>.json`.
+
+            Must match the `argh` `#[argh(subcommand, description = ...)]` string on the
+            subtool's command struct (enforced at compile time via `FFX_SUBTOOL_DESCRIPTION`).
+            """,
+            mandatory = True,
+            configurable = False,
         ),
     },
 )

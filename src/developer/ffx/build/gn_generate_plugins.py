@@ -55,6 +55,8 @@ pub fn ffx_plugin_has_schema(
 {suite_adapter}"""
 
 SUITE_ADAPTER_TEMPLATE = """
+pub use fho;
+
 /// SuiteAdapter is used to stitch multiple subcommands together
 /// and delegate the processing of the command line down the
 /// sub command tree.
@@ -66,7 +68,7 @@ SUITE_ADAPTER_TEMPLATE = """
 ///
 /// The old plugin macro might also have to change:
 /// //src/developer/ffx/core/macro/src/impl.rs
-struct SuiteAdapter {{
+pub struct SuiteAdapter {{
     cmd: {suite_args_lib}::FfxPluginCommand,
     env:  fho::FhoEnvironment,
 }}
@@ -108,12 +110,6 @@ impl fho::FfxMain for SuiteAdapter {{
     async fn try_print_schema(self, _writer: Self::Writer)  -> fho::Result<()> {{
       ffx_plugin_impl(&self.env, self.cmd).await
     }}
-}}
-
-pub async fn fho_suite_main() {{
-  use fho::FfxTool;
-
-  SuiteAdapter::execute_tool().await
 }}
 """
 

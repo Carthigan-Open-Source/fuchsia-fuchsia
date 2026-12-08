@@ -45,6 +45,7 @@ ffx_tool(
     name = "ffx_gce",
     srcs = ["src/main.rs"],
     binary_name = "ffx-gce",
+    description = "Start and manage Fuchsia instances directly on Google Compute Engine (GCE).",
     edition = "2024",
     deps = [
         ":lib",

@@ -49,6 +49,7 @@ ffx_tool(
     testonly = False,
     srcs = ["src/main.rs"],
     binary_name = "ffx-monitor",
+    description = "Start a local server to monitor status.",
     edition = "2024",
     deps = [
         ":lib",

@@ -35,6 +35,7 @@ idk_ffx_tool(
     name = "ffx_product_bundle_tool",
     srcs = ["src/main.rs"],
     category = "partner",
+    description = "Manage product bundles. NOTE: 'list' and 'get' have been moved to 'ffx product'",
     edition = "2024",
     idk_name = "ffx-product-bundle",
     visibility = ["//:__subpackages__"],

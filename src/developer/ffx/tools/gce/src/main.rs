@@ -3,9 +3,8 @@
 // found in the LICENSE file.
 
 use ffx_gce_tool::GceSuiteTool;
-use fho::FfxTool;
 
 #[fuchsia_async::run_singlethreaded]
 async fn main() {
-    GceSuiteTool::execute_tool().await
+    fho::execute_tool!(GceSuiteTool).await
 }

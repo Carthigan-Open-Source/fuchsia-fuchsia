@@ -39,6 +39,7 @@ ffx_tool(
     name = "ffx_sdk_tool",
     srcs = ["src/main.rs"],
     binary_name = "ffx-sdk",
+    description = "Modify or query the installed SDKs",
     edition = "2024",
     deps = [
         ":ffx_sdk",

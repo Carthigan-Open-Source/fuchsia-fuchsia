@@ -40,9 +40,11 @@ ffx_tool(
     name = "ffx_usb_driver",
     srcs = ["src/main.rs"],
     binary_name = "ffx-usb-driver",
+    description = "Drive USB devices to/from ffx",
     edition = "2024",
     deps = [
         ":lib",
+        "//src/developer/ffx/lib/fho:lib",
         "//src/developer/ffx/lib/version:lib",
     ],
 )

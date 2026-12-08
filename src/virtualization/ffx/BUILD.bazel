@@ -32,6 +32,7 @@ ffx_tool(
     name = "ffx_guest_tool",
     srcs = ["src/main.rs"],
     binary_name = "ffx-guest",
+    description = "Manage guest operating systems",
     edition = "2024",
     deps = [
         ":ffx_guest_suite",

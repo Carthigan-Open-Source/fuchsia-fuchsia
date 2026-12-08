@@ -62,6 +62,7 @@ ffx_tool(
     name = "ffx_playground",
     srcs = ["src/main.rs"],
     binary_name = "ffx-playground",
+    description = "Directly invoke FIDL services",
     edition = "2024",
     deps = [
         ":lib",

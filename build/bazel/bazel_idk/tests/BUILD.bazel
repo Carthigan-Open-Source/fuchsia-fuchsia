@@ -97,6 +97,7 @@ idk_ffx_tool(
     testonly = True,
     srcs = ["test_ffx_tool.rs"],
     category = "partner",
+    description = "Test ffx tool",
     edition = "2024",
     idk_name = "ffx-test-tool",
 )

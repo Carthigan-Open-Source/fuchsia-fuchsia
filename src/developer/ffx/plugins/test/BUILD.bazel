@@ -79,6 +79,7 @@ idk_ffx_tool(
     name = "ffx_test_tool",
     srcs = ["src/main.rs"],
     category = "partner",
+    description = "Run test suite",
     edition = "2024",
     idk_name = "ffx-test",
     deps = [

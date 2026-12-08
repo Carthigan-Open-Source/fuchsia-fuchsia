@@ -20,6 +20,25 @@ use std::process::ExitStatus;
 use traceable_error::TraceableError;
 use writer::ToolIO;
 
+/// Byte-wise `const` string equality used by `verify_subcommand_metadata!` to
+/// compare `argh::CommandInfo` fields against build-declared metadata at
+/// compile time.
+#[doc(hidden)]
+pub const fn const_str_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 /// The main trait for defining an ffx tool. This is not intended
 /// to be implemented directly by the user, but instead derived via
 /// `#[derive(FfxTool)]`. Tools that have subcommands ("suites") should
@@ -538,5 +557,32 @@ mod tests {
         assert_eq!(OverrideNone::target_need(), TargetNeed::None);
         assert_eq!(OverrideOptional::target_need(), TargetNeed::Optional);
         assert_eq!(OverrideRequired::target_need(), TargetNeed::Required);
+    }
+
+    #[fuchsia::test]
+    fn test_const_str_eq() {
+        const EMPTY_EQ: bool = const_str_eq("", "");
+        const SAME_EQ: bool = const_str_eq("component", "component");
+        const DIFF_LEN: bool = const_str_eq("component", "components");
+        const DIFF_BYTES: bool = const_str_eq("component", "componenT");
+        const UTF8_EQ: bool = const_str_eq("caf\u{00e9}", "caf\u{00e9}");
+        const UTF8_NEQ: bool = const_str_eq("caf\u{00e9}", "cafe\u{0301}");
+
+        assert!(EMPTY_EQ);
+        assert!(SAME_EQ);
+        assert!(!DIFF_LEN);
+        assert!(!DIFF_BYTES);
+        assert!(UTF8_EQ);
+        assert!(!UTF8_NEQ);
+    }
+
+    #[fuchsia::test]
+    fn test_verify_subcommand_metadata_values() {
+        crate::__verify_subcommand_metadata_values!(FakeCommand, "fake", "fake command");
+        crate::__verify_subcommand_metadata_values!(
+            <FakeTool as FfxTool>::Command,
+            "fake",
+            "fake command"
+        );
     }
 }

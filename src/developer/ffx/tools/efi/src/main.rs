@@ -6,9 +6,8 @@ mod args;
 mod efi_lib;
 
 use efi_lib::Efi;
-use fho::FfxTool;
 
 #[fuchsia_async::run_singlethreaded]
 async fn main() {
-    Efi::execute_tool().await
+    fho::execute_tool!(Efi).await
 }

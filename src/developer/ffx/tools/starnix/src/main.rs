@@ -3,9 +3,8 @@
 // found in the LICENSE file.
 
 use ffx_starnix::StarnixTool;
-use fho::FfxTool;
 
 #[fuchsia_async::run_singlethreaded]
 async fn main() {
-    StarnixTool::execute_tool().await
+    fho::execute_tool!(StarnixTool).await
 }

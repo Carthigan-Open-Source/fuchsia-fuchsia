@@ -46,6 +46,7 @@ ffx_tool(
     name = "ffx_selftest_tool",
     srcs = ["src/main.rs"],
     binary_name = "ffx-self-test",
+    description = "Execute the ffx self-test (e2e) suite",
     edition = "2024",
     visibility = ["//src/developer/ffx/frontends/ffx:__pkg__"],
     deps = [

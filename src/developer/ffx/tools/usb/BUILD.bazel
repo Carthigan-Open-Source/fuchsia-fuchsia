@@ -41,6 +41,7 @@ ffx_tool(
     name = "ffx_usb",
     srcs = ["src/main.rs"],
     binary_name = "ffx-usb",
+    description = "Collect and view telemetry for USB controllers and devices",
     edition = "2024",
     deps = [
         ":lib",

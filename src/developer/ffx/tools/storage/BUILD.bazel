@@ -35,6 +35,7 @@ ffx_tool(
     # LINT.IfChange
     binary_name = "ffx-storage",
     # LINT.ThenChange(BUILD.gn)
+    description = "Manage Fuchsia Filesystems.",
     edition = "2024",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     deps = [

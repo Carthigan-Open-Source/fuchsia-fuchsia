@@ -3,9 +3,8 @@
 // found in the LICENSE file.
 
 use ffx_auth::AuthTool;
-use fho::FfxTool;
 
 #[fuchsia_async::run_singlethreaded]
 async fn main() {
-    AuthTool::execute_tool().await
+    fho::execute_tool!(AuthTool).await
 }

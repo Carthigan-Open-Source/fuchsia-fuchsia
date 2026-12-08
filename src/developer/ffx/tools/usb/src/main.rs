@@ -3,9 +3,8 @@
 // found in the LICENSE file.
 
 use ffx_usb::UsbSuiteTool;
-use fho::FfxTool;
 
 #[fuchsia_async::run_singlethreaded]
 async fn main() {
-    UsbSuiteTool::execute_tool().await
+    fho::execute_tool!(UsbSuiteTool).await
 }

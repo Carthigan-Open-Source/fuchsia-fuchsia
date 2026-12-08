@@ -4,5 +4,5 @@
 
 #[fuchsia_async::run_singlethreaded]
 async fn main() {
-    ffx_bluetooth_suite::fho_suite_main().await
+    ffx_bluetooth_suite::fho::execute_tool!(ffx_bluetooth_suite::SuiteAdapter).await
 }

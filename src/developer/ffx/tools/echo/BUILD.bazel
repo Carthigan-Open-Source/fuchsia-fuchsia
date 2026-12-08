@@ -30,6 +30,7 @@ ffx_tool(
     name = "ffx_echo",
     srcs = ["src/main.rs"],
     binary_name = "ffx-echo",
+    description = "run echo test against the target",
     edition = "2024",
     deps = [
         ":lib",

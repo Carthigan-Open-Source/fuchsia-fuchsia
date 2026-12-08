@@ -16,7 +16,4 @@ static VERSION_INFO: [u8; 64] = [b'v'; 64];
 #[cfg_attr(not(target_os = "macos"), unsafe(link_section = ".ffx_build"))]
 static BUILD_VERSION: [u8; 64] = [b'v'; 64];
 
-fn main() {
-    let out = std::env::args().last().expect("missing metadata output path");
-    std::fs::write(out, "{}\n").expect("failed to write stub metadata");
-}
+fn main() {}

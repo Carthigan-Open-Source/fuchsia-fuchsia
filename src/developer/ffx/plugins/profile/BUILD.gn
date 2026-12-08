@@ -31,6 +31,7 @@ if (is_host) {
   ffx_tool("ffx_profile_tool") {
     edition = "2024"
     output_name = "ffx-profile"
+    description = "Profile run-time information from various subsystems"
     deps = [
       ":ffx_profile_suite",
       "//src/lib/fuchsia-async",

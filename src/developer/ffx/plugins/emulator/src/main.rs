@@ -4,5 +4,5 @@
 
 #[fuchsia_async::run_singlethreaded]
 async fn main() {
-    ffx_emulator_suite::fho_suite_main().await
+    ffx_emulator_suite::fho::execute_tool!(ffx_emulator_suite::SuiteAdapter).await
 }

@@ -3,9 +3,8 @@
 // found in the LICENSE file.
 
 use ffx_storage::StorageTool;
-use fho::FfxTool;
 
 #[fuchsia_async::run_singlethreaded]
 async fn main() {
-    StorageTool::execute_tool().await
+    fho::execute_tool!(StorageTool).await
 }

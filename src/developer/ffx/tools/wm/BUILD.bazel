@@ -27,6 +27,7 @@ ffx_tool(
     name = "ffx_wm_tool",
     srcs = ["src/main.rs"],
     binary_name = "ffx-wm",
+    description = "Control views presented by the window manager.",
     edition = "2024",
     deps = [
         ":ffx_wm_suite",

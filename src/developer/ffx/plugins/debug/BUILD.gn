@@ -30,6 +30,7 @@ ffx_plugin("ffx_debug_plugin") {
 ffx_tool("ffx_debug_plugin_tool") {
   edition = "2024"
   output_name = "ffx-debug"
+  description = "Start a debugging session."
   deps = [
     ":ffx_debug_plugin_suite",
     "//src/lib/fuchsia-async",

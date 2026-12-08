@@ -25,6 +25,7 @@ ffx_tool(
     name = "ffx_platform_tool",
     srcs = ["src/main.rs"],
     binary_name = "ffx-platform",
+    description = "Manage platform build prerequisites",
     edition = "2024",
     deps = [
         ":ffx_platform_suite",

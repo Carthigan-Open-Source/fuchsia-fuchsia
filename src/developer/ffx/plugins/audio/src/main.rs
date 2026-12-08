@@ -4,5 +4,5 @@
 
 #[fuchsia_async::run_singlethreaded]
 async fn main() {
-    ffx_audio_suite::fho_suite_main().await
+    ffx_audio_suite::fho::execute_tool!(ffx_audio_suite::SuiteAdapter).await
 }

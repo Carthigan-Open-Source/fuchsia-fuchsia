@@ -4,5 +4,5 @@
 
 #[fuchsia_async::run_singlethreaded]
 async fn main() {
-    ffx_profile_suite::fho_suite_main().await
+    ffx_profile_suite::fho::execute_tool!(ffx_profile_suite::SuiteAdapter).await
 }

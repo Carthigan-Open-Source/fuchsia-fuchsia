@@ -76,6 +76,7 @@ idk_ffx_tool(
     testonly = False,
     srcs = ["src/main.rs"],
     category = "partner",
+    description = "Query data exposed by components via the Inspect API.",
     edition = "2024",
     idk_name = "ffx-inspect",
     visibility = [

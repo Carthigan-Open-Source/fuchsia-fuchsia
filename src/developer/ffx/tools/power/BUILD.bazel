@@ -35,6 +35,7 @@ ffx_tool(
     name = "ffx_power_tool",
     srcs = ["src/main.rs"],
     binary_name = "ffx-power",
+    description = "Control system power features",
     edition = "2024",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     deps = [

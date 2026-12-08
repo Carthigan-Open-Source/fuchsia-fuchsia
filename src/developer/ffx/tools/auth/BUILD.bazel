@@ -32,6 +32,7 @@ ffx_tool(
     name = "ffx_auth",
     srcs = ["src/main.rs"],
     binary_name = "ffx-auth",
+    description = "Generate Fuchsia authorization credentials.",
     edition = "2024",
     deps = [
         ":lib",

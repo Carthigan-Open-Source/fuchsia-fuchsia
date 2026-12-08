@@ -108,6 +108,7 @@ if (is_host) {
   ffx_tool("ffx_emulator_tool") {
     edition = "2024"
     output_name = "ffx-emu"
+    description = "Start and manage Fuchsia emulators."
     deps = [
       ":ffx_emulator_suite",
       "//src/lib/fuchsia-async",

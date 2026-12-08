@@ -18,6 +18,7 @@ ffx_tool(
         "src/main.rs",
     ],
     crate_root = "src/main.rs",
+    description = "Manipulate efi partition",
     edition = "2024",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     test_deps = [

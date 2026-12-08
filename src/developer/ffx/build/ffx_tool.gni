@@ -75,6 +75,14 @@ template("_ffx_tool_manifest_entry") {
 #
 # Additional Parameters
 #
+#   description (optional; required for static metadata generation)
+#      One-line description of the subtool written into `<output_name>.json`.
+#      Must match the `argh` `#[argh(subcommand, description = ...)]` string
+#      (enforced at compile time via `FFX_SUBTOOL_DESCRIPTION`). When omitted,
+#      falls back to executing the compiled binary via `ffx_action()`.
+#      TODO(https://fxbug.dev/593576734): Make this required once all
+#      out-of-tree/vendor callers migrate.
+#
 #   sdk_target_name (required if `sdk_category` is set)
 #      The target name to generate for an sdk atom definition. If not
 #      set, no sdk target will be generated.
@@ -147,18 +155,46 @@ template("ffx_tool") {
   output_unversioned = "${output_name}_unversioned"
   output_metadata = "${output_name}.json"
 
+  _has_static_metadata = defined(invoker.description)
+  if (_has_static_metadata) {
+    assert(invoker.description != "",
+           "ffx_tool `description` must be non-empty.")
+    _stripped = string_replace(output_name, "ffx-", "", 1)
+    if ("ffx-${_stripped}" == output_name) {
+      _subtool_name = _stripped
+    } else {
+      _subtool_name = output_name
+    }
+    assert(_subtool_name != "",
+           "ffx_tool `output_name` must produce a non-empty subtool name.")
+  }
+
   # Make the rust binary
   rustc_binary(target_unversioned) {
     output_name = output_unversioned
     forward_variables_from(invoker,
                            "*",
                            [
+                             "description",
                              "output_name",
                              "sdk_target_name",
                              "sdk_category",
                              "sdk_area",
                              "sdk_deps",
                            ])
+
+    if (_has_static_metadata) {
+      # Pass declared metadata into rustc so `fho::verify_subcommand_metadata!`
+      # / `fho::execute_tool!` fails compilation if `argh::CommandInfo` drifts
+      # from the static JSON emitted by `generated_file(target_metadata)`.
+      if (!defined(rustenv)) {
+        rustenv = []
+      }
+      rustenv += [
+        "FFX_SUBTOOL_NAME=${_subtool_name}",
+        "FFX_SUBTOOL_DESCRIPTION=${invoker.description}",
+      ]
+    }
 
     # As these are large libraries that are slow to compile on RBE workers,
     # switch them to the larger RBE workers.
@@ -184,18 +220,40 @@ template("ffx_tool") {
   tool_list_metadata_target = "${output_name}-ffx-tool-metadata"
 
   # Create the metadata file for in-tree discovery
-  ffx_action(target_metadata) {
-    # The ffx_action() template will convert these names to the correct ones by
-    # adding the '_unversioned' suffix to the 'output_name'.
-    ffx_tool = ":$target_unversioned"
-    ffx_tool_output_name = output_versioned  # without _unversioned suffix
+  if (_has_static_metadata) {
+    # Write metadata statically instead of executing the compiled binary via
+    # `ffx_action()`, matching `ffx_tool.bzl`. Parity with `argh::CommandInfo`
+    # is enforced at compile time via FFX_SUBTOOL_NAME /
+    # FFX_SUBTOOL_DESCRIPTION.
+    generated_file(target_metadata) {
+      forward_variables_from(invoker, [ "testonly" ])
+      outputs = [ "$root_out_dir/$output_metadata" ]
+      output_conversion = "json"
+      contents = {
+        name = _subtool_name
+        description = invoker.description
+        requires_fho = 0
+        fho_details = {
+          version = 0
+        }
+      }
+    }
+  } else {
+    # TODO(https://fxbug.dev/593576734): Make `description` required and remove
+    # this fallback once all out-of-tree/vendor callers migrate.
+    ffx_action(target_metadata) {
+      # The ffx_action() template will convert these names to the correct ones
+      # by adding the '_unversioned' suffix to the 'output_name'.
+      ffx_tool = ":$target_unversioned"
+      ffx_tool_output_name = output_versioned  # without _unversioned suffix
 
-    inputs = []
-    outputs = [ "$root_out_dir/$output_metadata" ]
-    args = [
-      "metadata",
-      rebase_path("$root_out_dir/$output_metadata", root_build_dir),
-    ]
+      inputs = []
+      outputs = [ "$root_out_dir/$output_metadata" ]
+      args = [
+        "metadata",
+        rebase_path("$root_out_dir/$output_metadata", root_build_dir),
+      ]
+    }
   }
 
   # Combine those into a target that represents both the versioned binary

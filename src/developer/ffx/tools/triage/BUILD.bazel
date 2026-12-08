@@ -42,6 +42,7 @@ ffx_tool(
     name = "ffx_triage",
     srcs = ["src/main.rs"],
     binary_name = "ffx-triage",
+    description = "Analyze Logs and Inspect in snapshots to find problems.",
     edition = "2024",
     deps = [
         ":ffx_triage_lib",

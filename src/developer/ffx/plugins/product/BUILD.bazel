@@ -47,6 +47,7 @@ idk_ffx_tool(
     name = "ffx_product_tool",
     srcs = ["src/main.rs"],
     category = "partner",
+    description = "Discover and access product bundle metadata and image data.",
     edition = "2024",
     idk_name = "ffx-product",
     visibility = [

@@ -33,6 +33,7 @@ ffx_plugin("ffx_scrutiny") {
 ffx_tool("ffx_scrutiny_tool") {
   edition = "2024"
   output_name = "ffx-scrutiny"
+  description = "Audit the security of Fuchsia"
   deps = [
     ":ffx_scrutiny_suite",
     "//src/lib/fuchsia-async",

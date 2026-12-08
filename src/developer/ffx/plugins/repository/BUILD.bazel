@@ -38,6 +38,7 @@ idk_ffx_tool(
     name = "ffx_repository_tool",
     srcs = ["src/main.rs"],
     category = "partner",
+    description = "Inspect and manage package repositories",
     edition = "2024",
     idk_name = "ffx-repository",
     visibility = [

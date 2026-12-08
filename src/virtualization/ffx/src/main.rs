@@ -4,5 +4,5 @@
 
 #[fuchsia::main]
 async fn main() {
-    ffx_guest_suite::fho_suite_main().await
+    ffx_guest_suite::fho::execute_tool!(ffx_guest_suite::SuiteAdapter).await
 }

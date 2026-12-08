@@ -30,6 +30,7 @@ ffx_tool(
     name = "ffx_verify_ssh_keys",
     srcs = ["src/main.rs"],
     binary_name = "ffx-verify-ssh-keys",
+    description = "Check target access keys in $FUCHSIA_DIR, ~/.ssh, or agent.",
     edition = "2024",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     deps = [

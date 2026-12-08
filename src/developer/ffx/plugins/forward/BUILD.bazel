@@ -45,6 +45,7 @@ ffx_tool(
     name = "ffx_forward_tool",
     srcs = ["src/main.rs"],
     binary_name = "ffx-forward",
+    description = "Forward connections between host and target device.",
     edition = "2024",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     deps = [

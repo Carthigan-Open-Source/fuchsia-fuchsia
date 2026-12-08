@@ -61,6 +61,7 @@ ffx_tool(
     srcs = ["src/main.rs"],
     binary_name = "ffx-uart",
     data = ["//src/developer/ffx/tools/uart_driver:ffx_uart_driver_test_data"],
+    description = "Interact with the UART subsystem.",
     edition = "2024",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//src/developer/ffx/tests/uart:__pkg__"],

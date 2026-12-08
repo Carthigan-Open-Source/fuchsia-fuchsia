@@ -30,6 +30,7 @@ ffx_tool(
     name = "ffx_bluetooth_tool",
     srcs = ["src/main.rs"],
     binary_name = "ffx-bluetooth",
+    description = "Issue a command to Sapphire, the Bluetooth system.",
     edition = "2024",
     deps = [
         ":ffx_bluetooth_suite",

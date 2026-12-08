@@ -36,6 +36,7 @@ ffx_tool(
     name = "ffx_agent",
     srcs = ["src/main.rs"],
     binary_name = "ffx-agent",
+    description = "Manage Fuchsia target ownership claims for AI agent sessions.",
     edition = "2024",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     deps = [

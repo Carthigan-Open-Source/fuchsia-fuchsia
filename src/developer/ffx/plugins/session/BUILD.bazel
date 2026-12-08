@@ -33,6 +33,7 @@ idk_ffx_tool(
     name = "ffx_session_tool",
     srcs = ["src/main.rs"],
     category = "partner",
+    description = "Control the session component.",
     edition = "2024",
     idk_name = "ffx-session",
     deps = [

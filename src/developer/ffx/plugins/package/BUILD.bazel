@@ -32,6 +32,7 @@ idk_ffx_tool(
     name = "ffx_package_tool",
     srcs = ["src/main.rs"],
     category = "partner",
+    description = "Create and publish Fuchsia packages",
     edition = "2024",
     idk_name = "ffx-package",
     visibility = [

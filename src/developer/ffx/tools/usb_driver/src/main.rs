@@ -5,6 +5,7 @@ use ffx_build_version::build_info;
 use ffx_usb_host_driver::run;
 
 fn main() {
+    fho::verify_subcommand_metadata!(ffx_usb_host_driver::UsbDriverCommand);
     // There are some symbols that the build system uses to examine FFX plugin
     // binaries and get metadata from them. Calling this here prevents them from
     // being garbage collected by the linker.

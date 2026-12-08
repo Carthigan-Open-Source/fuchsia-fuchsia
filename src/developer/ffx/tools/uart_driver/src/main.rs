@@ -7,6 +7,7 @@ use ffx_uart_host_driver::run;
 
 #[fuchsia_async::run_singlethreaded]
 async fn main() {
+    fho::verify_subcommand_metadata!(ffx_uart_host_driver::UartDriverCommand);
     // Retain version and build metadata symbols required by the build system
     // to prevent the linker from dead-stripping them.
     let _build_info = build_info();

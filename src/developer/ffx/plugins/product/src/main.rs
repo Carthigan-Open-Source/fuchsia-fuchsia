@@ -3,9 +3,8 @@
 // found in the LICENSE file.
 
 use ffx_product_tool_lib::ProductSuiteTool;
-use fho::FfxTool;
 
 #[fuchsia_async::run_singlethreaded]
 async fn main() {
-    ProductSuiteTool::execute_tool().await
+    fho::execute_tool!(ProductSuiteTool).await
 }

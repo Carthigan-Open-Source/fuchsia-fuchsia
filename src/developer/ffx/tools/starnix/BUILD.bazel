@@ -65,6 +65,7 @@ idk_ffx_tool(
     testonly = False,
     srcs = ["src/main.rs"],
     category = "partner",
+    description = "Control starnix containers",
     edition = "2024",
     idk_name = "ffx-starnix",
     deps = [

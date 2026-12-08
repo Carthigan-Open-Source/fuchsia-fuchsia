@@ -53,6 +53,7 @@ idk_ffx_tool(
     name = "ffx_process_tool",
     srcs = ["src/main.rs"],
     category = "partner",
+    description = "Processes related commands",
     edition = "2024",
     idk_name = "ffx-process",
     deps = [

@@ -32,6 +32,7 @@ ffx_plugin("ffx_audio") {
 ffx_tool("ffx_audio_tool") {
   edition = "2024"
   output_name = "ffx-audio"
+  description = "Interact with the audio subsystem."
   deps = [
     ":ffx_audio_suite",
     "//src/lib/fuchsia-async",

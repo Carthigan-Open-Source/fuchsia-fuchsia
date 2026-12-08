@@ -51,6 +51,7 @@ rustc_library("lib") {
 ffx_tool("ffx_profiler") {
   edition = "2024"
   output_name = "ffx-profiler"
+  description = "Interact with the profiling subsystem."
   deps = [
     ":lib",
     "//src/developer/ffx/lib/fho:lib",

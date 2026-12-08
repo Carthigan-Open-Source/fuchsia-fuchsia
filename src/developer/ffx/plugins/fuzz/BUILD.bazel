@@ -66,6 +66,7 @@ idk_ffx_tool(
     name = "ffx_fuzz_tool",
     srcs = ["src/main.rs"],
     category = "partner",
+    description = "Start and manage fuzzers.",
     edition = "2024",
     idk_name = "ffx-fuzz",
     deps = [

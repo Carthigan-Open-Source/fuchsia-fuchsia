@@ -29,6 +29,7 @@ idk_ffx_tool(
     name = "ffx_wlan_tool",
     srcs = ["src/main.rs"],
     category = "partner",
+    description = "Developer tool for manipulating WLAN state.",
     edition = "2024",
     idk_name = "ffx-wlan",
     deps = [
