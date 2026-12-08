@@ -215,7 +215,7 @@
 
     <!-- Perfetto trace processor -->
     <package name="perfetto/trace_processor_shell/${platform}"
-             version="git_tag:v59.1"
+             version="git_revision:9ae7547be039ac8d6f3091819096930682a053ee"
              platforms="linux-amd64"
              path="prebuilt/third_party/perfetto/trace_processor_shell/{{.OS}}-{{.Arch}}"/>
 
