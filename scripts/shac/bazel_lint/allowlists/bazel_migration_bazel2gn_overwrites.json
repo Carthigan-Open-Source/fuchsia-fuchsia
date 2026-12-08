@@ -282,13 +282,6 @@
         },
         {
             "bug": "https://fxbug.dev/584376026",
-            "path": "src/sys/pkg/lib/tuf/BUILD.bazel",
-            "targets": [
-                "test-component"
-            ]
-        },
-        {
-            "bug": "https://fxbug.dev/584376026",
             "path": "src/sys/pkg/lib/update-package/BUILD.bazel",
             "targets": [
                 "update-package"

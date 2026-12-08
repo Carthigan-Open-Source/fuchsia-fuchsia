@@ -45,7 +45,6 @@ fuchsia_component(
         "//src/sys/test_runners:tmp_storage.shard.cml",
         "//src/sys/test_runners/rust:default.shard.cml",
     ],
-    # @bazel2gn:path_overwrite
     manifest = "meta/tuf-lib-test.cml",
     visibility = ["//visibility:private"],
 )
