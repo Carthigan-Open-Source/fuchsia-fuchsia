@@ -91,3 +91,96 @@ pub trait StorageFamily {
 impl<S: Storage> StorageFamily for S {
     type Storage<T> = Self;
 }
+
+/// [`StorageFamily`] extension for families that construct default storage for any element type.
+///
+/// Generic containers bounded by `F: DefaultStorageFamily` can construct empty backing storage via
+/// [`DefaultStorageFamily::default_storage`] without requiring callers to repeat element-specific
+/// [`Default`] bounds.
+///
+/// # Examples
+///
+/// ```
+/// use sapphire_collections::storage::{ArrayStorage, DefaultStorageFamily};
+/// # use sapphire_collections::vec::Vec;
+///
+/// fn empty_vec<T, F: DefaultStorageFamily>() -> Vec<T, F> {
+///     Vec::new_in(F::default_storage())
+/// }
+///
+/// let mut v = empty_vec::<[u8; 64], ArrayStorage<2>>();
+/// assert!(v.try_push([1u8; 64]).is_ok());
+/// assert_eq!(v.len(), 1);
+/// ```
+pub trait DefaultStorageFamily: StorageFamily {
+    /// Creates a default-initialized storage instance for elements of type `T`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use sapphire_collections::storage::{ArrayStorage, DefaultStorageFamily, InlineStorage};
+    /// # use sapphire_collections::vec::Vec;
+    ///
+    /// let storage: InlineStorage<[u32; 4]> = ArrayStorage::<4>::default_storage();
+    /// let mut vec = Vec::<u32, ArrayStorage<4>>::new_in(storage);
+    /// vec.try_push(7).unwrap();
+    /// assert_eq!(vec[0], 7);
+    /// ```
+    fn default_storage<T>() -> Self::Storage<T>;
+}
+
+impl<S: Storage + Default> DefaultStorageFamily for S {
+    fn default_storage<T>() -> Self {
+        Self::default()
+    }
+}
+
+impl<const N: usize> DefaultStorageFamily for ArrayStorage<N> {
+    fn default_storage<T>() -> InlineStorage<[T; N]> {
+        InlineStorage::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vec::Vec;
+
+    fn make_vec<T, F: DefaultStorageFamily>() -> Vec<T, F> {
+        Vec::new_in(F::default_storage())
+    }
+
+    #[test]
+    fn default_storage_family_array_storage() {
+        let mut vec = make_vec::<[u8; 64], ArrayStorage<2>>();
+        assert_eq!(vec.capacity(), 0);
+        assert!(vec.try_push([0xAB; 64]).is_ok());
+        assert!(vec.try_push([0xCD; 64]).is_ok());
+        assert!(vec.try_push([0xEF; 64]).is_err());
+        assert_eq!(vec.len(), 2);
+        assert_eq!(vec[0][0], 0xAB);
+        assert_eq!(vec[1][0], 0xCD);
+    }
+
+    #[test]
+    fn default_storage_family_inline_storage() {
+        let mut vec = make_vec::<i32, InlineStorage<[i32; 3]>>();
+        assert_eq!(vec.capacity(), 0);
+        vec.try_push(10).unwrap();
+        vec.try_push(20).unwrap();
+        vec.try_push(30).unwrap();
+        assert!(vec.try_push(40).is_err());
+        assert_eq!(&*vec, &[10, 20, 30]);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn default_storage_family_global() {
+        let mut vec = make_vec::<usize, Global>();
+        for i in 0..8 {
+            vec.try_push(i).unwrap();
+        }
+        assert_eq!(vec.len(), 8);
+        assert_eq!(vec[7], 7);
+    }
+}
