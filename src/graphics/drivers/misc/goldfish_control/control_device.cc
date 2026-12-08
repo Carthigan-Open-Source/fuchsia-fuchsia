@@ -153,6 +153,11 @@ zx_status_t Control::InitPipeDeviceLocked() {
     zxlogf(ERROR, "%s: GetBti failed: %s", kTag, get_bti_result.status_string());
     return get_bti_result.status();
   }
+  if (get_bti_result->is_error()) {
+    zxlogf(ERROR, "%s: GetBti failed: %s", kTag,
+           zx_status_get_string(get_bti_result->error_value()));
+    return get_bti_result->error_value();
+  }
   bti_ = std::move(get_bti_result->value()->bti);
 
   zx_status_t status =
@@ -181,6 +186,11 @@ zx_status_t Control::InitPipeDeviceLocked() {
     zxlogf(ERROR, "%s: pipe Create failed: %s", kTag, create_result.status_string());
     return create_result.status();
   }
+  if (create_result->is_error()) {
+    zxlogf(ERROR, "%s: pipe Create failed: %s", kTag,
+           zx_status_get_string(create_result->error_value()));
+    return create_result->error_value();
+  }
   id_ = create_result->value()->id;
   zx::vmo vmo = std::move(create_result->value()->vmo);
 
@@ -188,6 +198,11 @@ zx_status_t Control::InitPipeDeviceLocked() {
   if (!set_event_result.ok()) {
     zxlogf(ERROR, "%s: pipe SetEvent failed: %s", kTag, set_event_result.status_string());
     return set_event_result.status();
+  }
+  if (set_event_result->is_error()) {
+    zxlogf(ERROR, "%s: pipe SetEvent failed: %s", kTag,
+           zx_status_get_string(set_event_result->error_value()));
+    return set_event_result->error_value();
   }
 
   status = cmd_buffer_.InitVmo(bti_.get(), vmo.get(), 0, IO_BUFFER_RW);
@@ -837,25 +852,22 @@ zx_status_t Control::CreateSyncKHRLocked(uint64_t* glsync_out, uint64_t* syncthr
     int32_t attribs[kAttribSize];
     CreateSyncKHRCmdFooter footer;
   } cmd = {
-      .header =
-          {
-              .op = kOP_rcCreateSyncKHR,
-              .size = kSize_rcCreateSyncKHRCmd + kAttribSize * sizeof(int32_t),
-              .type = EGL_SYNC_NATIVE_FENCE_ANDROID,
-              .attribs_size = kAttribSize * sizeof(int32_t),
-          },
-      .attribs =
-          {
-              EGL_SYNC_NATIVE_FENCE_FD_ANDROID,
-              EGL_NO_NATIVE_FENCE_FD_ANDROID,
-          },
-      .footer =
-          {
-              .attribs_size = kAttribSize * sizeof(int32_t),
-              .destroy_when_signaled = 1,
-              .size_glsync_out = kSize_GlSyncOut,
-              .size_syncthread_out = kSize_SyncThreadOut,
-          },
+      .header = {
+          .op = kOP_rcCreateSyncKHR,
+          .size = kSize_rcCreateSyncKHRCmd + kAttribSize * sizeof(int32_t),
+          .type = EGL_SYNC_NATIVE_FENCE_ANDROID,
+          .attribs_size = kAttribSize * sizeof(int32_t),
+      },
+      .attribs = {
+          EGL_SYNC_NATIVE_FENCE_FD_ANDROID,
+          EGL_NO_NATIVE_FENCE_FD_ANDROID,
+      },
+      .footer = {
+          .attribs_size = kAttribSize * sizeof(int32_t),
+          .destroy_when_signaled = 1,
+          .size_glsync_out = kSize_GlSyncOut,
+          .size_syncthread_out = kSize_SyncThreadOut,
+      },
   };
 
   auto cmd_buffer = static_cast<uint8_t*>(io_buffer_.virt());
@@ -918,18 +930,17 @@ fit::result<zx_status_t, BufferKey> Control::GetBufferKeyForVmo(const zx::vmo& v
 fuchsia_hardware_goldfish_pipe::Service::InstanceHandler
 Control::CreateGoldfishPipeServiceInstanceHandler() {
   return fuchsia_hardware_goldfish_pipe::Service::InstanceHandler{{
-      .device =
-          [parent = parent()](fidl::ServerEnd<fuchsia_hardware_goldfish_pipe::Bus> server_end) {
-            static constexpr const char kGoldfishPipeFragmentName[] = "goldfish-pipe";
-            zx_status_t status = device_connect_fragment_fidl_protocol(
-                parent, kGoldfishPipeFragmentName, fuchsia_hardware_goldfish_pipe::Service::Name,
-                fuchsia_hardware_goldfish_pipe::Service::Device::Name,
-                server_end.TakeChannel().release());
-            if (status != ZX_OK) {
-              zxlogf(ERROR, "Failed to connect to the Bus protocol: %s",
-                     zx_status_get_string(status));
-            }
-          },
+      .device = [parent =
+                     parent()](fidl::ServerEnd<fuchsia_hardware_goldfish_pipe::Bus> server_end) {
+        static constexpr const char kGoldfishPipeFragmentName[] = "goldfish-pipe";
+        zx_status_t status = device_connect_fragment_fidl_protocol(
+            parent, kGoldfishPipeFragmentName, fuchsia_hardware_goldfish_pipe::Service::Name,
+            fuchsia_hardware_goldfish_pipe::Service::Device::Name,
+            server_end.TakeChannel().release());
+        if (status != ZX_OK) {
+          zxlogf(ERROR, "Failed to connect to the Bus protocol: %s", zx_status_get_string(status));
+        }
+      },
   }};
 }
 }  // namespace goldfish

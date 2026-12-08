@@ -97,7 +97,9 @@ fx_cc_test_binary(
     copts = ["-Wno-conversion"],
     deps = [
         ":common",
+        "//sdk/fidl/fuchsia.hardware.goldfish:fuchsia.hardware.goldfish_cpp_testing",
         "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp_testing",
+        "//sdk/lib/driver/fake-bti/cpp",
         "//sdk/lib/driver/testing/cpp",
         "//sdk/lib/driver/testing/cpp:scoped_global_logger",
         "//sdk/lib/fdio",

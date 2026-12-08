@@ -296,6 +296,7 @@ void Client::SetBufferCollectionConstraints(
         "Cannot set BufferCollection constraints using imported buffer collection (id={}) {}.",
         buffer_collection_id.value(), result);
     completer.ReplyError(ZX_ERR_INTERNAL);
+    return;
   }
   completer.ReplySuccess();
 }

@@ -27,6 +27,7 @@
 #include <zircon/errors.h>
 #include <zircon/rights.h>
 
+#include <atomic>
 #include <cstdlib>
 #include <memory>
 #include <mutex>
@@ -52,6 +53,10 @@ namespace {
 class FakePipe : public fidl::WireServer<fuchsia_hardware_goldfish_pipe::Bus> {
  public:
   void Create(CreateCompleter::Sync& completer) override {
+    if (zx_status_t error = create_error_.load(); error != ZX_OK) {
+      completer.ReplyError(error);
+      return;
+    }
     zx::vmo vmo;
     zx_status_t status = zx::vmo::create(zx_system_get_page_size(), 0u, &vmo);
     if (status != ZX_OK) {
@@ -69,6 +74,10 @@ class FakePipe : public fidl::WireServer<fuchsia_hardware_goldfish_pipe::Bus> {
   }
 
   void SetEvent(SetEventRequestView request, SetEventCompleter::Sync& completer) override {
+    if (zx_status_t error = set_event_error_.load(); error != ZX_OK) {
+      completer.ReplyError(error);
+      return;
+    }
     if (request->id != kPipeId) {
       completer.Close(ZX_ERR_INVALID_ARGS);
       return;
@@ -82,6 +91,7 @@ class FakePipe : public fidl::WireServer<fuchsia_hardware_goldfish_pipe::Bus> {
   }
 
   void Destroy(DestroyRequestView request, DestroyCompleter::Sync& completer) override {
+    pipe_destroyed_.store(true);
     pipe_cmd_buffer_.reset();
     completer.Reply();
   }
@@ -131,6 +141,10 @@ class FakePipe : public fidl::WireServer<fuchsia_hardware_goldfish_pipe::Bus> {
   }
 
   void GetBti(GetBtiCompleter::Sync& completer) override {
+    if (zx_status_t error = get_bti_error_.load(); error != ZX_OK) {
+      completer.ReplyError(error);
+      return;
+    }
     zx::bti bti;
     zx_status_t status = fake_bti_create(bti.reset_and_get_address());
     if (status != ZX_OK) {
@@ -140,6 +154,11 @@ class FakePipe : public fidl::WireServer<fuchsia_hardware_goldfish_pipe::Bus> {
     bti_ = bti.borrow();
     completer.ReplySuccess(std::move(bti));
   }
+
+  void SetGetBtiError(zx_status_t error) { get_bti_error_.store(error); }
+  void SetCreateError(zx_status_t error) { create_error_.store(error); }
+  void SetSetEventError(zx_status_t error) { set_event_error_.store(error); }
+  bool pipe_destroyed() const { return pipe_destroyed_.load(); }
 
   zx_status_t SetUpPipeDevice() {
     if (!pipe_io_buffer_.is_valid()) {
@@ -214,6 +233,10 @@ class FakePipe : public fidl::WireServer<fuchsia_hardware_goldfish_pipe::Bus> {
 
   bool pipe_created_ = false;
   bool pipe_opened_ = false;
+  std::atomic<bool> pipe_destroyed_{false};
+  std::atomic<zx_status_t> get_bti_error_{ZX_OK};
+  std::atomic<zx_status_t> create_error_{ZX_OK};
+  std::atomic<zx_status_t> set_event_error_{ZX_OK};
 
   int32_t buffer_id_ = 0;
 
@@ -400,69 +423,90 @@ class ControlDeviceTest : public testing::Test, public loop_fixture::RealLoop {
         sysmem_(hardware_sysmem_),
         outgoing_(dispatcher()) {}
 
-  void SetUp() override {
-    fake_parent_ = MockDevice::FakeRootParent();
-
-    zx::result service_result = outgoing_.AddService<fuchsia_hardware_goldfish_pipe::Service>(
-        fuchsia_hardware_goldfish_pipe::Service::InstanceHandler({
-            .device = pipe_.bind_handler(pipe_server_loop_.dispatcher()),
-        }));
-    ASSERT_EQ(service_result.status_value(), ZX_OK);
+ protected:
+  template <typename Service>
+  void AddParentFidlService(Service::InstanceHandler handler, const char* name) {
+    zx::result service_result = outgoing_.AddService<Service>(std::move(handler));
+    ASSERT_OK(service_result.status_value());
 
     zx::result endpoints = fidl::CreateEndpoints<fuchsia_io::Directory>();
     ASSERT_OK(endpoints.status_value());
     ASSERT_OK(outgoing_.Serve(std::move(endpoints->server)).status_value());
 
-    fake_parent_->AddFidlService(fuchsia_hardware_goldfish_pipe::Service::Name,
-                                 std::move(endpoints->client), "goldfish-pipe");
+    fake_parent_->AddFidlService(Service::Name, std::move(endpoints->client), name);
+  }
 
-    service_result = outgoing_.AddService<fuchsia_hardware_goldfish::AddressSpaceService>(
+  void SetUpParentServices() {
+    fake_parent_ = MockDevice::FakeRootParent();
+
+    ASSERT_NO_FATAL_FAILURE(AddParentFidlService<fuchsia_hardware_goldfish_pipe::Service>(
+        fuchsia_hardware_goldfish_pipe::Service::InstanceHandler({
+            .device = pipe_.bind_handler(pipe_server_loop_.dispatcher()),
+        }),
+        "goldfish-pipe"));
+    ASSERT_NO_FATAL_FAILURE(AddParentFidlService<fuchsia_hardware_goldfish::AddressSpaceService>(
         fuchsia_hardware_goldfish::AddressSpaceService::InstanceHandler({
             .device = address_space_.bind_handler(address_space_server_loop_.dispatcher()),
-        }));
-    ASSERT_EQ(service_result.status_value(), ZX_OK);
-
-    endpoints = fidl::CreateEndpoints<fuchsia_io::Directory>();
-    ASSERT_OK(endpoints.status_value());
-    ASSERT_OK(outgoing_.Serve(std::move(endpoints->server)).status_value());
-
-    fake_parent_->AddFidlService(fuchsia_hardware_goldfish::AddressSpaceService::Name,
-                                 std::move(endpoints->client), "goldfish-address-space");
-
-    service_result = outgoing_.AddService<fuchsia_hardware_goldfish::SyncService>(
+        }),
+        "goldfish-address-space"));
+    ASSERT_NO_FATAL_FAILURE(AddParentFidlService<fuchsia_hardware_goldfish::SyncService>(
         fuchsia_hardware_goldfish::SyncService::InstanceHandler({
             .device = sync_.bind_handler(sync_server_loop_.dispatcher()),
-        }));
-    ASSERT_EQ(service_result.status_value(), ZX_OK);
-
-    endpoints = fidl::CreateEndpoints<fuchsia_io::Directory>();
-    ASSERT_OK(endpoints.status_value());
-    ASSERT_OK(outgoing_.Serve(std::move(endpoints->server)).status_value());
-
-    fake_parent_->AddFidlService(fuchsia_hardware_goldfish::SyncService::Name,
-                                 std::move(endpoints->client), "goldfish-sync");
+        }),
+        "goldfish-sync"));
 
     fake_parent_->AddNsProtocol<fuchsia_sysmem2::Allocator>(
         sysmem_.bind_handler(sysmem_server_loop_.dispatcher()));
-
     fake_parent_->AddNsProtocol<fuchsia_hardware_sysmem::Sysmem>(
         hardware_sysmem_.bind_handler(sysmem_server_loop_.dispatcher()));
 
-    device_loop_.StartThread("device-loop");
-    pipe_server_loop_.StartThread("goldfish-pipe-fidl-server");
-    address_space_server_loop_.StartThread("goldfish-address-space-fidl-server");
-    sync_server_loop_.StartThread("goldfish-sync-fidl-server");
-    sysmem_server_loop_.StartThread("sysmem-fidl-server");
+    ASSERT_OK(device_loop_.StartThread("device-loop"));
+    ASSERT_OK(pipe_server_loop_.StartThread("goldfish-pipe-fidl-server"));
+    ASSERT_OK(address_space_server_loop_.StartThread("goldfish-address-space-fidl-server"));
+    ASSERT_OK(sync_server_loop_.StartThread("goldfish-sync-fidl-server"));
+    ASSERT_OK(sysmem_server_loop_.StartThread("sysmem-fidl-server"));
+  }
 
+  zx_status_t BindControl() {
+    zx_status_t bind_status = ZX_OK;
     libsync::Completion device_bound;
-    async::PostTask(device_loop_.dispatcher(), [this, &device_bound] {
+    async::PostTask(device_loop_.dispatcher(), [this, &bind_status, &device_bound] {
       auto dut = std::make_unique<Control>(fake_parent_.get(), device_loop_.dispatcher());
-      ZX_ASSERT(dut->Bind() == ZX_OK);
-      // The device will be deleted by MockDevice when the test ends.
-      dut.release();
+      bind_status = dut->Bind();
+      if (bind_status == ZX_OK) {
+        // The device will be deleted by MockDevice when the test ends.
+        [[maybe_unused]] Control* released = dut.release();
+      } else {
+        // Destroy Control before signaling completion so ~Control() finishes
+        // best-effort pipe teardown before the caller inspects FakePipe state.
+        dut.reset();
+      }
       device_bound.Signal();
     });
     PerformBlockingWork([&device_bound] { device_bound.Wait(); });
+    return bind_status;
+  }
+
+  void ReleaseChildrenAndShutdownParentServiceLoops() {
+    if (fake_parent_ != nullptr && fake_parent_->child_count() > 0) {
+      device_async_remove(fake_parent_->GetLatestChild());
+      libsync::Completion device_released;
+      async::PostTask(device_loop_.dispatcher(), [this, &device_released] {
+        mock_ddk::ReleaseFlaggedDevices(fake_parent_.get());
+        device_released.Signal();
+      });
+      device_released.Wait();
+    }
+    device_loop_.Shutdown();
+    pipe_server_loop_.Shutdown();
+    address_space_server_loop_.Shutdown();
+    sync_server_loop_.Shutdown();
+    sysmem_server_loop_.Shutdown();
+  }
+
+  void SetUp() override {
+    ASSERT_NO_FATAL_FAILURE(SetUpParentServices());
+    ASSERT_OK(BindControl());
 
     ASSERT_EQ(fake_parent_->child_count(), 1u);
     auto fake_dut = fake_parent_->GetLatestChild();
@@ -490,16 +534,10 @@ class ControlDeviceTest : public testing::Test, public loop_fixture::RealLoop {
   }
 
   void TearDown() override {
-    device_async_remove(dut_->zxdev());
-    libsync::Completion device_released;
-    async::PostTask(device_loop_.dispatcher(), [this, &device_released] {
-      mock_ddk::ReleaseFlaggedDevices(fake_parent_.get());
-      device_released.Signal();
-    });
-    device_released.Wait();
+    loop_.Shutdown();
+    ReleaseChildrenAndShutdownParentServiceLoops();
   }
 
- protected:
   Control* dut_ = nullptr;
 
   async::Loop loop_;
@@ -949,6 +987,32 @@ TEST_F(ControlDeviceTest, GetBufferHandleInfo_Invalid) {
     auto get_buffer_handle_info_result = fidl_client_->GetBufferHandleInfo(zx::vmo());
     ASSERT_EQ(get_buffer_handle_info_result.status(), ZX_ERR_INVALID_ARGS);
   }
+}
+
+class ControlDeviceInitErrorTest : public ControlDeviceTest {
+ protected:
+  void SetUp() override { ASSERT_NO_FATAL_FAILURE(SetUpParentServices()); }
+
+  void TearDown() override { ReleaseChildrenAndShutdownParentServiceLoops(); }
+};
+
+TEST_F(ControlDeviceInitErrorTest, BindFailsOnGetBtiDomainError) {
+  pipe_.SetGetBtiError(ZX_ERR_NO_RESOURCES);
+  EXPECT_EQ(BindControl(), ZX_ERR_NO_RESOURCES);
+  EXPECT_EQ(fake_parent_->child_count(), 0u);
+}
+
+TEST_F(ControlDeviceInitErrorTest, BindFailsOnCreateDomainError) {
+  pipe_.SetCreateError(ZX_ERR_NO_MEMORY);
+  EXPECT_EQ(BindControl(), ZX_ERR_NO_MEMORY);
+  EXPECT_EQ(fake_parent_->child_count(), 0u);
+}
+
+TEST_F(ControlDeviceInitErrorTest, BindFailsOnSetEventDomainError) {
+  pipe_.SetSetEventError(ZX_ERR_INTERNAL);
+  EXPECT_EQ(BindControl(), ZX_ERR_INTERNAL);
+  EXPECT_EQ(fake_parent_->child_count(), 0u);
+  EXPECT_TRUE(pipe_.pipe_destroyed());
 }
 
 }  // namespace

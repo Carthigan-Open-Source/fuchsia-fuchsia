@@ -572,8 +572,7 @@ void DisplayEngine::SubmitConfiguration(display::DisplayId display_id,
             color_buffer->host_color_buffer_id, /*mode=*/kVulkanGlSharedMode);
         if (status.is_error()) {
           fdf::error("Failed to call render control SetColorBufferVulkanMode: {}", status);
-        }
-        if (status.value() != 0) {
+        } else if (status.value() != 0) {
           fdf::error("Render control host failed to set vulkan mode: {}", status.value());
         }
       }

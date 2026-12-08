@@ -7,6 +7,7 @@
 #include <fidl/fuchsia.hardware.display/cpp/fidl.h>
 #include <fidl/fuchsia.hardware.display/cpp/wire.h>
 #include <fidl/fuchsia.hardware.display/cpp/wire_test_base.h>
+#include <fidl/fuchsia.sysmem2/cpp/wire.h>
 #include <lib/driver/testing/cpp/driver_runtime.h>
 #include <lib/driver/testing/cpp/scoped_global_logger.h>
 #include <lib/fdf/cpp/dispatcher.h>
@@ -26,12 +27,17 @@
 #include "src/graphics/display/drivers/coordinator/client-id.h"
 #include "src/graphics/display/drivers/coordinator/controller.h"
 #include "src/graphics/display/drivers/coordinator/engine-driver-client-fidl.h"
+#include "src/graphics/display/drivers/coordinator/testing/mock-engine-fidl.h"
+#include "src/graphics/display/lib/api-types/cpp/buffer-collection-id.h"
 #include "src/graphics/display/lib/api-types/cpp/client-priority.h"
 #include "src/graphics/display/lib/api-types/cpp/config-stamp.h"
 #include "src/graphics/display/lib/api-types/cpp/display-id.h"
+#include "src/graphics/display/lib/api-types/cpp/driver-buffer-collection-id.h"
 #include "src/graphics/display/lib/api-types/cpp/driver-config-stamp.h"
 #include "src/graphics/display/lib/api-types/cpp/event-id.h"
+#include "src/graphics/display/lib/api-types/cpp/image-buffer-usage.h"
 #include "src/graphics/display/lib/api-types/cpp/image-id.h"
+#include "src/graphics/display/lib/api-types/cpp/image-tiling-type.h"
 #include "src/graphics/display/lib/api-types/cpp/power-mode.h"
 #include "src/lib/testing/predicates/status.h"
 
@@ -244,6 +250,105 @@ TEST_F(ClientTest, NonOwningClientCannotStartCaptureOrSetDisplayPowerMode) {
 
   listener_binding.Unbind();
   driver_runtime_.RunUntilIdle();
+}
+
+TEST(ClientWithMockEngineTest, SetBufferCollectionConstraintsEngineError) {
+  fdf_testing::ScopedGlobalLogger logger;
+  fdf_testing::DriverRuntime driver_runtime;
+  fdf::UnownedSynchronizedDispatcher driver_dispatcher = driver_runtime.GetForegroundDispatcher();
+  fdf::UnownedSynchronizedDispatcher engine_dispatcher = driver_runtime.StartBackgroundDispatcher();
+
+  testing::MockEngineFidl mock_engine;
+  auto [engine_client_end, engine_server_end] =
+      fdf::Endpoints<fuchsia_hardware_display_engine::Engine>::Create();
+  fdf::BindServer(engine_dispatcher->get(), std::move(engine_server_end), &mock_engine);
+  std::unique_ptr<EngineDriverClient> engine_driver_client =
+      std::make_unique<EngineDriverClientFidl>(std::move(engine_client_end));
+
+  MockCoordinatorListener mock_listener;
+  auto [listener_client_end, listener_server_end] =
+      fidl::Endpoints<fuchsia_hardware_display::CoordinatorListener>::Create();
+  fidl::ServerBindingRef listener_binding = fidl::BindServer(
+      driver_dispatcher->async_dispatcher(), std::move(listener_server_end), &mock_listener);
+
+  auto [coordinator_client_end, coordinator_server_end] =
+      fidl::Endpoints<fuchsia_hardware_display::Coordinator>::Create();
+
+  std::optional<Controller> controller;
+  controller.emplace(std::move(engine_driver_client), driver_dispatcher->borrow(),
+                     inspect::Inspector{}, /*fallback_horizontal_size_mm=*/0,
+                     /*fallback_vertical_size_mm=*/0);
+  ASSERT_OK(controller->CreateClient(display::ClientPriority::kCompositor,
+                                     std::move(coordinator_server_end),
+                                     std::move(listener_client_end)));
+
+  static constexpr display::BufferCollectionId kBufferCollectionId(1);
+  static constexpr display::ImageBufferUsage kImageBufferUsage = {{
+      .tiling_type = display::ImageTilingType::kLinear,
+  }};
+
+  std::optional<display::DriverBufferCollectionId> driver_collection_id;
+  mock_engine.ExpectImportBufferCollection(
+      [&driver_collection_id](
+          fuchsia_hardware_display_engine::wire::EngineImportBufferCollectionRequest* request,
+          fdf::Arena& arena,
+          testing::MockEngineFidl::ImportBufferCollectionCompleter::Sync& completer) {
+        driver_collection_id = display::DriverBufferCollectionId(request->buffer_collection_id);
+        completer.buffer(arena).ReplySuccess();
+      });
+  mock_engine.ExpectSetBufferCollectionConstraints(
+      [&driver_collection_id](
+          fuchsia_hardware_display_engine::wire::EngineSetBufferCollectionConstraintsRequest*
+              request,
+          fdf::Arena& arena,
+          testing::MockEngineFidl::SetBufferCollectionConstraintsCompleter::Sync& completer) {
+        ASSERT_TRUE(driver_collection_id.has_value());
+        EXPECT_EQ(display::DriverBufferCollectionId(request->buffer_collection_id),
+                  driver_collection_id.value());
+        EXPECT_EQ(display::ImageBufferUsage(request->usage), kImageBufferUsage);
+        completer.buffer(arena).ReplyError(ZX_ERR_NO_MEMORY);
+      });
+  mock_engine.ExpectReleaseBufferCollection(
+      [&driver_collection_id](
+          fuchsia_hardware_display_engine::wire::EngineReleaseBufferCollectionRequest* request,
+          fdf::Arena& arena,
+          testing::MockEngineFidl::ReleaseBufferCollectionCompleter::Sync& completer) {
+        ASSERT_TRUE(driver_collection_id.has_value());
+        EXPECT_EQ(display::DriverBufferCollectionId(request->buffer_collection_id),
+                  driver_collection_id.value());
+        completer.buffer(arena).ReplySuccess();
+      });
+  libsync::Completion unset_listener_called;
+  mock_engine.ExpectUnsetListener(
+      [&unset_listener_called](fdf::Arena& arena,
+                               testing::MockEngineFidl::UnsetListenerCompleter::Sync& completer) {
+        unset_listener_called.Signal();
+      });
+
+  fidl::WireSyncClient<fuchsia_hardware_display::Coordinator> coordinator_client(
+      std::move(coordinator_client_end));
+  driver_runtime.PerformBlockingWork([&] {
+    auto [token_client_end, token_server_end] =
+        fidl::Endpoints<fuchsia_sysmem2::BufferCollectionToken>::Create();
+    auto import_result = coordinator_client->ImportBufferCollection(kBufferCollectionId.ToFidl(),
+                                                                    std::move(token_client_end));
+    ASSERT_TRUE(import_result.ok()) << import_result.FormatDescription();
+    ASSERT_TRUE(import_result->is_ok()) << zx_status_get_string(import_result->error_value());
+
+    auto constraints_result = coordinator_client->SetBufferCollectionConstraints(
+        kBufferCollectionId.ToFidl(), kImageBufferUsage.ToFidl());
+    ASSERT_TRUE(constraints_result.ok()) << constraints_result.FormatDescription();
+    ASSERT_TRUE(constraints_result->is_error());
+    EXPECT_STATUS(constraints_result->error_value(), ZX_ERR_INTERNAL);
+  });
+
+  listener_binding.Unbind();
+  controller->PrepareStop();
+  driver_runtime.RunUntilIdle();
+  unset_listener_called.Wait();
+  controller.reset();
+  driver_runtime.ShutdownAllDispatchers(/*dut_initial_dispatcher=*/nullptr);
+  mock_engine.CheckAllCallsReplayed();
 }
 
 }  // namespace

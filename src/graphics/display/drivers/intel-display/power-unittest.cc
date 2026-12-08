@@ -42,7 +42,7 @@ TEST_F(PowerTest, Skylake_PowerWell2) {
   bool pg2_status = false;
 
   reg_region_[kPwrWellCtlAddr].SetWriteCallback(
-      [&pg2_status](uint64_t in) { pg2_status = in & (1 << 31); });
+      [&pg2_status](uint64_t in) { pg2_status = (in & (1u << 31u)) != 0; });
 
   reg_region_[kPwrWellCtlAddr].SetReadCallback(
       [&pg2_status]() -> uint64_t { return pg2_status << 30; });
