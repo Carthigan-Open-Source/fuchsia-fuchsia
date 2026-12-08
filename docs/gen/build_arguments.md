@@ -63,7 +63,7 @@ for all supported CPUs, not just $target_cpu.
 
 **Current value (from the default):** `false`
 
-From //zircon/kernel/phys/BUILD.gn:22
+From //zircon/kernel/phys/BUILD.gn:21
 
 ### all_font_file_paths
 
@@ -81,7 +81,7 @@ It will be set below and passed to other toolchains through toolchain_args
 
 **Current value (from the default):** `[]`
 
-From //build/config/BUILDCONFIG.gn:816
+From //build/config/BUILDCONFIG.gn:814
 
 ### allowed_test_device_types
 
@@ -4056,7 +4056,7 @@ From //build/config/lto/config.gni:16
 
 **Current value (from the default):** `"default"`
 
-From //src/media/lib/ffmpeg/ffmpeg_args.gni:37
+From //build/prebuilt/third_party/ffmpeg/ffmpeg_args.gni:37
 
 ### fidl_api_coverage
 
@@ -8097,7 +8097,7 @@ Valid alternatives vary by machine, but include "linuxboot".
 
 **Current value (from the default):** `"linuxboot"`
 
-From //zircon/kernel/phys/qemu.gni:101
+From //zircon/kernel/phys/qemu.gni:102
 
 ### rbe_extra_reproxy_configs
 
@@ -8726,7 +8726,7 @@ is satisfied if any of the strings matches against the candidate string.
 
 **Current value (from the default):** `[]`
 
-From //build/config/BUILDCONFIG.gn:806
+From //build/config/BUILDCONFIG.gn:804
 
 ### select_variant_canonical
 
@@ -8736,7 +8736,7 @@ See //build/toolchain/clang_toolchain.gni for details.
 
 **Current value (from the default):** `[]`
 
-From //build/config/BUILDCONFIG.gn:811
+From //build/config/BUILDCONFIG.gn:809
 
 ### select_variant_shortcuts
 
@@ -8807,7 +8807,7 @@ a list that can be spliced into [`select_variant`](#select_variant).
   name = "kubsan"
   select_variant = [{
   _zircon_cpu = "arm64"
-  dir = ["//zircon/kernel/bin", "//zircon/kernel/arch/arm64/phys", "//zircon/kernel/arch/arm64/phys/boot-shim", "//zircon/kernel/phys", "//zircon/kernel/phys/boot-shim", "//zircon/kernel/phys/test"]
+  dir = ["//zircon/kernel/bin", "//zircon/kernel/phys", "//zircon/kernel/phys/bin/linux-arm64-boot-shim", "//zircon/kernel/phys/test"]
   variant = "ubsan"
 }]
 }]
@@ -9110,7 +9110,7 @@ for details and documentation for each field.
 }
 ```
 
-From //build/config/BUILDCONFIG.gn:1007
+From //build/config/BUILDCONFIG.gn:1005
 
 ### truncate_build_info_commit_date
 
@@ -9265,7 +9265,7 @@ git clone https://chromium.googlesource.com/chromium/third_party/ffmpeg third_pa
 
 **Current value (from the default):** `true`
 
-From //src/media/lib/ffmpeg/ffmpeg_args.gni:31
+From //build/prebuilt/third_party/ffmpeg/ffmpeg_args.gni:31
 
 ### use_swiftshader_vulkan_icd_on_host
 
@@ -9506,7 +9506,7 @@ This allows testing for a Zircon-specific toolchain with:
 
 **Current value (from the default):** `false`
 
-From //build/config/BUILDCONFIG.gn:1024
+From //build/config/BUILDCONFIG.gn:1022
 
 ### zx_assert_level
 
