@@ -46,7 +46,7 @@ DTB_COMPILE_ATTRS = DTS_PREPROCESS_ATTRS | {
         default = [],
     ),
     "_dtc": attr.label(
-        default = "//build/prebuilt/cipd:dtc",
+        default = "//build/prebuilt/third_party/dtc",
         allow_single_file = True,
         cfg = "exec",
     ),

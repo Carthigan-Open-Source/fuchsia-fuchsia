@@ -31,7 +31,7 @@ _FFX_PATH = "host-tools/ffx"
 _FFX_SUBTOOLS_PATH = "host-tools"
 
 # The OpenSSH client, used by Honeydew to interact with auxiliary devices.
-_SSH = "//build/prebuilt/cipd:ssh"
+_SSH = "//build/prebuilt/third_party/openssh-portable:ssh"
 
 _VALID_TARGET_ADDRESS_TYPES = ("ip", "usb")
 

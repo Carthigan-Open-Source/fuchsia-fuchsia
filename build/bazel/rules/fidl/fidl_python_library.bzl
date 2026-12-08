@@ -155,7 +155,7 @@ _fidlgen_python = rule(
             # The CIPD black package is only available for linux-x64. On other
             # hosts, fidlgen_python treats `--black ""` as a no-op formatter.
             default = (
-                "@//build/prebuilt/cipd:black" if build_config.host_tag == "linux-x64" else None
+                "@//build/prebuilt/third_party/black" if build_config.host_tag == "linux-x64" else None
             ),
         ),
         "_pyproject_toml": attr.label(

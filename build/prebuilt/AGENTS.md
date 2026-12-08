@@ -14,14 +14,9 @@ direct-prebuilt SHAC ratchet). For consumer how-tos, see
 ## Engineering Principles
 
 1.  **Mirrored centralized packages & narrow visibility**:
-    -   Place every new reusable prebuilt target in `//build/prebuilt/<path>`
+    -   Place every reusable prebuilt target in `//build/prebuilt/<path>`
         mirroring its `//prebuilt/<path>` directory rather than scattering
         duplicate `cipd_prebuilt*()` rules across `//src/` or `//tools/`.
-        Existing shared host tools in [`cipd/BUILD.bazel`](cipd/BUILD.bazel)
-        (`visibility = ["//:__subpackages__"]`) are a transitional legacy
-        package pending migration into mirrored per-prebuilt packages; reuse
-        targets already defined there until migrated, but add new prebuilts in
-        mirrored `//build/prebuilt/<path>` directories.
     -   Scope target `visibility` to the narrowest package(s) or subtree that
         actually consume the prebuilt. Never use `"//visibility:public"`.
     -   Dependencies flow strictly inward toward `//build/prebuilt/...`:

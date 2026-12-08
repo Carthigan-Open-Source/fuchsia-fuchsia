@@ -1,0 +1,22 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules:cipd_prebuilt.bzl", "cipd_prebuilt_directory")
+
+package(default_applicable_licenses = ["//:license"])
+
+cipd_prebuilt_directory(
+    name = "uefi_internal_arm64",
+    path = "//prebuilt/third_party/edk2/qemu-arm64",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//src/developer/ffx/lib/e2e_emu:__pkg__"],
+)
+
+cipd_prebuilt_directory(
+    name = "uefi_internal_x64",
+    path = "//prebuilt/third_party/edk2/qemu-x64",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//src/developer/ffx/lib/e2e_emu:__pkg__"],
+)

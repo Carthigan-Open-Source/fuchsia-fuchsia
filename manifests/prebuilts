@@ -732,7 +732,7 @@
              platforms="linux-amd64,linux-arm64"/>
 
     <!-- Anneal capture toolchain for formal verification, fetched on demand
-         by //build/prebuilt/cipd:anneal. Add with
+         by //build/prebuilt/third_party/anneal. Add with
          `jiri init -fetch-optional=formal_verification`.
          Recipe: https://fuchsia.googlesource.com/infra/3pp/+/refs/heads/main/anneal/3pp.pb
     -->
@@ -743,7 +743,7 @@
              attributes="formal_verification"/>
 
     <!-- Lean 4 toolchain for formal verification, fetched on demand by
-         //build/prebuilt/cipd:lean. Add with
+         //build/prebuilt/third_party/lean. Add with
          `jiri init -fetch-optional=formal_verification`.
          Recipe: https://fuchsia.googlesource.com/infra/recipes/+/refs/heads/main/recipes/contrib/lean.py
          Builders: https://ci.chromium.org/p/fuchsia/g/lean/console

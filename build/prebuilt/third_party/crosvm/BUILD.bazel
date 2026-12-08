@@ -1,0 +1,17 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@fuchsia_build_config//:defs.bzl", "build_config")
+load("//build/bazel/rules:cipd_prebuilt.bzl", "cipd_prebuilt_directory")
+
+package(default_applicable_licenses = ["//:license"])
+
+cipd_prebuilt_directory(
+    name = "crosvm_internal",
+    path = "//prebuilt/third_party/crosvm/%s" % build_config.host_tag,
+    target_compatible_with = [
+        "@platforms//os:linux",
+    ],
+    visibility = ["//src/developer/ffx/lib/e2e_emu:__pkg__"],
+)

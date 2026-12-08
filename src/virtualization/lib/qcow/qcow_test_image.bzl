@@ -96,7 +96,7 @@ qcow_test_image = rule(
             cfg = "exec",
         ),
         "_qemu_img": attr.label(
-            default = "//src/virtualization/lib/qcow:qemu_img",
+            default = "//build/prebuilt/third_party/qemu:qemu_img",
             allow_single_file = True,
             cfg = "exec",
         ),

@@ -352,6 +352,7 @@ def compute_stamp_hash(
         "manifests/third_party/**/*",
         "integration/fuchsia/third_party/*",
         "vendor/*/manifests/*",
+        "build/prebuilt/**/BUILD.bazel",
     ):
         for cand in sorted(fuchsia_dir.glob(pattern), key=str):
             if cand.is_file():
@@ -367,7 +368,6 @@ def compute_stamp_hash(
             hash_files.append(root_build)
 
     for rel in (
-        "build/prebuilt/cipd/BUILD.bazel",
         "tools/devshell/host_tools/cipd/BUILD.bazel",
         "build/bazel/rules/host/fx_host_tool.bzl",
     ):

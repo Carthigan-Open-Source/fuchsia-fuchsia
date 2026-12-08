@@ -121,7 +121,7 @@ host_test_data_map(
 host_test_data_files(
     name = "auto_owners_gn",
     testonly = True,
-    srcs = ["//build/prebuilt/cipd:gn"],
+    srcs = ["//build/prebuilt/third_party/gn"],
     dest_dir = "test_data/tools/auto_owners/runfiles/gn",
     target_compatible_with = HOST_OS_CONSTRAINTS,
 )

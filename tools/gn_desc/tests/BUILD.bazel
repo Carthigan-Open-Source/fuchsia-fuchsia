@@ -35,7 +35,7 @@ rustc_binary(
 host_test_data_files(
     name = "gn_tool",
     testonly = True,
-    srcs = ["//build/prebuilt/cipd:gn"],
+    srcs = ["//build/prebuilt/third_party/gn"],
     dest_dir = "gn_dir",
     target_compatible_with = HOST_OS_CONSTRAINTS,
 )

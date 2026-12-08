@@ -143,11 +143,6 @@ fx_script_host_tool(
 )
 ```
 
-For shared host tools still defined in the transitional
-`//build/prebuilt/cipd/BUILD.bazel` package (such as `//build/prebuilt/cipd:jq`),
-reference those labels until they migrate into mirrored
-`//build/prebuilt/<path>` directories.
-
 Register the tool so `fx my-helper` builds and stages its runtime tools on
 demand:
 

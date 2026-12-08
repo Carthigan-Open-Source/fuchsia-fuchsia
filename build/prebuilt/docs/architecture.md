@@ -51,12 +51,9 @@ rule implementations, Jiri snapshot metadata, and build platform constraints.
     directory ownership (`include /build/GIT_CLONE_FUCHSIA_OWNERS`).
 -   **Mirrored prebuilt packages (`<path>/BUILD.bazel`, `<path>/BUILD.gn`)**:
     Centralized target packages mirroring `//prebuilt/<path>` (for example,
-    `third_party/pyrefly/BUILD.bazel`, `connectivity/bluetooth/bt-host/BUILD.gn`,
-    `third_party/edk2/BUILD.gn`, `third_party/pathspec-py3/BUILD.gn`,
-    `third_party/qemu/BUILD.gn`).
--   **Transitional host package (`cipd/BUILD.bazel`)**: Existing shared Bazel
-    host-tool prebuilt definitions (`clang`, `dtc`, `gn`, `jq`, `shac`, `ssh`,
-    `black`, `anneal`, `lean`) being migrated into per-tool mirrored packages.
+    `third_party/pyrefly/BUILD.bazel`, `third_party/jq/BUILD.bazel`,
+    `connectivity/bluetooth/bt-host/BUILD.gn`, `third_party/edk2/BUILD.gn`,
+    `third_party/pathspec-py3/BUILD.gn`, `third_party/qemu/BUILD.gn`).
 -   **`on_demand_migration/`**:
     -   `schemas/direct_prebuilt_allowlist.schema.json`: JSON Schema validating
         allowlist structure during `fx build //build/prebuilt:tests`.

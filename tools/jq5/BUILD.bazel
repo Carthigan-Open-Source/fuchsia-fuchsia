@@ -32,7 +32,7 @@ rustc_binary(
 host_test_data_files(
     name = "jq_for_test",
     testonly = True,
-    srcs = ["//build/prebuilt/cipd:jq"],
+    srcs = ["//build/prebuilt/third_party/jq"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
 )
 

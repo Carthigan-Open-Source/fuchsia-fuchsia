@@ -182,7 +182,7 @@ package(default_applicable_licenses = ["//:license"])
 
 fx_script_host_tool(
     name = "my-script",
-    runtime_tools = ["//build/prebuilt/cipd:jq"],
+    runtime_tools = ["//build/prebuilt/third_party/jq"],
     script = "my_script.sh",
     visibility = ["//tools/devshell:__subpackages__"],
 )
@@ -279,7 +279,7 @@ py_library(
 fx_script_host_tool(
     name = "my-py-tool",
     deps = [":helpers"],
-    runtime_tools = ["//build/prebuilt/cipd:gn"],
+    runtime_tools = ["//build/prebuilt/third_party/gn"],
     script = "my_py_tool.py",
     visibility = ["//tools/devshell:__subpackages__"],
 )
@@ -296,12 +296,10 @@ host_py_test(
 
 ## Template 4: Adding a centralized CIPD tool
 
-If your tool needs a CIPD prebuilt not yet exported under `//build/prebuilt/`
-(including the transitional targets still in `//build/prebuilt/cipd/BUILD.bazel`),
+If your tool needs a CIPD prebuilt not yet exported under `//build/prebuilt/`,
 add a new mirrored package under `//build/prebuilt/<path>/BUILD.bazel` (for
 example, `//build/prebuilt/third_party/my_prebuilt/BUILD.bazel`) instead of
-adding to `//build/prebuilt/cipd/BUILD.bazel` or referencing `//prebuilt/...`
-directly:
+referencing `//prebuilt/...` directly:
 
 ```starlark
 # Copyright 2026 The Fuchsia Authors. All rights reserved.

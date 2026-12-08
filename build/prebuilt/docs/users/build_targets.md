@@ -10,12 +10,10 @@ scripts, host tests, and `fx` subcommands that execute prebuilt binaries, see
 Before declaring any new `cipd_prebuilt*` rule, check whether a centralized
 package already exists under `//build/prebuilt/<path>` mirroring
 `//prebuilt/<path>` (for example,
-[`//build/prebuilt/third_party/pyrefly/BUILD.bazel`](/build/prebuilt/third_party/pyrefly/BUILD.bazel)
+[`//build/prebuilt/third_party/pyrefly/BUILD.bazel`](/build/prebuilt/third_party/pyrefly/BUILD.bazel),
+[`//build/prebuilt/third_party/jq/BUILD.bazel`](/build/prebuilt/third_party/jq/BUILD.bazel),
 or
 [`//build/prebuilt/connectivity/bluetooth/bt-host/BUILD.gn`](/build/prebuilt/connectivity/bluetooth/bt-host/BUILD.gn)).
-Also check transitional host targets in
-[`//build/prebuilt/cipd/BUILD.bazel`](/build/prebuilt/cipd/BUILD.bazel) if your
-tool is not yet in its own mirrored directory.
 
 -   **If a target already exists**: Depend on that label directly and add your
     consumer package to its `visibility` list if needed.

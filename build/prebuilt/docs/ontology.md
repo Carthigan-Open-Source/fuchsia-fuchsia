@@ -116,8 +116,7 @@ point in time. For how the current codebase wires these concepts, see
 -   **Examples**:
     -   `//build/prebuilt/third_party/pyrefly/BUILD.bazel`
     -   `//build/prebuilt/connectivity/bluetooth/bt-host/BUILD.gn`
-    -   `//build/prebuilt/cipd/BUILD.bazel` (transitional shared host-tool
-        package pending migration into per-prebuilt mirrored directories).
+    -   `//build/prebuilt/third_party/jq/BUILD.bazel`
 
 ### 3.4 Prebuilt Rule Target
 

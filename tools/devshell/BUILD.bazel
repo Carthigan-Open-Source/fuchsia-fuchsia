@@ -122,7 +122,7 @@ host_test_data_map(
     name = "fx_bash_tests_relocated_data",
     testonly = True,
     files_map = {
-        "run_fx_bash_tests_driver.sh.runfiles/_main/prebuilt/third_party/jq/%s/bin/jq" % build_config.host_tag: "//build/prebuilt/cipd:jq",
+        "run_fx_bash_tests_driver.sh.runfiles/_main/prebuilt/third_party/jq/%s/bin/jq" % build_config.host_tag: "//build/prebuilt/third_party/jq",
         "run_fx_bash_tests_driver.sh.runfiles/_main/tools/devshell/script_runner.sh": "tests/lib/script_runner.sh",
     },
     target_compatible_with = _LINUX_HOST_CONSTRAINTS,

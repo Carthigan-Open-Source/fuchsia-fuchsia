@@ -10,7 +10,7 @@ package(default_applicable_licenses = ["//:license"])
 
 fx_script_host_tool(
     name = "get-main-pb-path",
-    runtime_tools = ["//build/prebuilt/cipd:jq"],
+    runtime_tools = ["//build/prebuilt/third_party/jq"],
     script = "get_main_pb_path.sh",
     visibility = ["//tools/devshell:__subpackages__"],
 )

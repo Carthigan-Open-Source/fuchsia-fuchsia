@@ -25,13 +25,11 @@ declare explicit dependencies on CIPD packages instead of hardcoding raw
     -   GN template: [`cipd_prebuilt.gni`](cipd_prebuilt.gni) (`cipd_prebuilt`
         and `cipd_prebuilt_root`).
 -   **Centralized Package Layout**:
-    -   New prebuilt build targets live under `//build/prebuilt/<path>`
+    -   Prebuilt build targets live under `//build/prebuilt/<path>`
         mirroring the corresponding `//prebuilt/<path>` checkout directory (for
         example,
         [`third_party/pyrefly/BUILD.bazel`](third_party/pyrefly/BUILD.bazel) or
         [`connectivity/bluetooth/bt-host/BUILD.gn`](connectivity/bluetooth/bt-host/BUILD.gn)).
-        Existing shared host tools in [`cipd/BUILD.bazel`](cipd/BUILD.bazel)
-        are a transitional package pending migration into mirrored directories.
     -   Never hardcode raw `//prebuilt/...`, relative `prebuilt/...`, or
         `${PREBUILT_...}` paths in new build files, source files, or scripts;
         SHAC enforces this via `check_no_new_direct_prebuilts`.

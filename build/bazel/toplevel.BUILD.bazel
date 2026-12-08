@@ -309,7 +309,7 @@ filegroup(
 
 fuchsia_devicetree_toolchain_info(
     name = "fuchsia_devicetree_toolchain_info",
-    dtc = "//build/prebuilt/cipd:dtc",
+    dtc = "//build/prebuilt/third_party/dtc",
 )
 
 toolchain(

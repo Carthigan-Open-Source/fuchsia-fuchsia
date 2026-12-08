@@ -1,0 +1,19 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@fuchsia_build_config//:defs.bzl", "build_config")
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules:cipd_prebuilt.bzl", "cipd_prebuilt_directory")
+
+package(default_applicable_licenses = ["//:license"])
+
+# Kept in a separate package from //build/prebuilt/third_party/clang:clang to
+# avoid a nested TreeArtifact output-prefix collision between their declared
+# directories.
+cipd_prebuilt_directory(
+    name = "clang_debug_symbols",
+    path = "//prebuilt/third_party/clang/%s/lib/debug/.build-id" % build_config.host_tag,
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//src/developer/ffx/lib/e2e_emu:__pkg__"],
+)
