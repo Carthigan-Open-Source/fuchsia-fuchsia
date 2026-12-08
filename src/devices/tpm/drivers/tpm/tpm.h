@@ -22,6 +22,7 @@ constexpr uint32_t kTpmVendorPrefix = (1 << 29);
 using TpmCommandCallback = fit::function<void(zx_status_t, TpmResponseHeader*)>;
 struct TpmCommand {
   std::unique_ptr<TpmCmdHeader> cmd;
+  size_t max_size;
   TpmCommandCallback handler;
 };
 

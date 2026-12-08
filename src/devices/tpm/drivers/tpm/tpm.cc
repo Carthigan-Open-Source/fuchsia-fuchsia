@@ -108,6 +108,11 @@ void TpmDevice::GetDeviceId(GetDeviceIdCompleter::Sync &completer) {
 
 void TpmDevice::ExecuteVendorCommand(ExecuteVendorCommandRequestView request,
                                      ExecuteVendorCommandCompleter::Sync &completer) {
+  if (request->data.size() > sizeof(TpmVendorCmd::data)) {
+    completer.ReplyError(ZX_ERR_OUT_OF_RANGE);
+    return;
+  }
+
   auto cmd = std::make_unique<TpmVendorCmd>(
       kTpmVendorPrefix | request->command_code,
       cpp20::span<const uint8_t>(request->data.data(), request->data.size()));
@@ -130,8 +135,8 @@ void TpmDevice::ExecuteVendorCommand(ExecuteVendorCommandRequestView request,
 void TpmDevice::ExecuteCommand(ExecuteCommandRequestView request,
                                ExecuteCommandCompleter::Sync &completer) {
   auto async = completer.ToAsync();
-  // Ignore commands that are smaller than the minimum command header size.
-  if (request->data.size() < sizeof(TpmCmdHeader)) {
+  // Ignore commands that are smaller than the minimum command header size or larger than TpmCmd.
+  if (request->data.size() < sizeof(TpmCmdHeader) || request->data.size() > sizeof(TpmCmd)) {
     async.ReplyError(ZX_ERR_OUT_OF_RANGE);
     return;
   }
@@ -250,6 +255,7 @@ void TpmDevice::QueueCommand(std::unique_ptr<CmdType> cmd, TpmCommandCallback &&
   } else {
     command_queue_.emplace_back(TpmCommand{
         .cmd = std::move(header),
+        .max_size = sizeof(CmdType),
         .handler = std::move(callback),
     });
     command_ready_.notify_all();
@@ -257,6 +263,12 @@ void TpmDevice::QueueCommand(std::unique_ptr<CmdType> cmd, TpmCommandCallback &&
 }
 
 zx_status_t TpmDevice::DoCommand(TpmCommand &cmd) {
+  size_t command_size = betoh32(cmd.cmd->command_size);
+  if (command_size < sizeof(TpmCmdHeader) || command_size > cmd.max_size) {
+    zxlogf(ERROR, "Invalid command size: %zu (max: %zu)", command_size, cmd.max_size);
+    return ZX_ERR_INVALID_ARGS;
+  }
+
   // See section 5.5.2.2 of the client platform spec.
   zx_status_t status = StsReg().set_command_ready(1).WriteTo(tpm_);
   if (status != ZX_OK) {
@@ -279,7 +291,6 @@ zx_status_t TpmDevice::DoCommand(TpmCommand &cmd) {
     }
   });
 
-  size_t command_size = betoh32(cmd.cmd->command_size);
   uint8_t *buf = reinterpret_cast<uint8_t *>(cmd.cmd.get());
   while (command_size > 1) {
     status = sts.ReadFrom(tpm_);

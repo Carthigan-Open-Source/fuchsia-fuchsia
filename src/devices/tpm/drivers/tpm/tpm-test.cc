@@ -12,7 +12,9 @@
 #include <lib/sync/condition.h>
 
 #include <condition_variable>
+#include <cstring>
 #include <mutex>
+#include <new>
 #include <optional>
 
 #include <ddktl/device.h>
@@ -64,10 +66,9 @@ class TpmTest : public zxtest::Test, public fidl::WireServer<fuchsia_hardware_tp
         loop_.dispatcher(), [this, &served, server = std::move(endpoints.server)]() mutable {
           outgoing_.emplace(loop_.dispatcher());
           fuchsia_hardware_tpmimpl::Service::InstanceHandler handler({
-              .device =
-                  [this](fidl::ServerEnd<fuchsia_hardware_tpmimpl::TpmImpl> server_end) {
-                    fidl::BindServer(loop_.dispatcher(), std::move(server_end), this);
-                  },
+              .device = [this](fidl::ServerEnd<fuchsia_hardware_tpmimpl::TpmImpl> server_end) {
+                fidl::BindServer(loop_.dispatcher(), std::move(server_end), this);
+              },
           });
           EXPECT_OK(outgoing_->AddService<fuchsia_hardware_tpmimpl::Service>(std::move(handler))
                         .status_value());
@@ -225,6 +226,9 @@ class TpmTest : public zxtest::Test, public fidl::WireServer<fuchsia_hardware_tp
   }
 
   void UpdateExpect() __TA_REQUIRES(state_mutex_) {
+    if (fifo_.size() < sizeof(TpmCmdHeader)) {
+      return;
+    }
     TpmCmdHeader* hdr = reinterpret_cast<TpmCmdHeader*>(fifo_.data());
     if (be32toh(hdr->command_size) == fifo_.size()) {
       status_.set_expect(0);
@@ -351,12 +355,11 @@ TEST_F(TpmTest, TestSendVendorCommand) {
     ASSERT_EQ(cmd->value, 0xaa);
 
     TestCommandResponse r{
-        .hdr =
-            {
-                .tag = htobe16(TPM_ST_NO_SESSIONS),
-                .response_size = htobe32(sizeof(TestCommandResponse)),
-                .response_code = 0,
-            },
+        .hdr = {
+            .tag = htobe16(TPM_ST_NO_SESSIONS),
+            .response_size = htobe32(sizeof(TestCommandResponse)),
+            .response_code = 0,
+        },
         .value = 0x32,
     };
     out.resize(sizeof(r), 0);
@@ -486,4 +489,175 @@ TEST_F(TpmTest, TestSendVendorCommandOverflow) {
   ASSERT_OK(result.status());
   ASSERT_TRUE(result->is_error());
   ASSERT_EQ(result->error_value(), ZX_ERR_IO);
+}
+
+TEST_F(TpmTest, TestExecuteCommandHeaderOnly) {
+  auto dev = fake_root_->GetLatestChild();
+  dev->InitOp();
+  ASSERT_OK(dev->WaitUntilInitReplyCalled());
+
+  constexpr uint32_t kCommandCode = 0x1234;
+  handle_command_ = [kCommandCode](TpmCmdHeader* c, std::vector<uint8_t>& out) {
+    ASSERT_EQ(be32toh(c->command_code), kCommandCode);
+    ASSERT_EQ(be32toh(c->command_size), sizeof(TpmCmdHeader));
+
+    TpmResponseHeader r{
+        .tag = htobe16(TPM_ST_NO_SESSIONS),
+        .response_size = htobe32(sizeof(TpmResponseHeader)),
+        .response_code = 0,
+    };
+    out.resize(sizeof(r), 0);
+    memcpy(out.data(), &r, sizeof(r));
+  };
+
+  auto tpm = GetTpmClient();
+  TpmCmdHeader hdr;
+  InitHeader(hdr, TPM_ST_NO_SESSIONS, sizeof(TpmCmdHeader), kCommandCode);
+
+  auto result = tpm->ExecuteCommand(fidl::VectorView<uint8_t>::FromExternal(
+      reinterpret_cast<uint8_t*>(&hdr), sizeof(TpmCmdHeader)));
+  ASSERT_OK(result.status());
+  ASSERT_TRUE(result->is_ok());
+  ASSERT_EQ(result->value()->data.size(), sizeof(TpmResponseHeader));
+}
+
+TEST_F(TpmTest, TestExecuteCommandSmallerHeaderSize) {
+  auto dev = fake_root_->GetLatestChild();
+  dev->InitOp();
+  ASSERT_OK(dev->WaitUntilInitReplyCalled());
+
+  auto tpm = GetTpmClient();
+
+  struct TestCommand {
+    TpmCmdHeader hdr;
+    uint8_t data[sizeof(kTestData)];
+  } __PACKED;
+
+  TestCommand cmd;
+  // Claim size is smaller than what we actually send.
+  InitHeader(cmd.hdr, TPM_ST_NO_SESSIONS, sizeof(TpmCmdHeader), 0x1234);
+  memcpy(cmd.data, kTestData, sizeof(kTestData));
+
+  auto result = tpm->ExecuteCommand(fidl::VectorView<uint8_t>::FromExternal(
+      reinterpret_cast<uint8_t*>(&cmd), sizeof(TestCommand)));
+
+  ASSERT_OK(result.status());
+  ASSERT_TRUE(result->is_error());
+  ASSERT_EQ(result->error_value(), ZX_ERR_INVALID_ARGS);
+}
+
+TEST_F(TpmTest, TestSendVendorCommandEmptyAndLarge) {
+  auto dev = fake_root_->GetLatestChild();
+  dev->InitOp();
+  ASSERT_OK(dev->WaitUntilInitReplyCalled());
+
+  constexpr uint32_t kTpmVendorCommand = 0x10;
+  size_t expected_data_len = 0;
+  handle_command_ = [&expected_data_len](TpmCmdHeader* c, std::vector<uint8_t>& out) {
+    ASSERT_EQ(be32toh(c->command_code), tpm::kTpmVendorPrefix | kTpmVendorCommand);
+    ASSERT_EQ(be32toh(c->command_size), sizeof(TpmCmdHeader) + expected_data_len);
+
+    TpmResponseHeader r{
+        .tag = htobe16(TPM_ST_NO_SESSIONS),
+        .response_size = htobe32(sizeof(TpmResponseHeader)),
+        .response_code = 0,
+    };
+    out.resize(sizeof(r), 0);
+    memcpy(out.data(), &r, sizeof(r));
+  };
+
+  auto tpm = GetTpmClient();
+
+  // Empty vendor command payload.
+  expected_data_len = 0;
+  auto empty_result = tpm->ExecuteVendorCommand(kTpmVendorCommand, fidl::VectorView<uint8_t>());
+  ASSERT_OK(empty_result.status());
+  ASSERT_TRUE(empty_result->is_ok());
+
+  // Large vendor command payload leaving room for FIDL channel message overhead within
+  // ZX_CHANNEL_MAX_MSG_BYTES (64 KiB).
+  std::vector<uint8_t> large_payload(fuchsia_tpm::wire::kMaxVendorCommandLen - 64, 0x5a);
+  expected_data_len = large_payload.size();
+  auto large_result = tpm->ExecuteVendorCommand(
+      kTpmVendorCommand,
+      fidl::VectorView<uint8_t>::FromExternal(large_payload.data(), large_payload.size()));
+  ASSERT_OK(large_result.status());
+  ASSERT_TRUE(large_result->is_ok());
+}
+
+TEST(TpmCommandsTest, TpmCmdZeroInitializesUnusedData) {
+  auto raw = std::make_unique<uint8_t[]>(sizeof(TpmCmd));
+  std::memset(raw.get(), 0xAA, sizeof(TpmCmd));
+
+  struct TestCommand {
+    TpmCmdHeader hdr;
+    uint8_t data[sizeof(kTestData)];
+  } __PACKED;
+
+  TestCommand input;
+  InitHeader(input.hdr, TPM_ST_NO_SESSIONS, sizeof(input), 0x1234);
+  std::memcpy(input.data, kTestData, sizeof(kTestData));
+
+  TpmCmd* cmd = new (raw.get())
+      TpmCmd(cpp20::span<const uint8_t>(reinterpret_cast<const uint8_t*>(&input), sizeof(input)));
+  ASSERT_EQ(std::memcmp(cmd->data, kTestData, sizeof(kTestData)), 0);
+  for (size_t i = sizeof(kTestData); i < sizeof(cmd->data); ++i) {
+    ASSERT_EQ(cmd->data[i], 0);
+  }
+
+  // Also verify header-only TpmCmd initializes entire data buffer.
+  std::memset(raw.get(), 0xAA, sizeof(TpmCmd));
+  TpmCmdHeader header_only;
+  InitHeader(header_only, TPM_ST_NO_SESSIONS, sizeof(header_only), 0x1234);
+  cmd = new (raw.get()) TpmCmd(cpp20::span<const uint8_t>(
+      reinterpret_cast<const uint8_t*>(&header_only), sizeof(header_only)));
+  for (size_t i = 0; i < sizeof(cmd->data); ++i) {
+    ASSERT_EQ(cmd->data[i], 0);
+  }
+}
+
+TEST(TpmCommandsTest, TpmVendorCmdZeroInitializesUnusedData) {
+  auto raw = std::make_unique<uint8_t[]>(sizeof(TpmVendorCmd));
+  std::memset(raw.get(), 0xAA, sizeof(TpmVendorCmd));
+
+  TpmVendorCmd* cmd = new (raw.get())
+      TpmVendorCmd(0x1234, cpp20::span<const uint8_t>(kTestData, sizeof(kTestData)));
+  ASSERT_EQ(be32toh(cmd->hdr.command_size), sizeof(TpmCmdHeader) + sizeof(kTestData));
+  ASSERT_EQ(std::memcmp(cmd->data, kTestData, sizeof(kTestData)), 0);
+  for (size_t i = sizeof(kTestData); i < sizeof(cmd->data); ++i) {
+    ASSERT_EQ(cmd->data[i], 0);
+  }
+
+  // Also verify empty payload TpmVendorCmd initializes entire data buffer.
+  std::memset(raw.get(), 0xAA, sizeof(TpmVendorCmd));
+  cmd = new (raw.get()) TpmVendorCmd(0x1234, cpp20::span<const uint8_t>());
+  ASSERT_EQ(be32toh(cmd->hdr.command_size), sizeof(TpmCmdHeader));
+  for (size_t i = 0; i < sizeof(cmd->data); ++i) {
+    ASSERT_EQ(cmd->data[i], 0);
+  }
+
+  // Also verify full-size payload (kMaxVendorCommandLen) succeeds without asserting.
+  std::vector<uint8_t> max_payload(fuchsia_tpm::wire::kMaxVendorCommandLen, 0x5a);
+  std::memset(raw.get(), 0xAA, sizeof(TpmVendorCmd));
+  cmd = new (raw.get()) TpmVendorCmd(0x1234, max_payload);
+  ASSERT_EQ(be32toh(cmd->hdr.command_size), sizeof(TpmCmdHeader) + max_payload.size());
+  ASSERT_EQ(std::memcmp(cmd->data, max_payload.data(), max_payload.size()), 0);
+}
+
+TEST(TpmCommandsTest, TpmCmdMismatchedSizeAsserts) {
+  struct TestCommand {
+    TpmCmdHeader hdr;
+    uint8_t data[sizeof(kTestData)];
+  } __PACKED;
+
+  TestCommand input;
+  InitHeader(input.hdr, TPM_ST_NO_SESSIONS, sizeof(input) + 16, 0x1234);
+  std::memcpy(input.data, kTestData, sizeof(kTestData));
+
+  // Allocate outside ASSERT_DEATH so aborting the death-test thread does not leak under LSan.
+  auto raw = std::make_unique<uint8_t[]>(sizeof(TpmCmd));
+  ASSERT_DEATH(([&raw, &input]() {
+    new (raw.get())
+        TpmCmd(cpp20::span<const uint8_t>(reinterpret_cast<const uint8_t*>(&input), sizeof(input)));
+  }));
 }

@@ -44,34 +44,37 @@ struct TpmShutdownCmd {
 /// the constructor will generate a no-session based TPM header from
 /// the provided |command_code|.
 struct TpmVendorCmd {
-  TpmCmdHeader hdr;
-  uint8_t data[fuchsia_tpm::wire::kMaxVendorCommandLen];
+  TpmCmdHeader hdr{};
+  uint8_t data[fuchsia_tpm::wire::kMaxVendorCommandLen]{};
 
   TpmVendorCmd(uint32_t code, cpp20::span<const uint8_t> data_src) {
-    ZX_ASSERT(data_src.size_bytes() < sizeof(data));
+    ZX_ASSERT(data_src.size_bytes() <= sizeof(data));
     hdr = {.tag = htobe16(TPM_ST_NO_SESSIONS),
-           .command_size = htobe32(data_src.size() + sizeof(hdr)),
+           .command_size = htobe32(static_cast<uint32_t>(data_src.size_bytes() + sizeof(hdr))),
            .command_code = htobe32(code)};
-    memcpy(data, data_src.data(), data_src.size_bytes());
+    if (!data_src.empty()) {
+      memcpy(data, data_src.data(), data_src.size_bytes());
+    }
   }
 } __PACKED;
 
 /// TpmCmd expects |data_src| to include a valid TPM header and will
 /// use this to populate |hdr| and |data|.
 struct TpmCmd {
-  TpmCmdHeader hdr;
-  uint8_t data[fuchsia_tpm::wire::kMaxVendorCommandLen];
+  TpmCmdHeader hdr{};
+  uint8_t data[fuchsia_tpm::wire::kMaxCommandLen]{};
 
-  TpmCmd(cpp20::span<const uint8_t> data_src) {
+  explicit TpmCmd(cpp20::span<const uint8_t> data_src) {
     ZX_ASSERT(data_src.size_bytes() >= sizeof(hdr));
-    ZX_ASSERT(data_src.size_bytes() < sizeof(hdr) + sizeof(data));
+    ZX_ASSERT(data_src.size_bytes() <= sizeof(hdr) + sizeof(data));
     memcpy(&hdr, data_src.data(), sizeof(hdr));
+    ZX_ASSERT(betoh32(hdr.command_size) == data_src.size_bytes());
     if (data_src.size_bytes() > sizeof(hdr)) {
       size_t bytes_to_write = data_src.size_bytes() - sizeof(hdr);
       memcpy(data, data_src.data() + sizeof(hdr), bytes_to_write);
     }
   }
-};
+} __PACKED;
 
 struct TpmResponseHeader {
   uint16_t tag;
