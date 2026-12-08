@@ -11,6 +11,7 @@
 #include <lib/elfldltl/testing/typed-test.h>
 
 #include <concepts>
+#include <cstring>
 #include <limits>
 #include <ranges>
 
@@ -982,6 +983,73 @@ TEST(ElfldltlDwarfTests, Leb128TenByteEdgeCases) {
     };
     EXPECT_EQ(Sleb128::Read(AsBytes(bytes)), std::nullopt);
   }
+}
+
+TYPED_TEST(ElfldltlDwarfTests, EncodedPtrUnalignedIndirectAndBadAddressSize) {
+  using elfldltl::dwarf::EncodedPtr;
+  using Elf = TestFixture::Elf;
+  using Addr = Elf::Addr;
+  using Half = Elf::Half;
+  using size_type = Elf::size_type;
+
+  constexpr size_type kBase = 0x1000;
+  constexpr size_type kTargetOffset = 3;  // Deliberately unaligned.
+  constexpr Addr kTargetValue{0x12345678u};
+  constexpr Half kTargetAddr{static_cast<uint16_t>(kBase + kTargetOffset)};
+
+  alignas(16) std::array<std::byte, 64> image{};
+  memcpy(image.data(), &kTargetAddr, sizeof(kTargetAddr));
+  memcpy(image.data() + kTargetOffset, &kTargetValue, sizeof(kTargetValue));
+  elfldltl::DirectMemory memory{image, kBase};
+
+  // Unaligned kIndirect read must not trigger UBSan misaligned load.
+  EXPECT_THAT(
+      EncodedPtr::FromMemory<Elf>(EncodedPtr::kUdata2 | EncodedPtr::kIndirect, memory, kBase),
+      Optional(Eq(uint64_t{kTargetValue})));
+
+  // Invalid address_size (0 or kDynamicSize / 0xff) must return std::nullopt
+  // instead of silently returning 0 bytes or tripping an assertion.
+  for (uint8_t bad_size : {uint8_t{0}, EncodedPtr::kDynamicSize}) {
+    EXPECT_EQ(EncodedPtr::Read<Elf>(EncodedPtr::kPtr, image, bad_size), std::nullopt);
+    EXPECT_EQ(EncodedPtr::Read<Elf>(EncodedPtr::kSigned, image, bad_size), std::nullopt);
+    EXPECT_EQ(EncodedPtr::FromMemory<Elf>(EncodedPtr::kPtr, memory, kBase, bad_size), std::nullopt);
+    EXPECT_EQ(EncodedPtr::FromMemory<Elf>(EncodedPtr::kSigned, memory, kBase, bad_size),
+              std::nullopt);
+  }
+  // kOmit must still succeed with size 0 even when address_size == 0.
+  EXPECT_THAT(
+      EncodedPtr::Read<Elf>(EncodedPtr::kOmit, image, 0),
+      Optional(AllOf(Field(&EncodedPtr::ptr, 0u), Field(&EncodedPtr::encoding, EncodedPtr::kOmit),
+                     Field(&EncodedPtr::encoded_size, uint8_t{0}))));
+  EXPECT_THAT(EncodedPtr::FromMemory<Elf>(EncodedPtr::kOmit, memory, kBase, 0),
+              Optional(uint64_t{0}));
+}
+
+TYPED_TEST(ElfldltlDwarfTests, CfiEntryBadV4AddressSize) {
+  using Elf = TestFixture::Elf;
+  using Word = Elf::Word;
+
+  struct [[gnu::packed]] BadAddrSizeCie {
+    [[gnu::packed]] Word cie_id = static_cast<uint32_t>(elfldltl::dwarf::kCfiCieId);
+    uint8_t version = 4;
+    char augmentation[3] = {'z', 'P', '\0'};
+    uint8_t address_size = elfldltl::dwarf::EncodedPtr::kDynamicSize;
+    uint8_t segment_selector_size = 0;
+    uint8_t code_alignment_factor = 1;
+    uint8_t data_alignment_factor = 0x78;
+    uint8_t return_address_register = 16;
+    uint8_t augmentation_size = 1;
+    uint8_t personality_encoding = elfldltl::dwarf::EncodedPtr::kPtr;
+  };
+  constexpr TestData<InitialLength32<Elf>, BadAddrSizeCie> kCie{};
+
+  auto diag = elfldltl::Diagnostics([](auto&&...) { return true; },
+                                    elfldltl::DiagnosticsFlags{.multiple_errors = true});
+  auto entry = elfldltl::dwarf::CfiEntry::Read<Elf>(diag, AsBytes(kCie));
+  ASSERT_TRUE(entry);
+  ASSERT_TRUE(entry->IsCie());
+  EXPECT_EQ(entry->template DecodeCie<Elf>(diag, 0), std::nullopt);
+  EXPECT_EQ(diag.errors(), 1u);
 }
 
 }  // namespace

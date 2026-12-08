@@ -5,8 +5,9 @@
 #ifndef SRC_LIB_ELFLDLTL_INCLUDE_LIB_ELFLDLTL_DWARF_ENCODING_H_
 #define SRC_LIB_ELFLDLTL_INCLUDE_LIB_ELFLDLTL_DWARF_ENCODING_H_
 
-#include <cassert>
 #include <cstdint>
+#include <cstring>
+#include <limits>
 #include <optional>
 #include <span>
 
@@ -195,12 +196,15 @@ struct EncodedPtr {
   // encoding, bit_cast<int64_t> should be used on the value.
   template <ElfApi Elf = Elf<>>
   static constexpr std::optional<uint64_t> FromMemory(
-      uint8_t encoding,
-      MemoryReader<typename Elf::size_type, std::byte, typename Elf::Addr> auto& memory,
+      uint8_t encoding, MemoryReader<typename Elf::size_type, std::byte> auto& memory,
       Elf::size_type vaddr, uint8_t address_size = sizeof(typename Elf::Addr)) {
-    uint8_t size = EncodedSize(encoding, address_size);
-    if (size == 0) {
+    if (encoding == kOmit) {
       return 0;
+    }
+    const uint8_t size = EncodedSize(encoding, address_size);
+    const PtrType type = Type(encoding);
+    if (size == 0 || (size == kDynamicSize && type != kUleb128 && type != kSleb128)) [[unlikely]] {
+      return std::nullopt;
     }
 
     std::optional<EncodedPtr> encoded;
@@ -230,8 +234,16 @@ struct EncodedPtr {
         return std::nullopt;
     }
     if (Indirect(encoding)) {
-      if (auto read = memory.template ReadArray<typename Elf::Addr>(encoded->ptr, 1)) {
-        return read->front();
+      using Addr = Elf::Addr;
+      using size_type = Elf::size_type;
+      if (encoded->ptr > std::numeric_limits<size_type>::max()) [[unlikely]] {
+        return std::nullopt;
+      }
+      if (auto read = memory.template ReadArray<std::byte>(static_cast<size_type>(encoded->ptr),
+                                                           sizeof(Addr))) {
+        Addr addr;
+        memcpy(&addr, read->data(), sizeof(addr));
+        return addr;
       }
       return std::nullopt;
     }
@@ -266,13 +278,13 @@ struct EncodedPtr {
       return std::nullopt;
     }
 
-    const uint8_t encoded_size = EncodedSize(encoding, address_size);
-    if (encoded_size == 0) {
+    if (encoding == kOmit) {
       return EncodedPtr{};
     }
 
-    assert(encoded_size != kDynamicSize);  // LEB128 was caught above.
-    if (encoded_size > bytes.size_bytes()) [[unlikely]] {
+    const uint8_t encoded_size = EncodedSize(encoding, address_size);
+    if (encoded_size == 0 || encoded_size == kDynamicSize || encoded_size > bytes.size_bytes())
+        [[unlikely]] {
       return std::nullopt;
     }
 
