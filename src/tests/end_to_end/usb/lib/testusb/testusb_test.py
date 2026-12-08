@@ -18,6 +18,7 @@ import select
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from typing import Any
 from unittest.mock import MagicMock, patch
 
