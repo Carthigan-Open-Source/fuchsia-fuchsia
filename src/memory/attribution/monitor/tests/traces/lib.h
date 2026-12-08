@@ -10,6 +10,7 @@ extern "C" {
 void rs_init_logs(void);
 void rs_test_trace_two_records(void);
 void rs_test_trace_no_record(void);
+void rs_test_trace_skips_missed_ticks(void);
 }
 
 #endif  // SRC_MEMORY_ATTRIBUTION_MONITOR_TESTS_TRACES_LIB_H_

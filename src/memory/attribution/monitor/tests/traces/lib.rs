@@ -45,16 +45,18 @@ impl PageFaultProvider for FakePageFaultTracker {
 
 struct FakeStatsProxy {
     counter: Arc<AtomicU64>,
+    sample_count: Arc<AtomicU64>,
 }
 impl FakeStatsProxy {
-    fn new() -> FakeStatsProxy {
-        FakeStatsProxy { counter: Arc::new(AtomicU64::new(0)) }
+    fn with_sample_count(sample_count: Arc<AtomicU64>) -> FakeStatsProxy {
+        FakeStatsProxy { counter: Arc::new(AtomicU64::new(0)), sample_count }
     }
 }
 
 impl StatsProxyInterface for FakeStatsProxy {
     type GetMemoryStatsResponseFut = Ready<Result<MemoryStats, fidl::Error>>;
     fn get_memory_stats(&self) -> <Self as StatsProxyInterface>::GetMemoryStatsResponseFut {
+        self.sample_count.fetch_add(1, Ordering::Relaxed);
         let base = self.counter.fetch_add(1000, Ordering::Relaxed);
         future::ready(Ok(MemoryStats {
             total_bytes: Some(base + 1),
@@ -128,8 +130,12 @@ impl StatsProxyInterface for FakeStatsProxy {
 }
 
 async fn actual_main() {
+    run_trace_loop_with_sample_count(Arc::new(AtomicU64::new(0))).await;
+}
+
+async fn run_trace_loop_with_sample_count(sample_count: Arc<AtomicU64>) {
     let stall_provider = FakeStallProvider {};
-    let kernel_stats = FakeStatsProxy::new();
+    let kernel_stats = FakeStatsProxy::with_sample_count(sample_count);
     let page_fault_tracker = FakePageFaultTracker::default();
     traces::kernel::serve_forever_loop(kernel_stats, stall_provider, page_fault_tracker).await;
 }
@@ -193,4 +199,69 @@ pub extern "C" fn rs_test_trace_no_record() {
         "Task should be waiting for the watcher"
     );
     // Assertion on the traced record in ./test_runner.cc test_trace_no_record
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rs_test_trace_skips_missed_ticks() {
+    let mut executor = fuchsia_async::TestExecutor::new_with_fake_time();
+    let start_time = executor.now();
+    let sample_count = Arc::new(AtomicU64::new(0));
+    let mut future = pin!(run_trace_loop_with_sample_count(sample_count.clone()));
+
+    // Initial sample at `start_time`.
+    assert!(
+        executor.run_until_stalled(&mut future).is_pending(),
+        "Task should be waiting for the next sample timer"
+    );
+    assert_eq!(sample_count.load(Ordering::Relaxed), 1);
+    assert_eq!(fuchsia_async::TestExecutor::next_timer(), Some(start_time + TRACE_SAMPLE_INTERVAL));
+
+    let wake_steps = [
+        (
+            "late wakeup on the first tick (+50ms past 200ms deadline) stays on grid",
+            TRACE_SAMPLE_INTERVAL + fuchsia_async::MonotonicDuration::from_millis(50),
+            TRACE_SAMPLE_INTERVAL * 2,
+        ),
+        (
+            "on-time wakeup at 2 * interval advances to 3 * interval",
+            TRACE_SAMPLE_INTERVAL * 2,
+            TRACE_SAMPLE_INTERVAL * 3,
+        ),
+        (
+            "multi-interval stall (+150ms past 4 * interval) skips missed ticks without burst",
+            TRACE_SAMPLE_INTERVAL * 4 + fuchsia_async::MonotonicDuration::from_millis(150),
+            TRACE_SAMPLE_INTERVAL * 5,
+        ),
+        (
+            "exact grid-boundary stall (8 * interval) advances a full interval to 9 * interval",
+            TRACE_SAMPLE_INTERVAL * 8,
+            TRACE_SAMPLE_INTERVAL * 9,
+        ),
+        (
+            "on-time wakeup after stall stays aligned to 10 * interval",
+            TRACE_SAMPLE_INTERVAL * 9,
+            TRACE_SAMPLE_INTERVAL * 10,
+        ),
+    ];
+
+    for (step_index, (description, wake_offset, expected_next_offset)) in
+        wake_steps.into_iter().enumerate()
+    {
+        executor.set_fake_time(start_time + wake_offset);
+        assert!(executor.wake_expired_timers(), "{description}: timer should expire");
+        assert!(
+            executor.run_until_stalled(&mut future).is_pending(),
+            "{description}: task should yield waiting for next timer"
+        );
+        assert_eq!(
+            sample_count.load(Ordering::Relaxed),
+            (step_index as u64) + 2,
+            "{description}: unexpected sample count"
+        );
+        assert_eq!(
+            fuchsia_async::TestExecutor::next_timer(),
+            Some(start_time + expected_next_offset),
+            "{description}: unexpected next timer deadline"
+        );
+    }
 }

@@ -2,11 +2,11 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 use anyhow::Result;
-use fuchsia_async::{Interval, MonotonicDuration};
+use fuchsia_async::{MonotonicDuration, MonotonicInstant, Timer};
 use fuchsia_trace::{category_enabled, counter};
 use fuchsia_trace_observer::TraceObserver;
 use futures::future::FutureExt;
-use futures::{StreamExt, select, try_join};
+use futures::{select, try_join};
 use log::debug;
 use stalls::StallProvider;
 use stalls::refaults::PageFaultProvider;
@@ -54,7 +54,7 @@ pub async fn serve_forever_loop(
     debug!("Start serving traces");
     let trace_observer = TraceObserver::new();
     loop {
-        let mut interval = Interval::new(SAMPLE_INTERVAL);
+        let mut next_sample_time = MonotonicInstant::now();
         while category_enabled(CATEGORY_MEMORY_KERNEL) {
             if let Err(err) = publish_one_sample(
                 &kernel_stats,
@@ -65,9 +65,19 @@ pub async fn serve_forever_loop(
             {
                 log::warn!("Failed to trace on category {:?} : {:?}", CATEGORY_MEMORY_KERNEL, err);
             }
-            debug!("Wait for {} ms", SAMPLE_INTERVAL.into_millis());
+            // Advance on the fixed `SAMPLE_INTERVAL` grid to the first tick strictly after
+            // `current_time` so stalls skip missed ticks instead of firing catch-up bursts,
+            // without drifting the sampling cadence.
+            let current_time = MonotonicInstant::now();
+            if current_time >= next_sample_time {
+                let intervals_to_advance = (current_time - next_sample_time).into_nanos()
+                    / SAMPLE_INTERVAL.into_nanos()
+                    + 1;
+                next_sample_time += SAMPLE_INTERVAL * intervals_to_advance;
+            }
+            debug!("Wait for {} ms", (next_sample_time - current_time).into_millis());
             select! {
-                _ = interval.next() => (),
+                _ = Timer::new(next_sample_time) => (),
                 _ = trace_observer.on_state_changed().fuse() => (),
             };
         }

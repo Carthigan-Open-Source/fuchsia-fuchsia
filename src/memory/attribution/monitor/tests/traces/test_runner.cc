@@ -115,3 +115,29 @@ TEST_F(MemoryMonitorTracesTestSuite, TestTraceNoRecord) {
 
   ASSERT_RECORDS(R"()");
 }
+
+namespace {
+
+TEST_F(MemoryMonitorTracesTestSuite, TestTraceSkipsMissedTicks) {
+  BEGIN_TRACE_TEST_WITH_CATEGORIES({"memory:kernel"});
+
+  fixture_initialize_and_start_tracing();
+
+  rs_test_trace_skips_missed_ticks();
+
+  fixture_stop_and_terminate_tracing();
+  fbl::Vector<trace::Record> records;
+  ASSERT_TRUE(fixture_read_records(&records));
+  size_t kernel_stats_event_count = 0;
+  for (const trace::Record& record : records) {
+    if (record.type() == trace::RecordType::kEvent) {
+      const trace::Record::Event& event = record.GetEvent();
+      if (event.category == "memory:kernel" && event.name == "kmem_stats_a") {
+        kernel_stats_event_count++;
+      }
+    }
+  }
+  EXPECT_EQ(kernel_stats_event_count, 6u);
+}
+
+}  // namespace
