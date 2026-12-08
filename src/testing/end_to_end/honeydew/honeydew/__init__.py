@@ -36,7 +36,7 @@ _DEFAULT_PRODUCT_TO_DEVICE_CLASS_DICT: dict[
     r"^(?!.*recovery).*smart_display": smart_display.SmartDisplay,
     r"^(?!.*recovery).*workbench": workbench.Workbench,
 }
-# LINT.ThenChange(//src/testing/end_to_end/honeydew/BUILD.gn)
+# LINT.ThenChange(//src/testing/end_to_end/honeydew/BUILD.bazel)
 _REGISTERED_PRODUCT_TO_DEVICE_CLASS_DICT: dict[
     str, type[fuchsia_device.FuchsiaDevice]
 ] = {}

@@ -82,6 +82,7 @@ idk_ffx_tool(
     visibility = [
         "//src/developer/ffx/build/tests:__pkg__",
         "//src/sys/pkg/tests/system-tests:__pkg__",
+        "//src/testing/end_to_end/honeydew:__pkg__",
     ],
     deps = [
         ":ffx_inspect",

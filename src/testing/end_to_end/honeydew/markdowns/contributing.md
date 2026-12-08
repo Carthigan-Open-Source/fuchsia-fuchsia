@@ -273,8 +273,10 @@ examples):
    `//v/g/bundles/buildbot/<PRODUCT>/<BOARD>/BUILD.gn` in a follow-up `tqr/` CL
    for internal products).
 
-10. Add all non-test `.py` files (excluding `tests/`) to
-    `python_library("honeydew_no_testonly")` in Honeydew's
+10. Add all non-test `.py` files (excluding `tests/`) to `srcs` of
+    `py_library(name = "honeydew_no_testonly")` in Honeydew's
+    [BUILD.bazel](../BUILD.bazel), then run
+    `fx bazel2gn -d src/testing/end_to_end/honeydew` to sync
     [BUILD.gn](../BUILD.gn).
 
 11. Expose the new module on [FuchsiaDevice](../honeydew/fuchsia_device/fuchsia_device.py)

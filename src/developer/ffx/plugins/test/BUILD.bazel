@@ -82,6 +82,7 @@ idk_ffx_tool(
     description = "Run test suite",
     edition = "2024",
     idk_name = "ffx-test",
+    visibility = ["//src/testing/end_to_end/honeydew:__pkg__"],
     deps = [
         ":ffx_test",
         "//src/developer/ffx/lib/fho:lib",

@@ -571,7 +571,9 @@ class ArchitectureTests(unittest.TestCase):
             (),
             "Packaged Honeydew modules were skipped by pkgutil.walk_packages "
             "(likely missing an __init__.py entry in "
-            f"src/testing/end_to_end/honeydew/BUILD.gn): {missing_from_walk}.",
+            "src/testing/end_to_end/honeydew/BUILD.bazel, or BUILD.gn not "
+            "synced with `fx bazel2gn -d src/testing/end_to_end/honeydew`): "
+            f"{missing_from_walk}.",
         )
 
     def test_no_mobly_imports(self) -> None:

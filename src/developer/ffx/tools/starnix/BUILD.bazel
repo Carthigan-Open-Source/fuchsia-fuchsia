@@ -68,6 +68,7 @@ idk_ffx_tool(
     description = "Control starnix containers",
     edition = "2024",
     idk_name = "ffx-starnix",
+    visibility = ["//src/testing/end_to_end/honeydew:__pkg__"],
     deps = [
         ":lib",
         "//src/developer/ffx/lib/fho:lib",

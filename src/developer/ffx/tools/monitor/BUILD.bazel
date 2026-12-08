@@ -51,6 +51,7 @@ ffx_tool(
     binary_name = "ffx-monitor",
     description = "Start a local server to monitor status.",
     edition = "2024",
+    visibility = ["//src/testing/end_to_end/honeydew:__pkg__"],
     deps = [
         ":lib",
         "//src/developer/ffx/lib/fho:lib",

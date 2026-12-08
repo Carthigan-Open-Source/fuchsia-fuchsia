@@ -45,9 +45,12 @@ In addition, the affordance is integrated into:
 - `src/testing/end_to_end/honeydew/honeydew/fuchsia_device/fuchsia_device.py`:
   Expose the affordance via an `@properties.Affordance` property on
   `FuchsiaDevice`.
-- `src/testing/end_to_end/honeydew/BUILD.gn`: Add all source files to `sources`,
-  the FIDL Python IR dependencies (`<fidl_target>_python`) to
-  `honeydew_fidl_ir_and_deps`, and the unit tests to `group("unit_tests")`.
+- `src/testing/end_to_end/honeydew/BUILD.bazel`: Add all source files to `srcs`
+  and the FIDL Python dependencies (`<fidl_target>_python`) to `deps` of
+  `py_library(name = "honeydew_no_testonly")`, then run `fx bazel2gn -d
+  src/testing/end_to_end/honeydew` to sync `BUILD.gn`.
+- `src/testing/end_to_end/honeydew/BUILD.gn`: Add the unit tests to
+  `group("unit_tests")`.
 
 ### Single vs. Multiple Implementations & IDE Navigation
 
@@ -331,26 +334,38 @@ group("tests") {
 
 ### Step 6: Update Honeydew Wiring
 
-1.  **`src/testing/end_to_end/honeydew/BUILD.gn`**:
-    - Add new source files to `sources` under
-      `python_library("honeydew_no_testonly")`.
-    - Add FIDL Python bindings under `group("honeydew_fidl_ir_and_deps")`:
+1.  **`src/testing/end_to_end/honeydew/BUILD.bazel`**:
+    - Add new source files to `srcs` under `py_library(name =
+      "honeydew_no_testonly")`.
+    - Add FIDL Python bindings to `deps` of the same target:
 
-     ```gn
+     ```bzl
      "//sdk/fidl/<library>:<library>_python",
      ```
 
       > [!NOTE]
-      > Do not add FIDL dependencies directly to `group("honeydew")`. Adding them to `group("honeydew_fidl_ir_and_deps")` ensures non-test targets that depend on `honeydew_no_testonly` receive the bindings at runtime.
-      > If the FIDL library is unstable (`stable = false` or not in partner SDK), add it to `host_test_allowlist.gni` and `src/developer/ffx/build/ffx_subtool_allowlist.gni` (`ffx_subtool_fidl_partner_unstable_allowlist`) to satisfy IDK compatibility checks.
+      > Add FIDL dependencies to `honeydew_no_testonly`, not to the `honeydew`
+      > alias, so that non-test targets that depend on `honeydew_no_testonly`
+      > receive the bindings at runtime.
+      > If the FIDL library is unstable (`stable = false` or not in partner
+      > SDK), add it to `host_test_allowlist.gni` and
+      > `src/developer/ffx/build/ffx_subtool_allowlist.gni`
+      > (`ffx_subtool_fidl_partner_unstable_allowlist`) to satisfy IDK
+      > compatibility checks.
 
+    - Run `fx bazel2gn -d src/testing/end_to_end/honeydew` to sync the GN copy
+      of these targets in `BUILD.gn`, then build the Bazel target, which `fx
+      build` does not build: `fx bazel build --config=host
+      //src/testing/end_to_end/honeydew:honeydew_no_testonly`.
+
+2.  **`src/testing/end_to_end/honeydew/BUILD.gn`**:
     - Add unit test targets to `group("unit_tests")`:
 
      ```gn
      "honeydew/affordances/<domain>/<name>/tests/unit_tests:tests",
      ```
 
-2.  **`src/testing/end_to_end/honeydew/honeydew/fuchsia_device/fuchsia_device.py`**:
+3.  **`src/testing/end_to_end/honeydew/honeydew/fuchsia_device/fuchsia_device.py`**:
     - Import the affordance module.
     - Expose via `@properties.Affordance` annotated with `->
       <name>_affordance.<Name>`:
@@ -386,13 +401,13 @@ examples:
 * **WLAN Affordances (Single-Implementation Async FIDL)**:
   [`src/testing/end_to_end/honeydew/honeydew/affordances/connectivity/wlan/`](//src/testing/end_to_end/honeydew/honeydew/affordances/connectivity/wlan/)
 * **Driver Battery Affordance (Single-Implementation Async FIDL)**:
-  [`src/testing/end_to_end/honeydew/honeydew/affordances/drivers/battery_manager/`](//src/testing/end_to_end/honeydew/honeydew/affordances/drivers/battery_manager/)
-  * `utils/types.py`: Mapping `fuchsia.hardware.power.battery` &
+  [`src/testing/end_to_end/honeydew/honeydew/affordances/drivers/battery/`](//src/testing/end_to_end/honeydew/honeydew/affordances/drivers/battery/)
+  * `types.py`: Mapping `fuchsia.hardware.power.battery` &
     `fuchsia.hardware.power.source` tables.
-  * `utils/errors.py`: Mapping FIDL `fuchsia.hardware.power.source.Error` enums.
-  * `battery_manager.py`: Async battery affordance with `get_spec()`,
-    `get_status()`, and hanging `watch()`.
-  * `tests/unit_tests.py`: Mocked unit test suite.
+  * `errors.py`: Mapping FIDL `fuchsia.hardware.power.battery/Error` enums.
+  * `battery.py`: Async battery affordance with `get_spec()`, `get_status()`,
+    and hanging `watch()`.
+  * `tests/unit_tests/battery_test.py`: Mocked unit test suite.
 * **Minimal `HelloFuchsia` Affordance (Multi-Implementation `Fuchsia-Controller`
   + `FFX`)**:
   * [`src/testing/end_to_end/honeydew/honeydew/affordances/hello_fuchsia/`](//src/testing/end_to_end/honeydew/honeydew/affordances/hello_fuchsia/)

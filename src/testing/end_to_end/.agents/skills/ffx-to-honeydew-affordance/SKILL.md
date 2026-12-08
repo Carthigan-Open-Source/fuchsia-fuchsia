@@ -412,10 +412,13 @@ class MyFeatureTests(unittest.TestCase):
 
 ### Step 7: Honeydew Integration & Device Registration
 
-1.  **`src/testing/end_to_end/honeydew/BUILD.gn`**:
-    - Add all new `.py` source files (excluding `tests/`) to
-      `python_library("honeydew_no_testonly")` `sources`.
-    - Add unit test target to `group("unit_tests")`:
+1.  **`src/testing/end_to_end/honeydew/BUILD.bazel`** and **`BUILD.gn`**:
+    - Add all new `.py` source files (excluding `tests/`) to `srcs` of
+      `py_library(name = "honeydew_no_testonly")` in `BUILD.bazel`, then run `fx
+      bazel2gn -d src/testing/end_to_end/honeydew` to sync `BUILD.gn`.
+    - Build the Bazel target, which `fx build` does not build: `fx bazel build
+      --config=host //src/testing/end_to_end/honeydew:honeydew_no_testonly`.
+    - Add unit test target to `group("unit_tests")` in `BUILD.gn`:
 
      ```gn
      "honeydew/affordances/<domain>/<name>/tests/unit_tests:tests",

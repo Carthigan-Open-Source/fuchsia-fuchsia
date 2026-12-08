@@ -221,6 +221,9 @@ filegroup(
         # To guard against build regression before ffx main binary target is fully migrated.
         "//src/developer/ffx/frontends/ffx",
 
+        # To guard against build regression until Bazel tests use Honeydew.
+        "//src/testing/end_to_end/honeydew",
+
         # Build tests for libraries that support next-generation FIDL bindings for Rust.
         "//src/lib/fidl/rust_next:tests",
         "//tools/fidl/fidlgen_rust_next/benchmark:bin",

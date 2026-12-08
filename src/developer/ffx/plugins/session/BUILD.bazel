@@ -36,6 +36,7 @@ idk_ffx_tool(
     description = "Control the session component.",
     edition = "2024",
     idk_name = "ffx-session",
+    visibility = ["//src/testing/end_to_end/honeydew:__pkg__"],
     deps = [
         ":ffx_session_suite",
         "//src/lib/fuchsia-async",
