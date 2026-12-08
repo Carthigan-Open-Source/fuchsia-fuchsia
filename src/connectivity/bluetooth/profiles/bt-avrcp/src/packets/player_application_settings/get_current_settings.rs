@@ -79,17 +79,15 @@ impl Encodable for GetCurrentPlayerApplicationSettingValueCommand {
         if buf.len() < self.encoded_len() {
             return Err(Error::InvalidMessageLength);
         }
-        buf[0] = u8::from(self.num_attribute_ids);
 
         // There must be at least 1 attribute ID provided.
-        // See AVRCP Sec 6.5.3
-        if self.num_attribute_ids < 1 {
+        // See AVRCP 1.6.2 Section 6.5.3.
+        if self.num_attribute_ids < 1 || self.num_attribute_ids as usize != self.attribute_ids.len()
+        {
             return Err(Error::ParameterEncodingError);
         }
 
-        if self.num_attribute_ids as usize != self.attribute_ids.len() {
-            return Err(Error::ParameterEncodingError);
-        }
+        buf[0] = self.num_attribute_ids;
         for (i, id) in self.attribute_ids.iter().enumerate() {
             buf[i + 1] = u8::from(id);
         }
@@ -250,6 +248,7 @@ impl TryFrom<GetCurrentPlayerApplicationSettingValueResponse> for PlayerApplicat
 mod tests {
     use super::*;
     use crate::packets::VendorDependentRawPdu;
+    use crate::packets::player_application_settings::encode_error;
 
     #[test]
     // Test GetCurrentPlayerApplicationSettingValue command encoding success.
@@ -265,6 +264,27 @@ mod tests {
         let mut buf = vec![0; command.encoded_len()];
         assert!(command.encode(&mut buf[..]).is_ok());
         assert_eq!(buf, vec![0x02, 0x01, 0x04]);
+    }
+
+    #[fuchsia::test]
+    fn test_get_current_player_application_setting_value_command_encode_errors() {
+        let empty = GetCurrentPlayerApplicationSettingValueCommand::new(vec![]);
+        assert_eq!(encode_error(&empty), Error::ParameterEncodingError);
+
+        // 256 wraps num_attribute_ids to 0; 257 wraps it to 1 and mismatches attribute_ids.len().
+        for count in [usize::from(u8::MAX) + 1, usize::from(u8::MAX) + 2] {
+            let too_many = GetCurrentPlayerApplicationSettingValueCommand::new(vec![
+                PlayerApplicationSettingAttributeId::Equalizer;
+                count
+            ]);
+            assert_eq!(encode_error(&too_many), Error::ParameterEncodingError);
+        }
+
+        let valid = GetCurrentPlayerApplicationSettingValueCommand::new(vec![
+            PlayerApplicationSettingAttributeId::Equalizer,
+        ]);
+        let mut buf = vec![0; valid.encoded_len() - 1];
+        assert_eq!(valid.encode(&mut buf[..]), Err(Error::InvalidMessageLength));
     }
 
     #[test]

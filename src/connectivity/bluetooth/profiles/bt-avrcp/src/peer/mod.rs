@@ -776,9 +776,9 @@ async fn send_vendor_dependent_command_internal(
     peer: Arc<RwLock<RemotePeer>>,
     command: &(impl VendorDependentPdu + PacketEncodable + VendorCommand),
 ) -> Result<Vec<u8>, Error> {
+    let packet = command.encode_packet()?;
     let avc_peer = peer.write().control_connection()?;
     let mut buf = vec![];
-    let packet = command.encode_packet().expect("unable to encode packet");
     let command_type = command.command_type();
     let mut stream = avc_peer.send_vendor_dependent_command(command_type, &packet[..])?;
     peer.write().inspect.record_command_sent(
@@ -833,7 +833,7 @@ async fn send_vendor_dependent_command_internal(
         };
 
         let command = RequestContinuingResponseCommand::new(&command.pdu_id());
-        let packet = command.encode_packet().expect("unable to encode packet");
+        let packet = command.encode_packet()?;
 
         // Continuation frames are intentionally omitted from `commands` inspect history.
         stream = avc_peer.send_vendor_dependent_command(command.command_type(), &packet[..])?;
@@ -3437,5 +3437,27 @@ pub(crate) mod tests {
             exec.run_until_stalled(&mut cmd_fut).expect("passthrough should time out"),
             Err(Error::AvctpError(AvctpError::Timeout))
         );
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn vendor_dependent_command_propagates_encode_error(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new();
+
+        let (peer_handle, _target_delegate, _profile_requests) = setup_remote_peer(PeerId(847));
+        let remote_control = set_incoming_control_connection(&peer_handle, transport);
+        let remote_avc = AvcPeer::new(remote_control);
+        let mut avc_cmd_stream = remote_avc.take_command_stream();
+
+        let cmd = GetCurrentPlayerApplicationSettingValueCommand::new(vec![]);
+        let mut cmd_fut = pin!(peer_handle.send_vendor_dependent_command(&cmd));
+        assert_matches!(
+            exec.run_until_stalled(&mut cmd_fut).expect("should fail immediately"),
+            Err(Error::PacketError(PacketError::ParameterEncodingError))
+        );
+
+        exec.run_until_stalled(&mut avc_cmd_stream.try_next())
+            .expect_pending("unencodable command must not be sent");
     }
 }

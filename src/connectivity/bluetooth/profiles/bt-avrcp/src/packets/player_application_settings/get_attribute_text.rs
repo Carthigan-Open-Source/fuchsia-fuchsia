@@ -79,10 +79,12 @@ impl Encodable for GetPlayerApplicationSettingAttributeTextCommand {
         if buf.len() < self.encoded_len() {
             return Err(Error::InvalidMessageLength);
         }
-        buf[0] = u8::from(self.num_attributes);
-        if self.num_attributes as usize != self.attribute_ids.len() {
+        // There must be at least 1 attribute ID provided.
+        // See AVRCP 1.6.2 Section 6.5.5.
+        if self.num_attributes < 1 || self.num_attributes as usize != self.attribute_ids.len() {
             return Err(Error::ParameterEncodingError);
         }
+        buf[0] = self.num_attributes;
         for (i, id) in self.attribute_ids.iter().enumerate() {
             buf[i + 1] = u8::from(id);
         }
@@ -220,6 +222,21 @@ mod tests {
         // Smaller buffer size.
         let mut buf = vec![0; command.encoded_len() - 1];
         assert!(command.encode(&mut buf[..]).is_err());
+    }
+
+    #[fuchsia::test]
+    fn test_get_player_application_setting_attribute_text_command_encode_invalid_counts() {
+        let empty = GetPlayerApplicationSettingAttributeTextCommand::new(vec![]);
+        assert_eq!(encode_error(&empty), Error::ParameterEncodingError);
+
+        // 256 wraps num_attributes to 0; 257 wraps it to 1 and mismatches attribute_ids.len().
+        for count in [usize::from(u8::MAX) + 1, usize::from(u8::MAX) + 2] {
+            let too_many = GetPlayerApplicationSettingAttributeTextCommand::new(vec![
+                PlayerApplicationSettingAttributeId::Equalizer;
+                count
+            ]);
+            assert_eq!(encode_error(&too_many), Error::ParameterEncodingError);
+        }
     }
 
     #[test]

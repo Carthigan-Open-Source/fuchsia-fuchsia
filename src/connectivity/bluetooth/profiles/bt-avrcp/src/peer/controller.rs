@@ -195,18 +195,20 @@ impl Controller {
         debug!("list_player_application_setting_attributes command {:?}", cmd);
         let buf = self.peer.send_vendor_dependent_command(&cmd).await?;
         let response = ListPlayerApplicationSettingAttributesResponse::decode(&buf[..])?;
+        let attribute_ids = response.player_application_setting_attribute_ids();
+        if attribute_ids.is_empty() {
+            return Ok(PlayerApplicationSettings::new(None, None, None, None));
+        }
 
         // Get the text information of supported attributes.
         // TODO(https://fxbug.dev/42117316): Get attribute text information for only custom attributes.
-        let cmd = GetPlayerApplicationSettingAttributeTextCommand::new(
-            response.player_application_setting_attribute_ids(),
-        );
+        let cmd = GetPlayerApplicationSettingAttributeTextCommand::new(attribute_ids.clone());
         debug!("get_player_application_setting_attribute_text command {:?}", cmd);
         let buf = self.peer.send_vendor_dependent_command(&cmd).await?;
         let _text_response = GetPlayerApplicationSettingAttributeTextResponse::decode(&buf[..])?;
 
         // For each attribute returned, get the set of possible values and text.
-        for attribute in response.player_application_setting_attribute_ids() {
+        for &attribute in &attribute_ids {
             let cmd = ListPlayerApplicationSettingValuesCommand::new(attribute);
             debug!("list_player_application_setting_values command {:?}", cmd);
             let buf = self.peer.send_vendor_dependent_command(&cmd).await?;
@@ -229,10 +231,7 @@ impl Controller {
 
         // TODO(https://fxbug.dev/42117316): Use return value of ListPlayerApplicationSettingValuesResponse::decode()
         // to get current custom settings. For now, get current settings for default settings.
-        self.get_current_player_application_settings(
-            response.player_application_setting_attribute_ids().into(),
-        )
-        .await
+        self.get_current_player_application_settings(attribute_ids).await
     }
 
     pub async fn get_player_application_settings(
@@ -1004,5 +1003,49 @@ pub mod tests {
             exec.run_until_stalled(&mut get_players_fut).expect("follow-up should finish"),
             Ok(items) if items.is_empty()
         );
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn get_player_application_settings_empty_attributes_list(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new();
+
+        let (controller, remote_avc_peer, remote_avctp_peer) = set_up(transport);
+        let mut avctp_cmd_stream = remote_avctp_peer.take_command_stream();
+        let mut avc_cmd_stream = remote_avc_peer.take_command_stream();
+        expect_outgoing_commands(&mut exec, &mut avc_cmd_stream, &mut avctp_cmd_stream);
+
+        let get_settings_fut = controller.get_player_application_settings(vec![]);
+        let mut get_settings_fut = pin!(get_settings_fut);
+        exec.run_until_stalled(&mut get_settings_fut).expect_pending("result not ready");
+
+        let command = get_next_avc_command(&mut exec, &mut avc_cmd_stream);
+        assert!(command.is_vendor_dependent());
+        let (pdu_id, body) = decode_avc_vendor_command(&command).expect("should succeed");
+        assert_eq!(pdu_id, PduId::ListPlayerApplicationSettingAttributes);
+        let _ = ListPlayerApplicationSettingAttributesCommand::decode(body).expect("valid command");
+
+        // Peer reports zero supported player application setting attributes.
+        let response = ListPlayerApplicationSettingAttributesResponse::new(0, vec![])
+            .encode_packet()
+            .expect("should encode empty attributes response");
+        let _ = command
+            .send_response(bt_avctp::AvcResponseType::ImplementedStable, &response[..])
+            .expect("should send response");
+
+        assert_matches!(
+            exec.run_until_stalled(&mut get_settings_fut).expect("should be ready"),
+            Ok(PlayerApplicationSettings {
+                equalizer: None,
+                repeat_status_mode: None,
+                shuffle_mode: None,
+                scan_mode: None,
+            })
+        );
+
+        // No further AVC commands should be sent when the peer lists zero attributes.
+        exec.run_until_stalled(&mut avc_cmd_stream.try_next())
+            .expect_pending("no further AVC commands expected");
     }
 }

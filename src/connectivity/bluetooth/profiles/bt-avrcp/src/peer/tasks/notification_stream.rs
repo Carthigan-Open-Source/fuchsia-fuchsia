@@ -56,8 +56,8 @@ impl NotificationStream {
         } else {
             RegisterNotificationCommand::new(self.event_id)
         };
+        let packet = command.encode_packet()?;
         let conn = self.peer.write().control_connection()?;
-        let packet = command.encode_packet().expect("unable to encode packet");
         let stream = conn
             .send_vendor_dependent_command(AvcCommandType::Notify, &packet[..])
             .map_err(|e| Error::from(e))?;

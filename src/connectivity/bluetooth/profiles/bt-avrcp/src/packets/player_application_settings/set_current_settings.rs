@@ -83,11 +83,15 @@ impl Encodable for SetPlayerApplicationSettingValueCommand {
         if buf.len() < self.encoded_len() {
             return Err(Error::InvalidMessageLength);
         }
-        if self.num_player_application_setting_attributes as usize != self.attribute_id_values.len()
+        // There must be at least 1 attribute (ID, value) pair provided.
+        // See AVRCP 1.6.2 Section 6.5.4.
+        if self.num_player_application_setting_attributes < 1
+            || self.num_player_application_setting_attributes as usize
+                != self.attribute_id_values.len()
         {
             return Err(Error::ParameterEncodingError);
         }
-        buf[0] = u8::from(self.num_player_application_setting_attributes);
+        buf[0] = self.num_player_application_setting_attributes;
         let mut idx: usize = 0;
         let mut buf_idx: usize = 1;
         while idx < self.num_player_application_setting_attributes as usize {
@@ -184,7 +188,7 @@ impl Encodable for SetPlayerApplicationSettingValueResponse {
 mod tests {
     use super::*;
     use crate::packets::VendorDependentRawPdu;
-    use crate::packets::player_application_settings::settings_to_vec;
+    use crate::packets::player_application_settings::{encode_error, settings_to_vec};
 
     #[test]
     // Test SetPlayerApplicationSettingValue command encoding success.
@@ -203,6 +207,31 @@ mod tests {
         let mut buf = vec![0; response.encoded_len()];
         assert!(response.encode(&mut buf[..]).is_ok());
         assert_eq!(buf, vec![0x02, 0x03, 0x03, 0x04, 0x01]);
+    }
+
+    #[fuchsia::test]
+    fn test_set_player_application_setting_value_command_encode_errors() {
+        let empty = SetPlayerApplicationSettingValueCommand::new(vec![]);
+        assert_eq!(encode_error(&empty), Error::ParameterEncodingError);
+
+        // 256 wraps the u8 count to 0; 257 wraps it to 1 and mismatches attribute_id_values.len().
+        for count in [usize::from(u8::MAX) + 1, usize::from(u8::MAX) + 2] {
+            let too_many = SetPlayerApplicationSettingValueCommand::new(vec![
+                (
+                    PlayerApplicationSettingAttributeId::Equalizer,
+                    0x01
+                );
+                count
+            ]);
+            assert_eq!(encode_error(&too_many), Error::ParameterEncodingError);
+        }
+
+        let valid = SetPlayerApplicationSettingValueCommand::new(vec![(
+            PlayerApplicationSettingAttributeId::Equalizer,
+            0x01,
+        )]);
+        let mut buf = vec![0; valid.encoded_len() - 1];
+        assert_eq!(valid.encode(&mut buf[..]), Err(Error::InvalidMessageLength));
     }
 
     #[test]
