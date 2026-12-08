@@ -77,7 +77,7 @@ impl TraceProvider {
     ) -> Option<Self> {
         let dispatcher = AsyncDispatcher::new(dispatcher);
         let trace_provider = NonNull::new(unsafe {
-            sys::trace_provider_create_with_fdio(
+            sys::trace_provider_create_with_name_fdio(
                 dispatcher.as_ptr().as_ptr(),
                 name.map_or(null(), CStr::as_ptr),
             )
@@ -101,10 +101,27 @@ mod sys {
         pub(super) fn trace_provider_wait_for_init();
 
         // These are directly imported from the C++ trace library.
-        pub(super) fn trace_provider_create_with_fdio(
+        pub(super) fn trace_provider_create_with_name_fdio(
             dispatcher: *const libasync_sys::async_dispatcher_t,
             name: *const core::ffi::c_char,
         ) -> *mut core::ffi::c_void;
         pub(super) fn trace_provider_destroy(trace_provider: *const core::ffi::c_void);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use libasync_scope_dispatcher::ScopeDispatcher;
+
+    #[fuchsia::test]
+    async fn new_with_fdio_none_and_named() {
+        let scope_dispatcher = ScopeDispatcher::new();
+        let provider_unnamed = TraceProvider::new_with_fdio(&scope_dispatcher, None);
+        drop(provider_unnamed);
+        let provider_named =
+            TraceProvider::new_with_fdio(&scope_dispatcher, Some(c"trace-provider-test"));
+        drop(provider_named);
+        scope_dispatcher.shutdown().await;
     }
 }

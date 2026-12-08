@@ -4,6 +4,7 @@
 
 load("//build/bazel/rules/cc:fx_cc_shared_library.bzl", "fx_cc_shared_library")
 load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -63,6 +64,18 @@ rustc_library(
         "//sdk/lib/async/rust",
         "//sdk/lib/async/rust/sys",
         "//sdk/rust/zx",
+    ],
+)
+
+rustc_test(
+    name = "trace_provider_test",
+    crate = ":trace-provider",
+    crate_name = "fuchsia_trace_provider_lib_test",
+    edition = "2024",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/lib/async/rust/scope_dispatcher",
+        "//src/lib/fuchsia",
     ],
 )
 

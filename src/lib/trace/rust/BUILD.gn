@@ -85,6 +85,10 @@ fuchsia_unittest_component("fuchsia_trace_lib_test_component") {
   deps = [ ":trace_test" ]
 }
 
+fuchsia_unittest_component("fuchsia_trace_provider_lib_test_component") {
+  deps = [ ":trace_provider_test" ]
+}
+
 fuchsia_unittest_component("rust_cpp_test_component") {
   deps = [ ":rust_cpp_test" ]
 }
@@ -93,6 +97,7 @@ fuchsia_test_package("rust-trace-test") {
   test_components = [
     ":rust_cpp_test_component",
     ":fuchsia_trace_lib_test_component",
+    ":fuchsia_trace_provider_lib_test_component",
   ]
   test_specs = {
     environments = [ emu_env ]
@@ -208,6 +213,27 @@ rustc_library("trace-provider") {
     "//sdk/lib/async/rust/sys",
     "//sdk/rust/zx",
   ]
+}
+if (is_fuchsia) {
+  rustc_test("trace_provider_test") {
+    sources = [ "trace-provider/src/lib.rs" ]
+    source_root = "trace-provider/src/lib.rs"
+    edition = "2024"
+    link_deps = [
+      ":rust-trace-provider-for-rust",
+      "//zircon/system/ulib/trace-provider",
+    ]
+    deps = [
+             "//sdk/lib/async/rust",
+             "//sdk/lib/async/rust/sys",
+             "//sdk/rust/zx",
+           ] +
+           [
+             "//sdk/lib/async/rust/scope_dispatcher",
+             "//src/lib/fuchsia",
+           ]
+    output_name = "fuchsia_trace_provider_lib_test"
+  }
 }
 
 rustc_library("trace-observer") {
