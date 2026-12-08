@@ -48,6 +48,7 @@ use view_sender::ViewSender;
 const LOGO_IMAGE_PATH: &str = "/system-recovery-config/logo.riv";
 // Base pixel density in pixels per mm (254 DPI).
 const BASE_PIXELS_PER_MM: f32 = 10.0;
+const TEXT_FONT_SIZE: f32 = 25.0;
 const BG_COLOR: Color = Color::new(); // Black
 const HEADER_COLOR: Color = Color { r: 249, g: 194, b: 0, a: 255 };
 const MESSAGE_COLOR: Color = Color { r: 247, g: 0, b: 6, a: 255 };
@@ -498,20 +499,9 @@ impl RecoveryViewAssistant {
             }
         }
     }
-}
-
-impl ViewAssistant for RecoveryViewAssistant {
-    fn setup(&mut self, _context: &ViewAssistantContext) -> Result<(), Error> {
-        Ok(())
-    }
-
-    fn get_scene_with_contexts(
-        &mut self,
-        _render_context: &mut carnelian::render::Context,
-        view_context: &ViewAssistantContext,
-    ) -> Option<&mut Scene> {
+    fn display_scale(view_context: &ViewAssistantContext) -> f32 {
         let size = view_context.size;
-        let scale = view_context
+        view_context
             .display_info
             .as_ref()
             .and_then(|info| {
@@ -526,226 +516,287 @@ impl ViewAssistant for RecoveryViewAssistant {
                     None
                 }
             })
-            .unwrap_or(1.0);
+            .unwrap_or(1.0)
+    }
 
+    fn bottom_margin(&self, scale: f32) -> f32 {
+        (self.vertical_margin as f32).max(LOG_BOTTOM_MARGIN * scale)
+    }
+
+    fn add_text_row(
+        builder: &mut SceneBuilder,
+        face: &FontFace,
+        text: &str,
+        text_size: f32,
+        color: Color,
+        max_width: Option<f32>,
+    ) {
+        builder.group().row().max_size().cross_align(CrossAxisAlignment::Start).contents(
+            |builder| {
+                builder.text(
+                    face.clone(),
+                    text,
+                    text_size,
+                    Point::zero(),
+                    TextFacetOptions {
+                        color,
+                        horizontal_alignment: TextHorizontalAlignment::Left,
+                        max_width,
+                        ..TextFacetOptions::default()
+                    },
+                );
+            },
+        );
+    }
+
+    fn build_message_scene(&self, view_context: &ViewAssistantContext, message: &str) -> Scene {
+        let scale = Self::display_scale(view_context);
+        let mut builder = SceneBuilder::new().background_color(BG_COLOR).round_scene_corners(true);
+        builder.group().stack().expand().center().contents(|builder| {
+            builder.text(
+                self.font_face.clone(),
+                message,
+                28.0 * scale,
+                Point::zero(),
+                TextFacetOptions {
+                    color: Color::white(),
+                    horizontal_alignment: TextHorizontalAlignment::Center,
+                    ..TextFacetOptions::default()
+                },
+            );
+        });
+        builder.build()
+    }
+
+    fn build_log_scene(&self, view_context: &ViewAssistantContext) -> Scene {
+        let size = view_context.size;
+        let scale = Self::display_scale(view_context);
+        let text_size = TEXT_FONT_SIZE * scale;
+        let bottom_margin = self.bottom_margin(scale);
+        let mut builder = SceneBuilder::new().background_color(BG_COLOR).round_scene_corners(true);
+        builder
+            .group()
+            .column()
+            .max_size()
+            .main_align(MainAxisAlignment::End)
+            .cross_align(CrossAxisAlignment::Start)
+            .contents(|builder| {
+                if !self.logs.is_empty() {
+                    Self::add_text_row(
+                        builder,
+                        &self.font_face,
+                        &self.logs.join("\n"),
+                        text_size,
+                        LOG_COLOR,
+                        Some(size.width),
+                    );
+                    builder.space(size2(size.width, bottom_margin));
+                }
+            });
+        builder.build()
+    }
+
+    fn build_menu_scene(&self, view_context: &ViewAssistantContext, menu: &Menu) -> Scene {
+        let size = view_context.size;
+        let scale = Self::display_scale(view_context);
+        let text_size = TEXT_FONT_SIZE * scale;
+        let bottom_margin = self.bottom_margin(scale);
         let in_fastboot = self.in_fastboot();
-        Some(self.scene.get_or_insert_with(|| {
-            let mut builder =
-                SceneBuilder::new().background_color(BG_COLOR).round_scene_corners(true);
-            if let Screen::Message(message) = self.screen {
-                builder.group().stack().expand().center().contents(|builder| {
+        let mut builder = SceneBuilder::new().background_color(BG_COLOR).round_scene_corners(true);
+
+        let main_align = if !self.logs.is_empty() {
+            MainAxisAlignment::SpaceBetween
+        } else {
+            MainAxisAlignment::Start
+        };
+        builder.group().column().max_size().main_align(main_align).contents(|builder| {
+            builder.group().column().min_size().main_align(MainAxisAlignment::Start).contents(
+                |builder| {
+                    if self.vertical_margin > 0 {
+                        builder.space(size2(size.width, self.vertical_margin as f32));
+                    }
+                    if let Some(logo_file) = &self.logo_file {
+                        // Centre the logo
+                        builder.start_group(
+                            "logo_row",
+                            Flex::with_options_ptr(FlexOptions::row(
+                                MainAxisSize::Max,
+                                MainAxisAlignment::Center,
+                                CrossAxisAlignment::End,
+                            )),
+                        );
+
+                        let logo_size: Size = size2(50.0 * scale, 50.0 * scale);
+                        let facet = RiveFacet::new_from_file(logo_size, &logo_file, None)
+                            .expect("facet_from_file");
+                        builder.facet(Box::new(facet));
+                        builder.end_group(); // logo_row
+                    }
+
+                    builder.space(size2(size.width, 10.0 * scale));
+
                     builder.text(
                         self.font_face.clone(),
-                        message,
-                        28.0 * scale,
+                        if in_fastboot { "Android Fastboot" } else { "Android Recovery" },
+                        text_size,
                         Point::zero(),
                         TextFacetOptions {
-                            color: Color::white(),
                             horizontal_alignment: TextHorizontalAlignment::Center,
+                            color: HEADER_COLOR,
                             ..TextFacetOptions::default()
                         },
                     );
-                });
-                return builder.build();
-            }
 
-            let text_size = 25.0 * scale;
-            let bottom_margin = (self.vertical_margin as f32).max(LOG_BOTTOM_MARGIN * scale);
-            let main_align = match &self.screen {
-                Screen::Menu(_) if !self.logs.is_empty() => MainAxisAlignment::SpaceBetween,
-                Screen::Menu(_) => MainAxisAlignment::Start,
-                _ => MainAxisAlignment::End,
-            };
-            builder.group().column().max_size().main_align(main_align).contents(|builder| {
-                if let Screen::Menu(menu) = &self.screen {
+                    builder
+                        .group()
+                        .row()
+                        .max_size()
+                        .cross_align(CrossAxisAlignment::Start)
+                        .contents(|builder| {
+                            builder.space(size2(size.width * 0.1, text_size));
+                            builder.text(
+                                self.font_face.clone(),
+                                if in_fastboot { &self.fastboot_info } else { &self.build_info },
+                                text_size,
+                                Point::zero(),
+                                TextFacetOptions {
+                                    color: HEADER_COLOR,
+                                    horizontal_alignment: TextHorizontalAlignment::Left,
+                                    max_width: Some(size.width * 0.8),
+                                    ..TextFacetOptions::default()
+                                },
+                            );
+                        });
+
+                    builder.space(size2(size.width, 30.0 * scale));
+
                     builder
                         .group()
                         .column()
                         .min_size()
                         .main_align(MainAxisAlignment::Start)
+                        .cross_align(CrossAxisAlignment::Start)
                         .contents(|builder| {
-                            if self.vertical_margin > 0 {
-                                builder.space(size2(size.width, self.vertical_margin as f32));
+                            if let Some(message) = menu.message() {
+                                builder
+                                    .group()
+                                    .row()
+                                    .max_size()
+                                    .cross_align(CrossAxisAlignment::Start)
+                                    .contents(|builder| {
+                                        // padding on the left of the message
+                                        builder.space(size2(size.width * 0.1, text_size));
+                                        builder.text(
+                                            self.font_face.clone(),
+                                            message,
+                                            text_size,
+                                            Point::zero(),
+                                            TextFacetOptions {
+                                                color: MESSAGE_COLOR,
+                                                horizontal_alignment: TextHorizontalAlignment::Left,
+                                                max_width: Some(size.width * 0.8),
+                                                ..TextFacetOptions::default()
+                                            },
+                                        );
+                                    });
                             }
-                            if let Some(logo_file) = &self.logo_file {
-                                // Centre the logo
-                                builder.start_group(
-                                    "logo_row",
-                                    Flex::with_options_ptr(FlexOptions::row(
-                                        MainAxisSize::Max,
-                                        MainAxisAlignment::Center,
-                                        CrossAxisAlignment::End,
-                                    )),
-                                );
 
-                                let logo_size: Size = size2(50.0 * scale, 50.0 * scale);
-                                let facet = RiveFacet::new_from_file(logo_size, &logo_file, None)
-                                    .expect("facet_from_file");
-                                builder.facet(Box::new(facet));
-                                builder.end_group(); // logo_row
-                            }
+                            let menu_item_height = 30.0 * scale;
 
-                            builder.space(size2(size.width, 10.0 * scale));
-
-                            builder.text(
-                                self.font_face.clone(),
-                                if in_fastboot { "Android Fastboot" } else { "Android Recovery" },
-                                text_size,
-                                Point::zero(),
-                                TextFacetOptions {
-                                    horizontal_alignment: TextHorizontalAlignment::Center,
-                                    color: HEADER_COLOR,
-                                    ..TextFacetOptions::default()
-                                },
-                            );
-
-                            builder
-                                .group()
-                                .row()
-                                .max_size()
-                                .cross_align(CrossAxisAlignment::Start)
-                                .contents(|builder| {
-                                    builder.space(size2(size.width * 0.1, text_size));
-                                    builder.text(
-                                        self.font_face.clone(),
-                                        if in_fastboot {
-                                            &self.fastboot_info
-                                        } else {
-                                            &self.build_info
-                                        },
-                                        text_size,
-                                        Point::zero(),
-                                        TextFacetOptions {
-                                            color: HEADER_COLOR,
-                                            horizontal_alignment: TextHorizontalAlignment::Left,
-                                            max_width: Some(size.width * 0.8),
-                                            ..TextFacetOptions::default()
-                                        },
-                                    );
-                                });
-
-                            builder.space(size2(size.width, 30.0 * scale));
-
-                            builder
-                                .group()
-                                .column()
-                                .min_size()
-                                .main_align(MainAxisAlignment::Start)
-                                .cross_align(CrossAxisAlignment::Start)
-                                .contents(|builder| {
-                                    if let Some(message) = menu.message() {
-                                        builder
-                                            .group()
-                                            .row()
-                                            .max_size()
-                                            .cross_align(CrossAxisAlignment::Start)
-                                            .contents(|builder| {
-                                                // padding on the left of the message
-                                                builder.space(size2(size.width * 0.1, text_size));
-                                                builder.text(
-                                                    self.font_face.clone(),
-                                                    message,
-                                                    text_size,
-                                                    Point::zero(),
-                                                    TextFacetOptions {
-                                                        color: MESSAGE_COLOR,
-                                                        horizontal_alignment:
-                                                            TextHorizontalAlignment::Left,
-                                                        max_width: Some(size.width * 0.8),
-                                                        ..TextFacetOptions::default()
-                                                    },
-                                                );
-                                            });
-                                    }
-
-                                    let menu_item_height = 30.0 * scale;
-
-                                    for item in menu.items() {
-                                        builder.group().stack().contents(|builder| {
+                            for item in menu.items() {
+                                builder.group().stack().contents(|builder| {
+                                    builder
+                                        .group()
+                                        .row()
+                                        .max_size()
+                                        .cross_align(CrossAxisAlignment::Start)
+                                        .contents(|builder| {
+                                            // padding on the left of the menu text
                                             builder
-                                                .group()
-                                                .row()
-                                                .max_size()
-                                                .cross_align(CrossAxisAlignment::Start)
-                                                .contents(|builder| {
-                                                    // padding on the left of the menu text
-                                                    builder.space(size2(
-                                                        size.width * 0.1,
-                                                        menu_item_height,
-                                                    ));
-                                                    builder.text(
-                                                        self.font_face.clone(),
-                                                        item.title(),
-                                                        text_size,
-                                                        Point::zero(),
-                                                        TextFacetOptions {
-                                                            horizontal_alignment:
-                                                                TextHorizontalAlignment::Left,
-                                                            vertical_alignment:
-                                                                TextVerticalAlignment::Center,
-                                                            color: if menu.current_item() == item {
-                                                                MENU_SELECTED_COLOR
-                                                            } else {
-                                                                MENU_COLOR
-                                                            },
-                                                            max_width: Some(size.width * 0.8),
-                                                            ..TextFacetOptions::default()
-                                                        },
-                                                    );
-                                                });
-
-                                            let rect_size = size2(size.width, menu_item_height);
-                                            if menu.current_item() == item {
-                                                builder.rectangle(
-                                                    rect_size,
-                                                    if menu.is_active() {
-                                                        MENU_ACTIVE_BG_COLOR
+                                                .space(size2(size.width * 0.1, menu_item_height));
+                                            builder.text(
+                                                self.font_face.clone(),
+                                                item.title(),
+                                                text_size,
+                                                Point::zero(),
+                                                TextFacetOptions {
+                                                    horizontal_alignment:
+                                                        TextHorizontalAlignment::Left,
+                                                    vertical_alignment:
+                                                        TextVerticalAlignment::Center,
+                                                    color: if menu.current_item() == item {
+                                                        MENU_SELECTED_COLOR
                                                     } else {
                                                         MENU_COLOR
                                                     },
-                                                );
-                                            } else {
-                                                builder.space(rect_size);
-                                            }
+                                                    max_width: Some(size.width * 0.8),
+                                                    ..TextFacetOptions::default()
+                                                },
+                                            );
                                         });
+
+                                    let rect_size = size2(size.width, menu_item_height);
+                                    if menu.current_item() == item {
+                                        builder.rectangle(
+                                            rect_size,
+                                            if menu.is_active() {
+                                                MENU_ACTIVE_BG_COLOR
+                                            } else {
+                                                MENU_COLOR
+                                            },
+                                        );
+                                    } else {
+                                        builder.space(rect_size);
                                     }
                                 });
+                            }
                         });
-                }
+                },
+            );
 
-                if !self.logs.is_empty() {
-                    builder
-                        .group()
-                        .column()
-                        .min_size()
-                        .cross_align(CrossAxisAlignment::Start)
-                        .contents(|builder| {
-                            builder
-                                .group()
-                                .row()
-                                .max_size()
-                                .cross_align(CrossAxisAlignment::Start)
-                                .contents(|builder| {
-                                    builder.text(
-                                        self.font_face.clone(),
-                                        &self.logs.join("\n"),
-                                        text_size,
-                                        Point::zero(),
-                                        TextFacetOptions {
-                                            color: LOG_COLOR,
-                                            horizontal_alignment: TextHorizontalAlignment::Left,
-                                            max_width: Some(size.width),
-                                            ..TextFacetOptions::default()
-                                        },
-                                    );
-                                });
-                            builder.space(size2(size.width, bottom_margin));
-                        });
-                }
-            });
+            if !self.logs.is_empty() {
+                builder
+                    .group()
+                    .column()
+                    .min_size()
+                    .cross_align(CrossAxisAlignment::Start)
+                    .contents(|builder| {
+                        Self::add_text_row(
+                            builder,
+                            &self.font_face,
+                            &self.logs.join("\n"),
+                            text_size,
+                            LOG_COLOR,
+                            Some(size.width),
+                        );
+                        builder.space(size2(size.width, bottom_margin));
+                    });
+            }
+        });
 
-            builder.build()
-        }))
+        builder.build()
+    }
+}
+
+impl ViewAssistant for RecoveryViewAssistant {
+    fn setup(&mut self, _context: &ViewAssistantContext) -> Result<(), Error> {
+        Ok(())
+    }
+
+    fn get_scene_with_contexts(
+        &mut self,
+        _render_context: &mut carnelian::render::Context,
+        view_context: &ViewAssistantContext,
+    ) -> Option<&mut Scene> {
+        if self.scene.is_none() {
+            let scene = match &self.screen {
+                Screen::Menu(menu) => self.build_menu_scene(view_context, menu),
+                Screen::Logs => self.build_log_scene(view_context),
+                Screen::Message(message) => self.build_message_scene(view_context, message),
+            };
+            self.scene = Some(scene);
+        }
+        self.scene.as_mut()
     }
 
     fn handle_mouse_event(
