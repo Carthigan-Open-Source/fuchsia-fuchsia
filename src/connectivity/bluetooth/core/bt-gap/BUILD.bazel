@@ -206,6 +206,9 @@ fx_component(
     testonly = True,
     compiled_manifest = ":test-stash-secure-manifest",
     target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//src/connectivity/bluetooth/tests/bt-bootstrap-integration:__pkg__",
+    ],
     deps = [":stash_packaged_bin"],
 )
 

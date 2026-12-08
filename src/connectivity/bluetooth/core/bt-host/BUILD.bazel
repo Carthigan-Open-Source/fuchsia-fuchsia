@@ -6,7 +6,10 @@ load("//build/bazel/rules/packages:prebuilt_package.bzl", "prebuilt_package")
 
 package(
     default_applicable_licenses = ["//:license"],
-    default_visibility = ["//bundles/assembly:__subpackages__"],
+    default_visibility = [
+        "//bundles/assembly:__subpackages__",
+        "//src/connectivity/bluetooth:__subpackages__",
+    ],
 )
 
 # The out-of-tree built bt-host package, taken directly from the CIPD prebuilt.
