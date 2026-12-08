@@ -3809,3 +3809,15 @@
   submitted: '2026-10-22'
   reviewed: '2026-11-17'
 
+- name: 'RFC-0290'
+  title: 'Job Suspension via zx_job_suspend'
+  short_description: 'Introduces zx_job_suspend and ZX_JOB_SUSPENDED for wakeup-avoiding hierarchical job freeze and resume.'
+  authors: ['surajmalhotra@google.com']
+  file: '0290_job_suspend.md'
+  area: ['Kernel', 'Performance', 'Power']
+  issue: ['580132563']
+  gerrit_change_id: ['1939812']
+  status: 'Accepted'
+  reviewers: ['claridge@google.com', 'eieio@google.com', 'jamesr@google.com', 'lindkvist@google.com']
+  submitted: '2026-11-01'
+  reviewed: '2026-12-07'

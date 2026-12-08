@@ -596,4 +596,5 @@ toc:
     path: /docs/contribute/governance/rfcs/0288_git_clone_fuchsia.md
   - title: "RFC-0289: Code Review Policy"
     path: /docs/contribute/governance/rfcs/0289_code_review_policy.md
-
+  - title: "RFC-0290: Job Suspension via zx_job_suspend"
+    path: /docs/contribute/governance/rfcs/0290_job_suspend.md
