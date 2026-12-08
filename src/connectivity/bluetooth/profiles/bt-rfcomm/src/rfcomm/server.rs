@@ -23,7 +23,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-use crate::rfcomm::inspect::RfcommServerInspect;
+use crate::rfcomm::inspect::{ChannelRegistrationInspect, ClientsInspect, RfcommServerInspect};
 use crate::rfcomm::session::{Session, SessionRunner};
 use crate::rfcomm::types::status_to_rls_error;
 use crate::types::ConnectionReceiverClient;
@@ -34,8 +34,8 @@ struct RegisteredClient {
     connection_receiver: ConnectionReceiverClient,
     /// The security requirements associated with the client's registration.
     security_requirements: Option<SecurityRequirements>,
-    /// The channel number associated with the registration.
-    _channel_number: inspect::UintProperty,
+    /// The inspect entry for this registration.
+    _inspect: ChannelRegistrationInspect,
 }
 
 /// Manages the current clients of the RFCOMM server. Provides an API for registering,
@@ -46,14 +46,18 @@ pub struct Clients {
     inner: Arc<Mutex<ClientsInner>>,
 }
 
-#[derive(Inspect)]
 pub struct ClientsInner {
     /// The currently registered clients. Each registered client is identified by a unique
     /// ServerChannel and can be inspected.
-    #[inspect(skip)]
     channel_receivers: HashMap<ServerChannel, RegisteredClient>,
     /// The inspect node for the set of clients.
-    inspect_node: inspect::Node,
+    inspect: ClientsInspect,
+}
+
+impl Inspect for &mut ClientsInner {
+    fn iattach(self, parent: &inspect::Node, name: impl AsRef<str>) -> Result<(), AttachError> {
+        self.inspect.iattach(parent, name)
+    }
 }
 
 impl Clients {
@@ -61,7 +65,7 @@ impl Clients {
         Self {
             inner: Arc::new(Mutex::new(ClientsInner {
                 channel_receivers: HashMap::new(),
-                inspect_node: inspect::Node::default(),
+                inspect: ClientsInspect::default(),
             })),
         }
     }
@@ -98,9 +102,7 @@ impl Clients {
             let tagged_client = RegisteredClient {
                 connection_receiver: proxy,
                 security_requirements,
-                _channel_number: inner
-                    .inspect_node
-                    .create_uint(inspect::unique_name("channel_number"), u8::from(channel) as u64),
+                _inspect: inner.inspect.register_channel(channel),
             };
             let _ = inner.channel_receivers.insert(channel, tagged_client);
             channel

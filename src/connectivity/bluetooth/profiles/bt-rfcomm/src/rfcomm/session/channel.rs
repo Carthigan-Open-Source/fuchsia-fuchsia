@@ -4,10 +4,9 @@
 
 use bt_rfcomm::frame::{Frame, UserData};
 use bt_rfcomm::{DLCI, Role};
-use fuchsia_async as fasync;
 use fuchsia_bluetooth::types::Channel;
 use fuchsia_inspect as inspect;
-use fuchsia_inspect_derive::{AttachError, IValue, Inspect};
+use fuchsia_inspect_derive::{AttachError, Inspect};
 use futures::channel::mpsc;
 use futures::future::{BoxFuture, Fuse};
 use futures::{FutureExt, Sink, SinkExt, Stream, StreamExt, select};
@@ -18,7 +17,7 @@ use zx;
 
 use super::{Runner, RunnerHandle};
 
-use crate::rfcomm::inspect::{DuplexDataStreamInspect, FLOW_CONTROLLER, SessionChannelInspect};
+use crate::rfcomm::inspect::{FLOW_CONTROLLER, FlowControllerInspect, SessionChannelInspect};
 use crate::rfcomm::types::Error;
 
 /// Upper bound for the number of credits we allow a remote device to have.
@@ -107,54 +106,47 @@ trait FlowController: Send + 'static {
 }
 
 /// Tracks the credits for each device connected to a given RFCOMM channel.
-#[derive(Debug, Default, Inspect)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Credits {
     /// The local credits that we currently have. Determines the number of frames
     /// we can send to the remote peer.
-    #[inspect(rename = "local_credits")]
-    local: IValue<usize>,
+    local: usize,
     /// The remote peer's current credit count. Determines the number of frames the
     /// remote may send to us.
-    #[inspect(rename = "remote_credits")]
-    remote: IValue<usize>,
+    remote: usize,
 }
 
 impl Credits {
     pub fn new(local: usize, remote: usize) -> Self {
-        Self { local: local.into(), remote: remote.into() }
-    }
-
-    /// Makes a copy of the current credit counts because IValue<T> does not derive Clone.
-    fn as_new(&self) -> Self {
-        Self::new(*self.local, *self.remote)
+        Self { local, remote }
     }
 
     pub fn local(&self) -> usize {
-        *self.local
+        self.local
     }
 
     pub fn remote(&self) -> usize {
-        *self.remote
+        self.remote
     }
 
     /// Increases the local credit amount by `credits`.
     fn replenish_local(&mut self, credits: usize) {
-        self.local.iset(*self.local + credits);
+        self.local += credits;
     }
 
     /// Increases the remote credit amount by `credits`.
     fn replenish_remote(&mut self, credits: usize) {
-        self.remote.iset(*self.remote + credits);
+        self.remote += credits;
     }
 
     /// Reduces the local credit count by 1.
     fn decrement_local(&mut self) {
-        self.local.iset(self.local.checked_sub(1).unwrap_or_default());
+        self.local = self.local.checked_sub(1).unwrap_or_default();
     }
 
     /// Reduces the remote credit count by 1.
     fn decrement_remote(&mut self) {
-        self.remote.iset(self.remote.checked_sub(1).unwrap_or_default());
+        self.remote = self.remote.checked_sub(1).unwrap_or_default();
     }
 }
 
@@ -163,30 +155,19 @@ impl Credits {
 struct SimpleController {
     role: Role,
     dlci: DLCI,
-    /// Inspect object for tracking total bytes sent/received & the current transfer speeds.
-    stream_inspect: DuplexDataStreamInspect,
     /// The inspect node for this controller.
-    inspect: inspect::Node,
+    inspect: FlowControllerInspect,
 }
 
 impl Inspect for &mut SimpleController {
     fn iattach(self, parent: &inspect::Node, name: impl AsRef<str>) -> Result<(), AttachError> {
-        self.inspect = parent.create_child(name.as_ref());
-        self.inspect.record_string("controller_type", "simple");
-        self.stream_inspect.iattach(&self.inspect, "data_stream")?;
-        self.stream_inspect.start();
-        Ok(())
+        self.inspect.attach_simple(parent, name)
     }
 }
 
 impl SimpleController {
     pub fn new(role: Role, dlci: DLCI) -> Self {
-        Self {
-            role,
-            dlci,
-            stream_inspect: DuplexDataStreamInspect::default(),
-            inspect: inspect::Node::default(),
-        }
+        Self { role, dlci, inspect: FlowControllerInspect::default() }
     }
 }
 
@@ -199,6 +180,8 @@ impl FlowController for SimpleController {
         mut data_to_peer_sender: mpsc::Sender<Frame>,
     ) -> BoxFuture<'static, ()> {
         async move {
+            // Keep the inspect node alive for the lifetime of this task.
+            let _inspect = self.inspect;
             trace!(dlci:% = self.dlci; "Starting simple flow controller task");
             loop {
                 select! {
@@ -250,20 +233,13 @@ struct CreditFlowController {
     /// Data from the application intended for the remote peer that is awaiting local credits.
     /// For backpressure on the TX datapath.
     tx_queue: VecDeque<UserData>,
-    /// Inspect object for tracking total bytes sent/received & the current transfer speeds.
-    stream_inspect: DuplexDataStreamInspect,
     /// The inspect node for this controller.
-    inspect: inspect::Node,
+    inspect: FlowControllerInspect,
 }
 
 impl Inspect for &mut CreditFlowController {
     fn iattach(self, parent: &inspect::Node, name: impl AsRef<str>) -> Result<(), AttachError> {
-        self.inspect = parent.create_child(name.as_ref());
-        self.inspect.record_string("controller_type", "credit_flow");
-        self.credits.iattach(&self.inspect, "credits")?;
-        self.stream_inspect.iattach(&self.inspect, "data_stream")?;
-        self.stream_inspect.start();
-        Ok(())
+        self.inspect.attach_credit_based(parent, name, self.credits)
     }
 }
 
@@ -276,8 +252,7 @@ impl CreditFlowController {
             rx_queue: VecDeque::with_capacity(HIGH_CREDIT_WATERMARK),
             tx_queue: VecDeque::with_capacity(HIGH_CREDIT_WATERMARK),
             credits: initial_credits,
-            stream_inspect: DuplexDataStreamInspect::default(),
-            inspect: inspect::Node::default(),
+            inspect: FlowControllerInspect::default(),
         }
     }
 
@@ -330,11 +305,11 @@ impl CreditFlowController {
         // User data frames containing a nonempty payload require a local credit to be sent.
         if data_size != 0 {
             self.credits.decrement_local();
-            self.stream_inspect
-                .record_outbound_transfer(data_size, fasync::MonotonicInstant::now());
+            self.inspect.record_outbound_transfer(data_size);
         }
         // Update our bookkeeping for the remote credit count with what we gave to the peer.
         self.credits.replenish_remote(credits_to_replenish.map_or(0, Into::into));
+        self.inspect.set_credits(self.credits);
         frame
     }
 
@@ -375,6 +350,7 @@ impl CreditFlowController {
 
         self.credits.replenish_local(credits.map_or(0, Into::into));
         if num_bytes == 0 {
+            self.inspect.set_credits(self.credits);
             trace!(dlci:% = self.dlci; "Remote replenished local with {credits:?} credits");
             return;
         }
@@ -382,7 +358,8 @@ impl CreditFlowController {
         // If provided, stage the user data and update the remote credit count.
         self.rx_queue.push_back(user_data);
         self.credits.decrement_remote();
-        self.stream_inspect.record_inbound_transfer(num_bytes, fasync::MonotonicInstant::now());
+        self.inspect.set_credits(self.credits);
+        self.inspect.record_inbound_transfer(num_bytes);
     }
 }
 
@@ -478,7 +455,7 @@ impl Drop for CreditFlowController {
 }
 
 /// The flow control method for the channel.
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FlowControlMode {
     /// Credit-based flow control with the provided initial credits.
     CreditBased(Credits),
@@ -487,14 +464,6 @@ pub enum FlowControlMode {
 }
 
 impl FlowControlMode {
-    /// Makes a copy of the FlowControlMode.
-    fn as_new(&self) -> Self {
-        match self {
-            Self::CreditBased(credits) => Self::CreditBased(credits.as_new()),
-            Self::None => Self::None,
-        }
-    }
-
     pub fn initial_remote_credits(&self) -> Option<u8> {
         match self {
             Self::CreditBased(credits) => Some(credits.remote() as u8),
@@ -676,8 +645,7 @@ impl SessionChannel {
             return Err(Error::ChannelAlreadyEstablished(self.dlci));
         }
 
-        self.parameters =
-            Some(SessionChannelParameters { max_packet_size, flow_control: flow_control.as_new() });
+        self.parameters = Some(SessionChannelParameters { max_packet_size, flow_control });
         self.inspect.set_parameters(max_packet_size, flow_control);
         Ok(())
     }
@@ -704,7 +672,7 @@ impl SessionChannel {
             }
             FlowControlMode::CreditBased(credits) => {
                 let mut credit_flow_controller =
-                    CreditFlowController::new(self.role, self.dlci, credits.as_new());
+                    CreditFlowController::new(self.role, self.dlci, *credits);
                 let _ = credit_flow_controller.iattach(self.inspect.node(), FLOW_CONTROLLER);
                 Box::new(credit_flow_controller)
             }
@@ -745,6 +713,7 @@ mod tests {
     use bt_channel_test_support::{Transport, create_test_channels};
     use bt_rfcomm::frame::{FrameData, UIHData};
     use diagnostics_assertions::assert_data_tree;
+    use fuchsia_async as fasync;
     use fuchsia_async::DurationExt;
     use fuchsia_inspect_derive::WithInspect;
     use fuchsia_sync::Mutex;

@@ -12,7 +12,7 @@ use windowed_stats::experimental::series::interpolation::ConstantSample;
 use windowed_stats::experimental::series::statistic::Sum;
 use windowed_stats::experimental::series::{SamplingProfile, TimeMatrix};
 
-use crate::rfcomm::session::channel::FlowControlMode;
+use crate::rfcomm::session::channel::{Credits, FlowControlMode};
 use crate::rfcomm::session::multiplexer::SessionParameters;
 
 pub(crate) const FLOW_CONTROLLER: &str = "flow_controller";
@@ -99,6 +99,96 @@ impl DuplexDataStreamInspect {
         self.rx_time_series = Some(rx);
         self.tx_time_series = Some(tx);
     }
+}
+
+/// An inspect node that represents an active flow controller (simple or credit-based).
+#[derive(Default)]
+pub struct FlowControllerInspect {
+    /// Local and remote credit counts. Only present for credit-based flow control.
+    credits: Option<(inspect::UintProperty, inspect::UintProperty)>,
+    /// Tracks total bytes sent/received and the current transfer speeds.
+    stream_inspect: DuplexDataStreamInspect,
+    inspect_node: inspect::Node,
+}
+
+impl FlowControllerInspect {
+    /// Attaches a simple (non-credit-based) flow controller node to `parent`.
+    pub fn attach_simple(
+        &mut self,
+        parent: &inspect::Node,
+        name: impl AsRef<str>,
+    ) -> Result<(), AttachError> {
+        self.inspect_node = parent.create_child(name.as_ref());
+        self.inspect_node.record_string("controller_type", "simple");
+        self.start_stream()
+    }
+
+    /// Attaches a credit-based flow controller node to `parent`.
+    pub fn attach_credit_based(
+        &mut self,
+        parent: &inspect::Node,
+        name: impl AsRef<str>,
+        credits: Credits,
+    ) -> Result<(), AttachError> {
+        self.inspect_node = parent.create_child(name.as_ref());
+        self.inspect_node.record_string("controller_type", "credit_flow");
+        self.credits = Some((
+            self.inspect_node.create_uint("local_credits", credits.local() as u64),
+            self.inspect_node.create_uint("remote_credits", credits.remote() as u64),
+        ));
+        self.start_stream()
+    }
+
+    fn start_stream(&mut self) -> Result<(), AttachError> {
+        self.stream_inspect.iattach(&self.inspect_node, "data_stream")?;
+        self.stream_inspect.start();
+        Ok(())
+    }
+
+    pub fn set_credits(&mut self, credits: Credits) {
+        if let Some((local, remote)) = &self.credits {
+            local.set(credits.local() as u64);
+            remote.set(credits.remote() as u64);
+        }
+    }
+
+    pub fn record_inbound_transfer(&mut self, bytes: usize) {
+        self.stream_inspect.record_inbound_transfer(bytes, fasync::MonotonicInstant::now());
+    }
+
+    pub fn record_outbound_transfer(&mut self, bytes: usize) {
+        self.stream_inspect.record_outbound_transfer(bytes, fasync::MonotonicInstant::now());
+    }
+}
+
+/// An inspect node that tracks the RFCOMM server channels registered by clients.
+#[derive(Default, Debug)]
+pub struct ClientsInspect {
+    inspect_node: inspect::Node,
+}
+
+impl Inspect for &mut ClientsInspect {
+    fn iattach(self, parent: &inspect::Node, name: impl AsRef<str>) -> Result<(), AttachError> {
+        self.inspect_node = parent.create_child(name.as_ref());
+        Ok(())
+    }
+}
+
+impl ClientsInspect {
+    /// Records a registration for `channel`. The entry is removed when the returned value is
+    /// dropped.
+    pub fn register_channel(&self, channel: ServerChannel) -> ChannelRegistrationInspect {
+        let channel_number = self
+            .inspect_node
+            .create_uint(inspect::unique_name("channel_number"), u8::from(channel) as u64);
+        ChannelRegistrationInspect { _channel_number: channel_number }
+    }
+}
+
+/// An inspect entry for a registered RFCOMM server channel.
+#[derive(Debug)]
+pub struct ChannelRegistrationInspect {
+    _channel_number: inspect::UintProperty,
 }
 
 /// An inspect node that represents information about the current state of a Session Channel.
