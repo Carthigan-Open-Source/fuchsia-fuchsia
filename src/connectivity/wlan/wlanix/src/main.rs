@@ -47,6 +47,7 @@ use log::{debug, error, info, warn};
 use netlink_packet_core::{NetlinkDeserializable, NetlinkHeader, NetlinkSerializable};
 use netlink_packet_generic::GenlMessage;
 use netlink_packet_generic::message::EmptyDeserializeOptions;
+use std::collections::HashMap;
 use std::convert::{TryFrom, TryInto};
 use std::pin::pin;
 use std::sync::Arc;
@@ -931,11 +932,10 @@ struct WifiState {
     rssi_monitor_cmd_id: Option<i32>,
     scan_multicast_proxies: ScanMulticastProxySet,
     mlme_multicast_proxies: MlmeMulticastProxySet,
-    power_dependency_leases: Vec<(
+    power_dependency_leases: HashMap<
         u16,
-        fidl_fuchsia_power_broker::DependencyToken,
-        fidl_fuchsia_power_broker::LeaseToken,
-    )>,
+        (fidl_fuchsia_power_broker::DependencyToken, fidl_fuchsia_power_broker::LeaseToken),
+    >,
     regulatory_multicast_proxies: RegulatoryMulticastProxySet,
 }
 
@@ -1011,13 +1011,12 @@ async fn handle_wifi_request<I: IfaceManager, P: PowerManager>(
                             // Retain the active lease to keep the hardware powered.
                             // Also hold a copy of the dependency token, so subsequent
                             // suspend/resume transitions can take leases without querying the
-                            // driver again.
-                            let mut state_lock = state.lock();
-                            state_lock.power_dependency_leases.push((
-                                phy_id,
-                                token_dup,
-                                lease_token_local,
-                            ));
+                            // driver again. Key by phy_id so repeated Start calls replace
+                            // any existing active lease for the PHY.
+                            state
+                                .lock()
+                                .power_dependency_leases
+                                .insert(phy_id, (token_dup, lease_token_local));
                         }
                         Err(e) => {
                             warn!(
@@ -3604,9 +3603,9 @@ fn duplicate_power_dependency_tokens(
         .lock()
         .power_dependency_leases
         .iter()
-        .map(|(id, token, _)| {
+        .map(|(&id, (token, _))| {
             (
-                *id,
+                id,
                 token
                     .duplicate_handle(zx::Rights::SAME_RIGHTS)
                     .expect("DependencyToken must be duplicable with SAME_RIGHTS"),
@@ -3643,12 +3642,10 @@ async fn serve_suspend_blocker<P: PowerManager>(
                 {
                     let mut state_lock = state.lock();
                     for (phy_id, lease) in new_leases {
-                        if let Some(entry) = state_lock
-                            .power_dependency_leases
-                            .iter_mut()
-                            .find(|(id, _, _)| *id == phy_id)
+                        if let Some((_, existing_lease)) =
+                            state_lock.power_dependency_leases.get_mut(&phy_id)
                         {
-                            entry.2 = lease;
+                            *existing_lease = lease;
                         }
                     }
                 }
@@ -3676,12 +3673,10 @@ async fn serve_suspend_blocker<P: PowerManager>(
                 {
                     let mut state_lock = state.lock();
                     for (phy_id, lease) in new_leases {
-                        if let Some(entry) = state_lock
-                            .power_dependency_leases
-                            .iter_mut()
-                            .find(|(id, _, _)| *id == phy_id)
+                        if let Some((_, existing_lease)) =
+                            state_lock.power_dependency_leases.get_mut(&phy_id)
                         {
-                            entry.2 = lease;
+                            *existing_lease = lease;
                         }
                     }
                 }
@@ -4409,6 +4404,23 @@ mod tests {
         assert_eq!(test.run(&mut exec, wifi.start()).expect("Start failed"), Ok(()));
         let response = test.run(&mut exec, wifi.get_state()).expect("GetState failed");
         assert_eq!(response.is_started, Some(true));
+        assert_eq!(test.wifi_state.lock().power_dependency_leases.len(), 1);
+        let phy_leases: Vec<_> = test
+            .power_manager
+            .active_leases
+            .lock()
+            .iter()
+            .filter(|(name, _)| name == "wlanix-phy-1-dependency")
+            .map(|(_, token)| {
+                token.wait_one(
+                    zx::Signals::EVENTPAIR_PEER_CLOSED,
+                    zx::MonotonicInstant::INFINITE_PAST,
+                )
+            })
+            .collect();
+        assert_eq!(phy_leases.len(), 2);
+        assert_matches!(phy_leases[0], zx::WaitResult::Ok(_));
+        assert_matches!(phy_leases[1], zx::WaitResult::TimedOut(_));
 
         assert_eq!(
             *test.iface_manager.calls.lock(),
@@ -4854,7 +4866,9 @@ mod tests {
         {
             let mut state = test.wifi_state.lock();
             state.started = true;
-            state.power_dependency_leases.push((1, zx::Event::create(), zx::EventPair::create().0));
+            state
+                .power_dependency_leases
+                .insert(1, (zx::Event::create(), zx::EventPair::create().0));
             state.rssi_monitor_cmd_id = Some(42);
             state.sta_iface_callback = Some(sta_cb_proxy);
         }
@@ -8250,7 +8264,10 @@ mod tests {
             started: true,
             rssi_monitor_cmd_id: Some(42),
             sta_iface_callback: Some(sta_cb_proxy),
-            power_dependency_leases: vec![(1, zx::Event::create(), zx::EventPair::create().0)],
+            power_dependency_leases: HashMap::from([(
+                1,
+                (zx::Event::create(), zx::EventPair::create().0),
+            )]),
             ..Default::default()
         }));
 
@@ -8295,7 +8312,10 @@ mod tests {
             Arc::new(TestIfaceManager::new_with_client().mock_destroy_client_iface_failure());
         let wifi_state = Arc::new(Mutex::new(WifiState {
             started: true,
-            power_dependency_leases: vec![(1, zx::Event::create(), zx::EventPair::create().0)],
+            power_dependency_leases: HashMap::from([(
+                1,
+                (zx::Event::create(), zx::EventPair::create().0),
+            )]),
             ..Default::default()
         }));
 
@@ -8419,7 +8439,10 @@ mod tests {
     fn test_serve_suspend_blocker_sends_suspend_imminent() {
         let mut exec = fasync::TestExecutor::new();
         let wifi_state = Arc::new(Mutex::new(WifiState {
-            power_dependency_leases: vec![(1, zx::Event::create(), zx::EventPair::create().0)],
+            power_dependency_leases: HashMap::from([(
+                1,
+                (zx::Event::create(), zx::EventPair::create().0),
+            )]),
             ..Default::default()
         }));
         let power_manager = Arc::new(TestPowerManager::new());
