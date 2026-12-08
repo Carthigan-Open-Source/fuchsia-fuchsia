@@ -148,10 +148,6 @@ template("python_binary") {
       _main_callable = invoker.main_callable
     }
 
-    inputs += [
-      "//build/python/mypy_checker.py",
-      "//pyproject.toml",
-    ]
     script = "//build/python/package_python_binary.py"
     depfile = "${target_out_dir}/${target_name}.d"
     args = [ "--sources" ] + rebase_path(sources, root_build_dir) + [
