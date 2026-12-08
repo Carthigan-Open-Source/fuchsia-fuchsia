@@ -56,10 +56,21 @@ collection to use the runner.
     ],
 ```
 
-Now add `dso_runner` and the example to your package set and rebuild.
+Now add the example to your package set and rebuild:
 
 ```shell
-$ fx set core.x64 --with //src/sys/runners/dso:package --with //examples/components/dso
+$ fx set core.x64 --with //examples/components/dso
+$ fx build
+```
+
+Then build the Bazel `dso_runner` package and publish it to your local package
+repository:
+
+```shell
+$ fx build --fuchsia_platform @//src/sys/runners/dso:package
+$ ffx repository publish --package-archive \
+    "$(fx get-build-dir)/gen/build/bazel/workspace/bazel-bin/src/sys/runners/dso/package_pkg/dso_runner.far" \
+    "$(fx get-build-dir)/amber-files"
 ```
 
 You'll need to update your device to include the changes to the laboratory. You
