@@ -250,6 +250,7 @@ class MsdArmDevice : public msd::Device,
   bool PowerDownShaders();
   bool FlushL2();
   bool ResetDevice();
+  void HandleProtectedExitFailure();
   void InitInspect();
   void UpdateProtectedModeSupported();
   void AppendInspectEvent(InspectEvent event);

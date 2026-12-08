@@ -90,7 +90,10 @@ class JobScheduler : public TimeoutSource {
   void SoftJobCompleted(std::shared_ptr<MsdArmSoftAtom> atom);
   void UpdatePowerManager();
   void MoveAtomsToRunnable();
-  void ScheduleRunnableAtoms();
+  // Schedules runnable atoms onto empty slots. Returns true if a protection mode switch failed and
+  // an atom was completed with an error, indicating scheduling should be retried.
+  bool ScheduleRunnableAtoms();
+  void HandleProtectedModeSwitchFailure(uint32_t slot);
   uint32_t num_executing_atoms() {
     uint32_t count = 0;
     for (auto& atom : executing_atoms_) {

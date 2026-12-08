@@ -39,13 +39,27 @@ class TestOwner : public JobScheduler::Owner {
   }
   bool IsInProtectedMode() override { return in_protected_mode_; }
   bool EnterProtectedMode() override {
+    enter_protected_mode_count_++;
+    if (!enter_protected_mode_succeeds_) {
+      return false;
+    }
     in_protected_mode_ = true;
     return true;
   }
   bool ExitProtectedMode() override {
+    exit_protected_mode_count_++;
+    if (!exit_protected_mode_succeeds_) {
+      return false;
+    }
     in_protected_mode_ = false;
     return true;
   }
+  void set_enter_protected_mode_succeeds(bool succeeds) {
+    enter_protected_mode_succeeds_ = succeeds;
+  }
+  void set_exit_protected_mode_succeeds(bool succeeds) { exit_protected_mode_succeeds_ = succeeds; }
+  uint32_t enter_protected_mode_count() const { return enter_protected_mode_count_; }
+  uint32_t exit_protected_mode_count() const { return exit_protected_mode_count_; }
   void OutputHangMessage(bool hardware_hang) override {
     if (hardware_hang) {
       hang_message_output_count_++;
@@ -76,6 +90,10 @@ class TestOwner : public JobScheduler::Owner {
   bool gpu_active_ = false;
   bool has_pending_work_ = false;
   bool in_protected_mode_ = false;
+  bool enter_protected_mode_succeeds_ = true;
+  bool exit_protected_mode_succeeds_ = true;
+  uint32_t enter_protected_mode_count_ = 0;
+  uint32_t exit_protected_mode_count_ = 0;
   uint32_t hang_message_output_count_ = 0;
   uint32_t semaphore_hang_message_output_count_ = 0;
   uint32_t power_on_gpu_count_ = 0;
@@ -959,6 +977,118 @@ class TestJobScheduler {
     EXPECT_FALSE(owner.gpu_active());
     EXPECT_LT(0u, owner.power_on_gpu_count());
   }
+
+  void TestProtectedModeSwitchFailure() {
+    TestOwner owner;
+    TestConnectionOwner connection_owner;
+    std::shared_ptr<MsdArmConnection> connection = MsdArmConnection::Create(0, &connection_owner);
+    JobScheduler scheduler(&owner, 2);
+
+    // 1. Single protected atom fails when EnterProtectedMode fails; scheduler does not hang or
+    // keep pending work.
+    owner.set_enter_protected_mode_succeeds(false);
+    auto protected_atom1 = std::make_shared<MsdArmAtom>(
+        connection, 1u, 1, 0, magma_arm_mali_user_data(), 0, kAtomFlagProtected);
+    auto dependent_protected_atom = std::make_shared<MsdArmAtom>(
+        connection, 2u, 1, 1, magma_arm_mali_user_data(), 0, kAtomFlagProtected);
+    dependent_protected_atom->set_dependencies(
+        {MsdArmAtom::Dependency{kArmMaliDependencyData, protected_atom1}});
+    scheduler.EnqueueAtom(protected_atom1);
+    scheduler.EnqueueAtom(dependent_protected_atom);
+
+    scheduler.TryToSchedule();
+    EXPECT_EQ(1u, owner.enter_protected_mode_count());
+    EXPECT_EQ(0u, owner.run_list().size());
+    EXPECT_FALSE(owner.IsInProtectedMode());
+    EXPECT_FALSE(owner.gpu_active());
+    EXPECT_FALSE(owner.has_pending_work());
+    ASSERT_EQ(2u, owner.completed_list().size());
+    EXPECT_EQ(protected_atom1.get(), owner.completed_list()[0].first);
+    EXPECT_EQ(kArmMaliResultUnknownFault, owner.completed_list()[0].second);
+    EXPECT_EQ(dependent_protected_atom.get(), owner.completed_list()[1].first);
+    EXPECT_EQ(kArmMaliResultUnknownFault, owner.completed_list()[1].second);
+
+    // 2. When want_to_switch_to_protected_ is already set (blocking slot 0's unprotected atom) and
+    // slot 1's protected atom fails EnterProtectedMode, the scheduler clears the switch state and
+    // immediately retries so slot 0's unprotected atom runs rather than starving.
+    // Run 20 unprotected atoms to reach the hysteresis limit.
+    for (uint32_t i = 0; i < 20; i++) {
+      auto atom =
+          std::make_shared<MsdArmAtom>(connection, 3u + i, 0, 2, magma_arm_mali_user_data(), 0);
+      scheduler.EnqueueAtom(atom);
+      scheduler.TryToSchedule();
+      if (i < 19) {
+        scheduler.JobCompleted(0, kArmMaliResultSuccess, 0u);
+      }
+    }
+    EXPECT_EQ(20u, owner.run_list().size());
+
+    // While the 20th unprotected atom is still executing on slot 0, enqueue a protected atom on
+    // slot 1 so TryToSchedule sets want_to_switch_to_protected_ = true.
+    auto protected_atom2 = std::make_shared<MsdArmAtom>(
+        connection, 30u, 1, 3, magma_arm_mali_user_data(), 0, kAtomFlagProtected);
+    scheduler.EnqueueAtom(protected_atom2);
+    scheduler.TryToSchedule();
+
+    // Enqueue a new unprotected atom on slot 0 (which will be skipped on the first pass because
+    // want_to_switch_to_protected_ is true) and complete the executing atom on slot 0.
+    auto unprotected_atom2 =
+        std::make_shared<MsdArmAtom>(connection, 31u, 0, 4, magma_arm_mali_user_data(), 0);
+    scheduler.EnqueueAtom(unprotected_atom2);
+    scheduler.JobCompleted(0, kArmMaliResultSuccess, 0u);
+
+    EXPECT_EQ(2u, owner.enter_protected_mode_count());
+    EXPECT_EQ(kArmMaliResultUnknownFault, protected_atom2->result_code());
+    ASSERT_EQ(21u, owner.run_list().size());
+    EXPECT_EQ(unprotected_atom2.get(), owner.run_list().back());
+    EXPECT_FALSE(owner.IsInProtectedMode());
+
+    scheduler.JobCompleted(0, kArmMaliResultSuccess, 0u);
+    EXPECT_FALSE(owner.gpu_active());
+
+    // 3. Subsequent protected work succeeds once EnterProtectedMode recovers.
+    owner.set_enter_protected_mode_succeeds(true);
+    auto protected_atom3 = std::make_shared<MsdArmAtom>(
+        connection, 32u, 1, 5, magma_arm_mali_user_data(), 0, kAtomFlagProtected);
+    scheduler.EnqueueAtom(protected_atom3);
+    scheduler.TryToSchedule();
+    EXPECT_EQ(3u, owner.enter_protected_mode_count());
+    ASSERT_EQ(22u, owner.run_list().size());
+    EXPECT_EQ(protected_atom3.get(), owner.run_list().back());
+    EXPECT_TRUE(owner.IsInProtectedMode());
+    scheduler.JobCompleted(1, kArmMaliResultSuccess, 0u);
+
+    // 4. ExitProtectedMode failure fails the unprotected atom and allows subsequent protected
+    // atoms to still run, and recovers once ExitProtectedMode succeeds.
+    owner.set_exit_protected_mode_succeeds(false);
+    auto unprotected_atom3 =
+        std::make_shared<MsdArmAtom>(connection, 33u, 0, 6, magma_arm_mali_user_data(), 1);
+    auto protected_atom4 = std::make_shared<MsdArmAtom>(
+        connection, 34u, 1, 7, magma_arm_mali_user_data(), 0, kAtomFlagProtected);
+    scheduler.EnqueueAtom(unprotected_atom3);
+    scheduler.EnqueueAtom(protected_atom4);
+    scheduler.TryToSchedule();
+
+    EXPECT_EQ(1u, owner.exit_protected_mode_count());
+    EXPECT_EQ(kArmMaliResultUnknownFault, unprotected_atom3->result_code());
+    ASSERT_EQ(23u, owner.run_list().size());
+    EXPECT_EQ(protected_atom4.get(), owner.run_list().back());
+    EXPECT_TRUE(owner.IsInProtectedMode());
+    scheduler.JobCompleted(1, kArmMaliResultSuccess, 0u);
+
+    owner.set_exit_protected_mode_succeeds(true);
+    auto unprotected_atom4 =
+        std::make_shared<MsdArmAtom>(connection, 35u, 0, 8, magma_arm_mali_user_data(), 0);
+    scheduler.EnqueueAtom(unprotected_atom4);
+    scheduler.TryToSchedule();
+    EXPECT_EQ(2u, owner.exit_protected_mode_count());
+    ASSERT_EQ(24u, owner.run_list().size());
+    EXPECT_EQ(unprotected_atom4.get(), owner.run_list().back());
+    EXPECT_FALSE(owner.IsInProtectedMode());
+    scheduler.JobCompleted(0, kArmMaliResultSuccess, 0u);
+    EXPECT_FALSE(owner.gpu_active());
+    EXPECT_FALSE(owner.has_pending_work());
+  }
 };
 
 class JobSchedulerTest : public testing::Test {
@@ -1023,3 +1153,7 @@ TEST_F(JobSchedulerTest, SchedulingDisableSoftStop) {
 }
 
 TEST_F(JobSchedulerTest, PowerOnGpuRequest) { TestJobScheduler().TestPowerOnGpuRequest(); }
+
+TEST_F(JobSchedulerTest, ProtectedModeSwitchFailure) {
+  TestJobScheduler().TestProtectedModeSwitchFailure();
+}

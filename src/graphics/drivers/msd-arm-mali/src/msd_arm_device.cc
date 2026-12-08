@@ -1618,8 +1618,25 @@ bool MsdArmDevice::NdtIsProtectedModeSupported() {
 
 bool MsdArmDevice::EnterProtectedMode() {
   TRACE_DURATION("magma", "MsdArmDevice::EnterProtectedMode");
+  if (!NdtIsProtectedModeSupported()) {
+    MAGMA_LOG(ERROR, "Protected mode is not supported");
+    return false;
+  }
+
+  // Reset the device on failure to restore a known unprotected state and re-enable perf counters.
+  auto reset_on_failure = fit::defer([this] {
+    if (!ResetDevice()) {
+      MAGMA_LOG(ERROR, "Failed to reset device after EnterProtectedMode failure");
+    }
+  });
+
   // Remove perf counter address mapping.
   perf_counters_->ForceDisable();
+  // |force_expire| is false because nothing should have been using an address
+  // space before. Do this before entering protected mode or powering down L2 so
+  // connections don't try to hit the MMU while that's happening, and so a
+  // reset on failure doesn't leave stale cached address mappings.
+  address_manager_->ClearAddressMappings(false);
 
   if (!mali_properties_.use_protected_mode_callbacks) {
     // TODO(https://fxbug.dev/42081535): If cache-coherency is enabled, power down L2 and wait for
@@ -1630,24 +1647,24 @@ bool MsdArmDevice::EnterProtectedMode() {
       MAGMA_LOG(ERROR, "Timing out waiting for protected mode entry");
       return false;
     }
+    reset_on_failure.cancel();
     return true;
   }
-  // |force_expire| is false because nothing should have been using an address
-  // space before. Do this before powering down L2 so connections don't try to
-  // hit the MMU while that's happening.
-  address_manager_->ClearAddressMappings(false);
 
   if (!PowerDownShaders()) {
     TRACE_ALERT("magma", "pmode-error");
     MAGMA_LOG(ERROR, "Powering down shaders timed out");
-    // Keep trying to reset the device, or the job scheduler will hang forever.
+    if (!FlushL2()) {
+      MAGMA_LOG(ERROR, "Flushing L2 timed out");
+    }
+    return false;
   }
   // Powering down L2 can fail due to errata 1485982, so flush/invalidate L2
   // instead. We should be able to enter protected mode with L2 enabled.
   if (!FlushL2()) {
     TRACE_ALERT("magma", "pmode-error");
     MAGMA_LOG(ERROR, "Flushing L2 timed out");
-    // Keep trying to reset the device, or the job scheduler will hang forever.
+    return false;
   }
 
   fdf::Arena arena('MALI');
@@ -1662,6 +1679,16 @@ bool MsdArmDevice::EnterProtectedMode() {
     return false;
   }
 
+  // Once the parent EnterProtectedMode callback has succeeded and cores are being powered back on,
+  // run full ExitProtectedMode on failure to restore a known unprotected state and re-enable perf
+  // counters.
+  reset_on_failure.cancel();
+  auto exit_protected_on_failure = fit::defer([this] {
+    if (!ExitProtectedMode()) {
+      MAGMA_LOG(ERROR, "Failed to exit protected mode after EnterProtectedMode failure");
+    }
+  });
+
   EnableAllCores();
 
   if (!power_manager_->WaitForShaderReady()) {
@@ -1675,6 +1702,7 @@ bool MsdArmDevice::EnterProtectedMode() {
     MAGMA_LOG(ERROR, "Timing out waiting for protected mode entry");
     return false;
   }
+  exit_protected_on_failure.cancel();
   return true;
 }
 
@@ -1713,6 +1741,21 @@ bool MsdArmDevice::FlushL2() {
   return true;
 }
 
+void MsdArmDevice::HandleProtectedExitFailure() {
+  exiting_protected_mode_flag_ = false;
+  // Re-enable shader cores (which EnterProtectedMode/ExitProtectedMode powered down before
+  // calling ResetDevice) since no reset occurred and the scheduler may continue running
+  // same-mode atoms. Restore perf counters only if the GPU is not in protected mode.
+  EnableAllCores();
+  if (!assume_reset_happened_ && !power_manager_->WaitForShaderReady()) {
+    MAGMA_LOG(WARNING, "Waiting for shader ready failed after StartExitProtectedMode error");
+  }
+  if (!IsInProtectedMode()) {
+    perf_counters_->RemoveForceDisable();
+    perf_counters_->Update();
+  }
+}
+
 bool MsdArmDevice::ResetDevice() {
   DLOG("Resetting device protected mode");
   // Reset semaphore shouldn't already be signaled.
@@ -1730,10 +1773,12 @@ bool MsdArmDevice::ResetDevice() {
     auto status = mali_protocol_client_.buffer(arena)->StartExitProtectedMode();
     if (!status.ok()) {
       MAGMA_LOG(ERROR, "Error from StartExitProtectedMode: %s", status.status_string());
+      HandleProtectedExitFailure();
       return false;
     }
     if (!status->is_ok()) {
       MAGMA_LOG(ERROR, "Remote error from StartExitProtectedMode: %d", status->error_value());
+      HandleProtectedExitFailure();
       return false;
     }
   }

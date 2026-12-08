@@ -96,9 +96,9 @@ static bool HigherPriorityThan(const MsdArmAtom* a, const MsdArmAtom* b) {
   return a->connection().lock() == b->connection().lock() && a->priority() > b->priority();
 }
 
-void JobScheduler::ScheduleRunnableAtoms() {
+bool JobScheduler::ScheduleRunnableAtoms() {
   if (!scheduling_enabled_) {
-    return;
+    return false;
   }
   TRACE_DURATION("magma", "ScheduleRunnableAtoms");
   // First try to preempt running atoms if necessary.
@@ -245,7 +245,8 @@ void JobScheduler::ScheduleRunnableAtoms() {
         DASSERT(want_to_switch_to_protected_);
         if (!owner_->EnterProtectedMode()) {
           MAGMA_LOG(WARNING, "Failed to enter protected mode");
-          return;
+          HandleProtectedModeSwitchFailure(slot);
+          return true;
         }
         want_to_switch_to_protected_ = false;
         DASSERT(should_skip_mode[UNPROTECTED]);
@@ -253,7 +254,8 @@ void JobScheduler::ScheduleRunnableAtoms() {
         DASSERT(want_to_switch_to_unprotected_);
         if (!owner_->ExitProtectedMode()) {
           MAGMA_LOG(WARNING, "Failed to exit protected mode");
-          return;
+          HandleProtectedModeSwitchFailure(slot);
+          return true;
         }
         want_to_switch_to_unprotected_ = false;
         DASSERT(should_skip_mode[PROTECTED]);
@@ -272,11 +274,24 @@ void JobScheduler::ScheduleRunnableAtoms() {
 
     owner_->RunAtom(executing_atoms_[slot].get());
   }
+  return false;
+}
+
+void JobScheduler::HandleProtectedModeSwitchFailure(uint32_t slot) {
+  auto& runnable = runnable_atoms_[slot];
+  DASSERT(!runnable.empty());
+  std::shared_ptr<MsdArmAtom> atom = std::move(runnable.front());
+  runnable.pop_front();
+  want_to_switch_to_protected_ = false;
+  want_to_switch_to_unprotected_ = false;
+  current_mode_atom_count_ = 0;
+  owner_->AtomCompleted(atom.get(), kArmMaliResultUnknownFault);
 }
 
 void JobScheduler::TryToSchedule() {
-  MoveAtomsToRunnable();
-  ScheduleRunnableAtoms();
+  do {
+    MoveAtomsToRunnable();
+  } while (ScheduleRunnableAtoms());
 
   UpdatePowerManager();
 }

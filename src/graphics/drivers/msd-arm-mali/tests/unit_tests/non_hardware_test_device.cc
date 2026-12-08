@@ -7,6 +7,7 @@
 #include <lib/driver/testing/cpp/driver_runtime.h>
 #include <lib/fdf/testing.h>
 #include <lib/fdio/directory.h>
+#include <lib/fit/defer.h>
 #include <lib/inspect/cpp/reader.h>
 #include <lib/magma_service/mock/mock_bus_mapper.h>
 #include <lib/magma_service/mock/mock_mmio.h>
@@ -117,11 +118,25 @@ class ArmMaliServer : public fdf::WireServer<fuchsia_hardware_gpu_mali::ArmMali>
   void EnterProtectedMode(fdf::Arena& arena,
                           EnterProtectedModeCompleter::Sync& completer) override {
     got_enter_protected_mode_ = true;
+    if (fail_enter_protected_mode_) {
+      completer.buffer(arena).ReplyError(ZX_ERR_INTERNAL);
+      return;
+    }
+    if (register_io_ && set_protected_mode_active_) {
+      registers::GpuStatus::Get().FromValue(0).set_protected_mode_active(1).WriteTo(register_io_);
+    }
     completer.buffer(arena).ReplySuccess();
   }
   void StartExitProtectedMode(fdf::Arena& arena,
                               StartExitProtectedModeCompleter::Sync& completer) override {
     got_start_exit_protected_mode_ = true;
+    if (fail_start_exit_protected_mode_) {
+      completer.buffer(arena).ReplyError(ZX_ERR_INTERNAL);
+      return;
+    }
+    if (register_io_) {
+      registers::GpuStatus::Get().FromValue(0).set_protected_mode_active(0).WriteTo(register_io_);
+    }
     completer.buffer(arena).ReplySuccess();
   }
   void FinishExitProtectedMode(fdf::Arena& arena,
@@ -131,6 +146,10 @@ class ArmMaliServer : public fdf::WireServer<fuchsia_hardware_gpu_mali::ArmMali>
   }
 
   bool use_protected_mode_callbacks_ = false;
+  bool fail_enter_protected_mode_ = false;
+  bool fail_start_exit_protected_mode_ = false;
+  bool set_protected_mode_active_ = true;
+  mali::RegisterIo* register_io_ = nullptr;
 
   bool got_enter_protected_mode_ = false;
   bool got_start_exit_protected_mode_ = false;
@@ -537,6 +556,225 @@ class TestNonHardwareMsdArmDevice {
 
     EXPECT_EQ(ZX_OK, zx::vmar::root_self()->unmap(vaddr, size));
   }
+
+  void EnterProtectedModeErrorHandling() {
+    auto [unsupported_device, parent] = MakeTestDevice();
+    ASSERT_NE(unsupported_device, nullptr);
+    EXPECT_FALSE(unsupported_device->EnterProtectedMode());
+    EXPECT_FALSE(unsupported_device->perf_counters_->force_disabled());
+
+    auto driver = MsdArmDriver::MsdCreate();
+    ArmMaliServer server;
+    server.use_protected_mode_callbacks_ = true;
+    ArmMaliServer non_callback_server;
+    non_callback_server.use_protected_mode_callbacks_ = false;
+    libsync::Completion server_completion;
+    auto dispatcher = fdf::SynchronizedDispatcher::Create(
+        {}, "mali_server_test", [&](fdf_dispatcher_t*) { server_completion.Signal(); });
+    ASSERT_FALSE(dispatcher.is_error()) << dispatcher.status_string();
+    auto shutdown_dispatcher = fit::defer([&] {
+      dispatcher->ShutdownAsync();
+      server_completion.Wait();
+    });
+
+    // Declared before |device| so the RegisterIo hook owned by |device| never holds dangling
+    // pointers during teardown (including on early ASSERT failures).
+    bool allow_shader_ready = false;
+    uint32_t cache_clean_count = 0;
+    uint32_t shader_power_off_count = 0;
+
+    auto parent_with_protocol =
+        std::make_unique<FakeParentDeviceWithProtocol>(dispatcher->get(), &server);
+    auto device = driver->CreateDeviceForTesting(parent_with_protocol.get(),
+                                                 std::make_unique<MockBusMapper>());
+    ASSERT_TRUE(device);
+    device->power_manager_ = std::make_unique<PowerManager>(device.get(), 1);
+    server.register_io_ = device->register_io_.get();
+
+    static constexpr uint32_t kShaderReadyOffset =
+        static_cast<uint32_t>(registers::CoreReadyState::CoreType::kShader) +
+        static_cast<uint32_t>(registers::CoreReadyState::StatusType::kReady);
+    static constexpr uint32_t kShaderPowerOnOffset =
+        static_cast<uint32_t>(registers::CoreReadyState::CoreType::kShader) +
+        static_cast<uint32_t>(registers::CoreReadyState::ActionType::kActionPowerOn);
+    static constexpr uint32_t kShaderPowerOffOffset =
+        static_cast<uint32_t>(registers::CoreReadyState::CoreType::kShader) +
+        static_cast<uint32_t>(registers::CoreReadyState::ActionType::kActionPowerOff);
+
+    auto expect_enter_fails = [&](bool expect_smc) {
+      server.got_enter_protected_mode_ = false;
+      server.got_start_exit_protected_mode_ = false;
+      cache_clean_count = 0;
+      shader_power_off_count = 0;
+      EXPECT_FALSE(device->EnterProtectedMode());
+      EXPECT_EQ(expect_smc, server.got_enter_protected_mode_);
+      EXPECT_TRUE(server.got_start_exit_protected_mode_);
+      EXPECT_FALSE(device->IsInProtectedMode());
+      EXPECT_FALSE(device->perf_counters_->force_disabled());
+    };
+
+    // 1. PowerDownShaders() fails (still attempts FlushL2() before ResetDevice()), 2. FlushL2()
+    // fails.
+    device->register_io_->Write32(0, registers::GpuCommand::kOffset);
+    device->register_io_->Write32(1, kShaderReadyOffset);
+    expect_enter_fails(false);
+    EXPECT_EQ(registers::GpuCommand::kCmdCleanAndInvalidateCaches,
+              device->register_io_->Read32(registers::GpuCommand::kOffset));
+    device->register_io_->Write32(0, kShaderReadyOffset);
+    expect_enter_fails(false);
+
+    // Simulate GPU hardware responses for MMIO commands under MockMmio, where no GPU or IRQ thread
+    // is running: signal cache_clean_semaphore_ when FlushL2() issues a cache clean command, clear
+    // shader ready state on power-off, and optionally mark shaders ready when EnableAllCores()
+    // powers them on.
+    class ProtectedModeHook : public magma::RegisterIo::Hook {
+     public:
+      ProtectedModeHook(MsdArmDevice* dev, bool* allow_ready, uint32_t* cache_clean_count,
+                        uint32_t* shader_power_off_count)
+          : dev_(dev),
+            allow_ready_(allow_ready),
+            cache_clean_count_(cache_clean_count),
+            shader_power_off_count_(shader_power_off_count) {}
+      void Write32(uint32_t val, uint32_t offset) override {
+        if (offset == registers::GpuCommand::kOffset &&
+            val == registers::GpuCommand::kCmdCleanAndInvalidateCaches) {
+          (*cache_clean_count_)++;
+          dev_->cache_clean_semaphore_->Signal();
+        } else if (offset == kShaderPowerOffOffset) {
+          (*shader_power_off_count_)++;
+          dev_->register_io_->mmio()->Write32(0, kShaderReadyOffset);
+        } else if (offset == kShaderPowerOnOffset && *allow_ready_) {
+          dev_->register_io_->mmio()->Write32(val, kShaderReadyOffset);
+        }
+      }
+      void Read32(uint32_t val, uint32_t offset) override {}
+      void Read64(uint64_t val, uint32_t offset) override {}
+      MsdArmDevice* dev_;
+      bool* allow_ready_;
+      uint32_t* cache_clean_count_;
+      uint32_t* shader_power_off_count_;
+    };
+
+    device->register_io_->InstallHook(std::make_unique<ProtectedModeHook>(
+        device.get(), &allow_shader_ready, &cache_clean_count, &shader_power_off_count));
+
+    // 3. EnterProtectedMode IPC fails -> ResetDevice() runs without a second FlushL2().
+    server.fail_enter_protected_mode_ = true;
+    expect_enter_fails(true);
+    EXPECT_EQ(1u, cache_clean_count);
+
+    // 4. WaitForShaderReady() fails after IPC succeeds -> full ExitProtectedMode() runs FlushL2()
+    // again before StartExitProtectedMode().
+    server.fail_enter_protected_mode_ = false;
+    expect_enter_fails(true);
+    EXPECT_EQ(2u, cache_clean_count);
+
+    // 5. WaitForProtectedMode(true) times out after IPC and WaitForShaderReady() succeed -> full
+    // ExitProtectedMode() powers down shaders and flushes L2 again before StartExitProtectedMode().
+    allow_shader_ready = true;
+    server.set_protected_mode_active_ = false;
+    expect_enter_fails(true);
+    EXPECT_EQ(2u, cache_clean_count);
+    EXPECT_EQ(1u, shader_power_off_count);
+
+    // 6. EnterProtectedMode IPC fails and recovery StartExitProtectedMode() also fails ->
+    // exiting_protected_mode_flag_ is cleared, shaders are re-enabled, and perf counters are
+    // restored while still unprotected.
+    server.fail_enter_protected_mode_ = true;
+    server.fail_start_exit_protected_mode_ = true;
+    allow_shader_ready = true;
+    device->register_io_->Write32(1, kShaderReadyOffset);
+    expect_enter_fails(true);
+    EXPECT_FALSE(device->exiting_protected_mode_flag_);
+    EXPECT_EQ(1u, device->register_io_->Read32(kShaderReadyOffset));
+    server.fail_enter_protected_mode_ = false;
+    server.fail_start_exit_protected_mode_ = false;
+
+    // 7. All steps succeed: enters protected mode without triggering failure reset.
+    server.set_protected_mode_active_ = true;
+    server.got_enter_protected_mode_ = false;
+    server.got_start_exit_protected_mode_ = false;
+    cache_clean_count = 0;
+    shader_power_off_count = 0;
+    EXPECT_TRUE(device->EnterProtectedMode());
+    EXPECT_TRUE(server.got_enter_protected_mode_);
+    EXPECT_FALSE(server.got_start_exit_protected_mode_);
+    EXPECT_EQ(1u, cache_clean_count);
+    EXPECT_EQ(1u, shader_power_off_count);
+    EXPECT_TRUE(device->IsInProtectedMode());
+    EXPECT_TRUE(device->perf_counters_->force_disabled());
+
+    // 8. ExitProtectedMode() fails when StartExitProtectedMode() fails -> clears
+    // exiting_protected_mode_flag_, re-enables shaders, and keeps perf counters force-disabled
+    // while still in protected mode; subsequent ExitProtectedMode() succeeds.
+    server.fail_start_exit_protected_mode_ = true;
+    EXPECT_FALSE(device->ExitProtectedMode());
+    EXPECT_FALSE(device->exiting_protected_mode_flag_);
+    EXPECT_EQ(1u, device->register_io_->Read32(kShaderReadyOffset));
+    EXPECT_TRUE(device->IsInProtectedMode());
+    EXPECT_TRUE(device->perf_counters_->force_disabled());
+
+    server.fail_start_exit_protected_mode_ = false;
+    EXPECT_TRUE(device->ExitProtectedMode());
+    EXPECT_FALSE(device->IsInProtectedMode());
+    EXPECT_FALSE(device->perf_counters_->force_disabled());
+
+    // 9. Non-callback path: WaitForProtectedMode(true) times out -> clears cached address
+    // mappings and soft-resets hardware; then succeeds when protected_mode_active is set.
+    auto non_callback_parent =
+        std::make_unique<FakeParentDeviceWithProtocol>(dispatcher->get(), &non_callback_server);
+    auto non_callback_device = driver->CreateDeviceForTesting(non_callback_parent.get(),
+                                                              std::make_unique<MockBusMapper>());
+    ASSERT_TRUE(non_callback_device);
+
+    auto connection = non_callback_device->NdtOpenArmConnection(1);
+    ASSERT_TRUE(connection);
+    {
+      auto mapping =
+          non_callback_device->address_manager_->AllocateMappingForAddressSpace(connection);
+      ASSERT_TRUE(mapping);
+      EXPECT_EQ(0u, mapping->slot_number());
+    }
+    EXPECT_NE(0u, registers::AsRegisters(0)
+                      .TranslationTable()
+                      .ReadFrom(non_callback_device->register_io_.get())
+                      .reg_value());
+
+    EXPECT_FALSE(non_callback_device->EnterProtectedMode());
+    EXPECT_EQ(registers::GpuCommand::kCmdSoftReset,
+              non_callback_device->register_io_->Read32(registers::GpuCommand::kOffset));
+    EXPECT_EQ(0u, registers::AsRegisters(0)
+                      .TranslationTable()
+                      .ReadFrom(non_callback_device->register_io_.get())
+                      .reg_value());
+    EXPECT_FALSE(non_callback_device->IsInProtectedMode());
+    EXPECT_FALSE(non_callback_device->perf_counters_->force_disabled());
+
+    // Simulate GPU hardware transitioning into protected mode when kCmdSetProtectedMode is
+    // written under MockMmio so WaitForProtectedMode(true) succeeds on the non-callback path.
+    class NonCallbackProtectedModeHook : public magma::RegisterIo::Hook {
+     public:
+      explicit NonCallbackProtectedModeHook(MsdArmDevice* dev) : dev_(dev) {}
+      void Write32(uint32_t val, uint32_t offset) override {
+        if (offset == registers::GpuCommand::kOffset &&
+            val == registers::GpuCommand::kCmdSetProtectedMode) {
+          dev_->register_io_->mmio()->Write32(
+              registers::GpuStatus::Get().FromValue(0).set_protected_mode_active(1).reg_value(),
+              registers::GpuStatus::Get().addr());
+        }
+      }
+      void Read32(uint32_t val, uint32_t offset) override {}
+      void Read64(uint64_t val, uint32_t offset) override {}
+      MsdArmDevice* dev_;
+    };
+    non_callback_device->register_io_->InstallHook(
+        std::make_unique<NonCallbackProtectedModeHook>(non_callback_device.get()));
+    EXPECT_TRUE(non_callback_device->EnterProtectedMode());
+    EXPECT_EQ(registers::GpuCommand::kCmdSetProtectedMode,
+              non_callback_device->register_io_->Read32(registers::GpuCommand::kOffset));
+    EXPECT_TRUE(non_callback_device->IsInProtectedMode());
+    EXPECT_TRUE(non_callback_device->perf_counters_->force_disabled());
+  }
 };
 
 class NonHardwareMsdArmDevice : public testing::Test {
@@ -592,4 +830,9 @@ TEST_F(NonHardwareMsdArmDevice, ProtectedCallbacks) {
 TEST_F(NonHardwareMsdArmDevice, DevicePropertiesQuery) {
   TestNonHardwareMsdArmDevice test;
   test.DevicePropertiesQuery();
+}
+
+TEST_F(NonHardwareMsdArmDevice, EnterProtectedModeErrorHandling) {
+  TestNonHardwareMsdArmDevice test;
+  test.EnterProtectedModeErrorHandling();
 }
