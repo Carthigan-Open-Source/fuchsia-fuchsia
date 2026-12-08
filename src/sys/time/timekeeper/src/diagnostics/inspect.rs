@@ -1115,6 +1115,34 @@ mod tests {
     }
 
     #[fuchsia::test]
+    async fn time_source_recovers_from_failure() {
+        let inspector = &Inspector::default();
+        let (test, _) = create_test_object(&inspector, false);
+
+        test.record(Event::TimeSourceFailed { role: Role::Primary, error: TSE::CallFailed });
+        assert_data_tree!(
+            inspector,
+            root: contains {
+                primary_time_source: contains {
+                    status: "Failed(CallFailed)",
+                    failure_count_CallFailed: 1u64,
+                }
+            }
+        );
+
+        test.record(Event::TimeSourceStatus { role: Role::Primary, status: Status::Ok });
+        assert_data_tree!(
+            inspector,
+            root: contains {
+                primary_time_source: contains {
+                    status: "Ok",
+                    failure_count_CallFailed: 1u64,
+                }
+            }
+        );
+    }
+
+    #[fuchsia::test]
     async fn tracks() {
         let inspector = &Inspector::default();
         let (test, _) = create_test_object(&inspector, true);

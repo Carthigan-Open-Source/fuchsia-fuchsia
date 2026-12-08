@@ -286,6 +286,7 @@ impl<D: Diagnostics> TimeSourceManager<D, KernelBootTimeProvider> {
                 time_source,
                 diagnostics,
                 last_sample_request_time: None,
+                recorded_ok_status: false,
                 received_sample: false,
                 first_time_delay_logged: false,
                 time_sample_delay_logged_count: 0,
@@ -365,6 +366,11 @@ struct PullSourceManager<D: Diagnostics, M: ReferenceTimeProvider> {
     /// The reference time at which the last sample was requested.
     last_sample_request_time: Option<zx::BootInstant>,
 
+    /// Set if `Status::Ok` is the most recently recorded diagnostics status.
+    /// Used to emit `Status::Ok` only on transition to `Ok` (initially or after
+    /// a failure) rather than overwriting `status_change_reference` on every sample.
+    recorded_ok_status: bool,
+
     /// If the manager ever received a sample.
     received_sample: bool,
 
@@ -411,7 +417,9 @@ impl<D: Diagnostics, M: ReferenceTimeProvider> PullSourceManager<D, M> {
                         }
                         self.sample_error_logged_count =
                             self.sample_error_logged_count.wrapping_add(1);
-                        self.record_time_source_failure(err.into());
+                        self.diagnostics
+                            .record(Event::TimeSourceFailed { role: self.role, error: err.into() });
+                        self.recorded_ok_status = false;
                         if self.delays_enabled {
                             let delay = if self.received_sample {
                                 RESTART_DELAY
@@ -437,11 +445,22 @@ impl<D: Diagnostics, M: ReferenceTimeProvider> PullSourceManager<D, M> {
             match self.validate_sample(&sample) {
                 Ok(_) => {
                     info!("{:?} received valid sample", self.role);
+                    // Pull sources have no status watch stream, so record `Status::Ok` on a valid
+                    // sample to match `PushSourceManager` and clear any prior failure status.
+                    if !self.recorded_ok_status {
+                        self.diagnostics.record(Event::TimeSourceStatus {
+                            role: self.role,
+                            status: Status::Ok,
+                        });
+                        self.recorded_ok_status = true;
+                    }
                     self.received_sample = true;
                     return sample;
                 }
                 Err(error) => {
                     error!("Rejected invalid sample from {:?}: {:?}", self.role, error);
+                    // Rejected samples do not change Inspect `status` away from `"Ok"`, so keep
+                    // `recorded_ok_status` unchanged (matching `PushSourceManager`).
                     self.diagnostics.record(Event::SampleRejected { role: self.role, error });
                 }
             }
@@ -462,11 +481,6 @@ impl<D: Diagnostics, M: ReferenceTimeProvider> PullSourceManager<D, M> {
             Ok(())
         }
     }
-
-    /// Record a time source failure via diagnostics.
-    fn record_time_source_failure(&self, error: TimeSourceError) {
-        self.diagnostics.record(Event::TimeSourceFailed { role: self.role, error });
-    }
 }
 
 #[cfg(test)]
@@ -474,7 +488,7 @@ mod test {
     use super::*;
     use crate::diagnostics::FakeDiagnostics;
     use crate::enums::{SampleValidationError as SVE, TimeSourceError as TSE};
-    use crate::time_source::{FakePullTimeSource, FakePushTimeSource};
+    use crate::time_source::{FakePullTimeSource, FakePushTimeSource, PullSourceError};
     use anyhow::anyhow;
     use fuchsia_runtime::UtcDuration;
 
@@ -561,12 +575,26 @@ mod test {
             time_source: Box::new(time_source),
             diagnostics,
             last_sample_request_time: None,
+            recorded_ok_status: false,
             received_sample: false,
             first_time_delay_logged: false,
             time_sample_delay_logged_count: 0,
             sample_error_logged_count: 0,
         });
         TimeSourceManager { manager }
+    }
+
+    /// Create a new `TimeSourceManager` from PullSource with restart and min update delays
+    /// disabled.
+    fn create_manager_from_pull_delays_disabled(
+        time_source: FakePullTimeSource,
+        diagnostics: Arc<FakeDiagnostics>,
+    ) -> TimeSourceManager<FakeDiagnostics, FakeBootTimeProvider> {
+        let mut manager = create_manager_from_pull(time_source, diagnostics);
+        if let TimeManager::Pull(ref mut pull_manager) = manager.manager {
+            pull_manager.delays_enabled = false;
+        }
+        manager
     }
 
     /// Create a new `TimeSourceManager` using the standard backstop time and role, a reference time
@@ -672,10 +700,120 @@ mod test {
 
         assert_eq!(pull_manager.received_sample, true);
 
-        diagnostics.assert_events(&[Event::SampleRejected {
-            role: TEST_ROLE,
-            error: SVE::ReferenceInstantInFuture,
-        }]);
+        diagnostics.assert_events(&[
+            Event::TimeSourceStatus { role: TEST_ROLE, status: Status::Ok },
+            Event::SampleRejected { role: TEST_ROLE, error: SVE::ReferenceInstantInFuture },
+        ]);
+    }
+
+    #[fuchsia::test(allow_stalls = false)]
+    async fn pull_source_sample_emits_ok_once() {
+        let time_source = FakePullTimeSource::samples(vec![
+            (Urgency::High, create_sample(BACKSTOP_FACTOR + 1, 1)),
+            (Urgency::Medium, create_sample(BACKSTOP_FACTOR + 2, 3)),
+            (Urgency::Medium, create_sample(BACKSTOP_FACTOR + 3, 5)),
+        ]);
+        let diagnostics = Arc::new(FakeDiagnostics::new());
+        let mut manager = create_manager_from_pull(time_source, Arc::clone(&diagnostics));
+
+        assert_eq!(manager.next_sample().await, create_sample(BACKSTOP_FACTOR + 1, 1));
+        assert_eq!(manager.next_sample().await, create_sample(BACKSTOP_FACTOR + 2, 3));
+        assert_eq!(manager.next_sample().await, create_sample(BACKSTOP_FACTOR + 3, 5));
+
+        let pull_manager = assert_pull_manager!(manager);
+        assert_eq!(pull_manager.recorded_ok_status, true);
+
+        diagnostics
+            .assert_events(&[Event::TimeSourceStatus { role: TEST_ROLE, status: Status::Ok }]);
+    }
+
+    #[fuchsia::test(allow_stalls = false)]
+    async fn pull_source_failure_then_valid_sample_emits_ok() {
+        let time_source = FakePullTimeSource::results(vec![
+            (Urgency::High, Err(PullSourceError::LaunchFailed(anyhow!("launch failed")))),
+            (Urgency::High, Ok(create_sample(BACKSTOP_FACTOR + 1, 2))),
+        ]);
+        let diagnostics = Arc::new(FakeDiagnostics::new());
+        let mut manager =
+            create_manager_from_pull_delays_disabled(time_source, Arc::clone(&diagnostics));
+
+        assert_eq!(manager.next_sample().await, create_sample(BACKSTOP_FACTOR + 1, 2));
+
+        let pull_manager = assert_pull_manager!(manager);
+        assert_eq!(pull_manager.recorded_ok_status, true);
+
+        diagnostics.assert_events(&[
+            Event::TimeSourceFailed { role: TEST_ROLE, error: TSE::LaunchFailed },
+            Event::TimeSourceStatus { role: TEST_ROLE, status: Status::Ok },
+        ]);
+    }
+
+    #[fuchsia::test(allow_stalls = false)]
+    async fn pull_source_failure_after_ok_then_valid_sample_emits_ok() {
+        let time_source = FakePullTimeSource::results(vec![
+            (Urgency::High, Ok(create_sample(BACKSTOP_FACTOR + 1, 1))),
+            (Urgency::Medium, Err(PullSourceError::CallFailed(anyhow!("subsequent call failed")))),
+            (Urgency::Medium, Ok(create_sample(BACKSTOP_FACTOR + 2, 4))),
+        ]);
+        let diagnostics = Arc::new(FakeDiagnostics::new());
+        let mut manager =
+            create_manager_from_pull_delays_disabled(time_source, Arc::clone(&diagnostics));
+
+        assert_eq!(manager.next_sample().await, create_sample(BACKSTOP_FACTOR + 1, 1));
+        assert_eq!(manager.next_sample().await, create_sample(BACKSTOP_FACTOR + 2, 4));
+
+        let pull_manager = assert_pull_manager!(manager);
+        assert_eq!(pull_manager.recorded_ok_status, true);
+
+        diagnostics.assert_events(&[
+            Event::TimeSourceStatus { role: TEST_ROLE, status: Status::Ok },
+            Event::TimeSourceFailed { role: TEST_ROLE, error: TSE::CallFailed },
+            Event::TimeSourceStatus { role: TEST_ROLE, status: Status::Ok },
+        ]);
+    }
+
+    #[fuchsia::test(allow_stalls = false)]
+    async fn pull_source_rejected_sample_then_valid_sample_emits_ok() {
+        let time_source = FakePullTimeSource::results(vec![
+            (Urgency::High, Ok(create_sample(BACKSTOP_FACTOR - 1, 1))),
+            (Urgency::High, Ok(create_sample(BACKSTOP_FACTOR + 1, 3))),
+        ]);
+        let diagnostics = Arc::new(FakeDiagnostics::new());
+        let mut manager =
+            create_manager_from_pull_delays_disabled(time_source, Arc::clone(&diagnostics));
+
+        assert_eq!(manager.next_sample().await, create_sample(BACKSTOP_FACTOR + 1, 3));
+
+        let pull_manager = assert_pull_manager!(manager);
+        assert_eq!(pull_manager.recorded_ok_status, true);
+
+        diagnostics.assert_events(&[
+            Event::SampleRejected { role: TEST_ROLE, error: SVE::BeforeBackstop },
+            Event::TimeSourceStatus { role: TEST_ROLE, status: Status::Ok },
+        ]);
+    }
+
+    #[fuchsia::test(allow_stalls = false)]
+    async fn pull_source_failure_then_rejected_then_valid_sample_emits_ok() {
+        let time_source = FakePullTimeSource::results(vec![
+            (Urgency::High, Err(PullSourceError::LaunchFailed(anyhow!("launch failed")))),
+            (Urgency::High, Ok(create_sample(BACKSTOP_FACTOR - 1, 2))),
+            (Urgency::High, Ok(create_sample(BACKSTOP_FACTOR + 1, 4))),
+        ]);
+        let diagnostics = Arc::new(FakeDiagnostics::new());
+        let mut manager =
+            create_manager_from_pull_delays_disabled(time_source, Arc::clone(&diagnostics));
+
+        assert_eq!(manager.next_sample().await, create_sample(BACKSTOP_FACTOR + 1, 4));
+
+        let pull_manager = assert_pull_manager!(manager);
+        assert_eq!(pull_manager.recorded_ok_status, true);
+
+        diagnostics.assert_events(&[
+            Event::TimeSourceFailed { role: TEST_ROLE, error: TSE::LaunchFailed },
+            Event::SampleRejected { role: TEST_ROLE, error: SVE::BeforeBackstop },
+            Event::TimeSourceStatus { role: TEST_ROLE, status: Status::Ok },
+        ]);
     }
 
     #[fuchsia::test(allow_stalls = false)]
