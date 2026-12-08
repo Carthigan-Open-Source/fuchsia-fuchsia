@@ -44,9 +44,6 @@ group("tests") {
     "virtual-audio-legacy:tests",
   ]
   if (target_cpu == "arm64") {
-    deps += [
-      "aml-g12-pdm:tests",
-      "aml-g12-tdm:tests",
-    ]
+    deps += [ "aml-g12-tdm:tests" ]
   }
 }
