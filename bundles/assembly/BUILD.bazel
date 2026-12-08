@@ -4096,7 +4096,7 @@ assembly_input_bundle(
         },
         {
             "set": "bootfs",
-            "package_target": "//bundles/assembly/bazel_inputs/src/media/audio/drivers/intel-hda/codecs/qemu:package",
+            "package_target": "//src/media/audio/drivers/intel-hda/codecs/qemu:package",
             "driver_components": ["meta/qemu-audio-codec.cm"],
         },
     ],

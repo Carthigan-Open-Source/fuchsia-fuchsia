@@ -1238,7 +1238,6 @@ group("location_emergency") {
 
 group("intel_hda") {
   deps = [
-    "//bundles/assembly/bazel_inputs/src/media/audio/drivers/intel-hda/codecs/qemu:package",
     "//bundles/assembly/bazel_inputs/src/media/audio/drivers/intel-hda/codecs/realtek:package",
     "//bundles/assembly/bazel_inputs/src/media/audio/drivers/intel-hda/controller:package",
   ]
