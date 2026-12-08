@@ -1704,8 +1704,7 @@ TEST(PtraceTest, PtraceAttachesToParentThread) {
   EXPECT_TRUE(helper.WaitForChildren());
 }
 
-__attribute__((noinline))
-void FunctionToBreak() {
+__attribute__((noinline)) void FunctionToBreak() {
   // Placeholder instruction to be replaced with a breakpoint by tracer.
   // Depending on the architecture, `nop` can be as small as 1 byte, so pad the function with
   // multiple `nop` instructions to ensure that the breakpoint does not overwrite the next
@@ -3407,8 +3406,7 @@ TEST(PtraceTest, BlockedForcedSignalUnmasksAndResetsHandlerAtSendTime) {
 
 extern "C" void GetConstantFromCodeInsn();
 
-__attribute__((noinline))
-int GetConstantFromCode() {
+__attribute__((noinline)) int GetConstantFromCode() {
 #if defined(__x86_64__)
   int result = 0;
   asm volatile(
@@ -3699,6 +3697,90 @@ TEST(PtraceTest, SeizeOptionsValidation) {
 
   ASSERT_THAT(ptrace(PTRACE_CONT, child_pid, 0, 0), SyscallSucceeds());
   EXPECT_TRUE(helper.WaitForChildren());
+}
+
+TEST(PtraceTest, WaitWakesOnConcurrentPtraceAttach) {
+  test_helper::ScopedPipe tracee_exit_pipe;
+  test_helper::Rendezvous tracee_ready = test_helper::MakeRendezvous();
+
+  test_helper::ForkHelper helper;
+  helper.OnlyWaitForForkedChildren();
+  helper.KillChildrenOnDestroy();
+
+  // Unrelated process (sibling of the tracer, not its child) so its stop does not notify the
+  // tracer through the parent-child relationship.
+  pid_t tracee_pid =
+      helper.RunInForkedProcess([&tracee_exit_pipe, poker = std::move(tracee_ready.poker)] mutable {
+        tracee_exit_pipe.WriteSide().reset();
+        SAFE_SYSCALL(prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0));
+        poker.poke();
+
+        char c = 0;
+        ASSERT_THAT(HANDLE_EINTR(read(tracee_exit_pipe.ReadSide().get(), &c, 1)),
+                    SyscallSucceedsWithValue(0));
+      });
+  tracee_exit_pipe.ReadSide().reset();
+
+  pid_t tracer_pid = helper.RunInForkedProcess(
+      [&tracee_exit_pipe, holder = std::move(tracee_ready.holder), tracee_pid] mutable {
+        tracee_exit_pipe.WriteSide().reset();
+        holder.hold();
+
+        // Keep a living child so waitpid(-1, ...) blocks instead of returning ECHILD.
+        test_helper::ScopedPipe child_exit_pipe;
+        test_helper::ForkHelper child_helper;
+        child_helper.OnlyWaitForForkedChildren();
+        child_helper.KillChildrenOnDestroy();
+        pid_t child_pid = child_helper.RunInForkedProcess([&child_exit_pipe] {
+          child_exit_pipe.WriteSide().reset();
+          char c = 0;
+          ASSERT_THAT(HANDLE_EINTR(read(child_exit_pipe.ReadSide().get(), &c, 1)),
+                      SyscallSucceedsWithValue(0));
+        });
+        child_exit_pipe.ReadSide().reset();
+
+        pid_t my_pid = getpid();
+        std::latch entering_wait(1);
+        std::latch wait_done(1);
+
+        std::thread sibling([my_pid, tracee_pid, child_pid, &entering_wait, &wait_done] {
+          entering_wait.wait();
+          if (testing::AssertionResult res =
+                  test_helper::WaitUntilBlocked(my_pid, /*ignore_tracer=*/true);
+              !res) {
+            ADD_FAILURE() << res.message();
+            kill(child_pid, SIGKILL);
+            return;
+          }
+
+          if (ptrace(PTRACE_ATTACH, tracee_pid, nullptr, nullptr) != 0) {
+            ADD_FAILURE() << "PTRACE_ATTACH failed: " << strerror(errno);
+            kill(child_pid, SIGKILL);
+            return;
+          }
+
+          // Stay alive until waitpid() reaps the stop; exiting would detach the tracee.
+          wait_done.wait();
+          EXPECT_THAT(ptrace(PTRACE_DETACH, tracee_pid, nullptr, nullptr), SyscallSucceeds());
+        });
+
+        int status = 0;
+        entering_wait.count_down();
+        pid_t waited = HANDLE_EINTR(waitpid(-1, &status, 0));
+        wait_done.count_down();
+        sibling.join();
+
+        ASSERT_THAT(waited, SyscallSucceedsWithValue(tracee_pid));
+        ASSERT_TRUE(WIFSTOPPED(status)) << "status = " << status;
+        EXPECT_EQ(WSTOPSIG(status), SIGSTOP);
+
+        child_exit_pipe.WriteSide().reset();
+        EXPECT_TRUE(child_helper.WaitForChildren());
+      });
+
+  ASSERT_TRUE(helper.WaitForChild(tracer_pid).determined_result);
+  tracee_exit_pipe.WriteSide().reset();
+  EXPECT_TRUE(helper.WaitForChild(tracee_pid).determined_result);
 }
 
 }  // namespace

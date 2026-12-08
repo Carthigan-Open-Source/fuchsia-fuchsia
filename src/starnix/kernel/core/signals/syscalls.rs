@@ -828,9 +828,9 @@ fn wait_on_pid(
     selector: &ProcessSelector,
     options: &WaitingOptions,
 ) -> Result<Option<WaitResult>, Errno> {
-    let waiter = Waiter::new();
     let kernel = Arc::clone(current_task.kernel());
     loop {
+        let waiter = options.block.then(Waiter::new);
         {
             let mut pids = kernel.pids.lock();
             // Waits and notifies on a given task need to be done atomically
@@ -846,6 +846,22 @@ fn wait_on_pid(
             {
                 return Ok(Some(tracee));
             }
+
+            // We could be racing with a ptrace::do_attach here. We register the lifecycle waiters
+            // first, so that either:
+            // a) do_attach locks the ptracees first, so get_ptracees_and() below will see the
+            //    newly attached ptracee and register it on tracer_waiters.
+            // b) get_ptracees_and() below locks the ptracees first, in which case do_attach()'s
+            //    notify_child_status() will be guaranteed to see our lifecycle waiters
+            //    registration and we don't miss the wakeup.
+            if let Some(waiter) = &waiter {
+                current_task
+                    .thread_group()
+                    .write()
+                    .lifecycle_waiters
+                    .wait_async_value(waiter, ThreadGroupLifecycleWaitValue::ChildStatus);
+            }
+
             let mut has_waitable_tracee = false;
             let mut has_any_tracee = false;
             current_task.ptrace().get_ptracees_and(
@@ -853,7 +869,9 @@ fn wait_on_pid(
                 &mut |task: &Task, task_state: &TaskMutableState| {
                     if let Some(ptrace) = &task_state.ptrace {
                         has_any_tracee = true;
-                        ptrace.tracer_waiters().wait_async(&waiter);
+                        if let Some(waiter) = &waiter {
+                            ptrace.tracer_waiters().wait_async(waiter);
+                        }
                         if ptrace.is_waitable(task.load_stopped(), options) {
                             has_waitable_tracee = true;
                         }
@@ -881,15 +899,12 @@ fn wait_on_pid(
                         }
                     }
                 }
-                thread_group
-                    .lifecycle_waiters
-                    .wait_async_value(&waiter, ThreadGroupLifecycleWaitValue::ChildStatus);
             }
         }
 
-        if !options.block {
+        let Some(waiter) = waiter else {
             return Ok(None);
-        }
+        };
         waiter.wait(current_task).map_eintr(|| errno!(ERESTARTSYS))?;
     }
 }

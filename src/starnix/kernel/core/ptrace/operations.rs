@@ -14,7 +14,7 @@ use crate::signals::{
 };
 use crate::task::{
     CurrentTask, Pid, PidTableGuard, Task, TaskMutableState, TaskWriteGuard, ThreadGroup,
-    ThreadState,
+    ThreadState, WaitQueue,
 };
 use starnix_logging::track_stub;
 use starnix_registers::HeapRegs;
@@ -646,34 +646,47 @@ fn do_attach(
     task: &Arc<Task>,
     attach_type: PtraceAttachType,
     options: PtraceOptions,
+    tracer_waiters: Option<Arc<WaitQueue>>,
 ) -> Result<(), Errno> {
-    let mut ptracees = thread_group.ptracees.lock();
-
-    if !thread_group.is_running() {
-        return error!(ESRCH);
-    }
-
-    let process_state = &mut task.thread_group().write();
-    let mut state = task.write();
-    state.attach_ptrace(PtraceState::new(
-        tracer_task,
-        thread_group.weak_self.clone(),
-        attach_type,
-        options,
-    ))?;
-
-    ptracees.insert(task.persistent_info.clone());
-
-    // If the tracee is already stopped, make sure that the tracer can
-    // identify that right away.
-    if process_state.is_waitable()
-        && process_state.base.load_stopped() == StopState::GroupStopped
-        && task.load_stopped() == StopState::GroupStopped
     {
-        if let Some(ptrace) = &mut state.ptrace {
-            ptrace.last_signal_waitable = true;
+        let mut ptracees = thread_group.ptracees.lock();
+
+        if !thread_group.is_running() {
+            return error!(ESRCH);
+        }
+
+        let process_state = &mut task.thread_group().write();
+        let mut state = task.write();
+        state.attach_ptrace(PtraceState::new(
+            tracer_task,
+            thread_group.weak_self.clone(),
+            attach_type,
+            options,
+            tracer_waiters,
+        ))?;
+
+        ptracees.insert(task.persistent_info.clone());
+
+        // If the tracee is already stopped, make sure that the tracer can
+        // identify that right away.
+        if process_state.is_waitable()
+            && process_state.base.load_stopped() == StopState::GroupStopped
+            && task.load_stopped() == StopState::GroupStopped
+        {
+            if let Some(ptrace) = &mut state.ptrace {
+                ptrace.last_signal_waitable = true;
+            }
         }
     }
+
+    // We could be racing with wait_on_pid() here. We notify the tracer's lifecycle waiters after
+    // inserting into ptracees, so that either:
+    // a) do_attach() locked ptracees first, so wait_on_pid()'s get_ptracees_and() will see the
+    //    newly attached ptracee and register on its tracer_waiters.
+    // b) wait_on_pid() locked ptracees first (after registering on lifecycle waiters), in which
+    //    case this notify_child_status() is guaranteed to wake it up so it re-scans ptracees and
+    //    doesn't miss the wakeup.
+    thread_group.notify_child_status();
 
     Ok(())
 }
@@ -693,12 +706,10 @@ pub(super) fn ptrace_attach_from_state(
             tracee_task,
             ptrace_state.attach_type,
             ptrace_state.options,
+            Some(Arc::clone(&ptrace_state.tracer_waiters)),
         )?;
     }
     let mut state = tracee_task.write();
-    if let Some(ptrace) = &mut state.ptrace {
-        ptrace.core_state.tracer_waiters = Arc::clone(&ptrace_state.tracer_waiters);
-    }
 
     // The newly started tracee starts with a signal that depends on the attach type.
     let signal = if ptrace_state.attach_type == PtraceAttachType::Seize {
@@ -711,11 +722,6 @@ pub(super) fn ptrace_attach_from_state(
         SignalInfo::kernel(SIGSTOP)
     };
     send_signal_first(tracee_task, state, signal);
-
-    // If the tracer is already sleeping in waitpid, it is waiting on the shared `tracer_waiters`
-    // queue. We must wake it up here so it can register on the new tracee's queue (and update its
-    // wait registration loop) rather than missing the initial stopped status notification.
-    ptrace_state.tracer_waiters.notify_all();
 
     Ok(())
 }
@@ -733,6 +739,7 @@ pub fn ptrace_traceme(current_task: &mut CurrentTask) -> Result<SyscallResult, E
             &current_task.task,
             PtraceAttachType::Attach,
             PtraceOptions::empty(),
+            None,
         )?;
         Ok(starnix_syscalls::SUCCESS)
     } else {
@@ -764,7 +771,7 @@ pub fn ptrace_attach(
         current_task.check_ptrace_access_mode(PTRACE_MODE_ATTACH_REALCREDS, &tracee)?;
     }
     let tracer_task = Arc::downgrade(&current_task.task);
-    do_attach(current_task.thread_group(), tracer_task, &tracee, attach_type, options)?;
+    do_attach(current_task.thread_group(), tracer_task, &tracee, attach_type, options, None)?;
     if attach_type == PtraceAttachType::Attach {
         send_standard_signal(&tracee, SignalInfo::kernel(SIGSTOP));
     }

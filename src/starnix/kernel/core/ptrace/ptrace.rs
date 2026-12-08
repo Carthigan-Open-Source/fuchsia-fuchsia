@@ -118,6 +118,7 @@ impl PtraceState {
         thread_group: Weak<ThreadGroup>,
         attach_type: PtraceAttachType,
         options: PtraceOptions,
+        tracer_waiters: Option<Arc<WaitQueue>>,
     ) -> Box<Self> {
         Box::new(PtraceState {
             core_state: PtraceCoreState {
@@ -125,7 +126,7 @@ impl PtraceState {
                 thread_group,
                 attach_type,
                 options,
-                tracer_waiters: Arc::new(WaitQueue::default()),
+                tracer_waiters: tracer_waiters.unwrap_or_else(|| Arc::new(WaitQueue::default())),
             },
             tracee_waiters: WaitQueue::default(),
             last_signal: None,
@@ -416,7 +417,7 @@ pub enum PtraceAllowedPtracers {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ptrace::ptrace_attach;
+    use crate::ptrace::{ptrace_attach, ptrace_traceme};
     use crate::security;
     use crate::task::syscalls::sys_prctl;
     use crate::testing::{create_task, spawn_kernel_and_run};
@@ -548,6 +549,48 @@ mod tests {
             assert!(!tracee.is_spawned());
             drop(tracee);
             assert!(tracer.thread_group().write().zombie_ptracees.is_empty());
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_do_attach_notifies_tracer_lifecycle_waiters() {
+        use crate::task::{ThreadGroupLifecycleWaitValue, Waiter};
+        use starnix_uapi::signals::SIGCHLD;
+
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel().clone();
+
+            // PTRACE_TRACEME should wake any waiter on the parent's `lifecycle_waiters`.
+            let mut child = current_task.clone_task_for_test(0, Some(SIGCHLD));
+            let waiter = Waiter::new();
+            current_task
+                .thread_group()
+                .write()
+                .lifecycle_waiters
+                .wait_async_value(&waiter, ThreadGroupLifecycleWaitValue::ChildStatus);
+            assert!(ptrace_traceme(&mut child).is_ok());
+            assert_eq!(waiter.wait_until(&current_task, zx::MonotonicInstant::ZERO), Ok(()));
+
+            // PTRACE_ATTACH should wake any waiter on the tracer's `lifecycle_waiters`.
+            let tracee = create_task(&kernel, "tracee");
+            let mut tracer = create_task(&kernel, "tracer");
+            let waiter = Waiter::new();
+            tracer
+                .thread_group()
+                .write()
+                .lifecycle_waiters
+                .wait_async_value(&waiter, ThreadGroupLifecycleWaitValue::ChildStatus);
+            assert!(
+                ptrace_attach(
+                    &mut tracer,
+                    &tracee.as_ref().task.tid,
+                    PtraceAttachType::Attach,
+                    UserAddress::NULL,
+                )
+                .is_ok()
+            );
+            assert_eq!(waiter.wait_until(&tracer, zx::MonotonicInstant::ZERO), Ok(()));
         })
         .await;
     }
