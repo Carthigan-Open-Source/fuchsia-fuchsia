@@ -723,6 +723,7 @@ class FuchsiaDevice(
             fuchsia_controller=self.fuchsia_controller,
             reboot_affordance=self,
             fuchsia_device_close=self,
+            charger=lambda: self.charger,
         )
 
     @properties.Affordance

@@ -3,7 +3,10 @@
 # found in the LICENSE file.
 """Battery affordance implementation using Fuchsia Controller."""
 
+import contextlib
+import datetime
 import logging
+from collections.abc import AsyncIterator, Callable
 
 import fidl_fuchsia_hardware_power_battery as f_battery
 from fuchsia_controller_py import FcTransportStatus, ZxStatus
@@ -15,7 +18,9 @@ from honeydew.affordances.affordance import (
 )
 from honeydew.affordances.component import component as component_affordance
 from honeydew.affordances.drivers.battery.errors import (
+    BatteryChargeError,
     BatteryDeviceNotFoundError,
+    BatteryDrainError,
     BatteryRequestError,
     HoneydewBatteryError,
 )
@@ -28,30 +33,118 @@ from honeydew.affordances.drivers.battery.types import (
     PowerSourceType,
     WatchOptions,
 )
+from honeydew.affordances.drivers.charger import charger as charger_affordance
+from honeydew.affordances.drivers.charger import errors as charger_errors
+from honeydew.affordances.drivers.charger import types as charger_types
 from honeydew.transports.fuchsia_controller import (
     fuchsia_controller as fc_transport,
 )
 from honeydew.typing.custom_types import FidlEndpoint
+from honeydew.utils import control_flows, deadline
 
 _LOGGER: logging.Logger = logging.getLogger(__name__)
 
 BATTERY_SERVICE = "fuchsia.hardware.power.battery.Service"
 _BATTERY_CAPABILITY = f"{BATTERY_SERVICE}/default/battery"
 
+# Floor for drain targets so tests stay clear of low-battery shutdown.
+MIN_DRAIN_SOC_PERCENT = 5
+MAX_CHARGE_SOC_PERCENT = 100
+_BATTERY_MAX_POLL_INTERVAL = datetime.timedelta(minutes=5)
+_BATTERY_POLL_PER_PERCENT = datetime.timedelta(seconds=30)
+BATTERY_DEFAULT_TIMEOUT = datetime.timedelta(hours=24)
+_CLEAR_OVERRIDE_ATTEMPTS = 3
+
+_DISCHARGING_CONTROL = charger_types.ControlOptions(
+    operating_mode=charger_types.OperatingMode.DISCHARGING
+)
+
 __all__ = [
+    "BATTERY_DEFAULT_TIMEOUT",
     "BATTERY_SERVICE",
     "Battery",
+    "BatteryChargeError",
     "BatteryDeviceNotFoundError",
+    "BatteryDrainError",
     "BatteryRequestError",
     "BatterySpec",
     "BatteryStatus",
     "HealthStatus",
     "HoneydewBatteryError",
+    "MAX_CHARGE_SOC_PERCENT",
+    "MIN_DRAIN_SOC_PERCENT",
     "PowerSourceSpec",
     "PowerSourceStatus",
     "PowerSourceType",
     "WatchOptions",
 ]
+
+
+def _next_poll_delay(
+    current_soc: int,
+    target_soc_percent: int,
+    poll_interval: datetime.timedelta | None,
+) -> datetime.timedelta:
+    if poll_interval is not None:
+        return poll_interval
+    scaled = abs(current_soc - target_soc_percent) * _BATTERY_POLL_PER_PERCENT
+    return max(
+        _BATTERY_POLL_PER_PERCENT,
+        min(_BATTERY_MAX_POLL_INTERVAL, scaled),
+    )
+
+
+@contextlib.asynccontextmanager
+async def _hold_charger_override(
+    charger: charger_affordance.Charger,
+    control: charger_types.ControlOptions,
+) -> AsyncIterator[None]:
+    """Applies a sticky charger override and clears it on exit.
+
+    `set_override` runs inside the `try` so cancellation or transport errors on
+    the reply still attempt cleanup (skipping cleanup only when
+    `NotSupportedError` proves no debug service exists). `clear_overrides` retries
+    transient `HoneydewChargerError` failures, and logs rather than masking an
+    already-unwinding exception.
+    """
+    needs_clear = False
+    unwinding = False
+    try:
+        needs_clear = True
+        try:
+            await charger.set_override(control)
+        except errors.NotSupportedError:
+            needs_clear = False
+            raise
+        yield
+    except BaseException:
+        unwinding = True
+        raise
+    finally:
+        if needs_clear:
+            for attempt in range(1, _CLEAR_OVERRIDE_ATTEMPTS + 1):
+                try:
+                    await charger.clear_overrides(control)
+                    break
+                except charger_errors.HoneydewChargerError as err:
+                    if attempt < _CLEAR_OVERRIDE_ATTEMPTS:
+                        _LOGGER.warning(
+                            "clear_overrides attempt %d/%d failed: %s;"
+                            " retrying",
+                            attempt,
+                            _CLEAR_OVERRIDE_ATTEMPTS,
+                            err,
+                        )
+                        continue
+                    if unwinding:
+                        _LOGGER.warning(
+                            "failed to clear charger override after %d attempts"
+                            " while unwinding: %s",
+                            _CLEAR_OVERRIDE_ATTEMPTS,
+                            err,
+                        )
+                        break
+                    raise
 
 
 def _first_capability_moniker(
@@ -74,6 +167,7 @@ class Battery(Affordance, AsyncLazyReady):
         reboot_affordance: affordances_capable.RebootCapableDevice,
         fuchsia_device_close: affordances_capable.FuchsiaDeviceClose,
         moniker: str | None = None,
+        charger: Callable[[], charger_affordance.Charger] | None = None,
     ) -> None:
         """Initialize Battery affordance.
 
@@ -83,7 +177,10 @@ class Battery(Affordance, AsyncLazyReady):
             fuchsia_controller: Fuchsia Controller transport instance.
             reboot_affordance: Callback registry for reboot events.
             fuchsia_device_close: Callback registry for close events.
-            moniker: Optional explicit component moniker serving `BATTERY_SERVICE`.
+            moniker: Optional explicit component moniker serving
+                `BATTERY_SERVICE`.
+            charger: Optional lazy getter for the peer `Charger` affordance
+                used by `drain()` and `charge()`.
         """
         super().__init__()
         self._device_name: str = device_name
@@ -92,12 +189,20 @@ class Battery(Affordance, AsyncLazyReady):
         self._reboot_affordance = reboot_affordance
         self._fuchsia_device_close = fuchsia_device_close
         self._moniker: str | None = moniker
+        self._charger = charger
         self._proxy: f_battery.BatteryClient | None = None
 
         self.verify_supported()
 
         self._reboot_affordance.register_for_on_device_boot(self.make_ready)
         self._fuchsia_device_close.register_for_on_device_close(self._close)
+
+    def _get_charger(self) -> charger_affordance.Charger:
+        if self._charger is None:
+            raise errors.NotSupportedError(
+                f"Charger affordance is not available on {self._device_name}"
+            )
+        return self._charger()
 
     def verify_supported(self) -> None:
         """Verifies that the Battery affordance is supported on the target device."""
@@ -258,3 +363,187 @@ class Battery(Affordance, AsyncLazyReady):
             return BatteryStatus.from_fidl(res.response.status)
         except (FcTransportStatus, ZxStatus) as err:
             raise HoneydewBatteryError("Transport error during watch") from err
+
+    async def _poll_soc_until(
+        self,
+        *,
+        initial_soc: int,
+        target_soc_percent: int,
+        reached: Callable[[int], bool],
+        poll_interval: datetime.timedelta | None,
+        timeout: datetime.timedelta,
+        on_progress: Callable[[int], None] | None,
+        timeout_error: Callable[[int], Exception],
+        direction: str,
+    ) -> int:
+        last_soc = initial_soc
+        due = deadline.Deadline.from_timeout(timeout)
+        while True:
+            if due.is_due():
+                raise timeout_error(last_soc)
+            delay = _next_poll_delay(
+                last_soc, target_soc_percent, poll_interval
+            )
+            sleep_deadline = due.subdeadline_with_timeout(delay)
+            _LOGGER.info(
+                "%s from %d%% toward %d%%; next poll at %s",
+                direction,
+                last_soc,
+                target_soc_percent,
+                sleep_deadline,
+            )
+            await control_flows.sleep_until_deadline(sleep_deadline)
+            reading = (await self.get_status()).soc_percent
+            if reading is not None:
+                last_soc = reading
+                if on_progress is not None:
+                    on_progress(reading)
+            if reached(last_soc):
+                return last_soc
+
+    async def drain(
+        self,
+        target_soc_percent: int,
+        poll_interval: datetime.timedelta | None = None,
+        timeout: datetime.timedelta = BATTERY_DEFAULT_TIMEOUT,
+        on_progress: Callable[[int], None] | None = None,
+    ) -> int:
+        """Drains the battery via `charger` until SoC <= `target_soc_percent`.
+
+        Applies `OperatingMode.DISCHARGING` through `charger.set_override()`
+        and clears that override in a `finally` block on return, timeout, or
+        error.
+
+        Args:
+            target_soc_percent: Target SoC in `[MIN_DRAIN_SOC_PERCENT, 100]`.
+            poll_interval: Fixed positive delay between battery status polls.
+                When None, scales proportionally to remaining distance to target
+                (`|soc - target| * 30 s`, clamped to `[30 s, 5 m]`).
+            timeout: Positive maximum time to wait for draining.
+            on_progress: Optional callback invoked with each non-None polled SoC
+                sample after the initial check.
+
+        Returns:
+            Final observed integer SoC percentage at or below
+            `target_soc_percent`.
+
+        Raises:
+            BatteryDrainError: If no battery is present, initial SoC is unknown,
+                or draining times out.
+            errors.NotSupportedError: If no charger affordance is available.
+        """
+        if target_soc_percent < MIN_DRAIN_SOC_PERCENT:
+            raise ValueError(
+                f"cannot drain to {target_soc_percent}%, below "
+                f"{MIN_DRAIN_SOC_PERCENT}%"
+            )
+        if target_soc_percent > MAX_CHARGE_SOC_PERCENT:
+            raise ValueError(
+                f"cannot drain to {target_soc_percent}%, above "
+                f"{MAX_CHARGE_SOC_PERCENT}%"
+            )
+        if poll_interval is not None and poll_interval <= datetime.timedelta(0):
+            raise ValueError("poll_interval must be positive")
+        if timeout <= datetime.timedelta(0):
+            raise ValueError("timeout must be positive")
+        initial_status = await self.get_status()
+        if initial_status.present is False:
+            raise BatteryDrainError("no battery is present")
+        initial_soc = initial_status.soc_percent
+        if initial_soc is None:
+            raise BatteryDrainError("the state of charge is unknown")
+        if initial_soc <= target_soc_percent:
+            return initial_soc
+
+        charger = self._get_charger()
+        async with _hold_charger_override(charger, _DISCHARGING_CONTROL):
+            return await self._poll_soc_until(
+                initial_soc=initial_soc,
+                target_soc_percent=target_soc_percent,
+                reached=lambda soc: soc <= target_soc_percent,
+                poll_interval=poll_interval,
+                timeout=timeout,
+                on_progress=on_progress,
+                timeout_error=lambda last_soc: BatteryDrainError(
+                    f"the battery is still at {last_soc}% after "
+                    f"{int(timeout.total_seconds())} s of draining"
+                ),
+                direction="draining",
+            )
+
+    async def charge(
+        self,
+        target_soc_percent: int,
+        poll_interval: datetime.timedelta | None = None,
+        timeout: datetime.timedelta = BATTERY_DEFAULT_TIMEOUT,
+        on_progress: Callable[[int], None] | None = None,
+    ) -> int:
+        """Waits for the battery to charge until SoC >= `target_soc_percent`.
+
+        Clears any lingering `DISCHARGING` debug override, verifies that
+        `charger` is not reporting `online=False` (ignoring
+        `NotSupportedError` when the charger affordance or `DebugService` is
+        unavailable), and polls `self.get_status()` until
+        `soc >= target_soc_percent`. Does not force `OperatingMode.CHARGING` so
+        thermal/governor inhibits stay intact.
+
+        Args:
+            target_soc_percent: Target SoC in `[0, MAX_CHARGE_SOC_PERCENT]`.
+            poll_interval: Fixed positive delay between battery status polls.
+                When None, scales proportionally to remaining distance to target
+                (`|soc - target| * 30 s`, clamped to `[30 s, 5 m]`).
+            timeout: Positive maximum time to wait for charging.
+            on_progress: Optional callback invoked with each non-None polled SoC
+                sample after the initial check.
+
+        Returns:
+            Final observed integer SoC percentage at or above
+            `target_soc_percent`.
+
+        Raises:
+            BatteryChargeError: If no battery is present, initial SoC is unknown,
+                charger is offline, or charging times out.
+        """
+        if not 0 <= target_soc_percent <= MAX_CHARGE_SOC_PERCENT:
+            raise ValueError(
+                f"cannot charge to {target_soc_percent}%, must be in "
+                f"[0, {MAX_CHARGE_SOC_PERCENT}]"
+            )
+        if poll_interval is not None and poll_interval <= datetime.timedelta(0):
+            raise ValueError("poll_interval must be positive")
+        if timeout <= datetime.timedelta(0):
+            raise ValueError("timeout must be positive")
+        initial_status = await self.get_status()
+        if initial_status.present is False:
+            raise BatteryChargeError("no battery is present")
+        initial_soc = initial_status.soc_percent
+        if initial_soc is None:
+            raise BatteryChargeError("the state of charge is unknown")
+        if initial_soc >= target_soc_percent:
+            return initial_soc
+
+        try:
+            charger = self._get_charger()
+        except errors.NotSupportedError:
+            pass
+        else:
+            try:
+                await charger.clear_overrides(_DISCHARGING_CONTROL)
+            except errors.NotSupportedError:
+                pass
+            if (await charger.get_status()).online is False:
+                raise BatteryChargeError("the charger is offline")
+
+        return await self._poll_soc_until(
+            initial_soc=initial_soc,
+            target_soc_percent=target_soc_percent,
+            reached=lambda soc: soc >= target_soc_percent,
+            poll_interval=poll_interval,
+            timeout=timeout,
+            on_progress=on_progress,
+            timeout_error=lambda last_soc: BatteryChargeError(
+                f"the battery is still at {last_soc}% after "
+                f"{int(timeout.total_seconds())} s of charging"
+            ),
+            direction="charging",
+        )

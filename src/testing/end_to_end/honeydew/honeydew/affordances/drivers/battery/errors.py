@@ -29,3 +29,11 @@ class BatteryRequestError(HoneydewBatteryError):
 
 class BatteryDeviceNotFoundError(HoneydewBatteryError):
     """Raised when the battery hardware node is not found on the device."""
+
+
+class BatteryDrainError(HoneydewBatteryError):
+    """Raised when draining the battery fails."""
+
+
+class BatteryChargeError(HoneydewBatteryError):
+    """Raised when charging the battery fails."""

@@ -817,6 +817,14 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
             self.fd_fc_obj.component,
             battery_affordance.BATTERY_SERVICE,
         )
+        self.assertIs(
+            self.fd_fc_obj.battery._get_charger(),
+            self.fd_fc_obj.charger,
+        )
+        mock_find_capability_monikers.assert_any_call(
+            self.fd_fc_obj.component,
+            charger_affordance.CHARGER_SERVICE,
+        )
 
     @mock.patch.object(
         component.Component,
