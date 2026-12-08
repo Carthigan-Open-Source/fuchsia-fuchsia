@@ -1,0 +1,27 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:bind_library.bzl", "bind_library")
+load("//build/bazel/rules/fidl:fidl_library.bzl", "fidl_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+bind_library(
+    name = "fuchsia.usb.test",
+    src = "tests.bind",
+    visibility = ["//src/devices/usb:__subpackages__"],
+    deps = ["//src/devices/bind/fuchsia.usb"],
+)
+
+fidl_library(
+    name = "fuchsia.hardware.usb.virtualbustest",
+    testonly = True,
+    srcs = ["usb-virtualbustest.test.fidl"],
+    enable_rust_next = False,
+    visibility = [
+        "//src/devices/usb:__subpackages__",
+        "//src/starnix/modules/usbfs:__pkg__",
+    ],
+    deps = ["//zircon/vdso/zx"],
+)
