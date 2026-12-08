@@ -523,7 +523,7 @@
              path="third_party/openweave-core"
              remote="https://fuchsia.googlesource.com/third_party/openweave-core"
              gerrithost="https://fuchsia-review.googlesource.com"
-             revision="3b320f7cd61376c4bcf5e9a7ab74a087c587c24f"/>
+             revision="e9e642b5cd1f3701deaff2a2f67b654c72bca671"/>
     <project name="third_party/vboot_reference"
              path="third_party/vboot_reference"
              remote="https://fuchsia.googlesource.com/third_party/vboot_reference"
