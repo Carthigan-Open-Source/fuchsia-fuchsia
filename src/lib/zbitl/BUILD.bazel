@@ -178,7 +178,7 @@ fx_cc_library(
 # preserve the GN `_has_std` gating via raw_attribute.
 # TODO(https://fxbug.dev/587457904): zx currently unconditionally depends on
 # std. Revisit the prospect of enabling this in user.basic.
-# @bazel2gn:raw_attribute:if (!_has_std) { features -= [ "std" ] if (is_fuchsia) { features -= [ "vmo" ] deps -= [ "//sdk/rust/zx" ] } }
+# @bazel2gn:raw_attribute:if (!_has_std) { features -= [ "std" ] if (is_fuchsia) { features -= [ "vmo" ] deps -= [ "//sdk/rust/zx", "//src/lib/fuchsia-runtime" ] } }
 rustc_library(
     name = "zbitl-rs",
     srcs = [
@@ -208,7 +208,10 @@ rustc_library(
         "//sdk/rust/zbi",
         "//third_party/rust_crates/vendor:zerocopy",
     ] + select({
-        "@platforms//os:fuchsia": ["//sdk/rust/zx"],
+        "@platforms//os:fuchsia": [
+            "//sdk/rust/zx",
+            "//src/lib/fuchsia-runtime",
+        ],
         "//conditions:default": [],
     }),
 )

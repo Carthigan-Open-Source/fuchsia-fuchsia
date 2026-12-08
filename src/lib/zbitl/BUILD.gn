@@ -218,13 +218,19 @@ rustc_library("zbitl-rs") {
     "//third_party/rust_crates:zerocopy",
   ]
   if (is_fuchsia) {
-    deps += [ "//sdk/rust/zx" ]
+    deps += [
+      "//sdk/rust/zx",
+      "//src/lib/fuchsia-runtime",
+    ]
   }
   if (!_has_std) {
     features -= [ "std" ]
     if (is_fuchsia) {
       features -= [ "vmo" ]
-      deps -= [ "//sdk/rust/zx" ]
+      deps -= [
+        "//sdk/rust/zx",
+        "//src/lib/fuchsia-runtime",
+      ]
     }
   }
 }
@@ -254,7 +260,10 @@ rustc_test("zbitl-rs_test") {
     "//third_party/rust_crates:zerocopy",
   ]
   if (is_fuchsia) {
-    deps += [ "//sdk/rust/zx" ]
+    deps += [
+      "//sdk/rust/zx",
+      "//src/lib/fuchsia-runtime",
+    ]
   }
   inputs = [
     "tests/data/bad-crc-item.zbi",

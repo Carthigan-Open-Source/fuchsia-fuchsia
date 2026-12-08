@@ -10,6 +10,9 @@ mod std;
 #[cfg(feature = "vmo")]
 mod vmo;
 
+#[cfg(feature = "vmo")]
+pub use vmo::*;
+
 use core::ops::{Deref, DerefMut};
 
 /// Trait representing abstract ZBI storage.

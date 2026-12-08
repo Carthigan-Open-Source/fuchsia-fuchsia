@@ -948,4 +948,33 @@ mod tests {
         assert_eq!(rest, ["nested/B.txt", "nested/again/C.txt"]);
         assert_eq!(it.count(), 2);
     }
+
+    #[cfg(feature = "vmo")]
+    #[test]
+    fn mapped_vmo_storage() {
+        let payload = bootfs_payload();
+        let vmo = zx::Vmo::create(payload.len() as u64).unwrap();
+        vmo.write(&payload, 0).unwrap();
+
+        // SAFETY: `vmo` is an ordinary, fully written VMO whose only handle
+        // is moved into the storage. While `bootfs` lives it is only read
+        // (via `vmo()` below): never modified or shrunk, and never accessed
+        // while a mutable mapping is live.
+        let storage = unsafe { crate::MapOwnedVmo::new(vmo) };
+        let bootfs = Bootfs::new(storage).expect("valid BOOTFS");
+        let root = bootfs.root().expect("root");
+        let files = collect_files(&root);
+        assert_eq!(files.len(), 3);
+        assert_eq!(files[1].name, "nested/B.txt");
+        assert_eq!(files[1].offset, 8192);
+        assert_eq!(files[1].size, B_TXT.len() as u32);
+        // Payloads are offsets for VMO storage; read the contents back.
+        // SAFETY: read-only use, with no mutable mapping live.
+        let vmo = unsafe { bootfs.storage().vmo() };
+        assert_eq!(vmo.read_to_vec::<u8>(files[1].data, files[1].size.into()).unwrap(), B_TXT);
+
+        let nested = root.subdir("nested").unwrap().expect("found");
+        assert_eq!(nested.directory(), "nested");
+        assert_eq!(collect_files(&nested).len(), 2);
+    }
 }

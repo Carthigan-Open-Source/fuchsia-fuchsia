@@ -1289,6 +1289,30 @@ mod tests {
             }
 
             #[test]
+            fn copy_uncompressed_across_page_boundary() {
+                // The second item's payload starts on a page boundary and the
+                // first's spans most of a page; together they exercise source
+                // ranges that do not start page-aligned and ranges that do.
+                let mut src = $src::new(PAGE_BOUNDARY_ZBI);
+                let storage = src.storage();
+                let view = View::new(&storage);
+                let items = view.iter().collect::<Result<Vec<_>, _>>().unwrap();
+                assert_eq!(items.len(), 2);
+
+                let first = &items[0];
+                let mut dst = $dst::new(&vec![0u8; first.header.length as usize]);
+                let mut dest = dst.storage();
+                view.copy_item(first, &mut dest, 0, no_scratch).expect("copy_item succeeded");
+                assert_eq!($dst::contents(&dest), vec![b'X'; first.header.length as usize]);
+
+                let second = &items[1];
+                let mut dst = $dst::new(&vec![0u8; second.header.length as usize]);
+                let mut dest = dst.storage();
+                view.copy_item(second, &mut dest, 0, no_scratch).expect("copy_item succeeded");
+                assert_eq!($dst::contents(&dest), vec![b'Y'; second.header.length as usize]);
+            }
+
+            #[test]
             fn decompress_copy() {
                 let mut src = $src::new(COMPRESSED_ITEM_ZBI);
                 let storage = src.storage();
@@ -2082,6 +2106,175 @@ mod tests {
             use super::*;
 
             generate_raw_copy_tests!(UnownedVmoContext, MutSliceContext);
+        }
+    }
+
+    #[cfg(feature = "vmo")]
+    mod map_owned_vmo {
+        use super::*;
+
+        struct MapOwnedVmoContext(zx::Vmo);
+
+        impl StorageContext for MapOwnedVmoContext {
+            type Storage<'a> = MapOwnedVmo<'static>;
+
+            fn new(bytes: &[u8]) -> Self {
+                let vmo = zx::Vmo::create(bytes.len() as u64).unwrap();
+                if !bytes.is_empty() {
+                    vmo.write(bytes, 0).unwrap();
+                }
+                Self(vmo)
+            }
+
+            fn storage(&mut self) -> Self::Storage<'_> {
+                let size = self.0.get_stream_size().unwrap();
+                let vmo = self
+                    .0
+                    .create_child(zx::VmoChildOptions::SNAPSHOT_AT_LEAST_ON_WRITE, 0, size)
+                    .unwrap();
+                // SAFETY: the child VMO is private to the storage, and the
+                // parent `self.0`, whose pages it may share, is never written
+                // after `Self::new`. The tests only read the child through
+                // other means, and not while a mutable mapping is live.
+                unsafe { MapOwnedVmo::new(vmo) }
+            }
+
+            fn payload_bytes(storage: &MapOwnedVmo<'_>, payload: u64, length: u32) -> Vec<u8> {
+                // SAFETY: read-only use, with no mutable mapping live.
+                unsafe { storage.vmo() }.read_to_vec(payload, length.into()).unwrap()
+            }
+
+            fn contents(storage: &MapOwnedVmo<'_>) -> Vec<u8> {
+                // SAFETY: read-only use, with no mutable mapping live.
+                unsafe { storage.vmo() }.read_to_vec(0, storage.capacity().unwrap().into()).unwrap()
+            }
+        }
+
+        generate_basic_tests!(MapOwnedVmoContext);
+        generate_view_mut_tests!(MapOwnedVmoContext);
+
+        #[test]
+        fn copy_into_read_only_vmo_fails() {
+            let view = View::new(ONE_ITEM_ZBI.as_slice());
+            let item = view.iter().next().unwrap().unwrap();
+
+            let vmo = zx::Vmo::create(16).unwrap();
+            let read_only = vmo.duplicate_handle(zx::Rights::READ | zx::Rights::MAP).unwrap();
+            // SAFETY: `vmo` is not otherwise used while `dest` lives.
+            let mut dest = unsafe { MapOwnedVmo::new(read_only) };
+            assert_eq!(
+                view.copy_item(&item, &mut dest, 0, no_scratch),
+                Err(CopyError::Write { offset: 0, error: zx::Status::ACCESS_DENIED })
+            );
+        }
+
+        #[test]
+        fn bytes_out_of_range_fails() {
+            // `zx_vmar_map` would permit mapping beyond the end of the VMO;
+            // `MapVmo` must not.
+            let vmo = zx::Vmo::create(16).unwrap();
+            let size = vmo.get_size().unwrap() as u32;
+            // SAFETY: `vmo` is not otherwise used while `storage` lives.
+            let mut storage = unsafe { MapOwnedVmo::new(vmo) };
+            assert_eq!(storage.bytes(0, size).map(|b| b.len()), Ok(size as usize));
+            assert_eq!(storage.bytes(size - 1, 2).err(), Some(zx::Status::OUT_OF_RANGE));
+            assert_eq!(storage.bytes(size, 1).err(), Some(zx::Status::OUT_OF_RANGE));
+            assert_eq!(storage.bytes_mut(size - 1, 2).err(), Some(zx::Status::OUT_OF_RANGE));
+        }
+
+        #[test]
+        fn with_vmar() {
+            let view = View::new(ONE_ITEM_ZBI.as_slice());
+            let item = view.iter().next().unwrap().unwrap();
+
+            let page_size = zx::system_get_page_size() as usize;
+            let (vmar, _addr) = fuchsia_runtime::vmar_root_self()
+                .allocate(0, page_size, zx::VmarFlags::CAN_MAP_READ | zx::VmarFlags::CAN_MAP_WRITE)
+                .unwrap();
+
+            let vmo = zx::Vmo::create(16).unwrap();
+            // SAFETY: `vmo` is only accessed through `dest`. `vmar` is a
+            // child of this process's root VMAR, is otherwise unused, and is
+            // not destroyed until `dest` is dropped.
+            let mut dest = unsafe { MapVmo::with_vmar(vmo, vmar.unowned()) };
+            view.copy_item(&item, &mut dest, 5, no_scratch).expect("copy_item succeeded");
+            // SAFETY: read-only use, with no mutable mapping live.
+            assert_eq!(unsafe { dest.vmo() }.read_to_vec::<u8>(5, 11).unwrap(), b"hello world");
+            // All transient mappings were released.
+            drop(dest);
+            // SAFETY: nothing remains mapped in `vmar` by this test.
+            unsafe { vmar.destroy().unwrap() };
+        }
+
+        mod from_slice {
+            use super::*;
+
+            generate_raw_copy_tests!(SliceContext, MapOwnedVmoContext);
+            generate_copy_item_tests!(SliceContext, MapOwnedVmoContext);
+        }
+
+        mod to_slice {
+            use super::*;
+
+            generate_raw_copy_tests!(MapOwnedVmoContext, MutSliceContext);
+            generate_copy_item_tests!(MapOwnedVmoContext, MutSliceContext);
+        }
+    }
+
+    #[cfg(feature = "vmo")]
+    mod map_unowned_vmo {
+        use super::*;
+
+        struct MapUnownedVmoContext(zx::Vmo);
+
+        impl StorageContext for MapUnownedVmoContext {
+            type Storage<'a> = MapUnownedVmo<'a, 'static>;
+
+            fn new(bytes: &[u8]) -> Self {
+                let vmo = zx::Vmo::create(bytes.len() as u64).unwrap();
+                if !bytes.is_empty() {
+                    vmo.write(bytes, 0).unwrap();
+                }
+                Self(vmo)
+            }
+
+            fn storage(&mut self) -> Self::Storage<'_> {
+                // SAFETY: the VMO is private to the context; the tests only
+                // read it through other means, and not while a mutable
+                // mapping is live.
+                unsafe { MapUnownedVmo::new(&self.0) }
+            }
+
+            fn payload_bytes(
+                storage: &MapUnownedVmo<'_, '_>,
+                payload: u64,
+                length: u32,
+            ) -> Vec<u8> {
+                // SAFETY: read-only use, with no mutable mapping live.
+                unsafe { storage.vmo() }.read_to_vec(payload, length.into()).unwrap()
+            }
+
+            fn contents(storage: &MapUnownedVmo<'_, '_>) -> Vec<u8> {
+                // SAFETY: read-only use, with no mutable mapping live.
+                unsafe { storage.vmo() }.read_to_vec(0, storage.capacity().unwrap().into()).unwrap()
+            }
+        }
+
+        generate_basic_tests!(MapUnownedVmoContext);
+        generate_view_mut_tests!(MapUnownedVmoContext);
+
+        mod from_slice {
+            use super::*;
+
+            generate_raw_copy_tests!(SliceContext, MapUnownedVmoContext);
+            generate_copy_item_tests!(SliceContext, MapUnownedVmoContext);
+        }
+
+        mod to_slice {
+            use super::*;
+
+            generate_raw_copy_tests!(MapUnownedVmoContext, MutSliceContext);
+            generate_copy_item_tests!(MapUnownedVmoContext, MutSliceContext);
         }
     }
 }
