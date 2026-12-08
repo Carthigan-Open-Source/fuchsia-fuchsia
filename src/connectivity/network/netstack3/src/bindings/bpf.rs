@@ -1028,7 +1028,7 @@ mod tests {
     use netstack3_core::socket::SocketCookie;
     use netstack3_core::sync::ResourceTokenValue;
     use netstack3_core::testutil::{self, FakeDeviceId, TestIpExt};
-    use packet::{InnerPacketBuilder, NestablePacketBuilder, PacketConstraints, Serializer};
+    use packet::{Buf, NestablePacketBuilder, PacketConstraints, Serializer};
     use packet_formats::ip::{IpPacketBuilder, IpProto};
     use packet_formats::udp::UdpPacketBuilder;
     use std::num::NonZeroU16;
@@ -1327,7 +1327,7 @@ mod tests {
             Some(SRC_PORT),
             DST_PORT,
         )
-        .wrap_body(data.as_slice().into_serializer());
+        .wrap_body(Buf::new(data.clone(), ..));
 
         const UID: u32 = 231;
 

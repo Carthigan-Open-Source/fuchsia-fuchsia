@@ -4041,8 +4041,7 @@ mod tests {
     impl Protocol for Udp {
         const HEADER_SIZE: usize = 8;
 
-        type Serializer<'a, I: FilterIpExt> =
-            Nested<InnerSerializer<&'a [u8], EmptyBuf>, UdpPacketBuilder<I::Addr>>;
+        type Serializer<'a, I: FilterIpExt> = Nested<Buf<Vec<u8>>, UdpPacketBuilder<I::Addr>>;
 
         fn proto<I: IpExt>() -> I::Proto {
             IpProto::Udp.into()
@@ -4056,7 +4055,7 @@ mod tests {
             data: &'a [u8],
         ) -> Self::Serializer<'a, I> {
             UdpPacketBuilder::new(src_ip, dst_ip, Some(src_port), dst_port)
-                .wrap_body(data.into_serializer())
+                .wrap_body(Buf::new(data.to_vec(), ..))
         }
     }
 

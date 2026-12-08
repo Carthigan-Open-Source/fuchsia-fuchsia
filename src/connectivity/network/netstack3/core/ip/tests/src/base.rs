@@ -1228,13 +1228,58 @@ fn test_ip_reassembly_when_forwarding<I: TestIpExt + IpExt>() {
     assert!(net.step().is_idle());
 }
 
+#[derive(Clone, Copy, Debug)]
+enum GsoForwardingProtocol {
+    Tcp,
+    Udp,
+}
+
+fn build_coalesced_gso_frame<I: TestIpExt + IpExt>(
+    proto: GsoForwardingProtocol,
+    src_mac: Mac,
+    dst_mac: Mac,
+    src_ip: I::Addr,
+    dst_ip: I::Addr,
+    src_port: NonZeroU16,
+    dst_port: NonZeroU16,
+    payload: Vec<u8>,
+) -> Buf<Vec<u8>> {
+    match proto {
+        GsoForwardingProtocol::Tcp => Buf::new(payload, ..)
+            .wrap_in(packet_formats::tcp::TcpSegmentBuilder::new(
+                src_ip,
+                dst_ip,
+                src_port,
+                dst_port,
+                1,
+                Some(1),
+                65535,
+            ))
+            .wrap_in(I::PacketBuilder::new(src_ip, dst_ip, 64, IpProto::Tcp.into()))
+            .wrap_in(EthernetFrameBuilder::new(src_mac, dst_mac, I::ETHER_TYPE, 0))
+            .serialize_vec_outer(&mut NetworkSerializationContext::default())
+            .unwrap()
+            .unwrap_b(),
+        GsoForwardingProtocol::Udp => Buf::new(payload, ..)
+            .wrap_in(UdpPacketBuilder::new(src_ip, dst_ip, Some(src_port), dst_port))
+            .wrap_in(I::PacketBuilder::new(src_ip, dst_ip, 64, IpProto::Udp.into()))
+            .wrap_in(EthernetFrameBuilder::new(src_mac, dst_mac, I::ETHER_TYPE, 0))
+            .serialize_vec_outer(&mut NetworkSerializationContext::default())
+            .unwrap()
+            .unwrap_b(),
+    }
+}
+
 #[netstack3_macros::context_ip_bounds(I, FakeBindingsCtx)]
 #[ip_test(I)]
-fn forward_coalesced_gso_tcp<I: TestIpExt + IpExt>() {
+#[test_case(GsoForwardingProtocol::Tcp; "tcp")]
+#[test_case(GsoForwardingProtocol::Udp; "udp")]
+fn forward_coalesced_gso<I: TestIpExt + IpExt>(proto: GsoForwardingProtocol) {
     const GSO_SIZE: u16 = 1000;
-    const NUM_SEGMENTS: u16 = 2;
-    const SEQ_NUM: u32 = 1;
-    const PAYLOAD_BYTE: u8 = 0xAB;
+    const LAST_SEGMENT_LEN: u16 = GSO_SIZE / 2;
+    const NUM_SEGMENTS: u16 = 3;
+    const SRC_PORT: NonZeroU16 = NonZeroU16::new(1234).unwrap();
+    const DST_PORT: NonZeroU16 = NonZeroU16::new(80).unwrap();
 
     let TestAddrs { subnet: _, local_ip: _, local_mac, remote_ip, remote_mac } = I::TEST_ADDRS;
     // The packet comes from a host off the local link and is forwarded to
@@ -1244,24 +1289,20 @@ fn forward_coalesced_gso_tcp<I: TestIpExt + IpExt>() {
     let device_id = assert_matches!(<[_; 1]>::try_from(device_ids), Ok([id]) => id);
     ctx.test_api().set_unicast_forwarding_enabled::<I>(&device_id.clone().into(), true);
 
-    // Construct a coalesced TCP segment carrying `NUM_SEGMENTS` segments'
-    // worth of payload.
-    let payload = vec![PAYLOAD_BYTE; usize::from(NUM_SEGMENTS * GSO_SIZE)];
-    let frame = Buf::new(payload, ..)
-        .wrap_in(packet_formats::tcp::TcpSegmentBuilder::new(
-            *src_ip,
-            *remote_ip,
-            NonZeroU16::new(1234).unwrap(),
-            NonZeroU16::new(80).unwrap(),
-            SEQ_NUM,
-            Some(1),
-            65535,
-        ))
-        .wrap_in(I::PacketBuilder::new(*src_ip, *remote_ip, 64, IpProto::Tcp.into()))
-        .wrap_in(EthernetFrameBuilder::new(*remote_mac, *local_mac, I::ETHER_TYPE, 0))
-        .serialize_vec_outer(&mut NetworkSerializationContext::default())
-        .unwrap()
-        .unwrap_b();
+    // Construct a coalesced packet carrying `NUM_SEGMENTS` segments, the last
+    // of which is shorter than the rest.
+    let payload_len = usize::from((NUM_SEGMENTS - 1) * GSO_SIZE + LAST_SEGMENT_LEN);
+    let payload: Vec<u8> = (0u8..251).cycle().take(payload_len).collect();
+    let frame = build_coalesced_gso_frame::<I>(
+        proto,
+        *remote_mac,
+        *local_mac,
+        *src_ip,
+        *remote_ip,
+        SRC_PORT,
+        DST_PORT,
+        payload.clone(),
+    );
 
     ctx.core_api().device::<EthernetLinkDevice>().receive_frame(
         RecvEthernetFrameMeta {
@@ -1295,8 +1336,48 @@ fn forward_coalesced_gso_tcp<I: TestIpExt + IpExt>() {
     }
     .assert_counters(&ctx.core_ctx(), &device_id.into());
 
-    // The packet is forwarded as `NUM_SEGMENTS` discrete segments.
-    assert_eq!(ctx.bindings_ctx.take_ethernet_frames().len(), usize::from(NUM_SEGMENTS));
+    // The packet is forwarded as `NUM_SEGMENTS` discrete, valid segments that
+    // preserve the original boundaries.
+    let frames = ctx.bindings_ctx.take_ethernet_frames();
+    assert_eq!(frames.len(), usize::from(NUM_SEGMENTS));
+    let mut collected = Vec::new();
+    for (index, (_device, frame)) in frames.into_iter().enumerate() {
+        let mut buf = Buf::new(frame, ..);
+        let _ = buf
+            .parse_with::<_, EthernetFrame<_>>(EthernetFrameLengthCheck::NoCheck)
+            .expect("parse ethernet frame");
+        let _ =
+            buf.parse::<<I as packet_formats::ip::IpExt>::Packet<_>>().expect("parse IP packet");
+        let expected_len =
+            if index == usize::from(NUM_SEGMENTS - 1) { LAST_SEGMENT_LEN } else { GSO_SIZE };
+        match proto {
+            GsoForwardingProtocol::Tcp => {
+                let tcp = buf
+                    .parse_with::<_, packet_formats::tcp::TcpSegment<_>>(
+                        packet_formats::tcp::TcpParseArgs::new(*src_ip, *remote_ip),
+                    )
+                    .expect("parse TCP segment");
+                assert_eq!(tcp.src_port(), SRC_PORT);
+                assert_eq!(tcp.dst_port(), DST_PORT);
+                assert_eq!(tcp.seq_num(), 1 + u32::try_from(index).unwrap() * u32::from(GSO_SIZE));
+                assert_eq!(tcp.body().len(), usize::from(expected_len));
+                collected.extend_from_slice(tcp.body());
+            }
+            GsoForwardingProtocol::Udp => {
+                // Parsing verifies each datagram's length and checksum.
+                let udp = buf
+                    .parse_with::<_, packet_formats::udp::UdpPacket<_>>(
+                        packet_formats::udp::UdpParseArgs::new(*src_ip, *remote_ip),
+                    )
+                    .expect("parse UDP packet");
+                assert_eq!(udp.src_port(), Some(SRC_PORT));
+                assert_eq!(udp.dst_port(), DST_PORT);
+                assert_eq!(udp.body().len(), usize::from(expected_len));
+                collected.extend_from_slice(udp.body());
+            }
+        }
+    }
+    assert_eq!(collected, payload);
 }
 
 #[netstack3_macros::context_ip_bounds(I, FakeBindingsCtx)]
@@ -1360,32 +1441,29 @@ fn deliver_coalesced_tcp_passes_gso_info_to_socket_ingress_filter<I: TestIpExt +
 
 #[netstack3_macros::context_ip_bounds(I, FakeBindingsCtx)]
 #[ip_test(I)]
-fn forward_coalesced_gso_tcp_oversized_segments<I: TestIpExt + IpExt>() {
+#[test_case(GsoForwardingProtocol::Tcp; "tcp")]
+#[test_case(GsoForwardingProtocol::Udp; "udp")]
+fn forward_coalesced_gso_oversized_segments<I: TestIpExt + IpExt>(proto: GsoForwardingProtocol) {
     let fake_config = I::TEST_ADDRS;
     let (mut ctx, device_ids) = FakeCtxBuilder::with_addrs(fake_config.swap()).build();
     let TestAddrs { subnet: _, local_ip, local_mac, remote_ip, remote_mac } = fake_config;
     let device_id = assert_matches!(<[_; 1]>::try_from(device_ids), Ok([id]) => id);
     ctx.test_api().set_unicast_forwarding_enabled::<I>(&device_id.clone().into(), true);
 
-    // Construct a coalesced TCP segment whose segments don't fit the MTU of the
+    // Construct a coalesced packet whose segments don't fit the MTU of the
     // device they're forwarded to: 4000 bytes of payload with gso_size = 2000.
     const GSO_SIZE: u16 = 2000;
     let payload = vec![0xABu8; 2 * usize::from(GSO_SIZE)];
-    let frame = packet::Buf::new(payload, ..)
-        .wrap_in(packet_formats::tcp::TcpSegmentBuilder::new(
-            *remote_ip,
-            *local_ip,
-            NonZeroU16::new(1234).unwrap(),
-            NonZeroU16::new(80).unwrap(),
-            1,
-            Some(1),
-            65535,
-        ))
-        .wrap_in(I::PacketBuilder::new(*remote_ip, *local_ip, 64, IpProto::Tcp.into()))
-        .wrap_in(EthernetFrameBuilder::new(*local_mac, *remote_mac, I::ETHER_TYPE, 0))
-        .serialize_vec_outer(&mut NetworkSerializationContext::default())
-        .unwrap()
-        .unwrap_b();
+    let frame = build_coalesced_gso_frame::<I>(
+        proto,
+        *local_mac,
+        *remote_mac,
+        *remote_ip,
+        *local_ip,
+        NonZeroU16::new(1234).unwrap(),
+        NonZeroU16::new(80).unwrap(),
+        payload,
+    );
 
     ctx.core_api().device::<EthernetLinkDevice>().receive_frame(
         RecvEthernetFrameMeta {
@@ -1473,13 +1551,13 @@ fn forward_coalesced_not_segmentable_sent_whole<I: TestIpExt + IpExt>() {
     const GSO_SIZE: u16 = 1000;
     let payload = vec![0xABu8; 2 * usize::from(GSO_SIZE)];
     let frame = packet::Buf::new(payload, ..)
-        .wrap_in(UdpPacketBuilder::new(
+        .wrap_in(IcmpPacketBuilder::<I, _>::new(
             *remote_ip,
             *local_ip,
-            Some(NonZeroU16::new(1234).unwrap()),
-            NonZeroU16::new(80).unwrap(),
+            IcmpZeroCode,
+            IcmpEchoRequest::new(0, 0),
         ))
-        .wrap_in(I::PacketBuilder::new(*remote_ip, *local_ip, 64, IpProto::Udp.into()))
+        .wrap_in(I::PacketBuilder::new(*remote_ip, *local_ip, 64, I::ICMP_IP_PROTO))
         .wrap_in(EthernetFrameBuilder::new(*local_mac, *remote_mac, I::ETHER_TYPE, 0))
         .serialize_vec_outer(&mut NetworkSerializationContext::default())
         .unwrap()

@@ -18,7 +18,7 @@ use packet::{
     NestablePacketBuilder, NestableSerializer as _, Nested, PacketBuilder, PacketConstraints,
     ParsablePacket as _, SerializationContext, SerializeTarget,
 };
-use packet_formats::ip::{FragmentOffset, IpExt, IpPacket as _, IpProto};
+use packet_formats::ip::{FragmentOffset, IpExt, IpPacket as _, IpProto, Ipv4Proto, Ipv6Proto};
 use packet_formats::ipv4::{
     HDR_PREFIX_LEN, Ipv4Header, Ipv4PacketBuilder, Ipv4PacketBuilderWithOptions,
 };
@@ -27,6 +27,7 @@ use packet_formats::ipv6::{
 };
 use packet_formats::tcp::options::TcpOptionsRef;
 use packet_formats::tcp::{TcpParseArgs, TcpSegment, TcpSegmentBuilderWithOptions};
+use packet_formats::udp::{UdpPacket, UdpPacketBuilder, UdpParseArgs};
 
 use crate::internal::fragmentation::{
     AsFragmentableIpPacketBuilder, FragmentationError, FragmentationIpExt,
@@ -380,12 +381,15 @@ impl<I: GsoIpExt, T: SegmentableIpPacketBuilder<I>> SegmentableIpPacketBuilder<I
 pub enum ParsedForwardedTransport<'a, A: IpAddress> {
     /// A TCP segment header.
     Tcp(TcpSegmentBuilderWithOptions<A, TcpOptionsRef<&'a [u8]>>),
+    /// A UDP header.
+    Udp(UdpPacketBuilder<A>),
 }
 
 impl<A: IpAddress> SegmentableTransportBuilder for ParsedForwardedTransport<'_, A> {
     fn segment_constraints(&self, segment: TransportSegmentInfo) -> PacketConstraints {
         match self {
             Self::Tcp(builder) => builder.segment_constraints(segment),
+            Self::Udp(builder) => builder.segment_constraints(segment),
         }
     }
 
@@ -395,6 +399,7 @@ impl<A: IpAddress> SegmentableTransportBuilder for ParsedForwardedTransport<'_, 
     ) -> <NetworkSerializationContext as SerializationContext>::ContextState {
         match self {
             Self::Tcp(builder) => builder.segment_context_state(segment),
+            Self::Udp(builder) => builder.segment_context_state(segment),
         }
     }
 
@@ -407,6 +412,7 @@ impl<A: IpAddress> SegmentableTransportBuilder for ParsedForwardedTransport<'_, 
     ) {
         match self {
             Self::Tcp(builder) => builder.serialize_segment(segment, context, target, body),
+            Self::Udp(builder) => builder.serialize_segment(segment, context, target, body),
         }
     }
 }
@@ -577,6 +583,36 @@ where
     }
 }
 
+/// Transport protocols supported for software GSO segmentation.
+enum GsoTransportProtocol {
+    Tcp,
+    Udp,
+}
+
+impl GsoTransportProtocol {
+    fn try_from_ip_proto<I: IpExt>(proto: I::Proto) -> Result<Self, GsoError> {
+        let ip_proto = I::map_ip_in(
+            proto,
+            |proto| match proto {
+                Ipv4Proto::Proto(proto) => Some(proto),
+                Ipv4Proto::Icmp | Ipv4Proto::Igmp | Ipv4Proto::Other(_) => None,
+            },
+            |proto| match proto {
+                Ipv6Proto::Proto(proto) => Some(proto),
+                Ipv6Proto::Icmpv6 | Ipv6Proto::NoNextHeader | Ipv6Proto::Other(_) => None,
+            },
+        )
+        .ok_or(GsoError::NotSegmentable)?;
+        match ip_proto {
+            IpProto::Tcp => Ok(Self::Tcp),
+            IpProto::Udp => Ok(Self::Udp),
+            IpProto::Ipv4Encap | IpProto::Ipv6Encap | IpProto::Esp | IpProto::Reserved => {
+                Err(GsoError::NotSegmentable)
+            }
+        }
+    }
+}
+
 /// Creates a segmenter for the IP packet serialized in `packet_bytes`.
 ///
 /// Recovers the builders by parsing the packet, which is only necessary when
@@ -597,31 +633,50 @@ fn segmenter_from_packet_bytes<I: GsoIpExt>(
 > {
     let mut buffer = packet_bytes;
     let packet = <I as IpExt>::Packet::parse(&mut buffer, ()).map_err(|_| GsoError::Parse)?;
-    if packet.proto() != IpProto::Tcp.into() {
-        return Err(GsoError::NotSegmentable);
-    }
+    let proto = GsoTransportProtocol::try_from_ip_proto::<I>(packet.proto())?;
     let (src_ip, dst_ip) = (packet.src_ip(), packet.dst_ip());
-    // Re-slice the IP bytes from `packet_bytes` for TCP parsing because
+    // Re-slice the IP bytes from `packet_bytes` for transport parsing because
     // `packet` is consumed by `try_segmented_packet_builder`.
     let ip_body =
         &packet_bytes[packet.parse_metadata().header_len()..][..packet.parse_metadata().body_len()];
     let ip_builder = I::try_segmented_packet_builder(packet)?;
-    let mut tcp_bytes = ip_body;
+    let (transport_builder, payload) = parse_transport(proto, src_ip, dst_ip, ip_body)?;
+
+    GsoSegmenter::new(ip_builder, transport_builder, payload, gso_info)
+}
+
+/// Parses the transport header and payload from `ip_body`.
+fn parse_transport<A: IpAddress>(
+    proto: GsoTransportProtocol,
+    src_ip: A,
+    dst_ip: A,
+    ip_body: &[u8],
+) -> Result<(ParsedForwardedTransport<'_, A>, &[u8]), GsoError> {
+    let mut transport_bytes = ip_body;
     // GRO produced this packet after verifying the transport-layer checksums of
     // the source packets, so there's no need to verify the checksum of the
     // coalesced packet here.
     let mut parsing_context = NetworkParsingContext::new(ChecksumRxOffloading::FullyOffloaded);
-    let tcp = TcpSegment::parse(
-        &mut tcp_bytes,
-        TcpParseArgs::with_context(src_ip, dst_ip, &mut parsing_context),
-    )
-    .map_err(|_| GsoError::Parse)?;
-    // Just as above, we re-slice the payload bytes here so that we can drop
-    // `tcp` at the end of the function.
-    let payload = &ip_body[tcp.header_len()..];
-    let tcp_builder = ParsedForwardedTransport::Tcp(tcp.into_builder(src_ip, dst_ip));
-
-    GsoSegmenter::new(ip_builder, tcp_builder, payload, gso_info)
+    match proto {
+        GsoTransportProtocol::Tcp => {
+            let tcp = TcpSegment::parse(
+                &mut transport_bytes,
+                TcpParseArgs::with_context(src_ip, dst_ip, &mut parsing_context),
+            )
+            .map_err(|_| GsoError::Parse)?;
+            let (builder, body) = tcp.into_builder_and_body(src_ip, dst_ip);
+            Ok((ParsedForwardedTransport::Tcp(builder), body))
+        }
+        GsoTransportProtocol::Udp => {
+            let udp = UdpPacket::parse(
+                &mut transport_bytes,
+                UdpParseArgs::with_context(src_ip, dst_ip, &mut parsing_context),
+            )
+            .map_err(|_| GsoError::Parse)?;
+            let (builder, body) = udp.into_builder_and_body(src_ip, dst_ip);
+            Ok((ParsedForwardedTransport::Udp(builder), body))
+        }
+    }
 }
 
 /// Where a packet requiring software segmentation came from.
@@ -743,7 +798,7 @@ mod tests {
     use netstack3_base::testutil::{TEST_ADDRS_V4, TEST_ADDRS_V6, TestIpExt};
     use netstack3_filter::{DynTransportSerializer, FilterIpExt};
     use packet::{Buf, ParseBuffer as _, Serializer};
-    use packet_formats::icmp::{IcmpEchoRequest, IcmpPacketBuilder, IcmpZeroCode};
+    use packet_formats::icmp::{IcmpEchoRequest, IcmpIpExt, IcmpPacketBuilder, IcmpZeroCode};
     use packet_formats::ip::{IpPacketBuilder as _, IpProto};
     use packet_formats::ipv4::options::Ipv4Option;
     use packet_formats::ipv6::ext_hdrs::{
@@ -757,7 +812,6 @@ mod tests {
     use packet_formats::tcp::options::{
         TcpOptions as _, TcpOptionsBuilder, TcpSackBlock, TimestampOption,
     };
-    use packet_formats::udp::UdpPacketBuilder;
     use test_case::{test_case, test_matrix};
 
     const SRC_PORT: NonZeroU16 = NonZeroU16::new(1234).unwrap();
@@ -782,12 +836,12 @@ mod tests {
 
     /// Where a [`GsoSegmenter`] under test gets its header templates from.
     #[derive(Clone, Copy, Debug)]
-    enum TcpPacketSource {
+    enum PacketSource {
         /// Parsed from the bytes of a serialized packet, as for packets
         /// coalesced by GRO.
         Bytes,
         /// Borrowed from the builders of a packet that hasn't been serialized,
-        /// as for packets generated by the TCP socket layer.
+        /// as for packets generated by the socket layer.
         Serializer,
         /// Borrowed from the builders of a packet that hasn't been serialized,
         /// through a type-erased [`DynTransportSerializer`].
@@ -875,24 +929,24 @@ mod tests {
     /// Creates a TCP packet carrying `payload` and splits it into
     /// `gso_info`-sized segments, returning each segment serialized.
     fn create_and_segment_tcp_packet<I: TestIpExt + GsoIpExt + FilterIpExt>(
-        source: TcpPacketSource,
+        source: PacketSource,
         payload: &[u8],
         fin: bool,
         psh: bool,
         gso_info: GsoInfo,
     ) -> Vec<Buf<Vec<u8>>> {
         match source {
-            TcpPacketSource::Bytes => {
+            PacketSource::Bytes => {
                 let packet = new_tcp_packet::<I>(payload, fin, psh);
                 collect_segments(
                     segmenter_from_packet_bytes::<I>(&packet, gso_info).expect("create segmenter"),
                 )
             }
-            TcpPacketSource::Serializer => {
+            PacketSource::Serializer => {
                 let serializer = new_tcp_serializer::<I>(payload, fin, psh);
                 collect_segments(serializer.try_segmenter(gso_info).expect("create segmenter"))
             }
-            TcpPacketSource::DynSerializer => {
+            PacketSource::DynSerializer => {
                 // Split `payload` across two discontiguous slices to exercise
                 // `FragmentedPayload` behind `DynTransportSerializer` as well.
                 let mid = payload.len() / 2;
@@ -932,6 +986,34 @@ mod tests {
         segments
     }
 
+    /// Parses the IP header of `buf`, asserting that its fields match what's
+    /// expected for protocol `proto` and segment `index`.
+    fn check_ip_packet<I: TestIpExt>(
+        buf: &mut Buf<Vec<u8>>,
+        proto: IpProto,
+        index: u16,
+        id_mode: Ipv4IdMode,
+    ) {
+        let src_ip = I::TEST_ADDRS.local_ip.get();
+        let dst_ip = I::TEST_ADDRS.remote_ip.get();
+        let packet = buf.parse::<<I as IpExt>::Packet<_>>().expect("parse IP packet");
+        assert_eq!(packet.src_ip(), src_ip);
+        assert_eq!(packet.dst_ip(), dst_ip);
+        assert_eq!(packet.proto(), proto.into());
+        assert_eq!(packet.ttl(), TTL);
+        I::map_ip_in(
+            &packet,
+            |packet| {
+                let expected_id = match id_mode {
+                    Ipv4IdMode::Fixed => 0,
+                    Ipv4IdMode::Incrementing => index,
+                };
+                assert_eq!(packet.id(), expected_id);
+            },
+            |_packet| {},
+        );
+    }
+
     /// Parses `buf` and returns its TCP payload, asserting that the
     /// headers match what's expected of the segment at `index`.
     fn check_tcp_ip_packet<I: TestIpExt>(
@@ -943,24 +1025,7 @@ mod tests {
     ) -> Vec<u8> {
         let src_ip = I::TEST_ADDRS.local_ip.get();
         let dst_ip = I::TEST_ADDRS.remote_ip.get();
-        {
-            let packet = buf.parse::<<I as IpExt>::Packet<_>>().expect("parse IP packet");
-            assert_eq!(packet.src_ip(), src_ip);
-            assert_eq!(packet.dst_ip(), dst_ip);
-            assert_eq!(packet.proto(), IpProto::Tcp.into());
-            assert_eq!(packet.ttl(), TTL);
-            I::map_ip_in(
-                &packet,
-                |packet| {
-                    let expected_id = match id_mode {
-                        Ipv4IdMode::Fixed => 0,
-                        Ipv4IdMode::Incrementing => index,
-                    };
-                    assert_eq!(packet.id(), expected_id);
-                },
-                |_packet| {},
-            );
-        }
+        check_ip_packet::<I>(buf, IpProto::Tcp, index, id_mode);
 
         let tcp = buf
             .parse_with::<_, TcpSegment<_>>(TcpParseArgs::new(src_ip, dst_ip))
@@ -974,16 +1039,37 @@ mod tests {
         tcp.body().to_vec()
     }
 
+    /// Parses `buf` and returns its UDP payload, asserting that the
+    /// headers match what's expected of the datagram at `index`.
+    fn check_udp_datagram<I: TestIpExt>(
+        buf: &mut Buf<Vec<u8>>,
+        index: u16,
+        id_mode: Ipv4IdMode,
+    ) -> Vec<u8> {
+        let src_ip = I::TEST_ADDRS.local_ip.get();
+        let dst_ip = I::TEST_ADDRS.remote_ip.get();
+        check_ip_packet::<I>(buf, IpProto::Udp, index, id_mode);
+
+        // Parsing validates each datagram's length and checksum.
+        let udp = buf
+            .parse_with::<_, UdpPacket<_>>(UdpParseArgs::new(src_ip, dst_ip))
+            .expect("parse UDP packet");
+        assert_eq!(udp.src_port(), Some(SRC_PORT));
+        assert_eq!(udp.dst_port(), DST_PORT);
+        assert!(udp.checksummed());
+        udp.body().to_vec()
+    }
+
     #[ip_test(I)]
     #[test_matrix(
-        [TcpPacketSource::Bytes, TcpPacketSource::Serializer, TcpPacketSource::DynSerializer],
+        [PacketSource::Bytes, PacketSource::Serializer, PacketSource::DynSerializer],
         [Ipv4IdMode::Incrementing, Ipv4IdMode::Fixed],
         [LAST_SEGMENT_LEN, usize::from(GSO_SIZE.get())],
         [true, false],
         [true, false]
     )]
     fn segments_tcp_packet<I: TestIpExt + GsoIpExt + FilterIpExt>(
-        source: TcpPacketSource,
+        source: PacketSource,
         id_mode: Ipv4IdMode,
         last_segment_len: usize,
         fin: bool,
@@ -1018,10 +1104,94 @@ mod tests {
         assert_eq!(collected, payload);
     }
 
+    /// Returns a serializer for a UDP datagram carrying `payload`, shaped like
+    /// the one the UDP socket layer hands to the IP socket layer.
+    fn new_udp_transport_serializer<I: TestIpExt>(
+        payload: &[u8],
+    ) -> Nested<Buf<Vec<u8>>, UdpPacketBuilder<I::Addr>> {
+        let src_ip = I::TEST_ADDRS.local_ip.get();
+        let dst_ip = I::TEST_ADDRS.remote_ip.get();
+        Buf::new(payload.to_vec(), ..).wrap_in(UdpPacketBuilder::new(
+            src_ip,
+            dst_ip,
+            Some(SRC_PORT),
+            DST_PORT,
+        ))
+    }
+
+    /// Creates a UDP packet carrying `payload` and splits it into
+    /// `gso_info`-sized datagrams, returning each one serialized.
+    fn create_and_segment_udp_packet<I: TestIpExt + GsoIpExt + FilterIpExt>(
+        source: PacketSource,
+        payload: &[u8],
+        gso_info: GsoInfo,
+    ) -> Vec<Buf<Vec<u8>>> {
+        let src_ip = I::TEST_ADDRS.local_ip.get();
+        let dst_ip = I::TEST_ADDRS.remote_ip.get();
+        let ip_builder = I::PacketBuilder::new(src_ip, dst_ip, TTL, IpProto::Udp.into());
+        let mut transport = new_udp_transport_serializer::<I>(payload);
+        match source {
+            PacketSource::Bytes => {
+                let packet = transport
+                    .wrap_in(ip_builder)
+                    .serialize_vec_outer(&mut NetworkSerializationContext::default())
+                    .map_err(|(err, _serializer)| err)
+                    .expect("serialize packet")
+                    .unwrap_b()
+                    .into_inner();
+                collect_segments(
+                    segmenter_from_packet_bytes::<I>(&packet, gso_info).expect("create segmenter"),
+                )
+            }
+            PacketSource::Serializer => {
+                let serializer = transport.wrap_in(ip_builder);
+                collect_segments(serializer.try_segmenter(gso_info).expect("create segmenter"))
+            }
+            PacketSource::DynSerializer => {
+                let serializer =
+                    DynTransportSerializer::<I>::new(&mut transport).wrap_in(ip_builder);
+                collect_segments(serializer.try_segmenter(gso_info).expect("create segmenter"))
+            }
+        }
+    }
+
+    #[ip_test(I)]
+    #[test_matrix(
+        [PacketSource::Bytes, PacketSource::Serializer, PacketSource::DynSerializer],
+        [Ipv4IdMode::Incrementing, Ipv4IdMode::Fixed],
+        [LAST_SEGMENT_LEN, usize::from(GSO_SIZE.get())]
+    )]
+    fn segments_udp_packet<I: TestIpExt + GsoIpExt + FilterIpExt>(
+        source: PacketSource,
+        id_mode: Ipv4IdMode,
+        last_segment_len: usize,
+    ) {
+        let payload =
+            test_payload((NUM_SEGMENTS - 1) * usize::from(GSO_SIZE.get()) + last_segment_len);
+        let mut segments =
+            create_and_segment_udp_packet::<I>(source, &payload, gso_info::<I>(id_mode));
+        let num_segments = segments.len();
+        assert_eq!(num_segments, NUM_SEGMENTS);
+
+        let mut collected = Vec::new();
+        for (index, segment) in segments.iter_mut().enumerate() {
+            let last = index == num_segments - 1;
+            let body = check_udp_datagram::<I>(segment, u16::try_from(index).unwrap(), id_mode);
+            assert_eq!(
+                body.len(),
+                if last { last_segment_len } else { usize::from(GSO_SIZE.get()) }
+            );
+            collected.extend_from_slice(&body);
+        }
+        assert_eq!(collected, payload);
+    }
+
     #[ip_test(I)]
     #[test_case(false; "concrete")]
     #[test_case(true; "dyn")]
-    fn rejects_non_tcp_serializer<I: TestIpExt + GsoIpExt + FilterIpExt>(dyn_serializer: bool) {
+    fn rejects_non_tcp_or_udp_serializer<I: TestIpExt + GsoIpExt + FilterIpExt>(
+        dyn_serializer: bool,
+    ) {
         let payload = test_payload(PAYLOAD_LEN);
         let src_ip = I::TEST_ADDRS.local_ip.get();
         let dst_ip = I::TEST_ADDRS.remote_ip.get();
@@ -1045,11 +1215,11 @@ mod tests {
     }
 
     #[ip_test(I)]
-    #[test_case(TcpPacketSource::Bytes; "bytes")]
-    #[test_case(TcpPacketSource::Serializer; "serializer")]
-    #[test_case(TcpPacketSource::DynSerializer; "dyn_serializer")]
+    #[test_case(PacketSource::Bytes; "bytes")]
+    #[test_case(PacketSource::Serializer; "serializer")]
+    #[test_case(PacketSource::DynSerializer; "dyn_serializer")]
     fn segments_advance_sequence_numbers<I: TestIpExt + GsoIpExt + FilterIpExt>(
-        source: TcpPacketSource,
+        source: PacketSource,
     ) {
         let payload = test_payload(PAYLOAD_LEN);
         let fin = false;
@@ -1080,12 +1250,17 @@ mod tests {
     }
 
     #[ip_test(I)]
-    fn rejects_non_tcp<I: TestIpExt + GsoIpExt>() {
+    fn rejects_non_tcp_or_udp<I: TestIpExt + GsoIpExt + IcmpIpExt>() {
         let src_ip = I::TEST_ADDRS.local_ip.get();
         let dst_ip = I::TEST_ADDRS.remote_ip.get();
         let packet = Buf::new(test_payload(PAYLOAD_LEN), ..)
-            .wrap_in(UdpPacketBuilder::new(src_ip, dst_ip, Some(SRC_PORT), DST_PORT))
-            .wrap_in(I::PacketBuilder::new(src_ip, dst_ip, TTL, IpProto::Udp.into()))
+            .wrap_in(IcmpPacketBuilder::<I, _>::new(
+                src_ip,
+                dst_ip,
+                IcmpZeroCode,
+                IcmpEchoRequest::new(1, 2),
+            ))
+            .wrap_in(I::PacketBuilder::new(src_ip, dst_ip, TTL, I::ICMP_IP_PROTO))
             .serialize_vec_outer(&mut NetworkSerializationContext::default())
             .map_err(|(err, _serializer)| err)
             .expect("serialize packet")

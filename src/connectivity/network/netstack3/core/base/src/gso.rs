@@ -57,6 +57,19 @@ where
     }
 }
 
+impl<A, P> MaybeSegmentableTransportSerializer for Nested<P, UdpPacketBuilder<A>>
+where
+    A: IpAddress,
+    P: SegmentablePayload,
+{
+    type Builder = UdpPacketBuilder<A>;
+    type Payload = P;
+
+    fn try_as_segmentable(&self) -> Option<(&Self::Builder, &Self::Payload)> {
+        Some((self.outer(), self.inner()))
+    }
+}
+
 /// A dyn-compatible equivalent of [`MaybeSegmentableTransportSerializer`].
 pub trait DynamicMaybeSegmentableTransportSerializer {
     /// Returns dyn references to the transport header template and the payload
@@ -99,8 +112,6 @@ macro_rules! impl_not_segmentable_transport_serializer {
     };
 }
 
-// TODO(https://fxbug.dev/566314871): Support UDP GSO.
-impl_not_segmentable_transport_serializer!([S, A: IpAddress] Nested<S, UdpPacketBuilder<A>>);
 impl_not_segmentable_transport_serializer!(
     [S, I: IcmpIpExt, M: IcmpMessage<I>] Nested<S, IcmpPacketBuilder<I, M>>
 );
@@ -192,6 +203,36 @@ impl<A: IpAddress, O: InnerPacketBuilder + Clone> SegmentableTransportBuilder
             prefix_builder.fin(false);
         }
         builder.serialize(context, target, body)
+    }
+}
+
+impl<A: IpAddress> SegmentableTransportBuilder for UdpPacketBuilder<A> {
+    // Datagram headers don't differ from the template at all, so the header's
+    // layout is unchanged.
+    fn segment_constraints(&self, _segment: TransportSegmentInfo) -> PacketConstraints {
+        NestablePacketBuilder::constraints(self)
+    }
+
+    // Datagram headers don't differ from the template at all, so checksum
+    // handling is unchanged.
+    fn segment_context_state(
+        &self,
+        _segment: TransportSegmentInfo,
+    ) -> <NetworkSerializationContext as SerializationContext>::ContextState {
+        PacketBuilder::<NetworkSerializationContext>::context_state(self)
+    }
+
+    fn serialize_segment(
+        &self,
+        _segment: TransportSegmentInfo,
+        context: &mut NetworkSerializationContext,
+        target: &mut SerializeTarget<'_>,
+        body: FragmentedBytesMut<'_, '_>,
+    ) {
+        // Each segment is an independent datagram. The length and checksum are
+        // computed from the segment's body at serialization time, so no header
+        // fields need to be updated.
+        self.serialize(context, target, body)
     }
 }
 

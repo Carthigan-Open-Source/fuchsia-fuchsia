@@ -277,6 +277,17 @@ impl<B: SplitByteSlice> UdpPacket<B> {
         }
     }
 
+    /// Consumes this packet and returns a builder with the same header contents
+    /// alongside the packet body.
+    pub fn into_builder_and_body<A: IpAddress>(
+        self,
+        src_ip: A,
+        dst_ip: A,
+    ) -> (UdpPacketBuilder<A>, B) {
+        let builder = self.builder(src_ip, dst_ip);
+        (builder, self.body)
+    }
+
     /// Consumes this packet and constructs a [`Serializer`] with the same
     /// contents.
     ///

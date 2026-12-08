@@ -625,21 +625,23 @@ impl<B: SplitByteSlice> TcpSegment<B> {
         [self.hdr_prefix.as_bytes(), self.options.bytes(), &self.body]
     }
 
-    /// Consumes this segment and constructs a builder with the same contents.
+    /// Consumes this segment and returns a builder with the same header
+    /// contents alongside the segment body.
     ///
     /// Unlike [`TcpSegment::builder`], the returned builder's options borrow
-    /// from `B` rather than from `self`, so the builder can outlive this
-    /// `TcpSegment`.
-    pub fn into_builder<A: IpAddress>(
+    /// from `B` rather than from `self`, so the builder and body can both
+    /// outlive this `TcpSegment`.
+    pub fn into_builder_and_body<A: IpAddress>(
         self,
         src_ip: A,
         dst_ip: A,
-    ) -> TcpSegmentBuilderWithOptions<A, TcpOptionsRef<B>> {
-        let Self { hdr_prefix, options, body: _ } = self;
-        TcpSegmentBuilderWithOptions {
+    ) -> (TcpSegmentBuilderWithOptions<A, TcpOptionsRef<B>>, B) {
+        let Self { hdr_prefix, options, body } = self;
+        let builder = TcpSegmentBuilderWithOptions {
             prefix_builder: hdr_prefix.deref().builder(src_ip, dst_ip),
             options,
-        }
+        };
+        (builder, body)
     }
 
     /// Consumes this segment and constructs a [`Serializer`] with the same
