@@ -14,6 +14,7 @@ ffx_plugin("ffx_debug_plugin") {
     "connect:ffx_debug_connect",
     "core:ffx_debug_core",
     "crash:ffx_debug_crash",
+    "dump:ffx_debug_dump",
     "fidlcat:ffx_debug_fidlcat",
     "limbo:ffx_debug_limbo",
     "symbol-index:ffx_debug_symbol_index",
@@ -60,6 +61,7 @@ group("tests") {
     # Plugins migrated to Bazel define standalone unit test targets that are
     # not aggregated by `:ffx_debug_plugin_tests`.
     "connect:tests",
+    "dump:tests",
     "limbo:tests",
   ]
 }
