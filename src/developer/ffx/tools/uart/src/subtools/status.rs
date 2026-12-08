@@ -10,6 +10,7 @@ use crate::sys::is_driver_running;
 use ffx_config::EnvironmentContext;
 use ffx_writer::{ToolIO, VerifiedMachineWriter};
 use fho::{FfxMain, FfxTool, Result, user_error};
+use safe_string::TermSafe;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::io::Read as _;
@@ -177,7 +178,10 @@ fn fetch_daemon_metrics(
                     ));
                 }
             }
-            return Err(user_error!("Daemon is not running for target '{}'", target));
+            return Err(user_error!(
+                "Daemon is not running for target '{}'",
+                TermSafe::from_str_escaped(target)
+            ));
         }
     };
 
@@ -230,19 +234,26 @@ fn print_status_report(
     writer: &mut VerifiedMachineWriter<ConnectionStatusInfo>,
     info: &ConnectionStatusInfo,
 ) -> Result<()> {
-    writer.print(format!("Connection Status for target '{}':\n", info.target))?;
-    writer.print(format!("  Target ID:           {}\n", info.target_id))?;
+    let nodename = info.nodename.as_deref().map(TermSafe::from_str_escaped);
+    let serial = info.serial.as_deref().map(TermSafe::from_str_escaped);
+    writer.print(format!(
+        "Connection Status for target '{}':\n",
+        TermSafe::from_str_escaped(&info.target)
+    ))?;
+    writer.print(format!(
+        "  Target ID:           {}\n",
+        TermSafe::from_str_escaped(&info.target_id)
+    ))?;
     writer.print(format!("  Daemon PID:          {}\n", info.pid))?;
+    writer
+        .print(format!("  Node Name:           {}\n", nodename.as_deref().unwrap_or("Unknown")))?;
+    writer.print(format!("  Serial Number:       {}\n", serial.as_deref().unwrap_or("Unknown")))?;
     writer.print(format!(
-        "  Node Name:           {}\n",
-        info.nodename.as_deref().unwrap_or("Unknown")
+        "  Log File:            {}\n",
+        TermSafe::from_str_escaped(&info.log_file)
     ))?;
-    writer.print(format!(
-        "  Serial Number:       {}\n",
-        info.serial.as_deref().unwrap_or("Unknown")
-    ))?;
-    writer.print(format!("  Log File:            {}\n", info.log_file))?;
-    writer.print(format!("  Status:              {}\n", info.status))?;
+    writer
+        .print(format!("  Status:              {}\n", TermSafe::from_str_escaped(&info.status)))?;
     writer.print(format!("  Active Protocol:     {}\n", info.active_protocol))?;
     writer.print(format!("  Estimated RTT:       {} ms\n", info.estimated_rtt_ms))?;
     writer.print(format!("  Retransmissions:     {}\n", info.retransmissions))?;
@@ -253,10 +264,7 @@ fn print_status_report(
     writer.print(format!("  Last Write Activity: {}\n", info.last_write_activity))?;
     writer.print(format!("  Queue Backlog:       {} messages\n", info.outgoing_queue_len))?;
     if let Some(err) = &info.last_target_error {
-        writer.print(format!(
-            "  Last Target Error:   {}\n",
-            safe_string::TermSafe::from_str_escaped(err)
-        ))?;
+        writer.print(format!("  Last Target Error:   {}\n", TermSafe::from_str_escaped(err)))?;
     }
 
     if info.is_stalled {
@@ -479,5 +487,69 @@ mod tests {
         writer.try_print_schema().expect("schema printing should succeed");
         let schema_output = buffers.stdout.into_string();
         assert!(schema_output.contains("ConnectionStatusInfo"));
+    }
+
+    fn test_status_info() -> ConnectionStatusInfo {
+        ConnectionStatusInfo {
+            target: "/dev/ttyUSB0".to_string(),
+            target_id: "6fa7dcf897145d2e".to_string(),
+            pid: 1234,
+            nodename: None,
+            serial: None,
+            log_file: "/path/to/log".to_string(),
+            status: "Connected".to_string(),
+            baud: None,
+            active_protocol: "ResendSP".to_string(),
+            estimated_rtt_ms: 0,
+            retransmissions: 0,
+            checksum_errors: 0,
+            connection_drops: 0,
+            handshake_failures: 0,
+            last_read_activity: "Never".to_string(),
+            last_write_activity: "Never".to_string(),
+            last_read_timestamp_ms: 0,
+            last_write_timestamp_ms: 0,
+            outgoing_queue_len: 0,
+            is_stalled: false,
+            last_target_error: None,
+        }
+    }
+
+    #[fuchsia::test]
+    fn test_print_status_report_escapes_control_characters() {
+        let info = ConnectionStatusInfo {
+            target: "tgt\x1b[31m\nfake".to_string(),
+            target_id: "id\x07".to_string(),
+            nodename: Some("node\x1b[2J\nforged-日本語".to_string()),
+            serial: Some("ser\r\u{009b}31m\x7f".to_string()),
+            log_file: "/path/\x1blog".to_string(),
+            status: "Error\r\nboom".to_string(),
+            ..test_status_info()
+        };
+        let buffers = ffx_writer::TestBuffers::default();
+        let mut writer = VerifiedMachineWriter::<ConnectionStatusInfo>::new_test(None, &buffers);
+        print_status_report(&mut writer, &info).expect("print_status_report should succeed");
+        let output = buffers.stdout.into_string();
+        assert!(
+            !output.chars().any(|c| c.is_control() && c != '\n'),
+            "unexpected control character in output: {output:?}"
+        );
+        assert!(output.contains("Connection Status for target 'tgt\\u{1b}[31m\\nfake':\n"));
+        assert!(output.contains("  Target ID:           id\\u{7}\n"));
+        assert!(output.contains("  Node Name:           node\\u{1b}[2J\\nforged-日本語\n"));
+        assert!(output.contains("  Serial Number:       ser\\r\\u{9b}31m\\u{7f}\n"));
+        assert!(output.contains("  Log File:            /path/\\u{1b}log\n"));
+        assert!(output.contains("  Status:              Error\\r\\nboom\n"));
+
+        // Verify machine JSON serialization retains raw unescaped control characters.
+        let json_buf = ffx_writer::TestBuffers::default();
+        let mut json_writer = VerifiedMachineWriter::<ConnectionStatusInfo>::new_test(
+            Some(ffx_writer::Format::Json),
+            &json_buf,
+        );
+        json_writer.machine(&info).expect("machine output should succeed");
+        let parsed: ConnectionStatusInfo =
+            serde_json::from_str(&json_buf.stdout.into_string()).expect("valid json");
+        assert_eq!(parsed, info);
     }
 }
