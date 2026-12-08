@@ -56,6 +56,7 @@ const MENU_ACTIVE_BG_COLOR: Color = Color { r: 0, g: 156, b: 100, a: 255 };
 const MENU_SELECTED_COLOR: Color = Color::white();
 const LOG_COLOR: Color = Color { r: 196, g: 196, b: 196, a: 255 };
 const LOG_BOTTOM_MARGIN: f32 = 10.0;
+const SIDELOAD_FAILED_WARNING: &str = "WARNING: Previous installation has failed.";
 const SIDELOAD_TIMEOUT: zx::MonotonicDuration = zx::MonotonicDuration::from_minutes(5);
 const CONSECUTIVE_POWER_KEYS_FOR_REBOOT: u8 = 7;
 
@@ -427,6 +428,15 @@ impl RecoveryViewAssistant {
                     .set(PowerKeyRebootState::Enabled { consecutive_power_keys: 0 });
                 self.restore_main_menu();
             }
+            RecoveryMessages::SideloadDone { update_succeeded } => {
+                if let Some(succeeded) = update_succeeded {
+                    self.main_menu
+                        .set_message((!succeeded).then(|| SIDELOAD_FAILED_WARNING.to_string()));
+                }
+                self.power_key_reboot_state
+                    .set(PowerKeyRebootState::Enabled { consecutive_power_keys: 0 });
+                self.restore_main_menu();
+            }
             RecoveryMessages::Sideload { auto_reboot } => {
                 let view_sender = self.view_sender.clone();
                 let sideload_request_sender = Arc::clone(&self.sideload_request_sender);
@@ -434,7 +444,7 @@ impl RecoveryViewAssistant {
                 let svc_dir = Arc::clone(&self.svc_dir);
                 let power_key_reboot_state = Rc::clone(&self.power_key_reboot_state);
                 self.spawn_task(async move {
-                    if let Err(e) = run_sideload(
+                    let update_succeeded = match run_sideload(
                         auto_reboot,
                         &view_sender,
                         &sideload_request_sender,
@@ -444,13 +454,16 @@ impl RecoveryViewAssistant {
                     )
                     .await
                     {
-                        log::error!("{e:#}");
-                        view_sender.queue_message(RecoveryMessages::Log(format!("{e:#}")));
-                    }
+                        Ok(update_succeeded) => update_succeeded,
+                        Err(e) => {
+                            log_error(&view_sender, e);
+                            None
+                        }
+                    };
                     Some(if auto_reboot {
                         RecoveryMessages::Shutdown { action: ShutdownAction::Reboot }
                     } else {
-                        RecoveryMessages::TaskDone
+                        RecoveryMessages::SideloadDone { update_succeeded }
                     })
                 });
             }
@@ -956,11 +969,22 @@ enum RecoveryMessages {
     ReplaceLastLog(String),
     TaskResult { id: u64, message: Box<RecoveryMessages> },
     TaskDone,
+    SideloadDone { update_succeeded: Option<bool> },
     Shutdown { action: ShutdownAction },
     Sideload { auto_reboot: bool },
     WipeData,
 }
 
+fn log_error(view_sender: &ViewSender, error: Error) {
+    log::error!("{error:#}");
+    view_sender.queue_message(RecoveryMessages::Log(format!("{error:#}")));
+}
+
+/// Runs an ADB sideload session.
+///
+/// Returns `Ok(Some(true))` if an update succeeded, `Ok(Some(false))` if applying the update
+/// failed, `Ok(None)` if no update was attempted (for example, waiting for a package timed out),
+/// or `Err` if entering ADB sideload mode failed.
 async fn run_sideload(
     auto_reboot: bool,
     view_sender: &ViewSender,
@@ -968,7 +992,7 @@ async fn run_sideload(
     exposed_dir: Arc<vfs::directory::simple::Simple>,
     svc_dir: Arc<vfs::directory::simple::Simple>,
     power_key_reboot_state: &Cell<PowerKeyRebootState>,
-) -> Result<(), Error> {
+) -> Result<Option<bool>, Error> {
     let (sender, receiver) = oneshot::channel();
     *sideload_request_sender.lock() = Some(sender);
 
@@ -977,43 +1001,49 @@ async fn run_sideload(
             .context("Failed to connect to adb StateController")?;
     set_adb_system_type(&state_controller, fadb::SystemType::Sideload).await?;
 
-    let update_result: Result<(), Error> = async {
-        let UpdaterRequest::Update { manifest_url, responder } = receiver
-            .err_into()
-            .on_timeout(SIDELOAD_TIMEOUT, || {
-                anyhow::bail!("Timed out waiting for sideload package.")
-            })
-            .await?;
-        power_key_reboot_state.set(PowerKeyRebootState::Disabled);
+    let update_succeeded = match receiver
+        .err_into::<Error>()
+        .on_timeout(SIDELOAD_TIMEOUT, || anyhow::bail!("Timed out waiting for sideload package."))
+        .await
+    {
+        Ok(UpdaterRequest::Update { manifest_url, responder }) => {
+            power_key_reboot_state.set(PowerKeyRebootState::Disabled);
 
-        let result = update::apply_update(&manifest_url, view_sender, exposed_dir, svc_dir)
-            .await
-            .context("Failed to apply update");
-        if let Err(e) = responder.send() {
-            log::error!("Error sending response for Update: {e:?}");
-        }
-        result
-    }
-    .await;
-
-    match update_result {
-        Ok(()) => {
-            view_sender.queue_message(RecoveryMessages::Log("Successfully applied update!".into()));
+            let result = update::apply_update(&manifest_url, view_sender, exposed_dir, svc_dir)
+                .await
+                .context("Failed to apply update");
+            if let Err(e) = responder.send() {
+                log::error!("Error sending response for Update: {e:?}");
+            }
+            match result {
+                Ok(()) => {
+                    view_sender.queue_message(RecoveryMessages::Log(
+                        "Successfully applied update!".into(),
+                    ));
+                    Some(true)
+                }
+                Err(e) => {
+                    log_error(view_sender, e);
+                    Some(false)
+                }
+            }
         }
         Err(e) => {
-            log::error!("{e:#}");
-            view_sender.queue_message(RecoveryMessages::Log(format!("{e:#}")));
+            log_error(view_sender, e);
+            None
         }
-    }
+    };
 
     if !auto_reboot {
         // Give adb sideload sometime to shutdown the server and send the
         // "sideload done" message before we set the system type which will
         // reset adb.
         fasync::Timer::new(std::time::Duration::from_millis(100)).await;
-        set_adb_system_type(&state_controller, fadb::SystemType::Recovery).await?;
+        if let Err(e) = set_adb_system_type(&state_controller, fadb::SystemType::Recovery).await {
+            log_error(view_sender, e);
+        }
     }
-    Ok(())
+    Ok(update_succeeded)
 }
 
 async fn run_updater_service(

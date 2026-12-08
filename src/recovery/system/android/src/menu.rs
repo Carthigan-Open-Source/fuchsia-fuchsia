@@ -72,6 +72,10 @@ impl Menu {
         self.message.as_deref()
     }
 
+    pub fn set_message(&mut self, message: Option<String>) {
+        self.message = message;
+    }
+
     pub fn current_item(&self) -> &MenuItem {
         &self.items[self.current_index]
     }

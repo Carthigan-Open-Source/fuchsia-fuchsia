@@ -524,8 +524,8 @@ impl TestEnv {
     // Wait for `system_recovery` to drop its `StateController` proxy after `run_sideload`
     // finishes `SetSystemType(Recovery)`. Because `system_recovery` runs on Carnelian's
     // single-threaded executor with no `.await` between that drop and queueing
-    // `RecoveryMessages::TaskDone`, any input report sent afterwards is queued strictly after
-    // `TaskDone`.
+    // `RecoveryMessages::SideloadDone`, any input report sent afterwards is queued strictly after
+    // `SideloadDone`.
     async fn wait_for_adb_state_controller_closed(&mut self) {
         match self.adb_event_receiver.next().await.expect("wait for adb state controller closed") {
             AdbEvent::Closed => {}
@@ -627,7 +627,7 @@ async fn test_wipe_data_failure_returns_to_menu() {
 }
 
 #[fuchsia::test]
-async fn test_power_up_after_task_done_does_not_reboot() {
+async fn test_power_up_after_sideload_done_does_not_reboot() {
     let mut env =
         TestEnvBuilder::new().recovery_args("--sideload\n").hold_blob_mount().build().await;
 
@@ -636,7 +636,7 @@ async fn test_power_up_after_task_done_does_not_reboot() {
     let update_future = env.updater_proxy().update("https://fuchsia.com/ota_manifest");
     let mount_responder = env.wait_for_blob_mount_request().await;
 
-    // Hold Power down while sideload is running, then release after `TaskDone` restores the
+    // Hold Power down while sideload is running, then release after `SideloadDone` restores the
     // main menu at "Reboot system now".
     env.set_pressed_buttons(vec![finput::ConsumerControlButton::Power]).await;
 
@@ -707,7 +707,7 @@ async fn test_sideload_from_menu() {
     env.flush_recovery_executor().await;
     assert!(env.reboot_receiver.try_recv().is_err());
 
-    // `TaskDone` returns directly to the main menu with cursor still on
+    // `SideloadDone` returns directly to the main menu with cursor still on
     // "Apply update from ADB" (index 3); move up three times to "Reboot system now" (index 0).
     env.press_button(finput::ConsumerControlButton::VolumeUp).await;
     env.press_button(finput::ConsumerControlButton::VolumeUp).await;
@@ -808,7 +808,7 @@ async fn test_sideload_timeout_from_menu() {
     assert_eq!(env.mount_called(), 0);
     assert!(env.reboot_receiver.try_recv().is_err());
 
-    // `TaskDone` returns directly to the main menu with cursor still on
+    // `SideloadDone` returns directly to the main menu with cursor still on
     // "Apply update from ADB" (index 3); move up three times to "Reboot system now" (index 0).
     env.press_button(finput::ConsumerControlButton::VolumeUp).await;
     env.press_button(finput::ConsumerControlButton::VolumeUp).await;
@@ -858,7 +858,7 @@ async fn test_power_button_count_resets_on_other_button() {
     }
 
     // Time out the sideload wait to prove the sideload task was not cancelled by a premature
-    // reboot. `TaskDone` returns directly to the main menu; navigate to Sideload, reset the
+    // reboot. `SideloadDone` returns directly to the main menu; navigate to Sideload, reset the
     // power-key count with VolumeDown, and verify 7 consecutive Power presses do reboot.
     let fake_clock = env.fake_clock_control();
     fast_forward_fake_clock(&fake_clock).await;
