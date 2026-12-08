@@ -3,11 +3,14 @@
 # found in the LICENSE file.
 
 import asyncio
+import contextlib
 import enum
+import errno
 import logging
 import os
 import signal
 import socket
+import stat
 import subprocess
 import time
 from collections.abc import Callable
@@ -16,7 +19,7 @@ from typing import Final
 
 from fx_cmd.lib import FxCmd
 from pydantic import ValidationError
-from shared import cleanup
+from shared import cleanup, session
 from shared.protocol import PROTOCOL_VERSION, Response, serialize
 from shared.protocol.hello import HelloRequest
 from shared.protocol.start import StartRequest
@@ -263,18 +266,107 @@ def _wait_and_cleanup_proc(
         )
 
 
+def _stat_socket_id(socket_path: Path) -> tuple[int, int] | None:
+    """Returns (st_dev, st_ino) if socket_path is currently a real socket."""
+    try:
+        st = os.lstat(socket_path)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except OSError as err:
+        if err.errno in (errno.ELOOP, errno.ENAMETOOLONG):
+            return None
+        raise
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISSOCK(st.st_mode):
+        return None
+    return (st.st_dev, st.st_ino)
+
+
+def _unlink_stale_session_socket(
+    socket_path: Path,
+    *,
+    build_runtime_dir: Path,
+    expected_socket_id: tuple[int, int] | None,
+) -> bool:
+    """Unlinks a stale session socket under lock; returns True if dir cleanup may proceed."""
+    if not os.path.isdir(str(build_runtime_dir)) or os.path.islink(
+        str(socket_path.parent)
+    ):
+        return False
+    with contextlib.ExitStack() as stack:
+        try:
+            stack.enter_context(session.runtime_lock(build_runtime_dir))
+        except (FileNotFoundError, NotADirectoryError):
+            return False
+        except OSError as err:
+            if err.errno in (errno.ELOOP, errno.ENAMETOOLONG):
+                return False
+            raise
+        socket_state = session.inspect_session_socket(
+            socket_path, build_runtime_dir
+        )
+        if socket_state == "invalid":
+            return False
+        if socket_state == "socket":
+            if (
+                expected_socket_id is not None
+                and _stat_socket_id(socket_path) != expected_socket_id
+            ):
+                return False
+            if session.is_unix_socket_live(socket_path):
+                return False
+            socket_path.unlink(missing_ok=True)
+        return True
+
+
+def _cleanup_failed_session_socket(socket_path: Path) -> None:
+    """Unlinks a failed session's stale socket under lock and removes empty dir."""
+    if _unlink_stale_session_socket(
+        socket_path,
+        build_runtime_dir=session.get_build_dir_runtime_dir(),
+        expected_socket_id=None,
+    ):
+        session.cleanup_session_dir(socket_path)
+
+
+def _is_live_target_socket(socket_path: Path) -> bool:
+    """Returns True when session socket_path currently has an active listener."""
+    build_runtime_dir = session.get_build_dir_runtime_dir()
+    if (
+        session.inspect_session_socket(socket_path, build_runtime_dir)
+        != "socket"
+    ):
+        return False
+    return session.is_unix_socket_live(socket_path)
+
+
 class DaemonManager:
     def __init__(
         self,
-        socket_path: Path = UDS_PATH,
+        socket_path: Path | None = None,
         port: int | None = None,
         connect_to_existing: bool = False,
         startup_timeout: float = _DEFAULT_STARTUP_TIMEOUT_SECS,
         spawn_fn: Callable[[int], subprocess.Popen[bytes]] | None = None,
+        session_id: str | None = None,
         *,
         reuse_existing_daemon: bool | None = None,
     ) -> None:
-        self.socket_path = socket_path
+        normalized_session_id = session.normalize_session_id(session_id)
+        if session_id is not None and normalized_session_id is None:
+            raise ValueError("Session ID cannot be empty.")
+        if socket_path is not None and normalized_session_id is not None:
+            raise ValueError("Cannot specify both socket_path and session_id.")
+
+        if normalized_session_id is not None:
+            self._use_legacy_uds = False
+            self.session_id: str | None = normalized_session_id
+            self.socket_path: Path = session.get_daemon_socket_path(
+                normalized_session_id
+            )
+        else:
+            self._use_legacy_uds = True
+            self.session_id = None
+            self.socket_path = UDS_PATH if socket_path is None else socket_path
         self.port = port
         self.connect_to_existing = connect_to_existing
         self.reuse_existing_daemon = (
@@ -285,6 +377,13 @@ class DaemonManager:
         self.startup_timeout = startup_timeout
         self.spawn_fn = spawn_fn
         self._proc: subprocess.Popen[bytes] | None = None
+
+    def _is_target_socket_live(self) -> bool:
+        if self._use_legacy_uds:
+            return isinstance(
+                self.socket_path, Path
+            ) and session.is_unix_socket_live(self.socket_path)
+        return _is_live_target_socket(self.socket_path)
 
     async def do_handshake_and_connect(
         self, timeout: float | None = None
@@ -304,6 +403,15 @@ class DaemonManager:
             DaemonConnectionError: If connection to the socket fails unexpectedly.
             DaemonHandshakeError: If the handshake protocol or version check fails.
         """
+        if not self._use_legacy_uds:
+            build_runtime_dir = session.get_build_dir_runtime_dir()
+            if (
+                session.inspect_session_socket(
+                    self.socket_path, build_runtime_dir
+                )
+                != "socket"
+            ):
+                return None
         handshake_timeout = min(
             _HANDSHAKE_TIMEOUT_SECS,
             self.startup_timeout if timeout is None else timeout,
@@ -379,7 +487,17 @@ class DaemonManager:
         self, timeout: float | None = None, *, connect: bool = True
     ) -> None:
         """Sends a StartRequest to the already running daemon, optionally connecting to DAP."""
-        if not self.socket_path.exists():
+        if self._use_legacy_uds:
+            socket_ready = self.socket_path.exists()
+        else:
+            build_runtime_dir = session.get_build_dir_runtime_dir()
+            socket_ready = (
+                session.inspect_session_socket(
+                    self.socket_path, build_runtime_dir
+                )
+                == "socket"
+            )
+        if not socket_ready:
             raise DaemonConnectionError(
                 f"Daemon socket not found at {self.socket_path}. Is it running?"
             )
@@ -391,11 +509,30 @@ class DaemonManager:
         args = ["zxdb-daemon"]
         if self.port is not None:
             args.extend(["--port", str(self.port)])
+        if self.session_id is not None:
+            args.append(f"--session-id={self.session_id}")
+            if runtime_dir := os.environ.get(
+                "ZXDB_CLI_RUNTIME_DIR", ""
+            ).strip():
+                args.append(f"--runtime-dir={runtime_dir}")
 
         os.set_inheritable(write_fd, True)
         args.append(f"--ready-fd={write_fd}")
 
         command_line = fx_cmd.command_line(*args)
+
+        if (
+            self.session_id is not None
+            and (xdg_root := session.get_valid_xdg_runtime_dir()) is not None
+        ):
+            return subprocess.Popen(
+                command_line,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+                pass_fds=[write_fd],
+                env=os.environ | {"XDG_RUNTIME_DIR": str(xdg_root)},
+            )
 
         return subprocess.Popen(
             command_line,
@@ -495,6 +632,19 @@ class DaemonManager:
                     resp.message or "Failed to initialize session"
                 )
 
+            if (
+                not self._use_legacy_uds
+                and isinstance(resp.body, dict)
+                and isinstance(raw_sid := resp.body.get("session_id"), str)
+                and (resp_sid := session.normalize_session_id(raw_sid))
+                is not None
+                and resp_sid != self.session_id
+            ):
+                raise DaemonConnectionError(
+                    f"Daemon at {self.socket_path} reported mismatched "
+                    f"session_id '{resp_sid}' (expected '{self.session_id}')"
+                )
+
             return resp
         except TimeoutError:
             raise DaemonConnectionError(
@@ -512,6 +662,56 @@ class DaemonManager:
                 except Exception:
                     pass
 
+    async def _prepare_target_session(self, *, deadline: float) -> bool:
+        """Handles an existing socket before spawn; returns True if reused."""
+        if self._use_legacy_uds:
+            if not self.socket_path.exists():
+                return False
+            build_runtime_dir = None
+            probed_socket_id = None
+        else:
+            build_runtime_dir = session.get_build_dir_runtime_dir(
+                ensure_exists=True
+            )
+            socket_state = session.inspect_session_socket(
+                self.socket_path, build_runtime_dir
+            )
+            if socket_state == "invalid":
+                raise PermissionError(
+                    f"Invalid session socket path {self.socket_path}."
+                )
+            if socket_state != "socket":
+                return False
+            probed_socket_id = _stat_socket_id(self.socket_path)
+
+        handshake_result = await self.do_handshake_and_connect(
+            timeout=_remaining_budget(deadline, _HANDSHAKE_TIMEOUT_SECS)
+        )
+        if handshake_result is True:
+            if self.reuse_existing_daemon:
+                await self.connect_to_running_daemon(
+                    timeout=_remaining_budget(deadline),
+                    connect=self.connect_to_existing,
+                )
+                return True
+            raise DaemonAlreadyRunningError(
+                f"Daemon socket already exists at {self.socket_path}"
+            )
+        if self._use_legacy_uds:
+            self.socket_path.unlink(missing_ok=True)
+        elif probed_socket_id is not None:
+            assert build_runtime_dir is not None
+            await asyncio.to_thread(
+                _unlink_stale_session_socket,
+                self.socket_path,
+                build_runtime_dir=build_runtime_dir,
+                expected_socket_id=probed_socket_id,
+            )
+            await asyncio.to_thread(
+                session.cleanup_session_dir, self.socket_path
+            )
+        return False
+
     async def start(self) -> subprocess.Popen[bytes] | None:
         """Starts the daemon process or connects to an existing one.
 
@@ -522,35 +722,18 @@ class DaemonManager:
         deadline = time.monotonic() + max(self.startup_timeout, 0.0)
         read_fd = -1
         write_fd = -1
-        proc = None
+        proc: subprocess.Popen[bytes] | None = None
         startup_success = False
 
         try:
-            # 1. Handle existing socket
-            if self.socket_path.exists():
-                handshake_result = await self.do_handshake_and_connect(
-                    timeout=_remaining_budget(deadline, _HANDSHAKE_TIMEOUT_SECS)
-                )
+            if await self._prepare_target_session(deadline=deadline):
+                startup_success = True
+                return None
 
-                if handshake_result is True:
-                    if self.reuse_existing_daemon:
-                        await self.connect_to_running_daemon(
-                            timeout=_remaining_budget(deadline),
-                            connect=self.connect_to_existing,
-                        )
-                        return None
-                    raise DaemonAlreadyRunningError(
-                        f"Daemon socket already exists at {self.socket_path}"
-                    )
-                else:
-                    # handshake_result is None: socket exists but is stale
-                    self.socket_path.unlink(missing_ok=True)
-
-            # 2. Start a new daemon process
             _remaining_budget(deadline)
             read_fd, write_fd = os.pipe()
 
-            if self.spawn_fn:
+            if self.spawn_fn is not None:
                 proc = self.spawn_fn(write_fd)
             else:
                 proc = self._spawn_daemon_process(write_fd)
@@ -558,21 +741,43 @@ class DaemonManager:
             os.close(write_fd)
             write_fd = -1
 
-            # Wait for daemon to signal readiness
-            await self._wait_for_ready_signal(
-                read_fd, timeout=_remaining_budget(deadline)
-            )
+            try:
+                await self._wait_for_ready_signal(
+                    read_fd, timeout=_remaining_budget(deadline)
+                )
+            except DaemonCrashError as err:
+                if self._is_target_socket_live():
+                    if not self.reuse_existing_daemon:
+                        raise DaemonAlreadyRunningError(
+                            f"Daemon socket already exists at {self.socket_path}"
+                        ) from err
+                    if (
+                        await self.do_handshake_and_connect(
+                            timeout=_remaining_budget(
+                                deadline, _HANDSHAKE_TIMEOUT_SECS
+                            )
+                        )
+                        is True
+                    ):
+                        await self.connect_to_running_daemon(
+                            timeout=_remaining_budget(deadline),
+                            connect=self.connect_to_existing,
+                        )
+                        await _await_process_cleanup(proc)
+                        startup_success = True
+                        return None
+                raise
 
-            # Verify handshake
-            handshake_result = await self.do_handshake_and_connect(
-                timeout=_remaining_budget(deadline, _HANDSHAKE_TIMEOUT_SECS)
-            )
-            if handshake_result is not True:
+            if (
+                await self.do_handshake_and_connect(
+                    timeout=_remaining_budget(deadline, _HANDSHAKE_TIMEOUT_SECS)
+                )
+                is not True
+            ):
                 raise DaemonHandshakeError(
                     "Daemon started but failed to respond to handshake in time."
                 )
 
-            # Send StartRequest to establish the session
             await self._send_start_request(timeout=_remaining_budget(deadline))
 
             startup_success = True
@@ -595,14 +800,55 @@ class DaemonManager:
                 try:
                     await _await_process_cleanup(proc)
                 finally:
-                    try:
-                        self.socket_path.unlink(missing_ok=True)
-                    except OSError as e:
-                        _LOGGER.warning(
-                            "Failed to unlink daemon socket %s: %s",
-                            self.socket_path,
-                            e,
+                    if self._use_legacy_uds:
+                        try:
+                            if not (
+                                isinstance(self.socket_path, Path)
+                                and session.is_unix_socket_live(
+                                    self.socket_path
+                                )
+                            ):
+                                self.socket_path.unlink(missing_ok=True)
+                        except OSError as e:
+                            _LOGGER.warning(
+                                "Failed to unlink daemon socket %s: %s",
+                                self.socket_path,
+                                e,
+                            )
+                    else:
+                        socket_cleanup_task = asyncio.create_task(
+                            asyncio.to_thread(
+                                _cleanup_failed_session_socket,
+                                self.socket_path,
+                            )
                         )
+                        await cleanup.await_shielded_cleanup(
+                            socket_cleanup_task,
+                            _LOGGER,
+                            f"Failed to unlink daemon socket {self.socket_path}",
+                        )
+
+    def _unlink_stopped_socket(
+        self,
+        build_runtime_dir: Path | None,
+        probed_socket_id: tuple[int, int] | None,
+    ) -> None:
+        try:
+            if self._use_legacy_uds:
+                self.socket_path.unlink(missing_ok=True)
+            elif probed_socket_id is not None:
+                assert build_runtime_dir is not None
+                _unlink_stale_session_socket(
+                    self.socket_path,
+                    build_runtime_dir=build_runtime_dir,
+                    expected_socket_id=probed_socket_id,
+                )
+        except OSError as exc:
+            _LOGGER.warning(
+                "Failed to unlink daemon socket %s: %s",
+                self.socket_path,
+                exc,
+            )
 
     def stop_sync(self, timeout: float = _STOP_GRACE_PERIOD_SECS) -> None:
         """Stops the daemon cooperatively over UDS, escalating to SIGTERM/SIGKILL if needed.
@@ -636,9 +882,25 @@ class DaemonManager:
         graceful_ipc_succeeded = False
         stale_socket = False
         ipc_error: Exception | None = None
+        active_exc = False
+        build_runtime_dir: Path | None = None
+        probed_socket_id: tuple[int, int] | None = None
+        should_probe = False
 
         try:
-            if self.socket_path.exists():
+            if self._use_legacy_uds:
+                should_probe = self.socket_path.exists()
+            else:
+                build_runtime_dir = session.get_build_dir_runtime_dir()
+                should_probe = (
+                    session.inspect_session_socket(
+                        self.socket_path, build_runtime_dir
+                    )
+                    == "socket"
+                )
+                if should_probe:
+                    probed_socket_id = _stat_socket_id(self.socket_path)
+            if should_probe:
                 try:
                     graceful_ipc_succeeded = _send_stop_ipc(
                         self.socket_path, deadline
@@ -646,6 +908,9 @@ class DaemonManager:
                     stale_socket = not graceful_ipc_succeeded
                 except Exception as exc:
                     ipc_error = exc
+        except BaseException:
+            active_exc = True
+            raise
         finally:
             if self._proc is not None:
                 try:
@@ -660,17 +925,36 @@ class DaemonManager:
                 finally:
                     self._proc = None
 
-        if had_proc or graceful_ipc_succeeded or stale_socket:
-            try:
-                self.socket_path.unlink(missing_ok=True)
-            except OSError as exc:
-                _LOGGER.warning(
-                    "Failed to unlink daemon socket %s: %s",
-                    self.socket_path,
-                    exc,
+            if should_probe and (
+                had_proc or graceful_ipc_succeeded or stale_socket
+            ):
+                self._unlink_stopped_socket(build_runtime_dir, probed_socket_id)
+            post_state = (
+                session.inspect_session_socket(
+                    self.socket_path, build_runtime_dir
                 )
-        elif ipc_error is not None and self.socket_path.exists():
-            raise ipc_error
+                if not self._use_legacy_uds and build_runtime_dir is not None
+                else "invalid"
+            )
+            if not self._use_legacy_uds and (
+                post_state == "missing" or had_proc
+            ):
+                try:
+                    session.cleanup_session_dir(self.socket_path)
+                except Exception:
+                    if not active_exc:
+                        raise
+            if (
+                not active_exc
+                and not had_proc
+                and ipc_error is not None
+                and (
+                    self.socket_path.exists()
+                    if self._use_legacy_uds
+                    else post_state == "socket"
+                )
+            ):
+                raise ipc_error
 
     async def stop(self, timeout: float = _STOP_GRACE_PERIOD_SECS) -> None:
         """Asynchronously delegates daemon shutdown to `stop_sync(timeout)`.

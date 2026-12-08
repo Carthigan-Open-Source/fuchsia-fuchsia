@@ -23,6 +23,7 @@ py_library(
     deps = [
         "//scripts/debug/zxdb_cli/shared:cleanup_lib",
         "//scripts/debug/zxdb_cli/shared:protocol_lib",
+        "//scripts/debug/zxdb_cli/shared:session_lib",
         "//scripts/lib/fx_cmd",
     ],
 )
@@ -37,5 +38,8 @@ host_py_test(
     name = "daemon_manager_test",
     srcs = ["tests/test_manager.py"],
     main = "tests/test_manager.py",
-    deps = [":daemon_manager"],
+    deps = [
+        ":daemon_manager",
+        "//scripts/debug/zxdb_cli/shared:session_lib",
+    ],
 )

@@ -15,7 +15,7 @@ import tempfile
 import threading
 import types
 import unittest
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Iterator
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -23,6 +23,7 @@ from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import daemon_manager.manager as manager_mod
 from daemon_manager import (
+    UDS_PATH,
     DaemonAlreadyRunningError,
     DaemonConnectionError,
     DaemonCrashError,
@@ -31,7 +32,65 @@ from daemon_manager import (
     DaemonStartupTimeoutError,
 )
 from daemon_manager.manager import _cleanup_process, _send_signal_and_wait
+from shared import session
 from shared.protocol import PROTOCOL_VERSION
+
+
+def _create_stale_unix_socket(socket_path: Path) -> None:
+    socket_path.parent.mkdir(parents=True, exist_ok=True)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.bind(str(socket_path))
+
+
+@contextlib.asynccontextmanager
+async def _run_unix_daemon_server(
+    socket_path: Path,
+    *,
+    session_id: str | None = None,
+    received_commands: list[str] | None = None,
+) -> AsyncIterator[asyncio.AbstractServer]:
+    socket_path.parent.mkdir(parents=True, exist_ok=True)
+
+    async def handle_client(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        try:
+            while line := await reader.readline():
+                payload = json.loads(line.decode("utf-8"))
+                cmd = payload.get("command")
+                if received_commands is not None and isinstance(cmd, str):
+                    received_commands.append(cmd)
+                body: dict[str, object]
+                if cmd == "hello":
+                    body = {"protocol_version": PROTOCOL_VERSION}
+                elif cmd == "start" and session_id is not None:
+                    body = {"session_id": session_id}
+                else:
+                    body = {}
+                writer.write(
+                    (json.dumps({"success": True, "body": body}) + "\n").encode(
+                        "utf-8"
+                    )
+                )
+                await writer.drain()
+                if cmd == "stop":
+                    server.close()
+                    break
+        finally:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
+
+    server = await asyncio.start_unix_server(
+        handle_client, path=str(socket_path)
+    )
+    try:
+        yield server
+    finally:
+        server.close()
+        await server.wait_closed()
 
 
 def spawn_fake_daemon(write_fd: int) -> subprocess.Popen[bytes]:
@@ -124,6 +183,20 @@ def _make_mock_popen(
         mock_proc.returncode = returncode
     mock_proc.poll.return_value = poll_return
     return mock_proc
+
+
+@contextlib.contextmanager
+def _isolated_runtime_env() -> Iterator[Path]:
+    with tempfile.TemporaryDirectory(dir="/tmp") as tmp_dir:
+        with mock.patch.dict(
+            os.environ,
+            {
+                "ZXDB_CLI_RUNTIME_DIR": tmp_dir,
+                "FUCHSIA_BUILD_DIR_FROM_FX": "/out/default",
+            },
+            clear=True,
+        ):
+            yield Path(tmp_dir)
 
 
 class TestDaemonManager(unittest.IsolatedAsyncioTestCase):
@@ -1873,6 +1946,304 @@ class TestDaemonManager(unittest.IsolatedAsyncioTestCase):
                     with self.assertRaises(DaemonAlreadyRunningError):
                         await manager.start()
                     mock_connect_running.assert_not_called()
+
+    def test_init_session_id_validation_and_socket_resolution(self) -> None:
+        """Tests session_id validation, conflict rejection, and socket path resolution."""
+        with self.assertRaises(ValueError):
+            DaemonManager(socket_path=Path("/tmp/a.sock"), session_id="s1")
+        for blank in ("", "   "):
+            with self.subTest(blank=blank), self.assertRaises(ValueError):
+                DaemonManager(session_id=blank)
+
+        default_mgr = DaemonManager()
+        self.assertIsNone(default_mgr.session_id)
+        self.assertEqual(default_mgr.socket_path, UDS_PATH)
+
+        with _isolated_runtime_env():
+            session_mgr = DaemonManager(session_id=" my-sess ")
+            self.assertEqual(session_mgr.session_id, "my-sess")
+            self.assertEqual(
+                session_mgr.socket_path,
+                session.get_daemon_socket_path("my-sess"),
+            )
+
+    @mock.patch.object(manager_mod, "FxCmd", autospec=True, spec_set=True)
+    @mock.patch.object(manager_mod, "subprocess", autospec=True, spec_set=True)
+    def test_spawn_daemon_process_forwards_session_runtime_and_xdg_env(
+        self, mock_subprocess: mock.Mock, mock_fx_cmd_cls: mock.Mock
+    ) -> None:
+        """Tests --session-id, --runtime-dir, and XDG_RUNTIME_DIR forwarding."""
+
+        def fake_command_line(*args: str) -> list[str]:
+            return ["fx", *args]
+
+        mock_fx_cmd = mock_fx_cmd_cls.return_value
+        mock_fx_cmd.command_line.side_effect = fake_command_line
+        r_fd, w_fd = os.pipe()
+        self.addCleanup(os.close, r_fd)
+        self.addCleanup(os.close, w_fd)
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "ZXDB_CLI_RUNTIME_DIR": "/tmp/rt",
+                "FUCHSIA_XDG_RUNTIME_DIR_FROM_FX": "/tmp/xdg",
+            },
+            clear=True,
+        ):
+            DaemonManager(port=1234, session_id="s1")._spawn_daemon_process(
+                w_fd
+            )
+            mock_fx_cmd.command_line.assert_called_with(
+                "zxdb-daemon",
+                "--port",
+                "1234",
+                "--session-id=s1",
+                "--runtime-dir=/tmp/rt",
+                f"--ready-fd={w_fd}",
+            )
+            self.assertEqual(
+                mock_subprocess.Popen.call_args.kwargs["env"][
+                    "XDG_RUNTIME_DIR"
+                ],
+                "/tmp/xdg",
+            )
+
+        mock_fx_cmd.command_line.reset_mock()
+        with _isolated_runtime_env():
+            manager_s2 = DaemonManager(session_id="s2")
+        with mock.patch.dict(os.environ, {}, clear=True):
+            manager_s2._spawn_daemon_process(w_fd)
+            mock_fx_cmd.command_line.assert_called_with(
+                "zxdb-daemon", "--session-id=s2", f"--ready-fd={w_fd}"
+            )
+
+    async def test_start_rejects_invalid_session_socket_path(self) -> None:
+        """Tests that start() raises PermissionError when session path is a symlink."""
+        with _isolated_runtime_env() as tmp_dir:
+            outside = tmp_dir / "outside"
+            outside.mkdir()
+            build_dir = session.get_build_dir_runtime_dir(ensure_exists=True)
+            (build_dir / "bad-sess").symlink_to(outside)
+            mock_spawn = mock.Mock()
+            manager = DaemonManager(session_id="bad-sess", spawn_fn=mock_spawn)
+            with self.assertRaises(PermissionError):
+                await manager.start()
+            mock_spawn.assert_not_called()
+
+    async def test_start_unlinks_stale_session_socket_and_protects_mismatched_or_live(
+        self,
+    ) -> None:
+        """Tests locked stale-socket unlinking, inode-mismatch guard, and live protection."""
+        with _isolated_runtime_env():
+            build_dir = session.get_build_dir_runtime_dir(ensure_exists=True)
+            sock_path = session.get_daemon_socket_path("stale-sess")
+            _create_stale_unix_socket(sock_path)
+            stale_id = manager_mod._stat_socket_id(sock_path)
+            self.assertIsNotNone(stale_id)
+
+            # Inode mismatch: concurrent replacement during lstat aborts unlink.
+            orig_lstat = os.lstat
+            replaced = False
+
+            def swap_on_lstat(path: Any, *args: Any, **kwargs: Any) -> Any:
+                nonlocal replaced
+                if not replaced and Path(path) == sock_path:
+                    replaced = True
+                    replacement = sock_path.with_name("replacement.sock")
+                    _create_stale_unix_socket(replacement)
+                    replacement.replace(sock_path)
+                return orig_lstat(path, *args, **kwargs)
+
+            with mock.patch.object(manager_mod, "os", wraps=os) as mock_os:
+                mock_os.lstat.side_effect = swap_on_lstat
+                self.assertFalse(
+                    manager_mod._unlink_stale_session_socket(
+                        sock_path,
+                        build_runtime_dir=build_dir,
+                        expected_socket_id=stale_id,
+                    )
+                )
+            self.assertTrue(sock_path.exists())
+
+            # Stale socket is unlinked before spawn; live socket is protected.
+            unlinked_before_spawn = False
+
+            def check_unlinked(_wfd: int) -> subprocess.Popen[bytes]:
+                nonlocal unlinked_before_spawn
+                unlinked_before_spawn = not sock_path.exists()
+                raise RuntimeError("stop after unlinking")
+
+            with self.assertRaisesRegex(RuntimeError, "stop after unlinking"):
+                await DaemonManager(
+                    session_id="stale-sess", spawn_fn=check_unlinked
+                ).start()
+            self.assertTrue(unlinked_before_spawn)
+
+            async with _run_unix_daemon_server(
+                sock_path, session_id="stale-sess"
+            ):
+                live_id = manager_mod._stat_socket_id(sock_path)
+                self.assertFalse(
+                    manager_mod._unlink_stale_session_socket(
+                        sock_path,
+                        build_runtime_dir=build_dir,
+                        expected_socket_id=live_id,
+                    )
+                )
+                self.assertTrue(sock_path.exists())
+
+    @mock.patch.object(
+        manager_mod, "_cleanup_process", autospec=True, spec_set=True
+    )
+    async def test_start_bind_race_daemon_crash_error(
+        self, mock_cleanup: mock.Mock
+    ) -> None:
+        """Tests DaemonCrashError bind-race handling for reuse_existing_daemon=False and True."""
+        with _isolated_runtime_env():
+            sock_path = session.get_daemon_socket_path("race-sess")
+            async with _run_unix_daemon_server(
+                sock_path, session_id="race-sess"
+            ):
+                for reuse in (False, True):
+                    with self.subTest(reuse_existing_daemon=reuse):
+                        mock_cleanup.reset_mock()
+                        mock_proc = _make_mock_popen()
+                        manager = DaemonManager(
+                            session_id="race-sess",
+                            connect_to_existing=reuse,
+                            reuse_existing_daemon=reuse,
+                            spawn_fn=lambda _wfd: mock_proc,
+                        )
+                        with mock.patch.object(
+                            manager,
+                            "_prepare_target_session",
+                            autospec=True,
+                            return_value=False,
+                        ):
+                            if reuse:
+                                self.assertIsNone(await manager.start())
+                            else:
+                                with self.assertRaises(
+                                    DaemonAlreadyRunningError
+                                ):
+                                    await manager.start()
+                        mock_cleanup.assert_called_once_with(mock_proc)
+                        self.assertTrue(sock_path.exists())
+
+    @mock.patch.object(
+        manager_mod, "_cleanup_process", autospec=True, spec_set=True
+    )
+    async def test_start_shielded_failure_cleanup_session_and_legacy_live_guard(
+        self, mock_cleanup: mock.Mock
+    ) -> None:
+        """Tests shielded cancellation cleanup in session mode and live-socket guards."""
+        with _isolated_runtime_env() as tmp_dir:
+            sock_path = session.get_daemon_socket_path("cancel-sess")
+            cleanup_entered, release_cleanup = self._configure_blocking_cleanup(
+                mock_cleanup
+            )
+            ready_written = asyncio.Event()
+            mock_proc = _make_mock_popen()
+
+            def spawn_with_stale_sock(write_fd: int) -> subprocess.Popen[bytes]:
+                _create_stale_unix_socket(sock_path)
+                os.write(write_fd, b"1")
+                ready_written.set()
+                return mock_proc
+
+            manager = DaemonManager(
+                session_id="cancel-sess", spawn_fn=spawn_with_stale_sock
+            )
+            async with self._cancelled_start_during_handshake(
+                manager, ready_written, cleanup_entered, release_cleanup
+            ) as start_task:
+                start_task.cancel()
+                release_cleanup.set()
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.wait_for(start_task, timeout=1.0)
+            self.assertFalse(sock_path.exists())
+            self.assertFalse(sock_path.parent.exists())
+
+            mock_cleanup.side_effect = None
+            for mgr, target_sock in (
+                (
+                    DaemonManager(
+                        session_id="live-sess", spawn_fn=lambda _wfd: mock_proc
+                    ),
+                    session.get_daemon_socket_path("live-sess"),
+                ),
+                (
+                    DaemonManager(
+                        socket_path=tmp_dir / "legacy.sock",
+                        spawn_fn=lambda _wfd: mock_proc,
+                    ),
+                    tmp_dir / "legacy.sock",
+                ),
+            ):
+                async with _run_unix_daemon_server(target_sock):
+                    with mock.patch.object(
+                        mgr,
+                        "_prepare_target_session",
+                        autospec=True,
+                        return_value=False,
+                    ), self.assertRaises(DaemonAlreadyRunningError):
+                        await mgr.start()
+                    self.assertTrue(target_sock.exists())
+
+    async def test_send_start_request_rejects_mismatched_session_id(
+        self,
+    ) -> None:
+        """Tests _send_start_request validates returned session_id against self.session_id."""
+        with _isolated_runtime_env():
+            sock_path = session.get_daemon_socket_path("expected-sess")
+            async with _run_unix_daemon_server(
+                sock_path, session_id="other-sess"
+            ):
+                manager = DaemonManager(session_id="expected-sess")
+                with self.assertRaisesRegex(
+                    DaemonConnectionError, "mismatched session_id"
+                ):
+                    await manager._send_start_request(timeout=5.0)
+
+            async with _run_unix_daemon_server(
+                sock_path, session_id="expected-sess"
+            ):
+                manager = DaemonManager(session_id="expected-sess")
+                resp = await manager._send_start_request(timeout=5.0)
+                self.assertTrue(resp.success)
+
+    async def test_stop_sync_session_dir_cleanup_and_missing_session_readonly(
+        self,
+    ) -> None:
+        """Tests empty session-dir removal, non-empty preservation, and read-only missing stop."""
+        with _isolated_runtime_env() as tmp_dir:
+            missing_mgr = DaemonManager(session_id="never-started")
+            await asyncio.to_thread(missing_mgr.stop_sync)
+            self.assertSequenceEqual(tuple(tmp_dir.iterdir()), ())
+
+            sock_empty = session.get_daemon_socket_path("sess-empty")
+            commands: list[str] = []
+            async with _run_unix_daemon_server(
+                sock_empty, session_id="sess-empty", received_commands=commands
+            ):
+                await asyncio.to_thread(
+                    DaemonManager(session_id="sess-empty").stop_sync
+                )
+            self.assertSequenceEqual(commands, ("stop",))
+            self.assertFalse(sock_empty.exists())
+            self.assertFalse(sock_empty.parent.exists())
+
+            sock_kept = session.get_daemon_socket_path("sess-kept")
+            async with _run_unix_daemon_server(
+                sock_kept, session_id="sess-kept"
+            ):
+                (sock_kept.parent / "daemon.log").write_text("keep")
+                await asyncio.to_thread(
+                    DaemonManager(session_id="sess-kept").stop_sync
+                )
+            self.assertFalse(sock_kept.exists())
+            self.assertTrue(sock_kept.parent.is_dir())
 
 
 class TestDaemonManagerStopSync(unittest.TestCase):

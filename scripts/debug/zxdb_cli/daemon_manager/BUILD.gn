@@ -15,7 +15,10 @@ if (is_host) {
   # translate host_py_test.
   python_host_test("daemon_manager_test") {
     main_source = "tests/test_manager.py"
-    libraries = [ ":daemon_manager" ]
+    libraries = [
+      ":daemon_manager",
+      "//scripts/debug/zxdb_cli/shared:session_lib",
+    ]
 
     # Explicitly depend on pydantic-core's test_data. This is to ensure that the
     # module's DSO is bundled together with our test so the top-level pydantic
@@ -64,6 +67,7 @@ if (is_host) {
     deps = [
       "//scripts/debug/zxdb_cli/shared:cleanup_lib",
       "//scripts/debug/zxdb_cli/shared:protocol_lib",
+      "//scripts/debug/zxdb_cli/shared:session_lib",
       "//scripts/lib/fx_cmd",
     ]
     enable_mypy = false

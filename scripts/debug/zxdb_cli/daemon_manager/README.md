@@ -1,8 +1,7 @@
 # DaemonManager
 
-`DaemonManager` is a lightweight, client-side library responsible for
-spawning, connecting to, and managing the lifecycle of the background
-`zxdb-daemon` process.
+`DaemonManager` is a client-side library that spawns, connects to, and manages
+the lifecycle of background `zxdb-daemon` processes.
 
 ## Core Features
 
@@ -11,36 +10,51 @@ spawning, connecting to, and managing the lifecycle of the background
 - **Startup Synchronization**: Block-waits for daemon readiness via an
   inherited pipe file descriptor (`--ready-fd`), guarding against premature
   crashes and startup timeouts.
-- **Unix Domain Socket (UDS) Connectivity**: Connects to the daemon over a
-  local socket (default: `/tmp/fx-debug-daemon.sock`) and executes DAP session
-  handshake verifications (`HelloRequest`/`StartRequest`).
-- **Fault Tolerance & Cleanup**: Automatically unlinks stale sockets on
-  startup, prevents double-running daemon processes, and guarantees graceful
-  (`SIGTERM`) or forceful (`SIGKILL`) process group cleanup on failures.
+- **Unix Domain Socket (UDS) Connectivity**: Passing `session_id` selects a
+  build-scoped socket
+  `<runtime_dir>/<build_dir_hash>/<session_id>/daemon.sock`. Omitting
+  `session_id` targets `socket_path` (default `/tmp/fx-debug-daemon.sock`).
+  Controls reuse vs. raising `DaemonAlreadyRunningError` via
+  `reuse_existing_daemon` (defaulting to `connect_to_existing`), and runs DAP
+  handshakes (`HelloRequest` and `StartRequest`).
+- **Socket Hierarchy & Resolution**: Base directory precedence resolves
+  `XDG_RUNTIME_DIR/zxdb-cli` or `FUCHSIA_XDG_RUNTIME_DIR_FROM_FX/zxdb-cli`,
+  falling back to `/tmp/zxdb-cli-<uid>` when unset or when socket paths would
+  exceed the 107-byte Linux `AF_UNIX` `sun_path` limit. For hermetic tests,
+  `ZXDB_CLI_RUNTIME_DIR` takes precedence and is forwarded via `--runtime-dir`
+  alongside `--session-id`.
+- **Fault Tolerance & Cleanup**: Unlinks stale sockets, removes empty session
+  directories on stop, supports multiple concurrent sessions, and ensures
+  graceful (`SIGTERM`) or forceful (`SIGKILL`) process group cleanup.
 
 ## Directory Layout
 
-- [manager.py](manager.py): Core implementation of the `DaemonManager` class,
-  lifecycle exceptions, and helper processes.
-- [tests/test_manager.py](tests/test_manager.py): Thorough asynchronous unit
-  and process-group integration tests.
-- [BUILD.gn](BUILD.gn): Declares the python target library and its
-  test target.
+- [manager.py](manager.py): Core implementation of `DaemonManager`,
+  lifecycle exceptions, and helper functions.
+- [tests/test_manager.py](tests/test_manager.py): Unit and process-group
+  integration tests.
+- [BUILD.bazel](BUILD.bazel) and [BUILD.gn](BUILD.gn): Target declarations for
+  the library and its tests.
 
 ## Usage
 
-Downstream tools (such as `fx test`) import `DaemonManager` directly to
-coordinate background debugger attachments:
+Import `DaemonManager` to start, reuse, or stop `zxdb-daemon` sessions. Callers
+that want a fresh per-session daemon allocate an ID with
+`session.allocate_session_id()` and pass it as `session_id`:
 
 ```python
 from daemon_manager import DaemonManager
+from shared import session
 
+session_id = session.allocate_session_id()
 manager = DaemonManager(
     port=15678,
+    session_id=session_id,
     connect_to_existing=True,
     reuse_existing_daemon=False,
 )
 process = await manager.start()
+await manager.stop()
 ```
 
 Set `reuse_existing_daemon=True` (or leave it `None` to default to
