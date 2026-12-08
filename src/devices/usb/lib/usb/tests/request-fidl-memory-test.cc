@@ -329,4 +329,58 @@ TEST_F(FidlRequestMemorySimpleTest, LengthWithUnresolvedVmoSizeTest) {
   EXPECT_EQ(fidl_request.length(), 0u);
 }
 
+// Verifies that CachedCopyTo and CachedCopyFrom resolve a single VMO ID once across copy and cache
+// maintenance.
+TEST_F(FidlRequestMemorySimpleTest, CachedCopySingleVmoResolvesOnce) {
+  usb::FidlRequest req;
+  mocked_vmos_[7] = std::vector<uint8_t>(64, 0);
+  req.add_vmo_id(7, 64, 0);
+
+  size_t lookups = 0;
+  auto counting_get_mapped =
+      [&](fuchsia_hardware_usb_request::VmoId vmo_id) -> zx::result<usb::internal::MappedVmo> {
+    ++lookups;
+    return GetMappedCallback()(vmo_id);
+  };
+
+  std::vector<uint8_t> src(32, 0x3C);
+  auto write_res = req.CachedCopyTo(0, src.data(), src.size(), counting_get_mapped);
+  ASSERT_TRUE(write_res.is_ok());
+  EXPECT_EQ(lookups, 1u);
+
+  std::vector<uint8_t> dst(32, 0);
+  auto read_res = req.CachedCopyFrom(0, dst.data(), dst.size(), counting_get_mapped);
+  ASSERT_TRUE(read_res.is_ok());
+  EXPECT_EQ(lookups, 2u);
+  EXPECT_EQ(dst, src);
+}
+
+// Verifies that CachedCopyTo and CachedCopyFrom handle multi-VMO scatter-gather requests cleanly
+// without aliasing cached mappings across different VMO IDs.
+TEST_F(FidlRequestMemorySimpleTest, CachedCopyMultiVmoTest) {
+  usb::FidlRequest req;
+  mocked_vmos_[1] = std::vector<uint8_t>(16, 0);
+  mocked_vmos_[2] = std::vector<uint8_t>(16, 0);
+  req.add_vmo_id(1, 16, 0);
+  req.add_vmo_id(2, 16, 0);
+
+  std::vector<uint8_t> src(32);
+  for (size_t i = 0; i < src.size(); ++i) {
+    src[i] = static_cast<uint8_t>(i + 1);
+  }
+  auto write_res = req.CachedCopyTo(0, src.data(), src.size(), GetMappedCallback());
+  ASSERT_TRUE(write_res.is_ok());
+  ASSERT_EQ(write_res->size(), 2u);
+  EXPECT_EQ((*write_res)[0], 16u);
+  EXPECT_EQ((*write_res)[1], 16u);
+
+  std::vector<uint8_t> dst(32, 0);
+  auto read_res = req.CachedCopyFrom(0, dst.data(), dst.size(), GetMappedCallback());
+  ASSERT_TRUE(read_res.is_ok());
+  ASSERT_EQ(read_res->size(), 2u);
+  EXPECT_EQ((*read_res)[0], 16u);
+  EXPECT_EQ((*read_res)[1], 16u);
+  EXPECT_EQ(dst, src);
+}
+
 }  // namespace

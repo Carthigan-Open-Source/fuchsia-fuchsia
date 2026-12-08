@@ -429,8 +429,12 @@ class FidlRequest {
     if (size == 0) {
       return zx::ok(std::vector<size_t>(request_.data()->size(), 0));
     }
-    auto cp_sizes = CopyTo(offset, buffer, size, get_mapped);
-    if (zx_status_t status = CacheFlush(get_mapped, offset, size); status != ZX_OK) {
+    SingleEntryMappedCache cache(get_mapped);
+    const get_mapped_func_t cached_get_mapped = [&cache](fuchsia_hardware_usb_request::VmoId id) {
+      return cache(id);
+    };
+    auto cp_sizes = CopyTo(offset, buffer, size, cached_get_mapped);
+    if (zx_status_t status = CacheFlush(cached_get_mapped, offset, size); status != ZX_OK) {
       FDF_LOG(ERROR, "CacheFlush(): %s", zx_status_get_string(status));
       return zx::error(status);
     }
@@ -468,11 +472,16 @@ class FidlRequest {
     if (offset >= length()) {
       return zx::error(ZX_ERR_OUT_OF_RANGE);
     }
-    if (zx_status_t status = CacheFlushInvalidate(get_mapped, offset, size); status != ZX_OK) {
+    SingleEntryMappedCache cache(get_mapped);
+    const get_mapped_func_t cached_get_mapped = [&cache](fuchsia_hardware_usb_request::VmoId id) {
+      return cache(id);
+    };
+    if (zx_status_t status = CacheFlushInvalidate(cached_get_mapped, offset, size);
+        status != ZX_OK) {
       FDF_LOG(ERROR, "CacheFlushInvalidate(): %s", zx_status_get_string(status));
       return zx::error(status);
     }
-    return zx::ok(CopyFrom(offset, buffer, size, get_mapped));
+    return zx::ok(CopyFrom(offset, buffer, size, cached_get_mapped));
   }
 
   zx::result<std::vector<size_t>> CachedCopyTo(size_t offset, std::span<const uint8_t> buffer,
@@ -636,6 +645,30 @@ class FidlRequest {
   }
 
  private:
+  class SingleEntryMappedCache {
+   public:
+    explicit SingleEntryMappedCache(const get_mapped_func_t& underlying)
+        : underlying_(underlying) {}
+
+    SingleEntryMappedCache(const SingleEntryMappedCache&) = delete;
+    SingleEntryMappedCache& operator=(const SingleEntryMappedCache&) = delete;
+    SingleEntryMappedCache(SingleEntryMappedCache&&) = delete;
+    SingleEntryMappedCache& operator=(SingleEntryMappedCache&&) = delete;
+
+    zx::result<MappedVmo> operator()(fuchsia_hardware_usb_request::VmoId id) {
+      if (!cached_vmo_id_.has_value() || *cached_vmo_id_ != id) {
+        cached_vmo_id_ = id;
+        cached_mapped_ = underlying_(id);
+      }
+      return cached_mapped_;
+    }
+
+   private:
+    const get_mapped_func_t& underlying_;
+    std::optional<fuchsia_hardware_usb_request::VmoId> cached_vmo_id_;
+    zx::result<MappedVmo> cached_mapped_ = zx::error(ZX_ERR_BAD_STATE);
+  };
+
   zx::result<MappedVmo> ResolveMapped(uint64_t vmo_id, const get_mapped_func_t& get_mapped) const {
     for (const auto& entry : shared_mapped_vmos_) {
       if (entry.vmo_id == vmo_id) {
