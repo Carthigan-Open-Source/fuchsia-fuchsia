@@ -128,6 +128,43 @@ impl<T> Drop for GuardSlot<T> {
     }
 }
 
+/// Runs `f` with the lock acquired by `lock_init` held, and returns its result after releasing
+/// the lock.
+///
+/// This is the closure-scoped counterpart of [`lock!`], for critical sections that cover only
+/// part of a function.
+///
+/// # Examples
+///
+/// ```ignore
+/// let n = ksync::with_lock(self.lock_mu(), |guard| *guard.count());
+/// ksync::with_lock(self.lock_mu(), |mut guard| *guard.as_mut().count_mut() += 1);
+/// ```
+///
+/// `lock_init` is any infallible initializer that [`lock!`] accepts. It is evaluated at the call
+/// site, so [`source_tag!`] and lock order arguments still describe the caller. `f` receives the
+/// pinned guard that `lock!(let mut guard = ...)` binds.
+///
+/// Drop order:
+///   - The lock is released before `with_lock` returns, so the value `f` returns is dropped by
+///     the caller after the lock is released. Return a replaced value from `f` to destroy it
+///     outside the lock.
+///   - Watch for destruction inside `f`: locals created in `f` and values that `f` captures by
+///     value (unless moved out again) are dropped when `f` returns, which is while the lock is
+///     still held. This includes paths that leave `f` early. Return values whose destructors must
+///     run unlocked, or borrow outer values instead of moving them.
+///
+/// Use [`lock!`] when the critical section must leave the enclosing function or loop, when several
+/// locks are held together, or when the lock is held to the end of the enclosing scope.
+#[inline(always)]
+pub fn with_lock<G, R>(
+    lock_init: impl pin_init::PinInit<G, core::convert::Infallible>,
+    f: impl FnOnce(core::pin::Pin<&mut G>) -> R,
+) -> R {
+    lock!(let guard = lock_init);
+    f(guard)
+}
+
 /// Attempts to lock a mutex without blocking, binding `guard` to `Result<Pin<&mut Guard>, ()>`.
 #[macro_export]
 macro_rules! try_lock {

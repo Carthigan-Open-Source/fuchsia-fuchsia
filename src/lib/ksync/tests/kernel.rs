@@ -1890,4 +1890,90 @@ mod ksync_tests {
             }
         }
     }
+
+    /// test ksync::with_lock across kernel lock types and drop ordering
+    #[test]
+    fn with_lock() {
+        // TrackedMutex: value return and lock state inside vs. after.
+        let Ok(mutex_obj) = fbl::pin_make_ref_counted!(GuardedMutexObj {
+            mu <- ksync::KMutex::init(),
+            value: 10.into(),
+        }) else {
+            assert_true!(false);
+            return false;
+        };
+        let (held_inside, updated) = ksync::with_lock(mutex_obj.lock_mu(), |mut guard| {
+            let held = mutex_obj.mu.raw_mutex().is_held();
+            *guard.as_mut().value_mut() = 11;
+            (held, *guard.value())
+        });
+        expect_true!(held_inside);
+        expect_eq!(updated, 11);
+        expect_true!(!mutex_obj.mu.raw_mutex().is_held());
+
+        // TrackedCriticalMutex: update then read.
+        stack_pin_init!(let crit_obj = pin_init!(GuardedCriticalMutexObj {
+            mu <- ksync::KMutex::init(),
+            value: 20.into(),
+        }));
+        ksync::with_lock(crit_obj.lock_mu(), |mut guard| {
+            *guard.as_mut().value_mut() = 21;
+        });
+        expect_eq!(ksync::with_lock(crit_obj.lock_mu(), |guard| *guard.value()), 21);
+
+        // TrackedSpinlock: update then read.
+        stack_pin_init!(let spin_obj = pin_init!(GuardedSpinlockObj {
+            mu <- ksync::KMutex::init(),
+            value: 30.into(),
+        }));
+        ksync::with_lock(spin_obj.lock_mu(), |mut guard| {
+            *guard.as_mut().value_mut() = 31;
+        });
+        expect_eq!(ksync::with_lock(spin_obj.lock_mu(), |guard| *guard.value()), 31);
+
+        // TrackedMonitoredSpinlock with source_tag!() and explicit policy.
+        stack_pin_init!(let mon_obj = pin_init!(GuardedMonitoredSpinlockObj {
+            mu <- ksync::KMutex::init(),
+            value: 40.into(),
+        }));
+        ksync::with_lock(mon_obj.lock_mu(ksync::source_tag!()), |mut guard| {
+            *guard.as_mut().value_mut() = 41;
+        });
+        let mon_val = ksync::with_lock(
+            mon_obj.lock_mu_policy::<IrqSavePolicy>(ksync::source_tag!()),
+            |guard| *guard.value(),
+        );
+        expect_eq!(mon_val, 41);
+
+        // TrackedBrwLockPi: read_lock and write_lock.
+        stack_pin_init!(let brw_obj = pin_init!(GuardedBrwLockObj {
+            lock <- ksync::BrwLockPi::init(),
+            value: 50.into(),
+        }));
+        ksync::with_lock(brw_obj.write_lock(), |mut guard| {
+            *guard.as_mut().value_mut() = 51;
+        });
+        expect_eq!(ksync::with_lock(brw_obj.read_lock(), |guard| *guard.value()), 51);
+
+        // Drop order: a value returned from the closure drops after the lock is released.
+        struct DropProbe<'a> {
+            obj: &'a GuardedMutexObj,
+            dropped_while_held: &'a core::cell::Cell<Option<bool>>,
+        }
+        impl Drop for DropProbe<'_> {
+            fn drop(&mut self) {
+                self.dropped_while_held.set(Some(self.obj.mu.raw_mutex().is_held()));
+            }
+        }
+
+        let dropped_while_held = core::cell::Cell::new(None);
+        let probe = ksync::with_lock(mutex_obj.lock_mu(), |_guard| DropProbe {
+            obj: &mutex_obj,
+            dropped_while_held: &dropped_while_held,
+        });
+        expect_true!(!mutex_obj.mu.raw_mutex().is_held());
+        expect_true!(dropped_while_held.get().is_none());
+        drop(probe);
+        expect_true!(dropped_while_held.get() == Some(false));
+    }
 }

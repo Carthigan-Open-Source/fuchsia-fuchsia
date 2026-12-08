@@ -656,4 +656,26 @@ mod tests {
             assert_eq!(*wtg.shared(), 90);
         }
     }
+
+    #[test]
+    fn test_with_lock_brwlock() {
+        stack_pin_init!(let db = pin_init!(Database {
+            lock <- BrwLockPi::init(),
+            data: Vec::new().into(),
+            query_count: 0.into(),
+        }));
+
+        assert_eq!(crate::with_lock(db.read_lock(), |guard| guard.data().len()), 0);
+
+        crate::with_lock(db.write_lock(), |mut guard| {
+            let fields = guard.as_mut().fields_mut();
+            fields.data.push(String::from("entry"));
+            *fields.query_count += 1;
+        });
+
+        let (len, queries) =
+            crate::with_lock(db.read_lock(), |guard| (guard.data().len(), *guard.query_count()));
+        assert_eq!(len, 1);
+        assert_eq!(queries, 1);
+    }
 }

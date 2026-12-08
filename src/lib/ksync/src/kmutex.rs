@@ -3718,4 +3718,157 @@ mod tests {
         assert_eq!(guard.fields().cell.v, 4);
         assert_eq!(*guard.plain(), 11);
     }
+
+    #[test]
+    fn test_with_lock_returns_value() {
+        stack_pin_init!(let s = pin_init!(MyGuardedStruct {
+            mu <- KMutex::init(),
+            data1: 10.into(),
+            data2: (-5).into(),
+        }));
+        let storage: &crate::RawMutexStorage = s.mu.raw_mutex().as_ref();
+
+        let initial = crate::with_lock(s.lock_mu(), |guard| *guard.data1());
+        assert_eq!(initial, 10);
+        assert!(!lock_api::RawMutex::is_locked(storage));
+
+        // Multiple `as_mut()` projections require `mut guard`.
+        crate::with_lock(s.lock_mu(), |mut guard| {
+            *guard.as_mut().data1_mut() += 5;
+            *guard.as_mut().data2_mut() += 10;
+        });
+        assert!(!lock_api::RawMutex::is_locked(storage));
+
+        // A single consuming `fields_mut()` works without `mut guard`.
+        let sum = crate::with_lock(s.lock_mu(), |guard| {
+            let fields = guard.fields_mut();
+            *fields.data1 += 20;
+            *fields.data2 += 3;
+            *fields.data1 as i32 + *fields.data2
+        });
+        assert_eq!(sum, 43);
+        assert!(!lock_api::RawMutex::is_locked(storage));
+        assert_eq!(
+            crate::with_lock(s.lock_mu(), |guard| (*guard.data1(), *guard.data2())),
+            (35, 8)
+        );
+    }
+
+    #[test]
+    fn test_with_lock_result() {
+        stack_pin_init!(let s = pin_init!(MyGuardedStruct {
+            mu <- KMutex::init(),
+            data1: 10.into(),
+            data2: 0.into(),
+        }));
+        let storage: &crate::RawMutexStorage = s.mu.raw_mutex().as_ref();
+
+        fn checked_add(s: &MyGuardedStruct, delta: u32) -> Result<u32, ()> {
+            let updated = crate::with_lock(s.lock_mu(), |mut guard| -> Result<u32, ()> {
+                let next = guard.data1().checked_add(delta).ok_or(())?;
+                *guard.as_mut().data1_mut() = next;
+                Ok(next)
+            })?;
+            Ok(updated)
+        }
+
+        assert_eq!(checked_add(&s, 5), Ok(15));
+        assert!(!lock_api::RawMutex::is_locked(storage));
+        assert_eq!(crate::with_lock(s.lock_mu(), |guard| *guard.data1()), 15);
+
+        assert_eq!(checked_add(&s, u32::MAX), Err(()));
+        assert!(!lock_api::RawMutex::is_locked(storage));
+        assert_eq!(crate::with_lock(s.lock_mu(), |guard| *guard.data1()), 15);
+    }
+
+    struct WithLockDropProbe<'a> {
+        storage: &'a crate::RawMutexStorage,
+        dropped_while_locked: &'a core::cell::Cell<Option<bool>>,
+    }
+
+    impl Drop for WithLockDropProbe<'_> {
+        fn drop(&mut self) {
+            self.dropped_while_locked.set(Some(lock_api::RawMutex::is_locked(self.storage)));
+        }
+    }
+
+    #[test]
+    fn test_with_lock_releases_before_returned_value_drops() {
+        stack_pin_init!(let s = pin_init!(MyGuardedStruct {
+            mu <- KMutex::init(),
+            data1: 0.into(),
+            data2: 0.into(),
+        }));
+        let storage: &crate::RawMutexStorage = s.mu.raw_mutex().as_ref();
+        let dropped_while_locked = core::cell::Cell::new(None);
+
+        // Bound return value: unlocked before `with_lock` returns, dropped later by caller.
+        let (locked_inside, probe) = crate::with_lock(s.lock_mu(), |_guard| {
+            (
+                lock_api::RawMutex::is_locked(storage),
+                WithLockDropProbe { storage, dropped_while_locked: &dropped_while_locked },
+            )
+        });
+        assert!(locked_inside);
+        assert!(!lock_api::RawMutex::is_locked(storage));
+        assert_eq!(dropped_while_locked.get(), None);
+        drop(probe);
+        assert_eq!(dropped_while_locked.get(), Some(false));
+
+        // Discarded statement temporary: still dropped after `with_lock` releases the lock.
+        dropped_while_locked.set(None);
+        let _ = crate::with_lock(s.lock_mu(), |_guard| WithLockDropProbe {
+            storage,
+            dropped_while_locked: &dropped_while_locked,
+        });
+        assert_eq!(dropped_while_locked.get(), Some(false));
+        assert!(!lock_api::RawMutex::is_locked(storage));
+    }
+
+    #[test]
+    fn test_with_lock_drops_unconsumed_captures_while_locked() {
+        stack_pin_init!(let s = pin_init!(MyGuardedStruct {
+            mu <- KMutex::init(),
+            data1: 0.into(),
+            data2: 0.into(),
+        }));
+        let storage: &crate::RawMutexStorage = s.mu.raw_mutex().as_ref();
+        let dropped_while_locked = core::cell::Cell::new(None);
+        let probe = WithLockDropProbe { storage, dropped_while_locked: &dropped_while_locked };
+
+        crate::with_lock(s.lock_mu(), move |_guard| {
+            let _probe = &probe;
+        });
+        assert_eq!(dropped_while_locked.get(), Some(true));
+        assert!(!lock_api::RawMutex::is_locked(storage));
+    }
+
+    #[test]
+    fn test_with_lock_aliased() {
+        stack_pin_init!(let s = pin_init!(MyGuardedStruct {
+            mu <- KMutex::init(),
+            data1: 100.into(),
+            data2: 200.into(),
+        }));
+        let s_ptr: *const MyGuardedStruct = &*s;
+        stack_pin_init!(let target = pin_init!(AliasedTargetStruct {
+            mu: KMutex::new(crate::PhantomMutex),
+            parent: s_ptr,
+            value: 300.into(),
+        }));
+
+        let (d1, val) = crate::with_lock(aliased_lock(&s.mu, target.lock()), |mut guard| {
+            // SAFETY: `s` and `target` are distinct structs sharing `s.mu` with disjoint fields.
+            unsafe {
+                let (t1_mut, t2_mut) = guard.as_mut().tokens_mut();
+                *s.guard_mu_mut(t1_mut).data1_mut() = 111;
+                *target.guard_mu_mut(t2_mut).value_mut() = 333;
+            }
+            let (t1, t2) = guard.tokens();
+            // SAFETY: `t1` and `t2` are backed by `s.mu`, which guards `s` and `target`.
+            unsafe { (*s.guard_mu(t1).data1(), *target.guard_mu(t2).value()) }
+        });
+        assert_eq!(d1, 111);
+        assert_eq!(val, 333);
+    }
 }

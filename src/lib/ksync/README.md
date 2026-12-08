@@ -356,6 +356,65 @@ fn main() {
 
 ## Advanced Locking Features
 
+### Scoped Critical Sections: `with_lock`
+
+`lock!` holds the lock until the end of the enclosing scope. When the critical
+section is only part of a function, `ksync::with_lock` runs a closure with the
+lock held and releases the lock before returning the closure's result:
+
+```rust
+fn log_hit_count(cache: &ImageCache) {
+    let hits = ksync::with_lock(cache.lock_mu(), |guard| *guard.hits());
+    log_hits(&cache.path, hits); // Runs without `mu` held.
+}
+
+fn record_hit(cache: &ImageCache) {
+    ksync::with_lock(cache.lock_mu(), |mut guard| {
+        *guard.as_mut().hits_mut() += 1;
+    });
+    log_hit(&cache.path); // Runs without `mu` held.
+}
+```
+
+The closure receives the same pinned guard that `lock!(let mut guard = ...)`
+binds. The lock expression is evaluated at the call site, so `source_tag!()`
+and lock order arguments still describe the caller.
+
+Drop order matters when values with destructors cross the critical section:
+
+*   **Returned values are dropped after the lock is released.** Return a
+    replaced value to destroy it outside the lock:
+
+    ```rust
+    // The old stream is dropped by the caller, after `mu` is released.
+    let _old = ksync::with_lock(obj.lock_mu(), |mut guard| {
+        core::mem::replace(guard.as_mut().stream_mut(), new_stream)
+    });
+    ```
+
+*   **Warning: watch for destruction inside the closure.** Both locals created
+    inside the closure and values moved into it (unless moved out into a guarded
+    field or the return value) are dropped **while the lock is still held**,
+    including on early return/`?` paths. In kernel code this can cause lock
+    ordering violations or hold the lock across expensive teardowns. Return
+    values whose destructors must run unlocked, borrow outer values instead of
+    moving them, or use a `{ lock!(...); }` block where outer declarations
+    outlive the lock.
+
+For a fallible critical section, return a `Result` and apply `?` to `with_lock`
+itself:
+
+```rust
+let len = ksync::with_lock(obj.lock_mu(), |guard| -> Result<u64, Status> {
+    let range = guard.checked_range(offset)?;
+    Ok(range.len)
+})?;
+```
+
+Prefer `lock!` when the lock is held to the end of the function or scope, when
+several locks are held together, or when the critical section must leave the
+enclosing function or loop directly.
+
 ### Temporarily Releasing Locks: `call_unlocked`
 
 Guards provide `call_unlocked` to temporarily drop the held lock while running
