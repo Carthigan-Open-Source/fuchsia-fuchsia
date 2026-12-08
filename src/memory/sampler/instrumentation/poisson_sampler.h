@@ -10,6 +10,7 @@
 #include <optional>
 #include <random>
 #include <type_traits>
+#include <utility>
 
 namespace memory_sampler {
 // Helper class to implement a Poisson point process.
@@ -56,12 +57,27 @@ class PoissonSampler {
 
   // Given the size of an allocation, and the current state of the sampler,
   // decide whether to capture a sample. `get_mean_interval` provides the
-  // current mean number of bytes between samples. Returns the sampling interval
-  // if the allocation should be sampled; returns `std::nullopt` otherwise.
+  // current mean number of bytes between samples and is only consulted on lazy
+  // initialization and when a sample triggers. Returns the sampling interval if
+  // the allocation should be sampled; returns `std::nullopt` otherwise.
   //
   // Note: calling this function progresses the Poisson point process,
   // which is effectful.
-  //
+  template <typename MeanIntervalProvider>
+  std::optional<uint64_t> ShouldSampleAllocation(size_t size,
+                                                 MeanIntervalProvider get_mean_interval) {
+    // Fast path: check only `bytes_before_next_sample_ > size` to avoid
+    // branching on `sampling_interval_initialized_` on every allocation. On a
+    // thread's first allocation, `bytes_before_next_sample_` is 0, so
+    // `0 > size` is false and routes initialization to the slow path.
+    if (bytes_before_next_sample_ > size) [[likely]] {
+      bytes_before_next_sample_ -= size;
+      return std::nullopt;
+    }
+    return ShouldSampleAllocationSlow(size, std::move(get_mean_interval));
+  }
+
+ private:
   // The overall strategy to implement our Poisson process goes like
   // this:
   //
@@ -77,17 +93,23 @@ class PoissonSampler {
   // Marked `noinline` so LTO does not inline slow-path stack buffers (such as
   // `ApplyBackpressure`) into the Scudo allocation hook.
   template <typename MeanIntervalProvider>
-  [[gnu::noinline]] std::optional<uint64_t> ShouldSampleAllocation(
+  [[gnu::noinline]] std::optional<uint64_t> ShouldSampleAllocationSlow(
       size_t size, MeanIntervalProvider get_mean_interval) {
     if (!sampling_interval_initialized_) {
       sampling_interval_initialized_ = true;
       interval_used_for_next_sample_ = get_mean_interval();
       bytes_before_next_sample_ = GetNextSampleInterval(interval_used_for_next_sample_);
-    }
-
-    if (bytes_before_next_sample_ > size) {
-      bytes_before_next_sample_ -= size;
-      return std::nullopt;
+      // Intentionally repeat the `bytes_before_next_sample_ > size` check:
+      // a thread's first allocation enters `ShouldSampleAllocationSlow` only
+      // because `bytes_before_next_sample_` started at 0 (avoiding an extra
+      // branch on the fast path), not because it crossed a real threshold.
+      // Re-check against the newly drawn threshold so the first allocation is
+      // not unconditionally sampled (and `size - bytes_before_next_sample_`
+      // below cannot underflow).
+      if (bytes_before_next_sample_ > size) {
+        bytes_before_next_sample_ -= size;
+        return std::nullopt;
+      }
     }
 
     uint64_t triggered_interval = interval_used_for_next_sample_;
@@ -103,7 +125,6 @@ class PoissonSampler {
     return triggered_interval;
   }
 
- private:
   size_t GetNextSampleInterval(uint64_t mean_interval);
 
   size_t bytes_before_next_sample_ = 0;
