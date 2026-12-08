@@ -1,5 +1,10 @@
 Name: rules_go+
+URL: https://github.com/bazel-contrib/rules_go
+Version: 0.61.1
+Security Critical: no
 
-License File: LICENSE
- -> License File Format: Single License
- -> License Classifications: Apache-2.0
+License: Apache-2.0
+License File: LICENSE.txt
+
+Description:
+  Go rules for Bazel.

@@ -1,9 +1,10 @@
 Name: luci-go
 URL: https://chromium.googlesource.com/infra/luci/luci-go
+Revision: fafdc4716763545bd274386a1aeeea8a89e338bc
 Security Critical: no
 
+License: Apache-2.0, BSD-3-Clause
 License File: LICENSE
-  License: Apache-2.0, BSD-3-Clause
 
 Description:
   LUCI Go infra libraries.

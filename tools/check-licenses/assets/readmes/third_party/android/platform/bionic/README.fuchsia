@@ -1,54 +1,25 @@
 Name: bionic
+URL: https://android.googlesource.com/platform/bionic
+Revision: ef05112f99bcdeb56941f3493cceb0abed0f9385
+Security Critical: yes
 
-License File: libc/NOTICE
- -> License File Format: Single License
- -> License Classifications: Apache-2.0, BSD-2-Clause, BSD-2-Clause-NetBSD, BSD-3-Clause, BSD-4-Clause, BSD-4-Clause-UC, Copyright, ISC, MIT
-
+License: Apache-2.0, BSD-2-Clause, BSD-2-Clause-NetBSD, BSD-3-Clause, BSD-4-Clause, BSD-4-Clause-UC, ISC, MIT
 License File: apex/NOTICE
- -> License File Format: Single License
- -> License Classifications: Apache-2.0
-
 License File: benchmarks/NOTICE
- -> License File Format: Single License
- -> License Classifications: Apache-2.0, BSD-2-Clause, Copyright
-
 License File: build/NOTICE
- -> License File Format: Single License
- -> License Classifications: Apache-2.0
-
 License File: docs/NOTICE
- -> License File Format: Single License
- -> License Classifications: Apache-2.0
-
+License File: libc/NOTICE
 License File: libdl/NOTICE
- -> License File Format: Single License
- -> License Classifications: Apache-2.0, Copyright
-
 License File: libfdtrack/NOTICE
- -> License File Format: Single License
- -> License Classifications: BSD-2-Clause, Copyright
-
 License File: libm/NOTICE
- -> License File Format: Single License
- -> License Classifications: Apache-2.0, BSD-2-Clause, BSD-3-Clause, BSD-4-Clause-UC, Copyright, ISC
-
 License File: libstdc++/NOTICE
- -> License File Format: Single License
- -> License Classifications: Apache-2.0, Copyright
-
 License File: linker/NOTICE
- -> License File Format: Single License
- -> License Classifications: BSD-2-Clause, Copyright
-
 License File: tests/NOTICE
- -> License File Format: Single License
- -> License Classifications: Apache-2.0, BSD-2-Clause, Copyright
-
-License File: tools/NOTICE
- -> License File Format: Single License
- -> License Classifications: Apache-2.0, Copyright
-
-Description:
-
-
-Local Modifications:
+Non-License File: libc/MODULE_LICENSE_BSD
+Non-License File: libc/tools/generate_notice.py
+Non-License File: libdl/MODULE_LICENSE_APACHE2
+Non-License File: libm/MODULE_LICENSE_BSD_LIKE
+Non-License File: libstdc++/MODULE_LICENSE_BSD
+Non-License File: linker/MODULE_LICENSE_BSD
+Non-License File: tools/NOTICE
+Non-License File: tools/update_notice.sh

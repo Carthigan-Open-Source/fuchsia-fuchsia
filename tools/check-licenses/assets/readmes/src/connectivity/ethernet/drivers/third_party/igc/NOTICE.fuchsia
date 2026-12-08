@@ -3,6 +3,8 @@ The following files are covered by this license:
   - igc_driver.cc
   - igc_driver.h
 --------------------------------------------------------------------------------
+// Copyright (c) 2022 The Fuchsia Authors
+//
 // Permission to use, copy, modify, and/or distribute this software for any purpose with or without
 // fee is hereby granted, provided that the above copyright notice and this permission notice
 // appear in all copies.
@@ -19,7 +21,10 @@ The following files are covered by this license:
 The following files are covered by this license:
   - test/igc_interface_tests.cc
 --------------------------------------------------------------------------------
-* Permission to use, copy, modify, and/or distribute this software for any
+/*
+ * Copyright (c) 2022 The Fuchsia Authors
+ *
+ * Permission to use, copy, modify, and/or distribute this software for any
  * purpose with or without fee is hereby granted, provided that the above
  * copyright notice and this permission notice appear in all copies.
  *

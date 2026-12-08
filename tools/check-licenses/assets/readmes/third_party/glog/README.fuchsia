@@ -1,7 +1,11 @@
 Name: Google logging module
-License: BSD
-License File: src/COPYING
+URL: https://fuchsia.googlesource.com/third_party/glog
 Upstream Git: https://github.com/google/glog
-Description:
+Revision: 41613c4940b57f13550c609c20ff31cc0b257fac
+Security Critical: no
 
-A C++ implementation of the Google logging module.
+License: BSD-3-Clause
+License File: src/COPYING
+
+Description:
+  A C++ implementation of the Google logging module.

@@ -1,5 +1,10 @@
 Name: src
+URL: https://fuchsia.googlesource.com/third_party/nlassert
+Revision: 2d214e84bbfdc9338ead4790ae15145d013976fa
+Security Critical: yes
 
+License: Apache-2.0
 License File: LICENSE
- -> License File Format: Single License
- -> License Classifications: Apache-2.0
+
+Description:
+  Nest Labs assertion library source.

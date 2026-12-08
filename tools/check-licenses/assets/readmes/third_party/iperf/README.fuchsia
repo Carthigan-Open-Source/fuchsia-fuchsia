@@ -1,13 +1,11 @@
 Name: iperf
 URL: https://github.com/esnet/iperf
+Revision: 6f72cf3a73c3d607a7ca46d9a9ac1d8c3685df3c
 Security Critical: no
 
+License: BSD-2-Clause, BSD-3-Clause, BSD-3-Clause-LBNL, MIT, NCSA, X11-Lucent
 License File: LICENSE
-  License: BSD-2-Clause, BSD-3-Clause, BSD-3-Clause-LBNL, MIT, NCSA, X11-Lucent
-
 License File: docs/_esnet/LICENSE
-  License: BSD-3-Clause
-
 Generated Notice File: NOTICE.fuchsia
 
 Description:

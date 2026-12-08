@@ -1,5 +1,10 @@
 Name: platforms
+URL: https://github.com/bazelbuild/platforms
+Version: 1.1.0
+Security Critical: no
 
+License: Apache-2.0
 License File: LICENSE
- -> License File Format: Single License
- -> License Classifications: Apache-2.0
+
+Description:
+  Constraint definitions for describing platforms in Bazel.

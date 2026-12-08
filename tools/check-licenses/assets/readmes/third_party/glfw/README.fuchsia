@@ -1,5 +1,8 @@
 Name: glfw
+URL: https://fuchsia.googlesource.com/third_party/glfw
+Revision: 6159689235e6ac8a61d575cb05e93ac558622653
+Security Critical: no
 
+License: Apache-2.0, BSD-3-Clause, MIT, Zlib
 License File: LICENSE.md
- -> License File Format: Single License
- -> License Classifications: Copyright, Zlib
+Generated Notice File: NOTICE.fuchsia
