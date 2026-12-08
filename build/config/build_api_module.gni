@@ -31,7 +31,7 @@
 #     This must be present if $data_keys et al are not.
 #     Type: any
 #
-#   deps, data_keys, walk_keys
+#   deps, data_keys, walk_keys, collect_validations_metadata
 #     Specifies a metadata query to produce the contents of the file.
 #     In this case, the file always contains a JSON list.  If $contents
 #     is omitted then $data_keys is required.
@@ -45,6 +45,7 @@ template("build_api_module") {
       outputs = [ "$root_build_dir/$target_name.json" ]
       forward_variables_from(invoker,
                              [
+                               "collect_validations_metadata",
                                "contents",
                                "data_keys",
                                "deps",

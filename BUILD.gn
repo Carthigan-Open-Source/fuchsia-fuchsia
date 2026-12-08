@@ -884,6 +884,7 @@ build_api_module("extra_python_dirs") {
 build_api_module("golden_files") {
   testonly = true
   data_keys = [ "golden_files" ]
+  collect_validations_metadata = true
   deps = [ ":default" ]
 }
 
