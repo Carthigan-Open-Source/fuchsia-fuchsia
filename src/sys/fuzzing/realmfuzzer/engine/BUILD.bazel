@@ -4,8 +4,19 @@
 
 load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/components:cml_shard.bzl", "cml_shard")
 
 package(default_applicable_licenses = ["//:license"])
+
+cml_shard(
+    name = "default.shard",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    shard = "default.shard.cml",
+    visibility = ["//src/sys/fuzzing/realmfuzzer/tests:__pkg__"],
+)
 
 # Both the "real" and "test" engines used in fuzzers and fuzzer tests,
 # respectively, use the adapter-client code to connect to the fuzz target

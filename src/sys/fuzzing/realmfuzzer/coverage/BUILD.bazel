@@ -23,7 +23,10 @@ package(default_applicable_licenses = ["//:license"])
 cml_shard(
     name = "fuzzed-env.shard",
     shard = "fuzzed-env.shard.cml",
-    visibility = ["//src/sys/fuzzing/realmfuzzer/coverage/tests:__pkg__"],
+    visibility = [
+        "//src/sys/fuzzing/realmfuzzer/coverage/tests:__pkg__",
+        "//src/sys/fuzzing/realmfuzzer/tests:__pkg__",
+    ],
 )
 
 # GN dependency //build/validate:non_production_tag has no Bazel equivalent.

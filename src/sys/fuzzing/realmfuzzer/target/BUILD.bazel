@@ -14,7 +14,10 @@ cml_shard(
         "//sdk/lib/syslog:client.shard",
     ],
     shard = "default.shard.cml",
-    visibility = ["//src/sys/fuzzing/realmfuzzer/adapters:__pkg__"],
+    visibility = [
+        "//src/sys/fuzzing/realmfuzzer/adapters:__pkg__",
+        "//src/sys/fuzzing/realmfuzzer/tests:__pkg__",
+    ],
 )
 
 # Linking this source set into a target automatically connects to the engine.

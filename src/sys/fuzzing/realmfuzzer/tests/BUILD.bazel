@@ -1,0 +1,177 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+# Fuchsia-only: depends on Fuchsia-only fuzzing target, adapter, and sanitizer libraries.
+fx_cc_binary(
+    name = "adapter",
+    testonly = True,
+    disable_instrumentation = True,
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//src/sys/fuzzing/common/testing:sanitizer",
+        "//src/sys/fuzzing/common/tests:fuzzer-lib",
+        "//src/sys/fuzzing/realmfuzzer/adapters:llvm",
+        "//src/sys/fuzzing/realmfuzzer/target:instrumented",
+    ],
+)
+
+fx_packaged_binary(
+    name = "adapter_packaged_bin",
+    testonly = True,
+    binary = ":adapter",
+    binary_name = "realmfuzzer_test_fuzzer",
+)
+
+fx_component_manifest(
+    name = "adapter-manifest",
+    testonly = True,
+    component_name = "adapter",
+    includes = ["//src/sys/fuzzing/realmfuzzer/adapters:llvm.shard"],
+    manifest = "meta/adapter.cml",
+)
+
+fx_component(
+    name = "adapter-component",
+    testonly = True,
+    compiled_manifest = ":adapter-manifest",
+    deps = [
+        ":adapter_packaged_bin",
+        "//src/sys/fuzzing/common/testing/data:corpus",
+    ],
+)
+
+# Fuchsia-only: depends on Fuchsia-only fuzzing testing libraries and FIDL bindings.
+fx_cc_test_binary(
+    name = "tests-bin",
+    srcs = ["integration-tests.cc"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//src/sys/fuzzing/common/testing",
+        "//src/sys/fuzzing/common/tests:integration-tests-lib",
+        "//src/sys/fuzzing/fidl:fuchsia.fuzzer_hlcpp",
+    ],
+)
+
+fx_packaged_binary(
+    name = "tests-bin_packaged_bin",
+    testonly = True,
+    binary = ":tests-bin",
+    binary_name = "realmfuzzer_integration_tests",
+    install_root = "test/",
+)
+
+fx_packaged_binary(
+    name = "engine_packaged_bin",
+    testonly = True,
+    binary = "//src/sys/fuzzing/realmfuzzer/engine:engine-bin",
+    binary_name = "realmfuzzer_engine",
+)
+
+fx_component_manifest(
+    name = "integration-tests-manifest",
+    testonly = True,
+    component_name = "integration-tests",
+    includes = [
+        "//src/sys/fuzzing/realmfuzzer/coverage:fuzzed-env.shard",
+        "//src/sys/fuzzing/realmfuzzer/engine:default.shard",
+        "//src/sys/test_runners/gtest:default.shard.cml",
+    ],
+    manifest = "meta/integration-tests.cml",
+)
+
+fx_test_component(
+    name = "integration-tests",
+    compiled_manifest = ":integration-tests-manifest",
+    deps = [
+        ":engine_packaged_bin",
+        ":tests-bin_packaged_bin",
+    ],
+)
+
+fx_package(
+    name = "integration-tests-pkg",
+    package_name = "realmfuzzer-integration-tests",
+    components = [
+        ":adapter-component",
+        "//src/sys/fuzzing/realmfuzzer/coverage",
+    ],
+    test_components = [":integration-tests"],
+)
+
+fx_test(
+    name = "realmfuzzer-integration-tests",
+    package = ":integration-tests-pkg",
+)
+
+# This test verifies that an instrumented executable linked against the target
+# runtime can function normally even if the coverage component is not found. In
+# order to use existing component manifests for the realms being fuzzed, program
+# binary names must be unchanged. Since executables are uniquely named per
+# build, the same executable used for fuzzing may be available outside the test
+# realm for "normal" use. As a result, fuzzing-related behavior must be strictly
+# optional depending on the availability of the coverage component.
+# Fuchsia-only: depends on Fuchsia-only target:instrumented and testing:sanitizer.
+fx_cc_test_binary(
+    name = "standalone",
+    srcs = ["standalone-test.cc"],
+    disable_instrumentation = True,
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//src/sys/fuzzing/common/testing:sanitizer",
+        "//src/sys/fuzzing/realmfuzzer/target:instrumented",
+    ],
+)
+
+fx_packaged_binary(
+    name = "standalone_packaged_bin",
+    testonly = True,
+    binary = ":standalone",
+    binary_name = "realmfuzzer_standalone_test",
+    install_root = "test/",
+)
+
+fx_component_manifest(
+    name = "standalone-test-manifest",
+    testonly = True,
+    component_name = "standalone-test",
+    includes = [
+        "//sdk/lib/sys/testing:elf_test_runner.shard.cml",
+        "//src/sys/fuzzing/realmfuzzer/target:default.shard",
+    ],
+    manifest = "meta/standalone-test.cml",
+)
+
+fx_test_component(
+    name = "standalone-test",
+    compiled_manifest = ":standalone-test-manifest",
+    deps = [":standalone_packaged_bin"],
+)
+
+fx_package(
+    name = "standalone-test-pkg",
+    package_name = "realmfuzzer-standalone-test",
+    test_components = [":standalone-test"],
+)
+
+fx_test(
+    name = "realmfuzzer-standalone-test",
+    package = ":standalone-test-pkg",
+)

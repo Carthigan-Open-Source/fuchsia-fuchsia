@@ -11,7 +11,10 @@ cml_shard(
     name = "llvm.shard",
     includes = ["//src/sys/fuzzing/realmfuzzer/target:default.shard"],
     shard = "llvm.shard.cml",
-    visibility = ["//src/sys/fuzzing/realmfuzzer/coverage/tests:__pkg__"],
+    visibility = [
+        "//src/sys/fuzzing/realmfuzzer/coverage/tests:__pkg__",
+        "//src/sys/fuzzing/realmfuzzer/tests:__pkg__",
+    ],
 )
 
 # Uses Fuchsia-only Zircon/FIDL headers and dependencies.
