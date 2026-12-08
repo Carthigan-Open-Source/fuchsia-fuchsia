@@ -1,0 +1,693 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@fuchsia_build_info//:args.bzl", "include_internal_fonts")
+load(
+    "//build/bazel/rules:cipd_prebuilt.bzl",
+    "cipd_prebuilt_directory",
+    "cipd_prebuilt_file",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+cipd_prebuilt_directory(
+    name = "fonts",
+    path = "//prebuilt/third_party/fonts",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "fuchsia.font_catalog.json",
+    out = "catalogs/fuchsia.font_catalog.json",
+    path = "//prebuilt/third_party/fonts/fuchsia.font_catalog.json",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "fuchsia.font_pkgs.json",
+    out = "catalogs/fuchsia.font_pkgs.json",
+    path = "//prebuilt/third_party/fonts/fuchsia.font_pkgs.json",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "internal.font_catalog.json",
+    out = "catalogs/internal.font_catalog.json",
+    path = "//prebuilt/third_party/fonts/internal.font_catalog.json",
+    tags = [] if include_internal_fonts else ["manual"],
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "internal.font_pkgs.json",
+    out = "catalogs/internal.font_pkgs.json",
+    path = "//prebuilt/third_party/fonts/internal.font_pkgs.json",
+    tags = [] if include_internal_fonts else ["manual"],
+    visibility = ["//:__subpackages__"],
+)
+
+# Individual font assets mirroring FONT_PKG_PATHS in //src/fonts/build/fonts.bzl.
+cipd_prebuilt_file(
+    name = "AlegreyaSansSC-Bold.ttf",
+    out = "assets/AlegreyaSansSC-Bold.ttf",
+    path = "//prebuilt/third_party/fonts/alegreyasanssc/AlegreyaSansSC-Bold.ttf",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "AlegreyaSansSC-BoldItalic.ttf",
+    out = "assets/AlegreyaSansSC-BoldItalic.ttf",
+    path = "//prebuilt/third_party/fonts/alegreyasanssc/AlegreyaSansSC-BoldItalic.ttf",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "AlegreyaSansSC-Italic.ttf",
+    out = "assets/AlegreyaSansSC-Italic.ttf",
+    path = "//prebuilt/third_party/fonts/alegreyasanssc/AlegreyaSansSC-Italic.ttf",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "AlegreyaSansSC-Regular.ttf",
+    out = "assets/AlegreyaSansSC-Regular.ttf",
+    path = "//prebuilt/third_party/fonts/alegreyasanssc/AlegreyaSansSC-Regular.ttf",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "Arimo-Bold.ttf",
+    out = "assets/Arimo-Bold.ttf",
+    path = "//prebuilt/third_party/fonts/arimo/Arimo-Bold.ttf",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "Arimo-BoldItalic.ttf",
+    out = "assets/Arimo-BoldItalic.ttf",
+    path = "//prebuilt/third_party/fonts/arimo/Arimo-BoldItalic.ttf",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "Arimo-Italic.ttf",
+    out = "assets/Arimo-Italic.ttf",
+    path = "//prebuilt/third_party/fonts/arimo/Arimo-Italic.ttf",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "Arimo-Regular.ttf",
+    out = "assets/Arimo-Regular.ttf",
+    path = "//prebuilt/third_party/fonts/arimo/Arimo-Regular.ttf",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "Cousine-Bold.ttf",
+    out = "assets/Cousine-Bold.ttf",
+    path = "//prebuilt/third_party/fonts/cousine/Cousine-Bold.ttf",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "Cousine-BoldItalic.ttf",
+    out = "assets/Cousine-BoldItalic.ttf",
+    path = "//prebuilt/third_party/fonts/cousine/Cousine-BoldItalic.ttf",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "Cousine-Italic.ttf",
+    out = "assets/Cousine-Italic.ttf",
+    path = "//prebuilt/third_party/fonts/cousine/Cousine-Italic.ttf",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "Cousine-Regular.ttf",
+    out = "assets/Cousine-Regular.ttf",
+    path = "//prebuilt/third_party/fonts/cousine/Cousine-Regular.ttf",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "CutiveMono-Regular.ttf",
+    out = "assets/CutiveMono-Regular.ttf",
+    path = "//prebuilt/third_party/fonts/cutivemono/CutiveMono-Regular.ttf",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "DroidSans-Bold.ttf",
+    out = "assets/DroidSans-Bold.ttf",
+    path = "//prebuilt/third_party/fonts/droidsans/DroidSans-Bold.ttf",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "DroidSans-Regular.ttf",
+    out = "assets/DroidSans-Regular.ttf",
+    path = "//prebuilt/third_party/fonts/droidsans/DroidSans-Regular.ttf",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "DroidSansMono-Regular.ttf",
+    out = "assets/DroidSansMono-Regular.ttf",
+    path = "//prebuilt/third_party/fonts/droidsansmono/DroidSansMono-Regular.ttf",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "DroidSerif-Bold.ttf",
+    out = "assets/DroidSerif-Bold.ttf",
+    path = "//prebuilt/third_party/fonts/droidserif/DroidSerif-Bold.ttf",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "DroidSerif-BoldItalic.ttf",
+    out = "assets/DroidSerif-BoldItalic.ttf",
+    path = "//prebuilt/third_party/fonts/droidserif/DroidSerif-BoldItalic.ttf",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "DroidSerif-Italic.ttf",
+    out = "assets/DroidSerif-Italic.ttf",
+    path = "//prebuilt/third_party/fonts/droidserif/DroidSerif-Italic.ttf",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "DroidSerif-Regular.ttf",
+    out = "assets/DroidSerif-Regular.ttf",
+    path = "//prebuilt/third_party/fonts/droidserif/DroidSerif-Regular.ttf",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "MTLc3m.ttf",
+    out = "assets/MTLc3m.ttf",
+    path = "//prebuilt/third_party/fonts/motoya-l-cedar/MTLc3m.ttf",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "MaterialIcons-Regular.ttf",
+    out = "assets/MaterialIcons-Regular.ttf",
+    path = "//prebuilt/third_party/fonts/material/MaterialIcons-Regular.ttf",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "NanumGothic-Regular.ttf",
+    out = "assets/NanumGothic-Regular.ttf",
+    path = "//prebuilt/third_party/fonts/nanumgothic/NanumGothic-Regular.ttf",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "NotoColorEmoji.ttf",
+    out = "assets/NotoColorEmoji.ttf",
+    path = "//prebuilt/third_party/fonts/noto-emoji/NotoColorEmoji.ttf",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "NotoColorEmoji.v121.ttf",
+    out = "assets/NotoColorEmoji.v121.ttf",
+    path = "//prebuilt/third_party/fonts/noto-emoji/NotoColorEmoji.v121.ttf",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "NotoNaskhArabicUI-Regular.ttf",
+    out = "assets/NotoNaskhArabicUI-Regular.ttf",
+    path = "//prebuilt/third_party/fonts/notonaskhui/NotoNaskhArabicUI-Regular.ttf",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "NotoSansArmenian-Regular.ttf",
+    out = "assets/NotoSansArmenian-Regular.ttf",
+    path = "//prebuilt/third_party/fonts/notosans/NotoSansArmenian-Regular.ttf",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "NotoSansBengaliUI-Regular.ttf",
+    out = "assets/NotoSansBengaliUI-Regular.ttf",
+    path = "//prebuilt/third_party/fonts/notosansui/NotoSansBengaliUI-Regular.ttf",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "NotoSansCJK-Black.ttc",
+    out = "assets/NotoSansCJK-Black.ttc",
+    path = "//prebuilt/third_party/fonts/noto-cjk/NotoSansCJK-Black.ttc",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "NotoSansCJK-Bold.ttc",
+    out = "assets/NotoSansCJK-Bold.ttc",
+    path = "//prebuilt/third_party/fonts/noto-cjk/NotoSansCJK-Bold.ttc",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "NotoSansCJK-DemiLight.ttc",
+    out = "assets/NotoSansCJK-DemiLight.ttc",
+    path = "//prebuilt/third_party/fonts/noto-cjk/NotoSansCJK-DemiLight.ttc",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "NotoSansCJK-Light.ttc",
+    out = "assets/NotoSansCJK-Light.ttc",
+    path = "//prebuilt/third_party/fonts/noto-cjk/NotoSansCJK-Light.ttc",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "NotoSansCJK-Medium.ttc",
+    out = "assets/NotoSansCJK-Medium.ttc",
+    path = "//prebuilt/third_party/fonts/noto-cjk/NotoSansCJK-Medium.ttc",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "NotoSansCJK-Regular.ttc",
+    out = "assets/NotoSansCJK-Regular.ttc",
+    path = "//prebuilt/third_party/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "NotoSansCJK-Thin.ttc",
+    out = "assets/NotoSansCJK-Thin.ttc",
+    path = "//prebuilt/third_party/fonts/noto-cjk/NotoSansCJK-Thin.ttc",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "NotoSansDevanagariUI-Regular.ttf",
+    out = "assets/NotoSansDevanagariUI-Regular.ttf",
+    path = "//prebuilt/third_party/fonts/notosansui/NotoSansDevanagariUI-Regular.ttf",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "NotoSansEthiopic-Regular.ttf",
+    out = "assets/NotoSansEthiopic-Regular.ttf",
+    path = "//prebuilt/third_party/fonts/notosans/NotoSansEthiopic-Regular.ttf",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "NotoSansGeorgian-Regular.ttf",
+    out = "assets/NotoSansGeorgian-Regular.ttf",
+    path = "//prebuilt/third_party/fonts/notosans/NotoSansGeorgian-Regular.ttf",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "NotoSansGujaratiUI-Regular.ttf",
+    out = "assets/NotoSansGujaratiUI-Regular.ttf",
+    path = "//prebuilt/third_party/fonts/notosansui/NotoSansGujaratiUI-Regular.ttf",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "NotoSansHebrew-Regular.ttf",
+    out = "assets/NotoSansHebrew-Regular.ttf",
+    path = "//prebuilt/third_party/fonts/notosans/NotoSansHebrew-Regular.ttf",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "NotoSansKannada-Regular.ttf",
+    out = "assets/NotoSansKannada-Regular.ttf",
+    path = "//prebuilt/third_party/fonts/notosans/NotoSansKannada-Regular.ttf",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "NotoSansMalayalamUI-Regular.ttf",
+    out = "assets/NotoSansMalayalamUI-Regular.ttf",
+    path = "//prebuilt/third_party/fonts/notosansui/NotoSansMalayalamUI-Regular.ttf",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "NotoSansSymbols-Regular.ttf",
+    out = "assets/NotoSansSymbols-Regular.ttf",
+    path = "//prebuilt/third_party/fonts/notosans/NotoSansSymbols-Regular.ttf",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "NotoSansSymbols2-Regular.ttf",
+    out = "assets/NotoSansSymbols2-Regular.ttf",
+    path = "//prebuilt/third_party/fonts/notosans/NotoSansSymbols2-Regular.ttf",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "NotoSansTamilUI-Regular.ttf",
+    out = "assets/NotoSansTamilUI-Regular.ttf",
+    path = "//prebuilt/third_party/fonts/notosansui/NotoSansTamilUI-Regular.ttf",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "NotoSansTelugu-Regular.ttf",
+    out = "assets/NotoSansTelugu-Regular.ttf",
+    path = "//prebuilt/third_party/fonts/notosans/NotoSansTelugu-Regular.ttf",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "NotoSansThaiUI-Regular.ttf",
+    out = "assets/NotoSansThaiUI-Regular.ttf",
+    path = "//prebuilt/third_party/fonts/notosansui/NotoSansThaiUI-Regular.ttf",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "NotoSerifCJK-Black.ttc",
+    out = "assets/NotoSerifCJK-Black.ttc",
+    path = "//prebuilt/third_party/fonts/noto-cjk/NotoSerifCJK-Black.ttc",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "NotoSerifCJK-Bold.ttc",
+    out = "assets/NotoSerifCJK-Bold.ttc",
+    path = "//prebuilt/third_party/fonts/noto-cjk/NotoSerifCJK-Bold.ttc",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "NotoSerifCJK-ExtraLight.ttc",
+    out = "assets/NotoSerifCJK-ExtraLight.ttc",
+    path = "//prebuilt/third_party/fonts/noto-cjk/NotoSerifCJK-ExtraLight.ttc",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "NotoSerifCJK-Light.ttc",
+    out = "assets/NotoSerifCJK-Light.ttc",
+    path = "//prebuilt/third_party/fonts/noto-cjk/NotoSerifCJK-Light.ttc",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "NotoSerifCJK-Medium.ttc",
+    out = "assets/NotoSerifCJK-Medium.ttc",
+    path = "//prebuilt/third_party/fonts/noto-cjk/NotoSerifCJK-Medium.ttc",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "NotoSerifCJK-Regular.ttc",
+    out = "assets/NotoSerifCJK-Regular.ttc",
+    path = "//prebuilt/third_party/fonts/noto-cjk/NotoSerifCJK-Regular.ttc",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "NotoSerifCJK-SemiBold.ttc",
+    out = "assets/NotoSerifCJK-SemiBold.ttc",
+    path = "//prebuilt/third_party/fonts/noto-cjk/NotoSerifCJK-SemiBold.ttc",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "Quintessential-Regular.ttf",
+    out = "assets/Quintessential-Regular.ttf",
+    path = "//prebuilt/third_party/fonts/quintessential/Quintessential-Regular.ttf",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "Roboto-Black.ttf",
+    out = "assets/Roboto-Black.ttf",
+    path = "//prebuilt/third_party/fonts/roboto/Roboto-Black.ttf",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "Roboto-BlackItalic.ttf",
+    out = "assets/Roboto-BlackItalic.ttf",
+    path = "//prebuilt/third_party/fonts/roboto/Roboto-BlackItalic.ttf",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "Roboto-Bold.ttf",
+    out = "assets/Roboto-Bold.ttf",
+    path = "//prebuilt/third_party/fonts/roboto/Roboto-Bold.ttf",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "Roboto-BoldItalic.ttf",
+    out = "assets/Roboto-BoldItalic.ttf",
+    path = "//prebuilt/third_party/fonts/roboto/Roboto-BoldItalic.ttf",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "Roboto-Italic.ttf",
+    out = "assets/Roboto-Italic.ttf",
+    path = "//prebuilt/third_party/fonts/roboto/Roboto-Italic.ttf",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "Roboto-Light.ttf",
+    out = "assets/Roboto-Light.ttf",
+    path = "//prebuilt/third_party/fonts/roboto/Roboto-Light.ttf",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "Roboto-LightItalic.ttf",
+    out = "assets/Roboto-LightItalic.ttf",
+    path = "//prebuilt/third_party/fonts/roboto/Roboto-LightItalic.ttf",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "Roboto-Medium.ttf",
+    out = "assets/Roboto-Medium.ttf",
+    path = "//prebuilt/third_party/fonts/roboto/Roboto-Medium.ttf",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "Roboto-MediumItalic.ttf",
+    out = "assets/Roboto-MediumItalic.ttf",
+    path = "//prebuilt/third_party/fonts/roboto/Roboto-MediumItalic.ttf",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "Roboto-Regular.ttf",
+    out = "assets/Roboto-Regular.ttf",
+    path = "//prebuilt/third_party/fonts/roboto/Roboto-Regular.ttf",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "Roboto-Thin.ttf",
+    out = "assets/Roboto-Thin.ttf",
+    path = "//prebuilt/third_party/fonts/roboto/Roboto-Thin.ttf",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "Roboto-ThinItalic.ttf",
+    out = "assets/Roboto-ThinItalic.ttf",
+    path = "//prebuilt/third_party/fonts/roboto/Roboto-ThinItalic.ttf",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "RobotoCondensed-Bold.ttf",
+    out = "assets/RobotoCondensed-Bold.ttf",
+    path = "//prebuilt/third_party/fonts/robotocondensed/RobotoCondensed-Bold.ttf",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "RobotoCondensed-BoldItalic.ttf",
+    out = "assets/RobotoCondensed-BoldItalic.ttf",
+    path = "//prebuilt/third_party/fonts/robotocondensed/RobotoCondensed-BoldItalic.ttf",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "RobotoCondensed-Italic.ttf",
+    out = "assets/RobotoCondensed-Italic.ttf",
+    path = "//prebuilt/third_party/fonts/robotocondensed/RobotoCondensed-Italic.ttf",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "RobotoCondensed-Light.ttf",
+    out = "assets/RobotoCondensed-Light.ttf",
+    path = "//prebuilt/third_party/fonts/robotocondensed/RobotoCondensed-Light.ttf",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "RobotoCondensed-LightItalic.ttf",
+    out = "assets/RobotoCondensed-LightItalic.ttf",
+    path = "//prebuilt/third_party/fonts/robotocondensed/RobotoCondensed-LightItalic.ttf",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "RobotoCondensed-Regular.ttf",
+    out = "assets/RobotoCondensed-Regular.ttf",
+    path = "//prebuilt/third_party/fonts/robotocondensed/RobotoCondensed-Regular.ttf",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "RobotoMono-Bold.ttf",
+    out = "assets/RobotoMono-Bold.ttf",
+    path = "//prebuilt/third_party/fonts/robotomono/RobotoMono-Bold.ttf",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "RobotoMono-BoldItalic.ttf",
+    out = "assets/RobotoMono-BoldItalic.ttf",
+    path = "//prebuilt/third_party/fonts/robotomono/RobotoMono-BoldItalic.ttf",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "RobotoMono-Italic.ttf",
+    out = "assets/RobotoMono-Italic.ttf",
+    path = "//prebuilt/third_party/fonts/robotomono/RobotoMono-Italic.ttf",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "RobotoMono-Light.ttf",
+    out = "assets/RobotoMono-Light.ttf",
+    path = "//prebuilt/third_party/fonts/robotomono/RobotoMono-Light.ttf",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "RobotoMono-LightItalic.ttf",
+    out = "assets/RobotoMono-LightItalic.ttf",
+    path = "//prebuilt/third_party/fonts/robotomono/RobotoMono-LightItalic.ttf",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "RobotoMono-Medium.ttf",
+    out = "assets/RobotoMono-Medium.ttf",
+    path = "//prebuilt/third_party/fonts/robotomono/RobotoMono-Medium.ttf",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "RobotoMono-MediumItalic.ttf",
+    out = "assets/RobotoMono-MediumItalic.ttf",
+    path = "//prebuilt/third_party/fonts/robotomono/RobotoMono-MediumItalic.ttf",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "RobotoMono-Regular.ttf",
+    out = "assets/RobotoMono-Regular.ttf",
+    path = "//prebuilt/third_party/fonts/robotomono/RobotoMono-Regular.ttf",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "RobotoMono-Thin.ttf",
+    out = "assets/RobotoMono-Thin.ttf",
+    path = "//prebuilt/third_party/fonts/robotomono/RobotoMono-Thin.ttf",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "RobotoMono-ThinItalic.ttf",
+    out = "assets/RobotoMono-ThinItalic.ttf",
+    path = "//prebuilt/third_party/fonts/robotomono/RobotoMono-ThinItalic.ttf",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "RobotoSlab-Bold.ttf",
+    out = "assets/RobotoSlab-Bold.ttf",
+    path = "//prebuilt/third_party/fonts/robotoslab/RobotoSlab-Bold.ttf",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "RobotoSlab-Light.ttf",
+    out = "assets/RobotoSlab-Light.ttf",
+    path = "//prebuilt/third_party/fonts/robotoslab/RobotoSlab-Light.ttf",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "RobotoSlab-Regular.ttf",
+    out = "assets/RobotoSlab-Regular.ttf",
+    path = "//prebuilt/third_party/fonts/robotoslab/RobotoSlab-Regular.ttf",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "RobotoSlab-Thin.ttf",
+    out = "assets/RobotoSlab-Thin.ttf",
+    path = "//prebuilt/third_party/fonts/robotoslab/RobotoSlab-Thin.ttf",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "ShortStack-Regular.ttf",
+    out = "assets/ShortStack-Regular.ttf",
+    path = "//prebuilt/third_party/fonts/shortstack/ShortStack-Regular.ttf",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "Tinos-Bold.ttf",
+    out = "assets/Tinos-Bold.ttf",
+    path = "//prebuilt/third_party/fonts/tinos/Tinos-Bold.ttf",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "Tinos-BoldItalic.ttf",
+    out = "assets/Tinos-BoldItalic.ttf",
+    path = "//prebuilt/third_party/fonts/tinos/Tinos-BoldItalic.ttf",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "Tinos-Italic.ttf",
+    out = "assets/Tinos-Italic.ttf",
+    path = "//prebuilt/third_party/fonts/tinos/Tinos-Italic.ttf",
+    visibility = ["//:__subpackages__"],
+)
+
+cipd_prebuilt_file(
+    name = "Tinos-Regular.ttf",
+    out = "assets/Tinos-Regular.ttf",
+    path = "//prebuilt/third_party/fonts/tinos/Tinos-Regular.ttf",
+    visibility = ["//:__subpackages__"],
+)

@@ -11,11 +11,6 @@ load(
     "package_resources_providers",
     "resource",
 )
-load(
-    "//build/bazel/rules:cipd_prebuilt.bzl",
-    "cipd_prebuilt_directory",
-    "cipd_prebuilt_file",
-)
 load("//build/bazel/rules/components:fx_component.bzl", "fx_component")
 load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 
@@ -198,18 +193,10 @@ def local_font_bundle(
 
     resource_labels = []
     for asset_name in asset_names:
-        prebuilt_target = "_prebuilt_" + asset_name
-        if not native.existing_rule(prebuilt_target):
-            cipd_prebuilt_file(
-                name = prebuilt_target,
-                out = "assets/" + asset_name,
-                path = "//prebuilt/third_party/fonts/" + FONT_PKG_PATHS[asset_name] + asset_name,
-                visibility = ["//visibility:private"],
-            )
         res_name = "_%s_%s_asset" % (name, asset_name)
         resource(
             name = res_name,
-            src = ":" + prebuilt_target,
+            src = "//build/prebuilt/third_party/fonts:" + asset_name,
             dest = "%s/%s" % (_ASSETS_RELATIVE_PATH, asset_name),
             testonly = testonly,
             visibility = ["//visibility:private"],
@@ -353,43 +340,6 @@ _font_collection_group = rule(
     },
 )
 
-def _ensure_font_catalog_prebuilts():
-    if not native.existing_rule("_prebuilt_fonts_dir"):
-        cipd_prebuilt_directory(
-            name = "_prebuilt_fonts_dir",
-            path = "//prebuilt/third_party/fonts",
-            visibility = ["//visibility:private"],
-        )
-    if not native.existing_rule("_prebuilt_fuchsia.font_catalog.json"):
-        cipd_prebuilt_file(
-            name = "_prebuilt_fuchsia.font_catalog.json",
-            out = "catalogs/fuchsia.font_catalog.json",
-            path = "//prebuilt/third_party/fonts/fuchsia.font_catalog.json",
-            visibility = ["//visibility:private"],
-        )
-    if not native.existing_rule("_prebuilt_fuchsia.font_pkgs.json"):
-        cipd_prebuilt_file(
-            name = "_prebuilt_fuchsia.font_pkgs.json",
-            out = "catalogs/fuchsia.font_pkgs.json",
-            path = "//prebuilt/third_party/fonts/fuchsia.font_pkgs.json",
-            visibility = ["//visibility:private"],
-        )
-    if include_internal_fonts:
-        if not native.existing_rule("_prebuilt_internal.font_catalog.json"):
-            cipd_prebuilt_file(
-                name = "_prebuilt_internal.font_catalog.json",
-                out = "catalogs/internal.font_catalog.json",
-                path = "//prebuilt/third_party/fonts/internal.font_catalog.json",
-                visibility = ["//visibility:private"],
-            )
-        if not native.existing_rule("_prebuilt_internal.font_pkgs.json"):
-            cipd_prebuilt_file(
-                name = "_prebuilt_internal.font_pkgs.json",
-                out = "catalogs/internal.font_pkgs.json",
-                path = "//prebuilt/third_party/fonts/internal.font_pkgs.json",
-                visibility = ["//visibility:private"],
-            )
-
 def font_collection(
         name,
         local_font_bundles = [],
@@ -432,8 +382,6 @@ def font_collection(
     if (len(bundles) == 0) != empty:
         fail("An empty font_collection must explicitly declare `empty = True`")
 
-    _ensure_font_catalog_prebuilts()
-
     local_fonts_json_label = "%s_local_fonts.json" % name
     _local_fonts_json(
         name = local_fonts_json_label,
@@ -443,11 +391,11 @@ def font_collection(
         visibility = ["//visibility:private"],
     )
 
-    font_pkgs = [":_prebuilt_fuchsia.font_pkgs.json"]
-    font_catalogs = [":_prebuilt_fuchsia.font_catalog.json"]
+    font_pkgs = ["//build/prebuilt/third_party/fonts:fuchsia.font_pkgs.json"]
+    font_catalogs = ["//build/prebuilt/third_party/fonts:fuchsia.font_catalog.json"]
     if include_internal_fonts:
-        font_pkgs.append(":_prebuilt_internal.font_pkgs.json")
-        font_catalogs.append(":_prebuilt_internal.font_catalog.json")
+        font_pkgs.append("//build/prebuilt/third_party/fonts:internal.font_pkgs.json")
+        font_catalogs.append("//build/prebuilt/third_party/fonts:internal.font_catalog.json")
 
     is_debug = compilation_mode == "debug"
 
@@ -458,7 +406,7 @@ def font_collection(
         empty = empty,
         font_catalogs = font_catalogs,
         font_pkgs = font_pkgs,
-        fonts_dir = ":_prebuilt_fonts_dir",
+        fonts_dir = "//build/prebuilt/third_party/fonts",
         local_fonts = ":" + local_fonts_json_label,
         output_name = manifest_file_name,
         pretty_print = is_debug,
@@ -474,7 +422,7 @@ def font_collection(
         empty = empty,
         font_catalogs = font_catalogs,
         font_pkgs = font_pkgs,
-        fonts_dir = ":_prebuilt_fonts_dir",
+        fonts_dir = "//build/prebuilt/third_party/fonts",
         local_fonts = ":" + local_fonts_json_label,
         output_name = asset_font_manifest_name,
         pretty_print = is_debug,
@@ -514,21 +462,12 @@ def font_packages(name = "packages", visibility = None):
         visibility: Visibility applied to the generated packages and aggregate group.
     """
     all_packages = []
-    for file_name, path_prefix in FONT_PKG_PATHS.items():
+    for file_name in FONT_PKG_PATHS:
         safe_name = file_name.lower().replace(".", "-")
-        prebuilt_target = "_prebuilt_" + file_name
-        if not native.existing_rule(prebuilt_target):
-            cipd_prebuilt_file(
-                name = prebuilt_target,
-                out = "assets/" + file_name,
-                path = "//prebuilt/third_party/fonts/" + path_prefix + file_name,
-                visibility = ["//visibility:private"],
-            )
-
         resource_target = "resource-" + safe_name
         resource(
             name = resource_target,
-            src = ":" + prebuilt_target,
+            src = "//build/prebuilt/third_party/fonts:" + file_name,
             dest = "%s/%s" % (_ASSETS_RELATIVE_PATH, file_name),
             visibility = ["//visibility:private"],
         )

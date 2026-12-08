@@ -1,0 +1,28 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules:cipd_prebuilt.bzl", "cipd_prebuilt_file")
+
+package(default_applicable_licenses = ["//:license"])
+
+cipd_prebuilt_file(
+    name = "linux_amd64",
+    path = "//prebuilt/starnix/linux-amd64/amd64_system.img",
+    target_compatible_with = ["@platforms//cpu:x86_64"],
+    visibility = ["//src/starnix/containers/debian:__pkg__"],
+)
+
+cipd_prebuilt_file(
+    name = "linux_arm64",
+    path = "//prebuilt/starnix/linux-arm64/arm64_system.img",
+    target_compatible_with = ["@platforms//cpu:arm64"],
+    visibility = ["//src/starnix/containers/debian:__pkg__"],
+)
+
+cipd_prebuilt_file(
+    name = "linux_riscv64",
+    path = "//prebuilt/starnix/linux-riscv64/riscv64_system.img",
+    target_compatible_with = ["@platforms//cpu:riscv64"],
+    visibility = ["//src/starnix/containers/debian:__pkg__"],
+)

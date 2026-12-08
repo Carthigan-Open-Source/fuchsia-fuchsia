@@ -6,7 +6,6 @@ load(
     "@fuchsia_rules_common//packages:resources.bzl",
     "fuchsia_package_resource_collection",
 )
-load("//build/bazel/rules:cipd_prebuilt.bzl", "cipd_prebuilt_file")
 load(
     "//build/bazel/rules/components:fx_component.bzl",
     "fx_component",
@@ -22,38 +21,17 @@ alias(
     visibility = ["//src/starnix/containers:__pkg__"],
 )
 
-# bazel2gn does not convert cipd_prebuilt_file, resource collections, or
-# ext4_to_pkg; the GN equivalents remain above the sentinel in BUILD.gn while GN
-# consumers still reference :container_resources.
+# bazel2gn does not convert resource collections or ext4_to_pkg; the GN
+# equivalents remain above the sentinel in BUILD.gn while GN consumers still
+# reference :container_resources.
 # LINT.IfChange
-# @bazel2gn:skip
-cipd_prebuilt_file(
-    name = "amd64_system_image",
-    path = "prebuilt/starnix/linux-amd64/amd64_system.img",
-    target_compatible_with = ["@platforms//cpu:x86_64"],
-)
-
-# @bazel2gn:skip
-cipd_prebuilt_file(
-    name = "arm64_system_image",
-    path = "prebuilt/starnix/linux-arm64/arm64_system.img",
-    target_compatible_with = ["@platforms//cpu:arm64"],
-)
-
-# @bazel2gn:skip
-cipd_prebuilt_file(
-    name = "riscv64_system_image",
-    path = "prebuilt/starnix/linux-riscv64/riscv64_system.img",
-    target_compatible_with = ["@platforms//cpu:riscv64"],
-)
-
 # @bazel2gn:skip
 ext4_to_pkg(
     name = "system_image",
     input = select({
-        "@platforms//cpu:x86_64": ":amd64_system_image",
-        "@platforms//cpu:arm64": ":arm64_system_image",
-        "@platforms//cpu:riscv64": ":riscv64_system_image",
+        "@platforms//cpu:x86_64": "//build/prebuilt/starnix:linux_amd64",
+        "@platforms//cpu:arm64": "//build/prebuilt/starnix:linux_arm64",
+        "@platforms//cpu:riscv64": "//build/prebuilt/starnix:linux_riscv64",
     }),
     prefix = "data/system",
 )

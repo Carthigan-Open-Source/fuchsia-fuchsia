@@ -1,0 +1,28 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules:cipd_prebuilt.bzl", "cipd_prebuilt_file")
+
+package(default_applicable_licenses = ["//:license"])
+
+# Prebuilt Android simg2img and libc++ (only available on linux-x64 hosts).
+cipd_prebuilt_file(
+    name = "simg2img",
+    path = "//prebuilt/third_party/libsparse/bin/simg2img",
+    target_compatible_with = [
+        "@platforms//cpu:x86_64",
+        "@platforms//os:linux",
+    ],
+    visibility = ["//src/storage/lib/sparse/rust:__pkg__"],
+)
+
+cipd_prebuilt_file(
+    name = "libcxx",
+    path = "//prebuilt/third_party/libsparse/lib64/libc++.so",
+    target_compatible_with = [
+        "@platforms//cpu:x86_64",
+        "@platforms//os:linux",
+    ],
+    visibility = ["//src/storage/lib/sparse/rust:__pkg__"],
+)

@@ -3,7 +3,6 @@
 # found in the LICENSE file.
 
 load("@fuchsia_rules_common//packages:resources.bzl", "resource")
-load("//build/bazel/rules:cipd_prebuilt.bzl", "cipd_prebuilt_file")
 load(
     "//build/bazel/rules/components:fx_component.bzl",
     "fx_component",
@@ -76,25 +75,15 @@ fx_packaged_binary(
     binary_name = "devscreen",
 )
 
-cipd_prebuilt_file(
-    name = "prebuilt_font",
-    path = "//prebuilt/third_party/fonts/robotoslab/RobotoSlab-Regular.ttf",
-)
-
 resource(
     name = "font",
-    src = ":prebuilt_font",
+    src = "//build/prebuilt/third_party/fonts:RobotoSlab-Regular.ttf",
     dest = "data/fonts/RobotoSlab-Regular.ttf",
-)
-
-cipd_prebuilt_file(
-    name = "prebuilt_mono_font",
-    path = "//prebuilt/third_party/fonts/robotomono/RobotoMono-Regular.ttf",
 )
 
 resource(
     name = "mono_font",
-    src = ":prebuilt_mono_font",
+    src = "//build/prebuilt/third_party/fonts:RobotoMono-Regular.ttf",
     dest = "data/fonts/RobotoMono-Regular.ttf",
 )
 
