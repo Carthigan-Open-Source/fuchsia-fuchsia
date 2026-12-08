@@ -326,21 +326,19 @@ TEST_F(BindManagerTest, TryBindForParentSpecsEvaluatesAcceptFalseRejectAndDuplic
   // 1. Accept {false} on missing property + Reject {"excluded"} matches only node-missing-flag.
   std::vector<fuchsia_driver_framework::ParentSpec2> flag_and_reject_specs = {
       fuchsia_driver_framework::ParentSpec2{{
-          .bind_rules =
-              {
-                  fdf::MakeAcceptBindRule(kFlagProp, false),
-                  fdf::MakeRejectBindRule(kRoleProp, std::string("excluded")),
-                  fdf::MakeAcceptBindRule(bind_fuchsia::PROTOCOL, 999u),
-              },
+          .bind_rules = {
+              fdf::MakeAcceptBindRule(kFlagProp, false),
+              fdf::MakeRejectBindRule(kRoleProp, std::string("excluded")),
+              fdf::MakeAcceptBindRule(bind_fuchsia::PROTOCOL, 999u),
+          },
           .properties = {fdf::MakeProperty2(kFlagProp, false)},
       }},
       fuchsia_driver_framework::ParentSpec2{{
-          .bind_rules =
-              {
-                  fdf::MakeAcceptBindRule(kFlagProp, false),
-                  fdf::MakeRejectBindRule(kRoleProp, std::string("excluded")),
-                  fdf::MakeAcceptBindRule(kRoleProp, std::string("target")),
-              },
+          .bind_rules = {
+              fdf::MakeAcceptBindRule(kFlagProp, false),
+              fdf::MakeRejectBindRule(kRoleProp, std::string("excluded")),
+              fdf::MakeAcceptBindRule(kRoleProp, std::string("target")),
+          },
           .properties = {fdf::MakeProperty2(kFlagProp, false)},
       }},
   };
@@ -420,6 +418,125 @@ TEST_F(BindManagerTest, TryBindForParentSpecsCoalescesDuringOngoingBindAndYields
   // Only the remaining orphans (node-a and node-b) should receive one MatchDriver request each.
   VerifyBindOngoingWithRequests({{"node-a", 1}, {"node-b", 1}});
   DriverIndexReplyWithDriver("node-a");
+  DriverIndexReplyWithDriver("node-b");
+  VerifyNoOngoingBind();
+  VerifyOrphanedNodes({});
+}
+
+TEST_F(BindManagerTest, TryBindForParentSpecsInspectsPostWaveOrphansAndSkipsPendingBindOverlap) {
+  AddAndOrphanNode("node-d");
+
+  // 1. Start an in-flight MatchDriver request for node-a (is_bind_ongoing == true) and queue a
+  // pure TryBindForParentSpecs(spec_a) filter with no pending_bind_requests_. When node-a returns
+  // NoMatch, StartNextBindProcess() must commit new_orphaned_resources_ before collecting filters
+  // so node-a is matched instead of ending the bind process prematurely.
+  AddAndBindNode_EXPECT_BIND_START("node-a");
+  VerifyBindOngoingWithRequests({{"node-a", 1}});
+
+  uint32_t node_a_id = instance_ids()["node-a"];
+  std::vector<fuchsia_driver_framework::ParentSpec2> spec_a = {
+      fuchsia_driver_framework::ParentSpec2{{
+          .bind_rules = {fdf::MakeAcceptBindRule(bind_fuchsia::ID, node_a_id)},
+          .properties = {fdf::MakeProperty2(bind_fuchsia::ID, node_a_id)},
+      }},
+  };
+  bind_manager()->TryBindForParentSpecs(spec_a);
+
+  DriverIndexReplyWithNoMatch("node-a");
+  VerifyBindOngoingWithRequests({{"node-a", 1}, {"node-d", 0}});
+  DriverIndexReplyWithDriver("node-a");
+  VerifyNoOngoingBind();
+
+  // 2. When an existing orphan (node-c) is queued in pending_bind_requests_ AND also matches a
+  // queued TryBindForParentSpecs(spec_c) filter during another in-flight wave, pending_bind's
+  // RemoveOrphanedResource must be committed before filtering so node-c is only bound once.
+  AddAndOrphanNode("node-c");
+  uint32_t node_c_id = instance_ids()["node-c"];
+  std::vector<fuchsia_driver_framework::ParentSpec2> spec_c = {
+      fuchsia_driver_framework::ParentSpec2{{
+          .bind_rules = {fdf::MakeAcceptBindRule(bind_fuchsia::ID, node_c_id)},
+          .properties = {fdf::MakeProperty2(bind_fuchsia::ID, node_c_id)},
+      }},
+  };
+  AddAndBindNode_EXPECT_BIND_START("node-e");
+  InvokeBind_EXPECT_QUEUED("node-c");
+  bind_manager()->TryBindForParentSpecs(spec_c);
+
+  DriverIndexReplyWithDriver("node-e");
+  VerifyBindOngoingWithRequests({{"node-c", 1}, {"node-d", 0}});
+  DriverIndexReplyWithDriver("node-c");
+  VerifyNoOngoingBind();
+  VerifyOrphanedNodes({"node-d"});
+}
+
+TEST_F(BindManagerTest, ProcessPendingBindRequestsZeroBindTrackerSynchronousRequeue) {
+  AddAndBindNode_EXPECT_BIND_START("node-b");
+  DriverIndexReplyWithDriver("node-b");
+  VerifyNoOngoingBind();
+
+  AddAndBindNode_EXPECT_BIND_START("node-a");
+  VerifyBindOngoingWithRequests({{"node-a", 1}});
+
+  // With 0 available resources, TryBindAllAvailable's callback runs synchronously inside
+  // ProcessPendingBindRequests() (bind_tracker_size == 0) and queues a follow-up bind for node-b.
+  bool rebind_callback_invoked = false;
+  bind_manager()->TryBindAllAvailable(
+      [&](fidl::VectorView<fuchsia_driver_development::wire::NodeBindingInfo> info) {
+        rebind_callback_invoked = true;
+        EXPECT_TRUE(info.empty());
+        auto self_resource = nodes().at("node-b")->GetSelfResource();
+        ASSERT_TRUE(self_resource.has_value());
+        auto tracker = std::make_shared<driver_manager::BindResultTracker>(
+            1, [](fidl::VectorView<fuchsia_driver_development::wire::NodeBindingInfo>) {});
+        bind_manager()->Bind(*self_resource.value(), "", tracker);
+      });
+
+  DriverIndexReplyWithDriver("node-a");
+  EXPECT_TRUE(rebind_callback_invoked);
+  VerifyBindOngoingWithRequests({{"node-b", 1}});
+
+  DriverIndexReplyWithDriver("node-b");
+  VerifyNoOngoingBind();
+  VerifyOrphanedNodes({});
+}
+
+TEST_F(BindManagerTest, ProcessPendingBindRequestsSynchronousCompletionReentrancy) {
+  AddAndBindNode_EXPECT_BIND_START("node-b");
+  DriverIndexReplyWithDriver("node-b");
+  VerifyNoOngoingBind();
+
+  AddAndBindNode_EXPECT_BIND_START("node-a");
+  VerifyBindOngoingWithRequests({{"node-a", 1}});
+
+  // Queue a bind on a Resource that expires before node-a completes, plus a TryBindAllAvailable
+  // callback that queues node-b when the wave tracker hits 0 synchronously inside BindInternal.
+  bool ephemeral_tracker_invoked = false;
+  auto ephemeral_res = CreateResource(nodes().at("node-a"), "ephemeral-res");
+  auto ephemeral_tracker = std::make_shared<driver_manager::BindResultTracker>(
+      1, [&](fidl::VectorView<fuchsia_driver_development::wire::NodeBindingInfo> info) {
+        ephemeral_tracker_invoked = true;
+        EXPECT_TRUE(info.empty());
+      });
+  bind_manager()->Bind(*ephemeral_res, "", ephemeral_tracker);
+  ephemeral_res.reset();
+
+  bool rebind_callback_invoked = false;
+  bind_manager()->TryBindAllAvailable(
+      [&](fidl::VectorView<fuchsia_driver_development::wire::NodeBindingInfo> info) {
+        rebind_callback_invoked = true;
+        EXPECT_TRUE(info.empty());
+        auto self_resource = nodes().at("node-b")->GetSelfResource();
+        ASSERT_TRUE(self_resource.has_value());
+        auto tracker = std::make_shared<driver_manager::BindResultTracker>(
+            1, [](fidl::VectorView<fuchsia_driver_development::wire::NodeBindingInfo>) {});
+        bind_manager()->Bind(*self_resource.value(), "", tracker);
+      });
+
+  DriverIndexReplyWithDriver("node-a");
+  EXPECT_TRUE(ephemeral_tracker_invoked);
+  EXPECT_TRUE(rebind_callback_invoked);
+  VerifyBindOngoingWithRequests({{"node-b", 1}});
+
   DriverIndexReplyWithDriver("node-b");
   VerifyNoOngoingBind();
   VerifyOrphanedNodes({});

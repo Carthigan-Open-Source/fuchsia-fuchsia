@@ -6,8 +6,12 @@
 #define SRC_DEVICES_BIN_DRIVER_MANAGER_COMPOSITE_COMPOSITE_NODE_SPEC_H_
 
 #include <fidl/fuchsia.driver.development/cpp/wire.h>
+#include <fidl/fuchsia.driver.framework/cpp/fidl.h>
 #include <fidl/fuchsia.driver.index/cpp/fidl.h>
 #include <lib/inspect/cpp/inspector.h>
+#include <lib/stdcompat/span.h>
+
+#include <unordered_map>
 
 #include "src/devices/bin/driver_manager/composite/parent_set_collector.h"
 #include "src/devices/bin/driver_manager/resource.h"
@@ -102,6 +106,15 @@ class CompositeNodeSpec {
   // This is set the first time |BindParentImpl| is called.
   std::optional<fuchsia_driver_framework::CompositeInfo> composite_info_ = std::nullopt;
 };
+
+bool MatchParentSpecWithPropertyMap(
+    const std::unordered_map<std::string_view, const fuchsia_driver_framework::NodePropertyValue*>&
+        prop_map,
+    const fuchsia_driver_framework::ParentSpec2& parent_spec);
+
+std::optional<
+    std::unordered_map<std::string_view, const fuchsia_driver_framework::NodePropertyValue*>>
+BuildNodePropertyMap(cpp20::span<const fuchsia_driver_framework::NodeProperty2> props);
 
 }  // namespace driver_manager
 

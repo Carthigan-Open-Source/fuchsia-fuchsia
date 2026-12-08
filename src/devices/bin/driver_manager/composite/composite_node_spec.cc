@@ -4,13 +4,99 @@
 
 #include "src/devices/bin/driver_manager/composite/composite_node_spec.h"
 
+#include <algorithm>
+#include <unordered_map>
+
 #include <bind/fuchsia/cpp/bind.h>
 
 #include "src/devices/bin/driver_manager/resource.h"
 #include "src/devices/lib/log/log.h"
 namespace fdd = fuchsia_driver_development;
+namespace fdfw = fuchsia_driver_framework;
 
 namespace driver_manager {
+
+namespace {
+
+bool PropertyValuesEqual(const fdfw::NodePropertyValue& a, const fdfw::NodePropertyValue& b) {
+  if (a.Which() != b.Which()) {
+    return false;
+  }
+  switch (a.Which()) {
+    case fdfw::NodePropertyValue::Tag::kIntValue:
+      return a.int_value().value() == b.int_value().value();
+    case fdfw::NodePropertyValue::Tag::kStringValue:
+      return a.string_value().value() == b.string_value().value();
+    case fdfw::NodePropertyValue::Tag::kBoolValue:
+      return a.bool_value().value() == b.bool_value().value();
+    case fdfw::NodePropertyValue::Tag::kEnumValue:
+      return a.enum_value().value() == b.enum_value().value();
+    default:
+      return false;
+  }
+}
+
+}  // namespace
+
+std::optional<std::unordered_map<std::string_view, const fdfw::NodePropertyValue*>>
+BuildNodePropertyMap(cpp20::span<const fdfw::NodeProperty2> props) {
+  std::unordered_map<std::string_view, const fdfw::NodePropertyValue*> prop_map;
+  prop_map.reserve(props.size());
+  for (const auto& prop : props) {
+    // Allow duplicate BIND_PROTOCOL entries; the last entry wins, matching driver-index.
+    // Duplicate non-protocol keys are allowed only when values are identical.
+    if (prop.key() == bind_fuchsia::PROTOCOL) {
+      prop_map[prop.key()] = &prop.value();
+    } else if (auto [it, inserted] = prop_map.emplace(prop.key(), &prop.value());
+               !inserted && !PropertyValuesEqual(*it->second, prop.value())) {
+      return std::nullopt;
+    }
+  }
+  return prop_map;
+}
+
+bool MatchParentSpecWithPropertyMap(
+    const std::unordered_map<std::string_view, const fdfw::NodePropertyValue*>& prop_map,
+    const fdfw::ParentSpec2& parent_spec) {
+  if (parent_spec.bind_rules().empty()) {
+    return false;
+  }
+
+  for (const fdfw::BindRule2& rule : parent_spec.bind_rules()) {
+    auto it = prop_map.find(rule.key());
+    const fdfw::NodePropertyValue* matched_prop = (it != prop_map.end()) ? it->second : nullptr;
+
+    const bool dev_prop_contains_value =
+        matched_prop != nullptr &&
+        std::ranges::any_of(rule.values(), [&](const fdfw::NodePropertyValue& val) {
+          return PropertyValuesEqual(val, *matched_prop);
+        });
+
+    switch (rule.condition()) {
+      case fdfw::Condition::kAccept:
+        if (matched_prop == nullptr) {
+          const bool accepts_false =
+              std::ranges::any_of(rule.values(), [](const fdfw::NodePropertyValue& val) {
+                return val.bool_value().has_value() && !val.bool_value().value();
+              });
+          if (!accepts_false) {
+            return false;
+          }
+        } else if (!dev_prop_contains_value) {
+          return false;
+        }
+        break;
+      case fdfw::Condition::kReject:
+        if (dev_prop_contains_value) {
+          return false;
+        }
+        break;
+      case fdfw::Condition::kUnknown:
+        return false;
+    }
+  }
+  return true;
+}
 
 CompositeNodeSpec::CompositeNodeSpec(CompositeNodeSpecCreateInfo create_info,
                                      async_dispatcher_t* dispatcher, NodeManager* node_manager)
