@@ -1,0 +1,119 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/drivers:deprecated_legacy_dfv1.bzl",
+    "deprecated_do_not_use_legacy_dfv1_cc_driver",
+    "deprecated_do_not_use_legacy_dfv1_driver_component",
+)
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:dml_parser_cc_library.bzl", "dml_parser_cc_library")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "aml-ethernet-dml",
+    dml = "meta/aml-ethernet.dml",
+    driver_name = "aml-ethernet",
+)
+
+dml_parser_cc_library(
+    name = "aml-ethernet-metadata",
+    dml = ":aml-ethernet-dml",
+)
+
+driver_bind_bytecode(
+    name = "aml_eth_bind",
+    dml = ":aml-ethernet-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+fx_cc_library(
+    name = "common",
+    srcs = [
+        "aml-ethernet.cc",
+        "aml-regs.h",
+    ],
+    hdrs = ["aml-ethernet.h"],
+    build_flags = [
+        "//build/config:all_source",
+        "//build/config/fuchsia:enable_zircon_asserts",
+    ],
+    implementation_deps = [
+        "//zircon/system/public",
+    ],
+    deps = [
+        ":aml-ethernet-metadata",
+        "//sdk/fidl/fuchsia.driver.metadata:fuchsia.driver.metadata_cpp",
+        "//sdk/fidl/fuchsia.hardware.ethernet.board:fuchsia.hardware.ethernet.board_cpp",
+        "//sdk/fidl/fuchsia.hardware.gpio:fuchsia.hardware.gpio_cpp",
+        "//sdk/lib/component/outgoing/cpp",
+        "//sdk/lib/driver/mmio/cpp",
+        "//sdk/lib/driver/platform-device/cpp",
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
+        "//src/devices/i2c/lib/i2c-channel-legacy",
+        "//src/devices/lib/amlogic",
+        "//src/devices/usb/lib/usb",
+        "//src/lib/ddk",
+        "//src/lib/ddktl",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/pretty",
+        "//zircon/system/ulib/sync",
+        "//zircon/system/ulib/zircon-internal",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+deprecated_do_not_use_legacy_dfv1_cc_driver(
+    name = "aml-ethernet-driver",
+    output_name = "aml-ethernet",
+    deps = [
+        ":common",
+        "//src/devices/lib/driver",
+        "//src/devices/lib/driver:driver_runtime",
+    ],
+)
+
+deprecated_do_not_use_legacy_dfv1_driver_component(
+    name = "aml-ethernet",
+    dml = ":aml-ethernet-dml",
+    visibility = ["//src/connectivity/ethernet:__pkg__"],
+    deps = [
+        ":aml-ethernet-driver",
+        ":aml_eth_bind",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "aml-ethernet-test-bin",
+    srcs = ["aml-ethernet-test.cc"],
+    gn_output_name = "aml-ethernet-test",
+    deps = [
+        ":common",
+        "//sdk/fidl/fuchsia.driver.metadata:fuchsia.driver.metadata_cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/async_patterns/testing/cpp",
+        "//sdk/lib/component/outgoing/cpp",
+        "//sdk/lib/driver/fake-platform-device/cpp",
+        "//sdk/lib/driver/runtime/testing/cpp",
+        "//src/devices/bin/driver_runtime",
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
+        "//src/devices/gpio/testing/fake-gpio",
+        "//src/devices/testing/mock-ddk",
+        "//zircon/system/ulib/zx",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "aml-ethernet-test",
+    max_log_severity = "ERROR",
+    unit_tests = [":aml-ethernet-test-bin"],
+)
