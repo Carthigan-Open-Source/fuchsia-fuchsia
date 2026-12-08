@@ -26,7 +26,7 @@ build target to generate the library to access the configuration:
 * {Rust}
 
     ```gn
-    {% includecode gerrit_repo="fuchsia/fuchsia" gerrit_path="examples/drivers/config/rust/BUILD.gn" region_tag="manifest_declaration" adjust_indentation="auto" %}
+    {% includecode gerrit_repo="fuchsia/fuchsia" gerrit_path="examples/drivers/config/rust/BUILD.bazel" region_tag="manifest_declaration" adjust_indentation="auto" %}
     ```
 
 ## Access the configuration in code

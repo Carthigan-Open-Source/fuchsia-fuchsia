@@ -1,0 +1,71 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/drivers:rust_driver.bzl", "rust_driver")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "child-driver-dml",
+    dml = "meta/child-driver.dml",
+    driver_name = "driver_transport_child",
+)
+
+driver_bind_bytecode(
+    name = "bind",
+    bind_output = "child-driver.bindbc",
+    dml = ":child-driver-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+rust_driver(
+    name = "driver",
+    srcs = ["src/lib.rs"],
+    edition = "2024",
+    output_name = "driver_transport_rust_next_child",
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.i2cimpl:fuchsia.hardware.i2cimpl_rust_next",
+        "//sdk/lib/driver/component/rust",
+        "//sdk/lib/driver/runtime/rust/fidl",
+        "//src/devices/bind/fuchsia:fuchsia_rust",
+        "//src/lib/fidl/rust_next/fidl_next",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:log",
+    ],
+)
+
+driver_component(
+    name = "component",
+    dml = ":child-driver-dml",
+    visibility = ["//examples/drivers/transport/driver/rust_next:__pkg__"],
+    deps = [
+        ":bind",
+        ":driver",
+    ],
+)
+
+rustc_test(
+    name = "driver_transport_rust_next_child_test",
+    crate = ":driver_cdylib",
+    link_deps = ["//src/devices/bin/driver_runtime"],
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/lib/driver/runtime/rust",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-component",
+        "//third_party/rust_crates/vendor:futures",
+    ],
+)
+
+fx_unittest_package(
+    name = "test-pkg",
+    package_name = "driver_transport_rust_next_child_test",
+    unit_tests = [":driver_transport_rust_next_child_test"],
+)
