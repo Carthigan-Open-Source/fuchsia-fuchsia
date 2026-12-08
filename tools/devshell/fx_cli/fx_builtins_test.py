@@ -573,7 +573,9 @@ class BuiltinsTest(unittest.TestCase):
         self.assertEqual(rc_only_meta, 0)
         self.assertIn("usage: fx only-meta", out_only_meta.getvalue())
 
-    @mock.patch.object(fx_builtins, "subprocess", autospec=True, spec_set=True)
+    @mock.patch.object(
+        fx_builtins.help, "subprocess", autospec=True, spec_set=True
+    )
     def test_help_bare_and_short_flags_print_usage_directly(
         self, mock_subprocess: mock.MagicMock
     ) -> None:
@@ -716,9 +718,10 @@ class BuiltinsTest(unittest.TestCase):
         out_doc = io.StringIO()
         err_doc = io.StringIO()
         with mock.patch.object(
-            fx_builtins.builder,
+            builder,
             "ensure_registered_host_tool",
             autospec=True,
+            spec_set=True,
         ) as mock_ensure:
             rc_doc = fx_builtins.run_help(
                 self.fuchsia_dir,
@@ -738,9 +741,10 @@ class BuiltinsTest(unittest.TestCase):
         out_nodoc = io.StringIO()
         err_nodoc = io.StringIO()
         with mock.patch.object(
-            fx_builtins.builder,
+            builder,
             "ensure_registered_host_tool",
             autospec=True,
+            spec_set=True,
         ) as mock_ensure2:
             rc_nodoc = fx_builtins.run_help(
                 self.fuchsia_dir,
@@ -875,7 +879,7 @@ class BuiltinsTest(unittest.TestCase):
             self.assertTrue(callable(entry.handler))
 
     def test_compute_prebuilt_all_paths_matches_platform_sh(self) -> None:
-        platform_sh_text = fx_builtins._read_lib_text(
+        platform_sh_text = metadata.read_lib_text(
             self.fuchsia_dir, "platform.sh"
         )
         self.assertTrue(platform_sh_text)
@@ -911,7 +915,9 @@ class BuiltinsTest(unittest.TestCase):
         )
         self.assertTrue(platform_vars["PREBUILT_TOOL_PATHS"])
 
-    @mock.patch.object(fx_builtins, "subprocess", autospec=True, spec_set=True)
+    @mock.patch.object(
+        fx_builtins.help, "subprocess", autospec=True, spec_set=True
+    )
     def test_help_full_core_vendor_legacy_builtins_and_host_tools(
         self, mock_subprocess: mock.MagicMock
     ) -> None:
@@ -1209,7 +1215,7 @@ class BuiltinsTest(unittest.TestCase):
             )
         )
         with mock.patch.dict(os.environ, base_env, clear=True):
-            fx_builtins.ensure_prebuilts(
+            fx_builtins.common.ensure_prebuilts(
                 self.fuchsia_dir,
                 (
                     str(self.fuchsia_dir / shac_rel),
@@ -1233,7 +1239,7 @@ class BuiltinsTest(unittest.TestCase):
             base_env | {"FX_ON_DEMAND_PREBUILTS_LOG_FETCHES": "1"},
             clear=True,
         ):
-            fx_builtins.ensure_prebuilts(
+            fx_builtins.common.ensure_prebuilts(
                 self.fuchsia_dir,
                 (
                     f"//{shac_rel}",
@@ -1241,18 +1247,20 @@ class BuiltinsTest(unittest.TestCase):
                 ),
             )
             # Second call is deduplicated via _FX_LOADED_DEP_*.
-            fx_builtins.ensure_prebuilts(self.fuchsia_dir, (f"//{shac_rel}",))
+            fx_builtins.common.ensure_prebuilts(
+                self.fuchsia_dir, (f"//{shac_rel}",)
+            )
         self.assertSequenceEqual(
             log_file.read_text(encoding="utf-8").splitlines(),
             (f"jiri fetch-package {shac_rel} {gn_rel}",),
         )
 
         with self.assertRaises(ValueError):
-            fx_builtins.ensure_prebuilts(self.fuchsia_dir, ())
+            fx_builtins.common.ensure_prebuilts(self.fuchsia_dir, ())
         with self.assertRaises(ValueError):
-            fx_builtins.ensure_prebuilts(self.fuchsia_dir, ("",))
+            fx_builtins.common.ensure_prebuilts(self.fuchsia_dir, ("",))
         with self.assertRaises(ValueError):
-            fx_builtins.ensure_prebuilts(
+            fx_builtins.common.ensure_prebuilts(
                 self.fuchsia_dir, (str(self.fuchsia_dir / "out/not-prebuilt"),)
             )
 
@@ -1579,6 +1587,19 @@ class BuiltinsTest(unittest.TestCase):
             out_products.getvalue().splitlines(),
             ("bringup", "builder", "core"),
         )
+
+    @unittest.skipIf(os.geteuid() == 0, "root ignores chmod 000 permissions")
+    def test_list_boards_propagates_oserror(self) -> None:
+        boards_dir = self.fuchsia_dir / "boards"
+        boards_dir.mkdir(parents=True, exist_ok=True)
+        boards_dir.chmod(0o000)
+        try:
+            with self.assertRaises(PermissionError):
+                fx_builtins.run_list_boards(
+                    self.fuchsia_dir, (), stdout=io.StringIO()
+                )
+        finally:
+            boards_dir.chmod(0o755)
 
     def test_host_tool_help_and_invalid_syntax(self) -> None:
         for flag in ("-h", "--help"):
@@ -2002,19 +2023,25 @@ class BuiltinsTest(unittest.TestCase):
             context: builder.BuildContext,
             cmd_name: str,
             *,
+            entry: object | None = None,
             target: str = "",
             script_rel: str = "",
             vendor: str | None = None,
             no_build: bool | None = None,
             force_build: bool | None = None,
         ) -> pathlib.Path:
-            del cmd_name, target, script_rel, vendor, no_build, force_build
+            del cmd_name, entry, target, script_rel
+            del vendor, no_build, force_build
             seen_contexts.append(context)
             return staged_probe
 
         # 1a. Registered target with explicit nonexistent --dir.
         with mock.patch.object(
-            builder, "ensure_registered_host_tool", side_effect=_fake_ensure
+            builder,
+            "ensure_registered_host_tool",
+            autospec=True,
+            spec_set=True,
+            side_effect=_fake_ensure,
         ):
             out_dir_flag = io.StringIO()
             rc_dir_flag = fx_builtins.run_host_tool(
@@ -2045,6 +2072,8 @@ class BuiltinsTest(unittest.TestCase):
             with mock.patch.object(
                 builder,
                 "ensure_registered_host_tool",
+                autospec=True,
+                spec_set=True,
                 side_effect=_fake_ensure,
             ):
                 out_env = io.StringIO()
@@ -2234,8 +2263,8 @@ class BuiltinsTest(unittest.TestCase):
         )
 
         # Missing tool_paths.json raises _GnToolLookupError.
-        with self.assertRaises(fx_builtins._GnToolLookupError):
-            fx_builtins._lookup_gn_tool_path(
+        with self.assertRaises(fx_builtins.host_tool._GnToolLookupError):
+            fx_builtins.host_tool._lookup_gn_tool_path(
                 build_dir, "any-tool", "linux", "x64", stderr=io.StringIO()
             )
 
@@ -2243,8 +2272,8 @@ class BuiltinsTest(unittest.TestCase):
         (build_dir / "tool_paths.json").write_text(
             "{not-json", encoding="utf-8"
         )
-        with self.assertRaises(fx_builtins._GnToolLookupError):
-            fx_builtins._lookup_gn_tool_path(
+        with self.assertRaises(fx_builtins.host_tool._GnToolLookupError):
+            fx_builtins.host_tool._lookup_gn_tool_path(
                 build_dir, "any-tool", "linux", "x64", stderr=io.StringIO()
             )
         err_bad_json = io.StringIO()
@@ -2260,8 +2289,8 @@ class BuiltinsTest(unittest.TestCase):
 
         # Non-list JSON raises _GnToolLookupError.
         (build_dir / "tool_paths.json").write_text("{}", encoding="utf-8")
-        with self.assertRaises(fx_builtins._GnToolLookupError):
-            fx_builtins._lookup_gn_tool_path(
+        with self.assertRaises(fx_builtins.host_tool._GnToolLookupError):
+            fx_builtins.host_tool._lookup_gn_tool_path(
                 build_dir, "any-tool", "linux", "x64", stderr=io.StringIO()
             )
 
@@ -2289,39 +2318,18 @@ class BuiltinsTest(unittest.TestCase):
         )
         err_none = io.StringIO()
         self.assertIsNone(
-            fx_builtins._lookup_gn_tool_path(
+            fx_builtins.host_tool._lookup_gn_tool_path(
                 build_dir, "absent", "linux", "x64", stderr=err_none
             )
         )
         self.assertIn("found no artifacts", err_none.getvalue())
         err_dup = io.StringIO()
         self.assertIsNone(
-            fx_builtins._lookup_gn_tool_path(
+            fx_builtins.host_tool._lookup_gn_tool_path(
                 build_dir, "dup-tool", "linux", "x64", stderr=err_dup
             )
         )
         self.assertIn("found multiple", err_dup.getvalue())
-
-        # _choose_tui returns None on empty selection and raises _TuiChooserError on OSError.
-        with mock.patch.object(
-            subprocess,
-            "run",
-            return_value=subprocess.CompletedProcess(
-                args=(), returncode=130, stdout="", stderr=""
-            ),
-        ):
-            self.assertIsNone(
-                fx_builtins._choose_tui(
-                    self.fuchsia_dir, ("out/default",), header="Pick:"
-                )
-            )
-        with mock.patch.object(
-            subprocess, "run", side_effect=OSError("exec failed")
-        ):
-            with self.assertRaises(fx_builtins._TuiChooserError):
-                fx_builtins._choose_tui(
-                    self.fuchsia_dir, ("out/default",), header="Pick:"
-                )
 
         # run_use catches _TuiChooserError and returns 1 with an error message.
         (self.fuchsia_dir / ".fx-build-dir").write_text(
@@ -2338,9 +2346,11 @@ class BuiltinsTest(unittest.TestCase):
         ffx_bin.chmod(0o755)
         err_tui_fail = io.StringIO()
         with mock.patch.object(
-            fx_builtins,
+            fx_builtins.use,
             "_choose_tui",
-            side_effect=fx_builtins._TuiChooserError("boom"),
+            autospec=True,
+            spec_set=True,
+            side_effect=fx_builtins.use._TuiChooserError("boom"),
         ):
             rc_tui_fail = fx_builtins.run_use(
                 self.fuchsia_dir,
@@ -2350,6 +2360,178 @@ class BuiltinsTest(unittest.TestCase):
             )
         self.assertEqual(rc_tui_fail, 1)
         self.assertIn("ERROR: boom", err_tui_fail.getvalue())
+
+    @mock.patch.object(
+        fx_builtins.use, "subprocess", autospec=True, spec_set=True
+    )
+    def test_choose_tui_cancel_and_exec_error(
+        self, mock_subprocess: mock.MagicMock
+    ) -> None:
+        mock_subprocess.run.return_value = subprocess.CompletedProcess(
+            args=(), returncode=130, stdout="", stderr=""
+        )
+        self.assertIsNone(
+            fx_builtins.use._choose_tui(
+                self.fuchsia_dir, ("out/default",), header="Pick:"
+            )
+        )
+        mock_subprocess.run.side_effect = OSError("exec failed")
+        with self.assertRaises(fx_builtins.use._TuiChooserError):
+            fx_builtins.use._choose_tui(
+                self.fuchsia_dir, ("out/default",), header="Pick:"
+            )
+
+    @mock.patch.object(
+        builder,
+        "ensure_registered_host_tool",
+        autospec=True,
+        spec_set=True,
+    )
+    def test_host_tool_reports_unreported_build_errors(
+        self, mock_ensure_tool: mock.MagicMock
+    ) -> None:
+        platform_vars = fx_builtins.compute_platform_vars(self.fuchsia_dir)
+        host_os = platform_vars["HOST_OS"]
+        host_cpu = platform_vars["HOST_CPU"]
+
+        reg_path = (
+            self.fuchsia_dir / "tools" / "devshell" / "fx_host_tools.json"
+        )
+        reg_path.write_text(
+            json.dumps(
+                {
+                    "build": {
+                        "category": "Build",
+                        "summary": "registered build command",
+                        "target": "//tools/build:build",
+                    },
+                    "my-target-cmd": {
+                        "category": "Build",
+                        "summary": "target tool",
+                        "target": "//tools/foo:bar",
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        # 1. Registered target path reports unreported HostToolBuildError once.
+        mock_ensure_tool.side_effect = builder.HostToolBuildError(
+            "Built host tool artifact not found in BEP output for @//tools/foo:bar"
+        )
+        stderr_reg_unreported = io.StringIO()
+        with mock.patch.dict(
+            os.environ, {"_FX_TEST_STDERR_IS_TTY": "1"}, clear=False
+        ):
+            rc_reg_unreported = fx_builtins.run_host_tool(
+                self.fuchsia_dir,
+                ("my-target-cmd",),
+                stdout=io.StringIO(),
+                stderr=stderr_reg_unreported,
+            )
+        self.assertEqual(rc_reg_unreported, 1)
+        self.assertEqual(
+            stderr_reg_unreported.getvalue().strip(),
+            "ERROR: Built host tool artifact not found in BEP output for @//tools/foo:bar",
+        )
+
+        mock_ensure_tool.side_effect = builder.HostToolBuildError(
+            "ERROR: already printed", reported=True
+        )
+        stderr_reg_reported = io.StringIO()
+        with mock.patch.dict(
+            os.environ, {"_FX_TEST_STDERR_IS_TTY": "1"}, clear=False
+        ):
+            rc_reg_reported = fx_builtins.run_host_tool(
+                self.fuchsia_dir,
+                ("my-target-cmd",),
+                stdout=io.StringIO(),
+                stderr=stderr_reg_reported,
+            )
+        self.assertEqual(rc_reg_reported, 1)
+        self.assertEqual(stderr_reg_reported.getvalue(), "")
+
+        mock_ensure_tool.side_effect = builder.HostToolBuildError(
+            "Broken symlink in staged tool"
+        )
+        stderr_nobuild_unreported = io.StringIO()
+        rc_nobuild_unreported = fx_builtins.run_host_tool(
+            self.fuchsia_dir,
+            ("--no-build", "my-target-cmd"),
+            stdout=io.StringIO(),
+            stderr=stderr_nobuild_unreported,
+        )
+        self.assertEqual(rc_nobuild_unreported, 2)
+        self.assertEqual(
+            stderr_nobuild_unreported.getvalue().strip(),
+            "ERROR: Broken symlink in staged tool",
+        )
+
+        # 2. GN fallback build path reports unreported HostToolBuildError once.
+        build_dir = self.fuchsia_dir / "out" / "default"
+        build_dir.mkdir(parents=True, exist_ok=True)
+        (build_dir / "args.gn").write_text("", encoding="utf-8")
+        (build_dir / "fx.config").write_text(
+            "FUCHSIA_ARCH='x64'\n", encoding="utf-8"
+        )
+        (build_dir / "tool_paths.json").write_text(
+            json.dumps(
+                [
+                    {
+                        "cpu": host_cpu,
+                        "label": "//tools/missing_tool",
+                        "name": "missing-gn-tool",
+                        "os": host_os,
+                        "path": "host-tools/missing-gn-tool",
+                    }
+                ]
+            ),
+            encoding="utf-8",
+        )
+        mock_ensure_tool.side_effect = builder.HostToolBuildError(
+            "GN build tool failed to stage"
+        )
+        stderr_gn_unreported = io.StringIO()
+        with mock.patch.dict(
+            os.environ, {"_FX_TEST_STDERR_IS_TTY": "1"}, clear=False
+        ):
+            rc_gn_unreported = fx_builtins.run_host_tool(
+                self.fuchsia_dir,
+                ("missing-gn-tool",),
+                build_dir_override="out/default",
+                stdout=io.StringIO(),
+                stderr=stderr_gn_unreported,
+            )
+        self.assertEqual(rc_gn_unreported, 1)
+        self.assertSequenceEqual(
+            stderr_gn_unreported.getvalue().splitlines(),
+            (
+                "Building required tool 'missing-gn-tool' from \"//tools/missing_tool\"...",
+                "ERROR: GN build tool failed to stage",
+            ),
+        )
+
+        mock_ensure_tool.side_effect = builder.HostToolBuildError(
+            "ERROR: already printed", reported=True
+        )
+        stderr_gn_reported = io.StringIO()
+        with mock.patch.dict(
+            os.environ, {"_FX_TEST_STDERR_IS_TTY": "1"}, clear=False
+        ):
+            rc_gn_reported = fx_builtins.run_host_tool(
+                self.fuchsia_dir,
+                ("missing-gn-tool",),
+                build_dir_override="out/default",
+                stdout=io.StringIO(),
+                stderr=stderr_gn_reported,
+            )
+        self.assertEqual(rc_gn_reported, 1)
+        self.assertSequenceEqual(
+            stderr_gn_reported.getvalue().splitlines(),
+            (
+                "Building required tool 'missing-gn-tool' from \"//tools/missing_tool\"...",
+            ),
+        )
 
 
 if __name__ == "__main__":

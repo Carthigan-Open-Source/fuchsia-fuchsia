@@ -1,0 +1,29 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+"""Built-in fx subcommands implemented in Python."""
+
+from . import common, help, host_tool, use, workspace
+
+BUILTINS = common.BUILTINS
+BuiltinCommand = common.BuiltinCommand
+LegacyExecError = common.LegacyExecError
+LegacyExecResolution = common.LegacyExecResolution
+OptionalFeature = common.OptionalFeature
+SHORT_USAGE = help.SHORT_USAGE
+builtin = common.builtin
+compute_platform_vars = common.compute_platform_vars
+compute_prebuilt_all_paths = common.compute_prebuilt_all_paths
+load_agent_env_vars = common.load_agent_env_vars
+load_optional_features_meta = common.load_optional_features_meta
+resolve_build_dir = common.resolve_build_dir
+resolve_legacy_exec_from_path = common.resolve_legacy_exec_from_path
+run_get_build_dir = workspace.run_get_build_dir
+run_get_src_dir = workspace.run_get_src_dir
+run_help = help.run_help
+run_host_tool = host_tool.run_host_tool
+run_list_boards = workspace.run_list_boards
+run_list_products = workspace.run_list_products
+run_registry = workspace.run_registry
+run_use = use.run_use

@@ -22,6 +22,23 @@ if (is_host) {
     enable_mypy = false
   }
 
+  python_library("fx_builtins_pyz_lib") {
+    imports = [ "." ]
+    sources = [
+      "builder.py",
+      "fx_builtins/__init__.py",
+      "fx_builtins/common.py",
+      "fx_builtins/help.py",
+      "fx_builtins/host_tool.py",
+      "fx_builtins/use.py",
+      "fx_builtins/workspace.py",
+      "locator.py",
+      "metadata.py",
+      "registry.py",
+    ]
+    library_deps = [ ":build_scripts_lock_utils_pyz_lib" ]
+  }
+
   python_host_test("builder_test") {
     main_source = "builder_test.py"
     sources = [
@@ -35,15 +52,7 @@ if (is_host) {
 
   python_host_test("fx_builtins_test") {
     main_source = "fx_builtins_test.py"
-    sources = [
-      "__init__.py",
-      "builder.py",
-      "fx_builtins.py",
-      "locator.py",
-      "metadata.py",
-      "registry.py",
-    ]
-    libraries = [ ":build_scripts_lock_utils_pyz_lib" ]
+    libraries = [ ":fx_builtins_pyz_lib" ]
     data_package_name = "data"
     data_sources = [
       "//tools/devshell/lib/agent_session_ids.txt",
@@ -71,17 +80,12 @@ if (is_host) {
     main_source = "main_test.py"
     sources = [
       "__init__.py",
-      "builder.py",
-      "fx_builtins.py",
-      "locator.py",
       "main.py",
-      "metadata.py",
       "metrics.py",
-      "registry.py",
       "suggestions.py",
       "test_utils.py",
     ]
-    libraries = [ ":build_scripts_lock_utils_pyz_lib" ]
+    libraries = [ ":fx_builtins_pyz_lib" ]
     data_package_name = "data"
     data_sources = [
       "//tools/devshell/lib/agent_session_ids.txt",
@@ -118,16 +122,8 @@ if (is_host) {
 
   python_host_test("suggestions_test") {
     main_source = "suggestions_test.py"
-    sources = [
-      "__init__.py",
-      "builder.py",
-      "fx_builtins.py",
-      "locator.py",
-      "metadata.py",
-      "registry.py",
-      "suggestions.py",
-    ]
-    libraries = [ ":build_scripts_lock_utils_pyz_lib" ]
+    sources = [ "suggestions.py" ]
+    libraries = [ ":fx_builtins_pyz_lib" ]
     data_package_name = "data"
     data_sources = [
       "//tools/devshell/lib/agent_session_ids.txt",
