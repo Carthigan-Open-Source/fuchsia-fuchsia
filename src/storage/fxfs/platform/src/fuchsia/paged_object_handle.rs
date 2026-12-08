@@ -1670,10 +1670,11 @@ mod tests {
     use crate::fuchsia::volume::{FxVolumeAndRoot, MemoryPressureConfig};
     use anyhow::bail;
     use assert_matches::assert_matches;
-    use fidl::endpoints::create_proxy;
+    use fidl::endpoints::{Proxy as _, create_proxy};
     use fidl_fuchsia_io as fio;
     use fuchsia_async as fasync;
     use fuchsia_fs::file;
+    use futures::channel::oneshot;
     use futures::join;
     use fxfs::filesystem::{FxFilesystemBuilder, OpenFxFilesystem};
     use fxfs::fsck::fsck_volume;
@@ -2966,7 +2967,7 @@ mod tests {
     // reclaims the page after flush it can accept the stale data served from the duplicate supply.
     // This test ensures that we do not mark the pages clean until all in-flight page-ins are gone
     // so that the page cannot be reclaimed.
-    #[fuchsia::test(threads = 5)]
+    #[fuchsia::test]
     async fn test_duplicate_page_in_race_with_sync() {
         let page_size = page_size();
         // Populate 2 pages with 0x01 to be version 1 of the file.
@@ -2974,26 +2975,40 @@ mod tests {
         {
             let (proxy, _object, stream) = open_file_proxy_object_and_stream(&fixture).await;
 
-            std::thread::spawn(move || {
+            fasync::unblock(move || {
                 let buf = vec![1u8; (page_size * 2) as usize];
                 stream
                     .write_at(zx::StreamWriteOptions::empty(), 0, buf.as_slice())
                     .expect("Init file contents");
             })
-            .join()
-            .unwrap();
+            .await;
             proxy.sync().await.unwrap().expect("Sync");
         }
 
-        // Remount to clear the cached vmo.
+        // Remount to clear the cached vmo, running Fxfs on its own executor so synchronously
+        // blocking an Fxfs worker in `CALLBACK_AFTER_READ_UNCACHED` cannot stall the test
+        // executor.
         let device = fixture.close().await;
-        let fixture = TestFixture::open(
-            device,
-            TestFixtureOptions { encrypted: false, format: false, ..Default::default() },
-        )
-        .await;
+        let (init_tx, init_rx) = oneshot::channel();
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let fxfs_thread = std::thread::spawn(move || {
+            fasync::SendExecutorBuilder::new().num_threads(4).build().run(async move {
+                let fixture = TestFixture::open(
+                    device,
+                    TestFixtureOptions { encrypted: false, format: false, ..Default::default() },
+                )
+                .await;
+                let (proxy, object, stream) = open_file_proxy_object_and_stream(&fixture).await;
+                let client_end = proxy.into_client_end().unwrap();
+                init_tx.send((client_end, object, stream)).ok().unwrap();
+                let _ = shutdown_rx.await;
+                fixture.close().await;
+            });
+        });
+
         {
-            let (proxy, object, stream) = open_file_proxy_object_and_stream(&fixture).await;
+            let (client_end, object, stream) = init_rx.await.unwrap();
+            let proxy = client_end.into_proxy();
 
             // ASCII approximation of a UML sequence diagram. Time flows down. The arrow destination
             // does not proceed until the action described by the arrow is triggered from the arrow
@@ -3074,7 +3089,7 @@ mod tests {
             });
 
             // Wait for it to get blocked.
-            first_read_rx.recv().unwrap();
+            fasync::unblock(move || first_read_rx.recv().unwrap()).await;
 
             // Trigger a read request at a different unpopulated page in parallel. This will spawn
             // an async page_in request on the executor holding an EpochGuard and unblock the first
@@ -3130,7 +3145,8 @@ mod tests {
                 vec![2u8; 10]
             );
         }
-        fixture.close().await;
+        shutdown_tx.send(()).unwrap();
+        fasync::unblock(move || fxfs_thread.join().unwrap()).await;
     }
 
     #[fuchsia::test]
@@ -5152,7 +5168,7 @@ mod tests {
             // Trigger the first flush which should end up in the callback above.
             file.sync().await.unwrap().unwrap();
 
-            sync_thread.join().expect("sync thread failed");
+            fasync::unblock(move || sync_thread.join().expect("sync thread failed")).await;
         }
 
         fixture.close().await;

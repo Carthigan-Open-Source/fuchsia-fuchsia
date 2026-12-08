@@ -1504,17 +1504,19 @@ mod tests {
     use crate::testing::AsyncPausePoint;
     use fuchsia_async as fasync;
     use fuchsia_sync::Mutex;
+    use futures::FutureExt;
     use futures::channel::oneshot;
-    use futures::future::join_all;
+    use futures::future::{Shared, join_all};
     use futures::stream::{FuturesUnordered, TryStreamExt};
     use fxfs_insecure_crypto::new_insecure_crypt;
     use rustc_hash::FxHashMap as HashMap;
     use std::ops::Range;
-    use std::sync::atomic::{AtomicU32, Ordering};
-    use std::sync::{Arc, mpsc};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::time::Duration;
-    use storage_device::DeviceHolder;
+    use storage_device::buffer::{BufferFuture, BufferRef, MutableBufferRef};
     use storage_device::fake_device::{self, FakeDevice};
+    use storage_device::{Device, DeviceHolder, ReadOptions, WriteOptions};
     use test_case::test_case;
 
     const TEST_DEVICE_BLOCK_SIZE: u32 = 512;
@@ -3047,43 +3049,91 @@ mod tests {
         fs.close().await.expect("close failed");
     }
 
-    /// A point at which a background operation can be held whilst the test does something else.
-    #[derive(Clone, Default)]
-    struct PausePoint(Arc<Mutex<Option<(oneshot::Sender<()>, mpsc::Receiver<()>)>>>);
-
-    impl PausePoint {
-        /// Arms the pause point: the next call to `pause` signals the returned receiver and then
-        /// blocks until the returned sender is used or dropped.
-        fn arm(&self) -> (oneshot::Receiver<()>, mpsc::Sender<()>) {
-            let (paused_sender, paused) = oneshot::channel();
-            let (resume, resume_receiver) = mpsc::channel();
-            *self.0.lock() = Some((paused_sender, resume_receiver));
-            (paused, resume)
-        }
-
-        fn pause(&self) {
-            let armed = self.0.lock().take();
-            if let Some((paused, resume)) = armed {
-                let _ = paused.send(());
-                let _ = resume.recv();
-            }
-        }
+    /// Wraps a `FakeDevice` with async pause points on device flushes and super-block writes,
+    /// plus an optional gate that holds non-super-block writes (such as journal flushes) until
+    /// released.
+    struct PausingDevice {
+        inner: FakeDevice,
+        flush_pause: AsyncPausePoint,
+        super_block_write_pause: AsyncPausePoint,
+        non_super_block_write_gate: Arc<Mutex<Option<Shared<oneshot::Receiver<()>>>>>,
     }
 
-    /// A `FakeDevice` observer that, when armed, pauses at the next super-block write.
-    struct SuperBlockWritten(PausePoint);
+    #[async_trait::async_trait]
+    impl Device for PausingDevice {
+        fn allocate_buffer(&self, size: usize) -> BufferFuture<'_> {
+            self.inner.allocate_buffer(size)
+        }
 
-    impl fake_device::Observer for SuperBlockWritten {
-        fn write(&self, offset: u64, _len: usize) {
+        fn block_size(&self) -> u32 {
+            self.inner.block_size()
+        }
+
+        fn block_count(&self) -> u64 {
+            self.inner.block_count()
+        }
+
+        async fn read_with_opts(
+            &self,
+            offset: u64,
+            buffer: MutableBufferRef<'_>,
+            read_opts: ReadOptions,
+        ) -> Result<(), anyhow::Error> {
+            self.inner.read_with_opts(offset, buffer, read_opts).await
+        }
+
+        async fn write_with_opts(
+            &self,
+            offset: u64,
+            buffer: BufferRef<'_>,
+            write_opts: WriteOptions,
+        ) -> Result<(), anyhow::Error> {
             // Super-blocks start at one of these fixed extents. In this test the super-block fits
-            // within `first_extent()` (`MIN_SUPER_BLOCK_SIZE`), so pausing at
-            // `first_extent().start` captures the complete super-block write.
-            if [SuperBlockInstance::A, SuperBlockInstance::B]
+            // within `first_extent()` (`MIN_SUPER_BLOCK_SIZE`), so matching `first_extent().start`
+            // identifies the complete super-block write.
+            let is_super_block = [SuperBlockInstance::A, SuperBlockInstance::B]
                 .iter()
-                .any(|instance| instance.first_extent().start == offset)
-            {
-                self.0.pause();
+                .any(|instance| instance.first_extent().start == offset);
+            if !is_super_block {
+                let gate = self.non_super_block_write_gate.lock().clone();
+                if let Some(gate) = gate {
+                    let _ = gate.await;
+                }
             }
+            self.inner.write_with_opts(offset, buffer, write_opts).await?;
+            if is_super_block {
+                self.super_block_write_pause.pause().await;
+            }
+            Ok(())
+        }
+
+        async fn trim(&self, range: Range<u64>) -> Result<(), anyhow::Error> {
+            self.inner.trim(range).await
+        }
+
+        async fn close(&self) -> Result<(), anyhow::Error> {
+            self.inner.close().await
+        }
+
+        async fn flush(&self) -> Result<(), anyhow::Error> {
+            self.flush_pause.pause().await;
+            self.inner.flush().await
+        }
+
+        fn reopen(&self, read_only: bool) {
+            self.inner.reopen(read_only);
+        }
+
+        fn is_read_only(&self) -> bool {
+            self.inner.is_read_only()
+        }
+
+        fn supports_trim(&self) -> bool {
+            self.inner.supports_trim()
+        }
+
+        fn snapshot(&self) -> Result<DeviceHolder, anyhow::Error> {
+            self.inner.snapshot()
         }
     }
 
@@ -3191,39 +3241,59 @@ mod tests {
         root_directory.lookup(name).await.expect("lookup failed").is_some()
     }
 
-    // Up to two background tasks (`flush_task` and `UpgradeVersion`) pause at once, so the test
-    // needs spare executor threads.
-    #[fuchsia::test(threads = 4)]
+    #[fuchsia::test]
     async fn test_store_flushed_during_compaction_survives_crash() {
         if LATEST_VERSION == EARLIEST_SUPPORTED_VERSION {
             return;
         }
         const RECLAIM_SIZE: u64 = 32768;
-        let device_flush = PausePoint::default();
-        let super_block_written = PausePoint::default();
-        let mut device = FakeDevice::new(16384, TEST_DEVICE_BLOCK_SIZE);
-        device.set_observer(Box::new(SuperBlockWritten(super_block_written.clone())));
-        device.set_op_callback({
-            let device_flush = device_flush.clone();
-            move |op| {
-                if let fake_device::Op::Flush = op {
-                    device_flush.pause();
+        let device_flush = AsyncPausePoint::default();
+        let super_block_written = AsyncPausePoint::default();
+        let non_super_block_write_gate: Arc<Mutex<Option<Shared<oneshot::Receiver<()>>>>> =
+            Arc::new(Mutex::new(None));
+        let device = PausingDevice {
+            inner: FakeDevice::new(16384, TEST_DEVICE_BLOCK_SIZE),
+            flush_pause: device_flush.clone(),
+            super_block_write_pause: super_block_written.clone(),
+            non_super_block_write_gate: non_super_block_write_gate.clone(),
+        };
+        let device = format_with_old_version_target_volume(DeviceHolder::new(device)).await;
+
+        // Async test hooks (`Hooks::set_before_commit` and `PausingDevice`) are used solely to
+        // deterministically order the concurrent background compaction and `UpgradeVersion` tasks
+        // without timing sleeps or blocking executor threads.
+        let before_commit = AsyncPausePoint::default();
+        let wait_for_end_flush = Arc::new(AtomicBool::new(false));
+        let pending_write_gate: Arc<Mutex<Option<Shared<oneshot::Receiver<()>>>>> =
+            Arc::new(Mutex::new(None));
+        let (mut hooks, hooks_handle) = Hooks::new();
+        hooks.set_pre_commit({
+            let wait_for_end_flush = wait_for_end_flush.clone();
+            let pending_write_gate = pending_write_gate.clone();
+            let non_super_block_write_gate = non_super_block_write_gate.clone();
+            move |tx| {
+                if tx.mutations().iter().any(|m| matches!(m.mutation, Mutation::EndFlush(_))) {
+                    if wait_for_end_flush.swap(false, Ordering::Relaxed) {
+                        return Ok(());
+                    }
+                    if let Some(gate) = pending_write_gate.lock().take() {
+                        *non_super_block_write_gate.lock() = Some(gate);
+                    }
                 }
                 Ok(())
             }
         });
-        let device = format_with_old_version_target_volume(DeviceHolder::new(device)).await;
-
-        // Test callbacks (`Hooks::set_before_commit`, `ObjectStore::set_flush_callback`, and
-        // `FakeDevice` flush/write callbacks) are used solely to deterministically order the
-        // concurrent background compaction and `UpgradeVersion` tasks without timing sleeps.
-        let before_commit = AsyncPausePoint::default();
-        let (mut hooks, hooks_handle) = Hooks::new();
         hooks.set_before_commit({
             let before_commit = before_commit.clone();
+            let wait_for_end_flush = wait_for_end_flush.clone();
             move || {
                 let before_commit = before_commit.clone();
-                async move { before_commit.pause().await }
+                let should_pause = !wait_for_end_flush.load(Ordering::Relaxed);
+                async move {
+                    if should_pause {
+                        before_commit.pause().await;
+                    }
+                }
             }
         });
         let fs = FxFilesystemBuilder::new()
@@ -3236,17 +3306,13 @@ mod tests {
         let filler =
             volumes.volume("filler", StoreOptions::default()).await.expect("volume failed");
 
-        let filler_flushed = PausePoint::default();
-        filler.set_flush_callback({
-            let filler_flushed = filler_flushed.clone();
-            move |_| filler_flushed.pause()
-        });
-        let (compaction_held, resume_compaction) = filler_flushed.arm();
+        wait_for_end_flush.store(true, Ordering::Relaxed);
+        let (compaction_held, resume_compaction) = before_commit.arm();
 
         // Write files to `filler` just until journal usage crosses `RECLAIM_SIZE` (32 KiB), so
         // background compaction starts with ~32 KiB of headroom below `2 * RECLAIM_SIZE` (64 KiB).
-        // `target` has no journal checkpoint, so compaction skips it and pauses after flushing
-        // `filler`.
+        // `target` has no journal checkpoint, so compaction skips it and pauses at `filler`'s
+        // `EndFlush` commit before `write_super_block`.
         let sb_offset = fs.super_block_header().journal_checkpoint.file_offset;
         let mut i = 0;
         while fs.object_manager().last_end_offset() - sb_offset <= RECLAIM_SIZE {
@@ -3272,6 +3338,11 @@ mod tests {
         resume_compaction.send(()).unwrap();
         super_block_flush.await.expect("device flush not reached");
 
+        // Hold non-super-block writes once `target`'s `EndFlush` starts committing so
+        // `Journal::flush_task` cannot flush `target`'s buffered `EndFlush` records to disk
+        // while compaction is paused asynchronously in `PausingDevice::flush`.
+        let (release_writes, writes_released) = oneshot::channel();
+        *pending_write_gate.lock() = Some(writes_released.shared());
         let (target_flush_done_tx, target_flush_done) = oneshot::channel();
         let target_flush_done_tx = Mutex::new(Some(target_flush_done_tx));
         target.set_flush_callback(move |_| {
@@ -3281,14 +3352,17 @@ mod tests {
         });
         resume_upgrade_flush.send(()).unwrap();
         target_flush_done.await.expect("target flush didn't finish");
+        assert!(pending_write_gate.lock().is_none(), "EndFlush did not arm write gate");
 
-        // Pause right after the new super-block hits the device, before `flush_task` can flush
-        // `target`'s buffered `EndFlush` journal records to disk.
+        // Pause right after the new super-block hits the device, while `target`'s buffered
+        // `EndFlush` journal records are still held off disk.
         let (super_block_written, resume_super_block_write) = super_block_written.arm();
         resume_super_block.send(()).unwrap();
         super_block_written.await.expect("super-block not written");
 
         let snapshot = fs.device().snapshot().expect("snapshot failed");
+        *non_super_block_write_gate.lock() = None;
+        let _ = release_writes.send(());
         resume_super_block_write.send(()).unwrap();
         fs.close().await.expect("close failed");
         std::mem::drop(hooks);

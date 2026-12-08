@@ -611,12 +611,11 @@ async fn test_evict_reclaims_unlinked_blob_space() -> Result<(), Error> {
         .await
         .context("Failed to create paged VMO for Blob A")?;
     let paged_vmo_reader = paged_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS)?;
-    let byte = std::thread::spawn(move || {
+    let byte = fasync::unblock(move || {
         let mut buf = [0u8; 1];
         paged_vmo_reader.read(&mut buf, 0).map(|_| buf[0])
     })
-    .join()
-    .unwrap()
+    .await
     .context("Failed to read Blob A")?;
     assert_eq!(byte, 0xAA);
     drop(paged_vmo);
