@@ -20,7 +20,6 @@ use starnix_uapi::open_flags::OpenFlags;
 use starnix_uapi::{errno, ino_t, off_t, statfs};
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 struct LayeredMountAction {
     path: FsString,
@@ -179,15 +178,13 @@ impl FileSystemOps for LayeredFileSystemOps {
     }
     fn reconfigure(
         &self,
-        fs: &FileSystem,
         current_task: &CurrentTask,
         new_flags: FileSystemFlags,
         params: &MountParams,
-    ) -> Result<(), Errno> {
-        self.fs.base_fs.reconfigure(current_task, new_flags, params)?;
-        let flags = self.fs.base_fs.options.flags.load(Ordering::Relaxed);
-        fs.options.flags.store(flags, Ordering::Relaxed);
-        Ok(())
+    ) -> Result<FileSystemFlags, Errno> {
+        // Outer `LayeredFs` holds `FileSystemReconfigureLock` before delegating to `base_fs`.
+        let _subclass = starnix_sync::allow_subclass();
+        self.fs.base_fs.reconfigure(current_task, new_flags, params)
     }
     fn show_options(&self, _fs: &FileSystem) -> Result<FsString, Errno> {
         self.fs.base_fs.show_options()
@@ -380,6 +377,7 @@ mod test {
     use super::*;
     use starnix_core::fs::tmpfs::TmpFs;
     use starnix_core::testing::*;
+    use std::sync::atomic::Ordering;
 
     fn get_root_entry_names(current_task: &CurrentTask, fs: &FileSystem) -> Vec<Vec<u8>> {
         struct DirentNameCapturer {
@@ -439,6 +437,32 @@ mod test {
             assert!(layered_fs_entries.contains(&b"d1".to_vec()));
             assert!(layered_fs_entries.contains(&b"d2".to_vec()));
             assert!(layered_fs_entries.contains(&b"d3".to_vec()));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_reconfigure() {
+        spawn_kernel_and_run(async move |current_task| {
+            let kernel = current_task.kernel();
+            let base = TmpFs::new_fs(kernel);
+            let layered_fs = LayeredFs::new_fs(kernel, base.clone(), BTreeMap::new());
+
+            layered_fs
+                .reconfigure(current_task, FileSystemFlags::RDONLY, &MountParams::default())
+                .expect("reconfigure ro");
+            assert!(base.options.flags.load(Ordering::Acquire).contains(FileSystemFlags::RDONLY));
+            assert!(
+                layered_fs.options.flags.load(Ordering::Acquire).contains(FileSystemFlags::RDONLY)
+            );
+
+            layered_fs
+                .reconfigure(current_task, FileSystemFlags::empty(), &MountParams::default())
+                .expect("reconfigure rw");
+            assert!(!base.options.flags.load(Ordering::Acquire).contains(FileSystemFlags::RDONLY));
+            assert!(
+                !layered_fs.options.flags.load(Ordering::Acquire).contains(FileSystemFlags::RDONLY)
+            );
         })
         .await;
     }

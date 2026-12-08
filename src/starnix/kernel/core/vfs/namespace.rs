@@ -787,17 +787,17 @@ impl Mount {
 
     /// Returns the mount flags stored unique to this `Mount`.
     fn mount_flags(&self) -> MountpointFlags {
-        MountpointFlags::from_bits_truncate(self.flags.load(Ordering::Relaxed))
+        MountpointFlags::from_bits_truncate(self.flags.load(Ordering::Acquire))
     }
 
     /// Returns the mount flags for the `FileSystem` of this `Mount`.
     fn fs_flags(&self) -> FileSystemFlags {
-        self.fs.options.flags.load(Ordering::Relaxed)
+        self.fs.options.flags.load(Ordering::Acquire)
     }
 
     /// Updates the `Mount` with the per-mount flags specified in `flags`, while preserving the
     /// existing access-time flag if no access-time flag is set in `flags`.
-    pub fn update_flags(self: &MountHandle, mut flags: MountpointFlags) {
+    pub fn update_flags(&self, mut flags: MountpointFlags) {
         let guard = self.flags_lock.lock();
         // Since Linux 3.17, if none of MS_NOATIME, MS_NODIRATIME,
         // MS_RELATIME, or MS_STRICTATIME is specified in mountflags, then
@@ -805,7 +805,7 @@ impl Mount {
         // flags (rather than defaulting to MS_RELATIME).
         flags.default_atime_from(self.mount_flags());
         flags &= MountpointFlags::STORED_ON_MOUNT;
-        self.flags.write(&guard).store(flags.bits(), Ordering::Relaxed);
+        self.flags.write(&guard).store(flags.bits(), Ordering::Release);
     }
 
     /// The number of active clients of this mount.
@@ -838,14 +838,18 @@ impl Mount {
         parent_mount.remove_submount(mounts_guard, &mountpoint.mount_hash_key())
     }
 
-    /// Reconfigures the flags and mount parameters for the `FileSystem` backing this mount point.
-    pub fn reconfigure_fs(
+    /// Reconfigures the `FileSystem` backing this mount and updates this mount's per-mount flags
+    /// from `flags` atomically with respect to concurrent superblock remounts.
+    pub fn reconfigure(
         &self,
         current_task: &CurrentTask,
-        flags: FileSystemFlags,
+        flags: MountFlags,
         params: &MountParams,
     ) -> Result<(), Errno> {
-        self.fs.reconfigure(current_task, flags, params)
+        let (_guard, _fs_flags) =
+            self.fs.reconfigure_locked(current_task, flags.file_system_flags(), params)?;
+        self.update_flags(flags.mountpoint_flags());
+        Ok(())
     }
 
     /// Returns true if there is a submount on top of `dir_entry`.

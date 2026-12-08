@@ -94,14 +94,12 @@ impl FileSystemOps for ProcFs {
 
     fn reconfigure(
         &self,
-        fs: &FileSystem,
         _current_task: &CurrentTask,
         new_flags: FileSystemFlags,
         params: &MountParams,
-    ) -> Result<(), Errno> {
+    ) -> Result<FileSystemFlags, Errno> {
         self.apply_mount_params(params)?;
-        fs.options.flags.store(new_flags, Ordering::Relaxed);
-        Ok(())
+        Ok(new_flags)
     }
 
     fn show_options(&self, _fs: &FileSystem) -> Result<FsString, Errno> {

@@ -1718,13 +1718,13 @@ fn do_mount_remount(
     //   to modify only the per-mount-point flags.  This is particularly
     //   useful for setting or clearing the "read-only" flag on a mount
     //   without changing the underlying filesystem.
-    if !flags.contains(MountFlags::BIND) {
+    if flags.contains(MountFlags::BIND) {
+        mount.update_flags(flags.mountpoint_flags());
+    } else {
+        // Non-bind remounts update both the underlying filesystem and this mount's flags.
         security::sb_remount(current_task, &mount, mount_options)?;
-        mount.reconfigure_fs(current_task, flags.file_system_flags(), &mount_params)?;
+        mount.reconfigure(current_task, flags, &mount_params)?;
     }
-
-    let updated_flags = flags & MountFlags::CHANGEABLE_WITH_REMOUNT;
-    mount.update_flags(updated_flags.mountpoint_flags());
 
     Ok(())
 }

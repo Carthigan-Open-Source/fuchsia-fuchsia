@@ -19,8 +19,8 @@ use smallvec::SmallVec;
 use starnix_crypt::CryptService;
 use starnix_logging::{log_warn, track_stub};
 use starnix_sync::{
-    DynamicLockDepMutex, FileSystemEntriesLock, FileSystemPermanentLock, FsRename,
-    FsRenameRecursive, FuseFsRenameLevel, LockDepMutex,
+    DynamicLockDepMutex, FileSystemEntriesLock, FileSystemPermanentLock, FileSystemReconfigureLock,
+    FsRename, FsRenameRecursive, FuseFsRenameLevel, LockDepGuard, LockDepMutex,
 };
 use starnix_uapi::arc_key::ArcKey;
 use starnix_uapi::as_any::AsAny;
@@ -61,6 +61,9 @@ pub struct FileSystem {
     /// The options specified when mounting the filesystem. Saved here for display in
     /// /proc/[pid]/mountinfo.
     pub options: FileSystemOptions,
+
+    /// Serializes `MS_REMOUNT` superblock reconfiguration and updates to `options.flags`.
+    reconfigure_lock: LockDepMutex<(), FileSystemReconfigureLock>,
 
     /// The device ID of this filesystem. Returned in the st_dev field when stating an inode in
     /// this filesystem.
@@ -223,6 +226,7 @@ impl FileSystem {
             root: OnceLock::new(),
             ops: Box::new(ops),
             options,
+            reconfigure_lock: Default::default(),
             dev_id,
             bdi_device,
             rename_mutex: match fs_lockdep_type {
@@ -598,18 +602,32 @@ impl FileSystem {
         self.ops.supports_hw_wrapped_keys()
     }
 
-    /// Reconfigure the filesystem with the given flags and mount parameters.
-    ///
-    /// This is called during a remount operation (`MS_REMOUNT`), to allow the filesystem to update
-    /// internal resources as necessary to support the new flags and parameters, or to reject
-    /// reconfiguration.
+    /// Reconfigures the filesystem with `flags` and `params` during `MS_REMOUNT`, serializing
+    /// concurrent superblock remounts and centrally publishing and returning the effective
+    /// [`FileSystemFlags`] from [`FileSystemOps::reconfigure`].
     pub fn reconfigure(
         &self,
         current_task: &CurrentTask,
         flags: FileSystemFlags,
         params: &MountParams,
-    ) -> Result<(), Errno> {
-        self.ops.reconfigure(self, current_task, flags, params)
+    ) -> Result<FileSystemFlags, Errno> {
+        let (_guard, flags) = self.reconfigure_locked(current_task, flags, params)?;
+        Ok(flags)
+    }
+
+    /// Reconfigures the filesystem with `flags` and `params` during `MS_REMOUNT`, returning the
+    /// reconfigure lock guard alongside the effective [`FileSystemFlags`] so callers can perform
+    /// follow-up per-mount flag updates before releasing the lock.
+    pub(super) fn reconfigure_locked(
+        &self,
+        current_task: &CurrentTask,
+        flags: FileSystemFlags,
+        params: &MountParams,
+    ) -> Result<(LockDepGuard<'_, ()>, FileSystemFlags), Errno> {
+        let guard = self.reconfigure_lock.lock();
+        let effective_flags = self.ops.reconfigure(current_task, flags, params)?;
+        self.options.flags.store(effective_flags, Ordering::Release);
+        Ok((guard, effective_flags))
     }
 
     /// Returns filesystem-specific mount options to display in `/proc/mounts` and
@@ -715,22 +733,20 @@ pub trait FileSystemOps: AsAny + Send + Sync + 'static {
     /// ```
     fn statfs(&self, _fs: &FileSystem, _current_task: &CurrentTask) -> Result<statfs, Errno>;
 
-    /// Reconfigure the filesystem with the given flags and mount parameters.
+    /// Reconfigures the filesystem with `new_flags` and `params`, returning the effective
+    /// [`FileSystemFlags`] for [`FileSystem::reconfigure`] to publish.
     ///
-    /// This is called during a remount operation (`MS_REMOUNT`), to allow the filesystem to update
-    /// internal resources as necessary to support the new flags and parameters.
+    /// Called during `MS_REMOUNT` under `FileSystem::reconfigure_lock`.
     fn reconfigure(
         &self,
-        fs: &FileSystem,
         _current_task: &CurrentTask,
         new_flags: FileSystemFlags,
         params: &MountParams,
-    ) -> Result<(), Errno> {
+    ) -> Result<FileSystemFlags, Errno> {
         if !params.is_empty() {
             track_stub!(TODO("https://fxbug.dev/322875506"), "MS_REMOUNT: Updating data");
         }
-        fs.options.flags.store(new_flags, Ordering::Relaxed);
-        Ok(())
+        Ok(new_flags)
     }
 
     /// Returns filesystem-specific mount options to display in `/proc/mounts` and

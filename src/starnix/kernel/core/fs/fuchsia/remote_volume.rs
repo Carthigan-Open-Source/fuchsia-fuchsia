@@ -129,12 +129,11 @@ impl<I: SyncIo> FileSystemOps for RemoteVolume<I> {
 
     fn reconfigure(
         &self,
-        fs: &FileSystem,
         current_task: &CurrentTask,
         flags: FileSystemFlags,
         params: &MountParams,
-    ) -> Result<(), Errno> {
-        self.remotefs.reconfigure(fs, current_task, flags, params)
+    ) -> Result<FileSystemFlags, Errno> {
+        self.remotefs.reconfigure(current_task, flags, params)
     }
 
     fn unmount(&self) {

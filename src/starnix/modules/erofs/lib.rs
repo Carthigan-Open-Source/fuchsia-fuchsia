@@ -104,16 +104,14 @@ impl FileSystemOps for ErofsFileSystem {
 
     fn reconfigure(
         &self,
-        fs: &FileSystem,
         _current_task: &CurrentTask,
         new_flags: FileSystemFlags,
         _params: &MountParams,
-    ) -> Result<(), Errno> {
+    ) -> Result<FileSystemFlags, Errno> {
         if !new_flags.contains(FileSystemFlags::RDONLY) {
             return error!(EROFS);
         }
-        fs.options.flags.store(new_flags, Ordering::Relaxed);
-        Ok(())
+        Ok(new_flags)
     }
 }
 

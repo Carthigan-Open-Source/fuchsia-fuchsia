@@ -116,6 +116,7 @@ lock_ordering! {
     FileObjectOffset => SeLinuxStatusLock,
     FileObjectOffset => StubBytesFileStateLock,
     FileObjectOffset => UsbfsDeviceStateLock,
+    FileSystemReconfigureLock => NamespaceFlagsLock,
     FramebufferInfoLock => FramebufferPresentationReceiverLock,
     FramebufferInfoLock => FramebufferViewBoundProtocolsLock,
     FramebufferInfoLock => FramebufferViewIdentityLock,

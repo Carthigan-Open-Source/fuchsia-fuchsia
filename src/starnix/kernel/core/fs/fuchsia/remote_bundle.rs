@@ -192,16 +192,14 @@ impl FileSystemOps for RemoteBundle {
     }
     fn reconfigure(
         &self,
-        fs: &FileSystem,
         _current_task: &CurrentTask,
         flags: FileSystemFlags,
         params: &MountParams,
-    ) -> Result<(), Errno> {
+    ) -> Result<FileSystemFlags, Errno> {
         if !params.is_empty() {
             track_stub!(TODO("https://fxbug.dev/322875506"), "MS_REMOUNT: Updating data");
         }
-        fs.options.flags.store(flags | FileSystemFlags::RDONLY, Ordering::Relaxed);
-        Ok(())
+        Ok(flags | FileSystemFlags::RDONLY)
     }
 }
 

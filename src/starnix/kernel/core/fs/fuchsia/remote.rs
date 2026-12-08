@@ -293,19 +293,17 @@ impl<I: SyncIo> FileSystemOps for RemoteFs<I> {
 
     fn reconfigure(
         &self,
-        fs: &FileSystem,
         _current_task: &CurrentTask,
         mut flags: FileSystemFlags,
         params: &MountParams,
-    ) -> Result<(), Errno> {
+    ) -> Result<FileSystemFlags, Errno> {
         if !params.is_empty() {
             track_stub!(TODO("https://fxbug.dev/322875506"), "MS_REMOUNT: Updating data");
         }
         if !self.root_rights.contains(fio::PERM_WRITABLE) {
             flags |= FileSystemFlags::RDONLY;
         }
-        fs.options.flags.store(flags, Ordering::Relaxed);
-        Ok(())
+        Ok(flags)
     }
 }
 

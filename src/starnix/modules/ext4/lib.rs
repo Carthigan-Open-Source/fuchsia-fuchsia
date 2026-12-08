@@ -61,19 +61,17 @@ impl FileSystemOps for ExtFilesystem {
 
     fn reconfigure(
         &self,
-        fs: &FileSystem,
         _current_task: &CurrentTask,
         new_flags: FileSystemFlags,
         params: &MountParams,
-    ) -> Result<(), Errno> {
+    ) -> Result<FileSystemFlags, Errno> {
         if !new_flags.contains(FileSystemFlags::RDONLY) {
             return error!(EROFS);
         }
         if !params.is_empty() {
             track_stub!(TODO("https://fxbug.dev/322875506"), "MS_REMOUNT: Updating data");
         }
-        fs.options.flags.store(new_flags, Ordering::Relaxed);
-        Ok(())
+        Ok(new_flags)
     }
 }
 
