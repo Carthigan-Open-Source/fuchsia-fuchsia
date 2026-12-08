@@ -6,6 +6,7 @@
 
 #include <dirent.h>
 #include <fidl/fuchsia.hardware.ufs/cpp/wire.h>
+#include <fidl/fuchsia.storage.block/cpp/wire.h>
 #include <fidl/fuchsia.storage.partitions/cpp/wire_types.h>
 #include <lib/abr/abr.h>
 #include <lib/component/incoming/cpp/clone.h>
@@ -21,6 +22,8 @@
 #include <iterator>
 #include <set>
 #include <string>
+#include <string_view>
+#include <vector>
 
 #include <fbl/unique_fd.h>
 #include <gpt/gpt.h>
@@ -205,7 +208,7 @@ zx::result<std::unique_ptr<DevicePartitioner>> IrisPartitioner::Initialize(
   }
 
   auto partitioner =
-      WrapUnique(new IrisPartitioner(devices.Duplicate(), component::MaybeClone(svc_root)));
+      WrapUnique(new IrisPartitioner(devices.Duplicate(), std::move(gpt->gpt), config));
 
   LOG("Successfully initialized Iris Device Partitioner\n");
   return zx::ok(std::move(partitioner));
@@ -236,41 +239,40 @@ zx::result<std::unique_ptr<PartitionClient>> IrisPartitioner::FindPartition(
     return zx::error(ZX_ERR_NOT_SUPPORTED);
   }
 
-  auto gpt = GptDevicePartitioner::InitializeGpt(devices_, svc_root_, PaverConfig{});
-  if (gpt.is_error()) {
-    return gpt.take_error();
-  }
-
-  std::string part_name;
+  std::vector<std::string> part_names;
   switch (spec.partition) {
     case Partition::kBootloaderA:
-    case Partition::kBootloaderB:
+    case Partition::kBootloaderB: {
       // Normally the `content_type` is the partition name, but we also use "recovery_zbi" to map
       // to the "vendor_boot" partition.
-      if (spec.content_type == "recovery_zbi") {
-        part_name = "vendor_boot";
-      } else {
-        part_name = spec.content_type;
-      }
+      std::string part_name =
+          spec.content_type == "recovery_zbi" ? "vendor_boot" : std::string(spec.content_type);
       part_name += spec.partition == Partition::kBootloaderA ? "_a" : "_b";
+      part_names.emplace_back(std::move(part_name));
       break;
+    }
     case Partition::kZirconA:
-      part_name = "boot_a";
+      part_names.emplace_back("boot_a");
       break;
     case Partition::kZirconB:
-      part_name = "boot_b";
+      part_names.emplace_back("boot_b");
       break;
     case Partition::kVbMetaA:
-      part_name = "vbmeta_a";
+      part_names.emplace_back("vbmeta_a");
       break;
     case Partition::kVbMetaB:
-      part_name = "vbmeta_b";
+      part_names.emplace_back("vbmeta_b");
       break;
     case Partition::kAbrMeta:
-      part_name = "devinfo";
+      part_names.emplace_back("devinfo");
       break;
     case Partition::kFuchsiaVolumeManager:
-      part_name = "super";
+      // With `merge_super_and_userdata`, the GPT component hides `super` and publishes the
+      // merged `super_and_userdata` partition instead, so match any configured system partition
+      // name.
+      for (const char* name : config_.system_partition_names) {
+        part_names.emplace_back(name);
+      }
       break;
     default:
       ERROR("Iris partitioner cannot find unknown partition type\n");
@@ -278,9 +280,14 @@ zx::result<std::unique_ptr<PartitionClient>> IrisPartitioner::FindPartition(
   }
 
   // First check the GPT, but this currently only serves the partitions that exist in the first
-  // GPT (LUN0). These partitions are all exposed by default.
-  if (auto client = gpt->gpt->FindPartition(
-          [&part_name](const GptPartitionMetadata& part) { return FilterByName(part, part_name); });
+  // GPT (LUN0). These partitions are all exposed by default. Match all candidate names in a
+  // single pass because each `FindPartition` call queries every GPT partition, and check GPT
+  // before falling back to block devices since `OpenPartitionFromBlockDevices` waits up to
+  // 5 seconds on a missing partition.
+  if (auto client = gpt_->FindPartition([&part_names](const GptPartitionMetadata& part) {
+        return std::any_of(part_names.begin(), part_names.end(),
+                           [&part](const std::string& name) { return FilterByName(part, name); });
+      });
       client.is_ok()) {
     return client;
   }
@@ -288,7 +295,7 @@ zx::result<std::unique_ptr<PartitionClient>> IrisPartitioner::FindPartition(
   // Next check partitions that have been exposed as block devices (LUN1-3). These partitions
   // must be explicitly declared in the build file `fuchsia_board_configuration.filesystems` in
   // order to be visible to the paver.
-  if (auto client = OpenPartitionFromBlockDevices(part_name); client.is_ok()) {
+  if (auto client = OpenPartitionFromBlockDevices(part_names); client.is_ok()) {
     return client;
   }
 
@@ -296,22 +303,59 @@ zx::result<std::unique_ptr<PartitionClient>> IrisPartitioner::FindPartition(
 }
 
 zx::result<std::unique_ptr<PartitionClient>> IrisPartitioner::OpenPartitionFromBlockDevices(
-    std::string_view name) const {
+    std::span<const std::string> names) const {
+  if (names.empty()) {
+    return zx::error(ZX_ERR_NOT_FOUND);
+  }
+
+  std::string matched_name;
+  auto cb = [&](const zx::channel& chan) {
+    auto result =
+        fidl::WireCall(fidl::UnownedClientEnd<fuchsia_storage_block::Block>(chan.borrow()))
+            ->GetName();
+    if (!result.ok()) {
+      ERROR("Failed to GetName: %s\n", result.status_string());
+      return false;
+    }
+    const auto& response = result.value();
+    if (response.status != ZX_OK) {
+      if (response.status != ZX_ERR_NOT_SUPPORTED) {
+        ERROR("Failed to GetName: %s\n", zx_status_get_string(response.status));
+      }
+      return false;
+    }
+    const std::string_view part_name(response.name.data(), response.name.size());
+    if (std::any_of(names.begin(), names.end(),
+                    [part_name](std::string_view name) { return part_name == name; })) {
+      matched_name = part_name;
+      return true;
+    }
+    return false;
+  };
+
+  // Match all candidate names in a single wait so multi-name lookups do not multiply the 5-second
+  // blocking timeout across sequential attempts.
   // TODO(b/512994030): Switch to an explicit synchronous API.
-  auto part_connector = OpenBlockPartition(devices_, std::nullopt, std::nullopt, name, ZX_SEC(5));
+  auto part_connector = devices_.WaitForPartition(cb, ZX_SEC(5));
   if (part_connector.is_error()) {
-    ERROR("Failed to open block partition %.*s via OpenBlockPartition: %s\n",
-          static_cast<int>(name.size()), name.data(), part_connector.status_string());
+    std::string candidates;
+    for (size_t i = 0; i < names.size(); ++i) {
+      if (i > 0) {
+        candidates += ", ";
+      }
+      candidates += names[i];
+    }
+    ERROR("Failed to open block partition (%s) via WaitForPartition: %s\n", candidates.c_str(),
+          part_connector.status_string());
     return part_connector.take_error();
   }
   auto client = BlockPartitionClient::Create(std::move(part_connector.value()));
   if (client.is_error()) {
-    ERROR("Failed to create BlockPartitionClient %.*s via OpenBlockPartition: %s\n",
-          static_cast<int>(name.size()), name.data(), client.status_string());
+    ERROR("Failed to create BlockPartitionClient %s via WaitForPartition: %s\n",
+          matched_name.c_str(), client.status_string());
     return client.take_error();
   }
-  LOG("Successfully found %.*s on raw block device via OpenBlockPartition\n",
-      static_cast<int>(name.size()), name.data());
+  LOG("Successfully found %s on raw block device via WaitForPartition\n", matched_name.c_str());
   return zx::ok(std::move(client.value()));
 }
 
@@ -330,7 +374,7 @@ zx::result<> IrisPartitioner::ValidatePayload(const PartitionSpec& spec,
 const paver::BlockDevices& IrisPartitioner::Devices() const { return devices_; }
 
 fidl::UnownedClientEnd<fuchsia_io::Directory> IrisPartitioner::SvcRoot() const {
-  return svc_root_.borrow();
+  return gpt_->svc_root();
 }
 
 zx::result<std::unique_ptr<DevicePartitioner>> IrisPartitionerFactory::New(

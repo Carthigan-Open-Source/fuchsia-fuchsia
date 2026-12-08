@@ -9,10 +9,12 @@
 
 #include <memory>
 #include <span>
+#include <string>
 
 #include <hwreg/bitfields.h>
 
 #include "src/firmware/paver/device-partitioner.h"
+#include "src/firmware/paver/gpt.h"
 
 namespace paver {
 
@@ -44,13 +46,15 @@ class IrisPartitioner : public DevicePartitioner {
 
  private:
   zx::result<std::unique_ptr<PartitionClient>> OpenPartitionFromBlockDevices(
-      std::string_view name) const;
+      std::span<const std::string> names) const;
 
-  IrisPartitioner(BlockDevices devices, fidl::ClientEnd<fuchsia_io::Directory> svc_root)
-      : devices_(std::move(devices)), svc_root_(std::move(svc_root)) {}
+  IrisPartitioner(BlockDevices devices, std::unique_ptr<GptDevicePartitioner> gpt,
+                  const PaverConfig& config)
+      : devices_(std::move(devices)), gpt_(std::move(gpt)), config_(config) {}
 
   BlockDevices devices_;
-  fidl::ClientEnd<fuchsia_io::Directory> svc_root_;
+  std::unique_ptr<GptDevicePartitioner> gpt_;
+  const PaverConfig config_;
 };
 
 class IrisPartitionerFactory : public DevicePartitionerFactory {

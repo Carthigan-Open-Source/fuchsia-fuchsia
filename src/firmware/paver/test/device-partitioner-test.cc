@@ -486,10 +486,9 @@ class FakeUfsSvc {
                                           "fuchsia.storage.partitions.PartitionService"));
 
       fuchsia_hardware_ufs::Service::InstanceHandler handler({
-          .device =
-              [this](fidl::ServerEnd<fuchsia_hardware_ufs::Ufs> server) {
-                fidl::BindServer(dispatcher_, std::move(server), &fake_ufs_);
-              },
+          .device = [this](fidl::ServerEnd<fuchsia_hardware_ufs::Ufs> server) {
+            fidl::BindServer(dispatcher_, std::move(server), &fake_ufs_);
+          },
       });
       ASSERT_OK(outgoing_->AddService<fuchsia_hardware_ufs::Service>(std::move(handler)));
 
@@ -536,12 +535,10 @@ class EfiDevicePartitionerTests : public GptDevicePartitionerTests {
     IsolatedDevmgr::Args args = GptDevicePartitionerTests::BaseDevmgrArgs();
     args.service_routes.emplace_back(IsolatedDevmgr::Args::ServiceRoute{
         .name = "fuchsia.system.state.SystemStateTransition",
-        .connector =
-            [this](zx::channel request, async_dispatcher_t* dispatcher) {
-              fidl::BindServer(dispatcher,
-                               fidl::ServerEnd<SystemStateTransition>(std::move(request)),
-                               &fake_system_state_transition_);
-            },
+        .connector = [this](zx::channel request, async_dispatcher_t* dispatcher) {
+          fidl::BindServer(dispatcher, fidl::ServerEnd<SystemStateTransition>(std::move(request)),
+                           &fake_system_state_transition_);
+        },
     });
     args.fshost_config.emplace_back(
         component_testing::ConfigCapability{.name = "fuchsia.fshost.RamdiskImage",
@@ -1229,7 +1226,7 @@ class IrisPartitionerTests : public GptDevicePartitionerTests {
 
   // Create a DevicePartition for a device.
   zx::result<std::unique_ptr<paver::DevicePartitioner>> CreatePartitioner(
-      BlockDevice* gpt = nullptr) {
+      std::vector<const char*> system_partition_names = {"super"}) {
     zx::result svc_root = fake_ufs_svc_->svc();
     if (svc_root.is_error()) {
       return svc_root.take_error();
@@ -1240,14 +1237,16 @@ class IrisPartitionerTests : public GptDevicePartitionerTests {
     }
     auto paver_config = paver::PaverConfig{
         .arch = paver::Arch::kArm64,
-        .system_partition_names = {"super"},
+        .system_partition_names = std::move(system_partition_names),
         .zvb_current_slot = slot_suffix_.empty() ? "_a" : slot_suffix_,
     };
     return paver::IrisPartitioner::Initialize(std::move(*devices), std::move(*svc_root),
                                               paver_config);
   }
 
-  void CreateIrisFullGptDevice(std::unique_ptr<BlockDevice>* gpt_dev) {
+  void CreateIrisFullGptDevice(std::unique_ptr<BlockDevice>* gpt_dev,
+                               const char* system_partition_name = "super",
+                               const Uuid& system_partition_type = Uuid(kFvmType)) {
     constexpr uint64_t kBlockCount = 0x748038;
     ASSERT_NO_FATAL_FAILURE(
         CreateDiskWithGpt(gpt_dev, kBlockCount * block_size_,
@@ -1265,7 +1264,7 @@ class IrisPartitionerTests : public GptDevicePartitionerTests {
                               {"reserved_b", Uuid(kDummyType), 0xd0400, 0x10000},
                               {"reserved_c", Uuid(kVbMetaRType), 0xe0400, 0x10000},
                               {"cache", Uuid(kZirconRType), 0xf0400, 0x10000},
-                              {"super", Uuid(kFvmType), 0x100400, 0x10000},
+                              {system_partition_name, system_partition_type, 0x100400, 0x10000},
                               {"userdata", Uuid(kDummyType), 0x110400, 0x10000},
                               {"vendor_boot_a", Uuid(kDummyType), 0x120400, 0x10000},
                               {"vendor_boot_b", Uuid(kDummyType), 0x130400, 0x10000},
@@ -1316,6 +1315,17 @@ TEST_F(IrisPartitionerTests, FindPartition) {
   EXPECT_NOT_OK(partitioner->FindPartition(PartitionSpec(paver::Partition::kBootloaderA, "cache")));
 }
 
+TEST_F(IrisPartitionerTests, FindMergedSystemPartition) {
+  std::unique_ptr<BlockDevice> gpt_dev;
+  ASSERT_NO_FATAL_FAILURE(
+      CreateIrisFullGptDevice(&gpt_dev, "super_and_userdata", Uuid(kDummyType)));
+  zx::result status = CreatePartitioner({"super", "super_and_userdata"});
+  ASSERT_OK(status);
+  std::unique_ptr<paver::DevicePartitioner>& partitioner = status.value();
+
+  EXPECT_OK(partitioner->FindPartition(PartitionSpec(paver::Partition::kFuchsiaVolumeManager)));
+}
+
 TEST_F(IrisPartitionerTests, FindPartitionFromBlockFallback) {
   // Set up a fake /block directory containing "abl_a" and "devinfo" partitions.
   std::vector<block_server::PartitionInfo> fake_partitions;
@@ -1360,6 +1370,43 @@ TEST_F(IrisPartitionerTests, FindPartitionFromBlockFallback) {
   // FindPartition should successfully fall back to /block and resolve the partitions.
   EXPECT_OK(partitioner->FindPartition(PartitionSpec(paver::Partition::kBootloaderA, "abl")));
   EXPECT_OK(partitioner->FindPartition(PartitionSpec(paver::Partition::kAbrMeta)));
+}
+
+TEST_F(IrisPartitionerTests, FindMergedSystemPartitionFromBlockFallback) {
+  std::vector<block_server::PartitionInfo> fake_partitions;
+  fake_partitions.emplace_back(block_server::PartitionInfo{
+      .block_count = 512,
+      .block_size = 512,
+      .type_guid = {1, 2, 3, 4},
+      .instance_guid = {5, 6, 7, 8},
+      .name = "super_and_userdata",
+  });
+  FakeBlockDirectory fake_block_dir(loop_.dispatcher(), std::move(fake_partitions));
+
+  zx::result devices =
+      paver::BlockDevices::CreateFromFshostBlockDir(fake_block_dir.DuplicateBlockDirFd());
+  ASSERT_OK(devices);
+
+  // Give GPT a differently-named FVM-typed partition so InitializeGpt succeeds while
+  // FindPartition(kFuchsiaVolumeManager) misses in GPT and falls back to /block.
+  std::unique_ptr<BlockDevice> gpt_dev;
+  ASSERT_NO_FATAL_FAILURE(CreateIrisFullGptDevice(&gpt_dev, "fvm", Uuid(kFvmType)));
+
+  zx::result svc_root = fake_ufs_svc_->svc();
+  ASSERT_OK(svc_root);
+
+  auto paver_config = paver::PaverConfig{
+      .arch = paver::Arch::kArm64,
+      .system_partition_names = {"super", "super_and_userdata"},
+      .zvb_current_slot = "_a",
+  };
+  zx::result partitioner_res =
+      paver::IrisPartitioner::Initialize(*devices, std::move(*svc_root), paver_config);
+  ASSERT_OK(partitioner_res);
+
+  // Matches the second candidate in a single WaitForPartition call without waiting 5s on "super".
+  EXPECT_OK(partitioner_res.value()->FindPartition(
+      PartitionSpec(paver::Partition::kFuchsiaVolumeManager)));
 }
 
 TEST_F(IrisPartitionerTests, SupportsPartition) {
