@@ -221,6 +221,10 @@ class FakeDevice : public fidl::WireServer<fdci::UsbDci> {
       completer.ReplyError(ZX_ERR_IO_NOT_PRESENT);
       return;
     }
+    if (zx_status_t status = fail_clear_stall_status_.load(); status != ZX_OK) {
+      completer.ReplyError(status);
+      return;
+    }
     {
       std::lock_guard lock(lock_);
       clear_stalls_.push_back(req->ep_address);
@@ -437,6 +441,7 @@ class FakeDevice : public fidl::WireServer<fdci::UsbDci> {
   std::atomic<bool> fail_stop_{false};
   std::atomic<bool> fail_configure_{false};
   std::atomic<zx_status_t> fail_disable_status_{ZX_OK};
+  std::atomic<zx_status_t> fail_clear_stall_status_{ZX_OK};
   std::atomic<zx_status_t> fail_cancel_all_status_{ZX_ERR_NOT_SUPPORTED};
 
   bool alloc_called() const {
@@ -924,25 +929,49 @@ class UsbPeripheralHarness : public ::testing::Test {
     });
   }
 
+  size_t CountDciInspectEvents(std::string_view event_text) {
+    size_t count = 0;
+    dut().RunInDriverContext([&](UsbPeripheral& peripheral) {
+      auto hierarchy = usb_inspect::ReadHierarchyFromInspector(peripheral.inspector());
+      const auto* event_history =
+          hierarchy.GetByPath({"usb-peripheral", "dci_metrics", "event_history"});
+      if (event_history == nullptr) {
+        return;
+      }
+      for (const auto& child : event_history->children()) {
+        const auto* prop = child.node().get_property<inspect::StringPropertyValue>("event");
+        if (prop != nullptr && prop->value() == event_text) {
+          count++;
+        }
+      }
+    });
+    return count;
+  }
+
   void WaitForDisconnectEventCount(size_t expected_count) {
     dut().runtime().RunUntil([&]() {
-      size_t count = 0;
-      dut().RunInDriverContext([&](UsbPeripheral& peripheral) {
-        auto hierarchy = usb_inspect::ReadHierarchyFromInspector(peripheral.inspector());
-        const auto* event_history =
-            hierarchy.GetByPath({"usb-peripheral", "dci_metrics", "event_history"});
-        if (event_history == nullptr) {
-          return;
-        }
-        for (const auto& child : event_history->children()) {
-          const auto* prop = child.node().get_property<inspect::StringPropertyValue>("event");
-          if (prop != nullptr && prop->value() == "host connection changed: disconnected") {
-            count++;
-          }
-        }
-      });
-      return count >= expected_count;
+      return CountDciInspectEvents("host connection changed: disconnected") >= expected_count;
     });
+  }
+
+  void ExpectEndpointHalted(uint8_t ep_addr, bool expected_halted, std::string_view step) {
+    SCOPED_TRACE(step);
+    fidl::Arena arena;
+    fdescriptor::wire::UsbSetup get_ep_status = {
+        .bm_request_type = fdescriptor::EndpointDirection::kIn |
+                           fdescriptor::RequestRecipient::kEndpoint |
+                           fdescriptor::RequestType::kStandard,
+        .b_request = fidl::ToUnderlying(fdescriptor::StandardRequest::kGetStatus),
+        .w_value = 0,
+        .w_index = ep_addr,
+        .w_length = 2,
+    };
+    auto status_res = dci().buffer(arena)->Control(get_ep_status, fidl::VectorView<uint8_t>());
+    ASSERT_TRUE(status_res.ok()) << status_res.FormatDescription();
+    ASSERT_OK(status_res.value());
+    ASSERT_EQ(status_res->value()->read.size(), 2u);
+    EXPECT_EQ(status_res->value()->read[0], expected_halted ? 0x01u : 0x00u);
+    EXPECT_EQ(status_res->value()->read[1], 0x00u);
   }
 
   fdf_testing::BackgroundDriverTest<UsbPeripheralTestConfig>& dut() { return driver_test_; }
@@ -1174,9 +1203,11 @@ class UsbPeripheralFunctionTest : public ManagedUsbPeripheralTest {
   }
 
   zx::result<uint8_t> ConfigureDefaultFunction(
-      fidl::WireSyncClient<ffunction::UsbFunction>& function_client, fidl::AnyArena& arena) {
+      fidl::WireSyncClient<ffunction::UsbFunction>& function_client, fidl::AnyArena& arena,
+      std::shared_ptr<FakeUsbFunction>* out_fake = nullptr,
+      fdescriptor::wire::EndpointDirection direction = fdescriptor::wire::EndpointDirection::kIn) {
     auto endpoints = fidl::VectorView<ffunction::wire::EndpointResource>(arena, 1);
-    endpoints[0].direction = fdescriptor::wire::EndpointDirection::kIn;
+    endpoints[0].direction = direction;
     endpoints[0].ep_info = BulkEpInfo(arena);
     endpoints[0].max_packet_size = 512;
     auto ep_endpoints = fidl::Endpoints<fendpoint::Endpoint>::Create();
@@ -1231,6 +1262,9 @@ class UsbPeripheralFunctionTest : public ManagedUsbPeripheralTest {
       return zx::error(configure_res->error_value());
     }
 
+    if (out_fake != nullptr) {
+      *out_fake = std::move(fake_function);
+    }
     return zx::ok(ep_addr);
   }
 };

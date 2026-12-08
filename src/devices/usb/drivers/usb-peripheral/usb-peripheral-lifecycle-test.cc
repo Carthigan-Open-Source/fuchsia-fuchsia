@@ -1615,6 +1615,118 @@ TEST_F(UnmanagedUsbPeripheralReadyTest, ConfiguredGetStatusTests) {
     EXPECT_EQ(res_get2->value()->read[0], 0);  // cleared
     EXPECT_EQ(res_get2->value()->read[1], 0);
   }
+
+  // 7. Malformed standard GET_STATUS (Device, Interface, Endpoint), SET_FEATURE, CLEAR_FEATURE,
+  // and unhandled standard endpoint requests must fail without forwarding to the function driver.
+  struct MalformedControlCase {
+    std::string_view label;
+    fdescriptor::wire::UsbSetup setup;
+    std::vector<uint8_t> write_data;
+    zx_status_t expected_err;
+  };
+  const uint8_t kGetStatus = fidl::ToUnderlying(fdescriptor::StandardRequest::kGetStatus);
+  const uint8_t kClearFeature = fidl::ToUnderlying(fdescriptor::StandardRequest::kClearFeature);
+  const uint8_t kSetFeature = fidl::ToUnderlying(fdescriptor::StandardRequest::kSetFeature);
+  const uint8_t kSynchFrame = fidl::ToUnderlying(fdescriptor::StandardRequest::kSynchFrame);
+  const uint16_t kEpHalt = fidl::ToUnderlying(fdescriptor::FeatureSelector::kEndpointHalt);
+
+  const std::vector<MalformedControlCase> kMalformedCases = {
+      {"Device GET_STATUS non-zero wValue",
+       {fdescriptor::kStandardDeviceRequestIn, kGetStatus, 1, 0, 2},
+       {},
+       ZX_ERR_INVALID_ARGS},
+      {"Device GET_STATUS non-zero wIndex",
+       {fdescriptor::kStandardDeviceRequestIn, kGetStatus, 0, 1, 2},
+       {},
+       ZX_ERR_INVALID_ARGS},
+      {"Device GET_STATUS short wLength",
+       {fdescriptor::kStandardDeviceRequestIn, kGetStatus, 0, 0, 1},
+       {},
+       ZX_ERR_INVALID_ARGS},
+      {"Device GET_STATUS long wLength",
+       {fdescriptor::kStandardDeviceRequestIn, kGetStatus, 0, 0, 3},
+       {},
+       ZX_ERR_INVALID_ARGS},
+      {"Interface GET_STATUS non-zero wValue",
+       {kStandardInterfaceIn, kGetStatus, 1, 0, 2},
+       {},
+       ZX_ERR_INVALID_ARGS},
+      {"Interface GET_STATUS high wIndex byte",
+       {kStandardInterfaceIn, kGetStatus, 0, 0x0100, 2},
+       {},
+       ZX_ERR_INVALID_ARGS},
+      {"Interface GET_STATUS invalid wLength",
+       {kStandardInterfaceIn, kGetStatus, 0, 0, 1},
+       {},
+       ZX_ERR_INVALID_ARGS},
+      {"Endpoint GET_STATUS high wIndex byte",
+       {kStandardEndpointIn, kGetStatus, 0, 0x0181, 2},
+       {},
+       ZX_ERR_INVALID_ARGS},
+      {"Endpoint GET_STATUS reserved ep_addr bits",
+       {kStandardEndpointIn, kGetStatus, 0, 0xA1, 2},
+       {},
+       ZX_ERR_INVALID_ARGS},
+      {"Endpoint GET_STATUS non-zero wValue",
+       {kStandardEndpointIn, kGetStatus, 1, 0x81, 2},
+       {},
+       ZX_ERR_INVALID_ARGS},
+      {"Endpoint GET_STATUS invalid wLength",
+       {kStandardEndpointIn, kGetStatus, 0, 0x81, 1},
+       {},
+       ZX_ERR_INVALID_ARGS},
+      {"Endpoint SET_FEATURE(ENDPOINT_HALT) on EP0 OUT",
+       {kStandardEndpointOut, kSetFeature, kEpHalt, 0x00, 0},
+       {},
+       ZX_ERR_NOT_SUPPORTED},
+      {"Endpoint SET_FEATURE(ENDPOINT_HALT) on EP0 IN",
+       {kStandardEndpointOut, kSetFeature, kEpHalt, 0x80, 0},
+       {},
+       ZX_ERR_NOT_SUPPORTED},
+      {"Endpoint SET_FEATURE(ENDPOINT_HALT) non-zero wLength",
+       {kStandardEndpointOut, kSetFeature, kEpHalt, 0x81, 1},
+       {0},
+       ZX_ERR_INVALID_ARGS},
+      {"Endpoint SET_FEATURE invalid selector",
+       {kStandardEndpointOut, kSetFeature, 0xFF, 0x81, 0},
+       {},
+       ZX_ERR_INVALID_ARGS},
+      {"Endpoint CLEAR_FEATURE invalid selector",
+       {kStandardEndpointOut, kClearFeature, 0xFF, 0x81, 0},
+       {},
+       ZX_ERR_INVALID_ARGS},
+      {"Endpoint CLEAR_FEATURE non-zero wLength",
+       {kStandardEndpointOut, kClearFeature, kEpHalt, 0x81, 1},
+       {0},
+       ZX_ERR_INVALID_ARGS},
+      {"Endpoint wrong-direction OUT GET_STATUS",
+       {kStandardEndpointOut, kGetStatus, 0, 0x81, 2},
+       {0, 0},
+       ZX_ERR_NOT_SUPPORTED},
+      {"Endpoint wrong-direction IN SET_FEATURE",
+       {kStandardEndpointIn, kSetFeature, kEpHalt, 0x81, 0},
+       {},
+       ZX_ERR_NOT_SUPPORTED},
+      {"Endpoint wrong-direction IN CLEAR_FEATURE",
+       {kStandardEndpointIn, kClearFeature, kEpHalt, 0x81, 0},
+       {},
+       ZX_ERR_NOT_SUPPORTED},
+      {"Endpoint unhandled standard SYNCH_FRAME",
+       {kStandardEndpointIn, kSynchFrame, 0, 0x81, 2},
+       {},
+       ZX_ERR_NOT_SUPPORTED},
+  };
+  for (const auto& tc : kMalformedCases) {
+    SCOPED_TRACE(tc.label);
+    std::vector<uint8_t> write_buf = tc.write_data;
+    fidl::Arena arena;
+    auto res =
+        dci().buffer(arena)->Control(tc.setup, fidl::VectorView<uint8_t>::FromExternal(write_buf));
+    ASSERT_TRUE(res.ok()) << res.FormatDescription();
+    ASSERT_TRUE(res->is_error());
+    EXPECT_STATUS(res->error_value(), tc.expected_err);
+  }
+  EXPECT_FALSE(function_clients->fakes[0]->control_called());
 }
 
 TEST_F(UnmanagedUsbPeripheralReadyTest, SetConfigurationClearsEndpointHalt) {
@@ -1832,6 +1944,54 @@ TEST_F(UnmanagedUsbPeripheralReadyTest, SetInterfaceClearsEndpointHalt) {
     const auto& clear_stalls = env.dci().clear_stalls();
     EXPECT_NE(std::find(clear_stalls.begin(), clear_stalls.end(), 0x81), clear_stalls.end());
   });
+
+  // Verify SET_INTERFACE does not record a stall-cleared inspect event when the endpoint was not
+  // stalled.
+  const std::string clear_event = "endpoint 0x81 stall cleared";
+  const size_t clear_events_after_stalled = CountDciInspectEvents(clear_event);
+  EXPECT_EQ(clear_events_after_stalled, 1u);
+  {
+    fdescriptor::wire::UsbSetup set_iface = {
+        .bm_request_type = kStandardInterfaceOut,
+        .b_request = fidl::ToUnderlying(fdescriptor::StandardRequest::kSetInterface),
+        .w_value = 0,
+        .w_index = 0,
+        .w_length = 0,
+    };
+    auto res_iface = dci()->Control(set_iface, fidl::VectorView<uint8_t>());
+    ASSERT_TRUE(res_iface.ok()) << res_iface.FormatDescription();
+    ASSERT_TRUE(res_iface->is_ok());
+  }
+  EXPECT_EQ(CountDciInspectEvents(clear_event), clear_events_after_stalled);
+
+  // Verify SET_INTERFACE clears tracked halt state even when DCI EndpointClearStall fails.
+  {
+    auto stall_res = function_clients->clients[0]->EndpointSetStall(0x81);
+    ASSERT_TRUE(stall_res.ok()) << stall_res.FormatDescription();
+    ASSERT_OK(stall_res.value());
+  }
+  ASSERT_NO_FATAL_FAILURE(ExpectEndpointHalted(0x81, true, "re-stalled before failing clear"));
+  auto dci_cleanup = fit::defer([this]() {
+    this->dut().RunInEnvironmentTypeContext(
+        [](UsbPeripheralTestEnvironment& env) { env.dci().fail_stall_.store(false); });
+  });
+  this->dut().RunInEnvironmentTypeContext(
+      [](UsbPeripheralTestEnvironment& env) { env.dci().fail_stall_.store(true); });
+  {
+    fdescriptor::wire::UsbSetup set_iface = {
+        .bm_request_type = kStandardInterfaceOut,
+        .b_request = fidl::ToUnderlying(fdescriptor::StandardRequest::kSetInterface),
+        .w_value = 0,
+        .w_index = 0,
+        .w_length = 0,
+    };
+    auto res_iface = dci()->Control(set_iface, fidl::VectorView<uint8_t>());
+    ASSERT_TRUE(res_iface.ok()) << res_iface.FormatDescription();
+    ASSERT_TRUE(res_iface->is_ok());
+  }
+  dci_cleanup.call();
+  EXPECT_EQ(CountDciInspectEvents(clear_event), clear_events_after_stalled);
+  ASSERT_NO_FATAL_FAILURE(ExpectEndpointHalted(0x81, false, "cleared despite DCI failure"));
 }
 
 TEST_F(UnmanagedUsbPeripheralReadyTest, StartControllerFailsFromDci) {

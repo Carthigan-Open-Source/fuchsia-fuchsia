@@ -259,19 +259,11 @@ void UsbFunction::EndpointSetStall(EndpointSetStallRequest& request,
     return;
   }
 
-  fidl::Arena arena;
-  auto result = peripheral_->dci().buffer(arena)->EndpointSetStall(ep_address);
-  if (!result.ok()) {
-    fdf::error("Failed to send EndpointSetStall request: {}", result.status_string());
-    completer.Reply(fit::as_error(result.status()));
+  zx_status_t status = peripheral_->UsbDciEndpointSetStall(ep_address);
+  if (status != ZX_OK) {
+    completer.Reply(fit::as_error(status));
     return;
   }
-  if (result->is_error()) {
-    fdf::error("EndpointSetStall failed: {}", zx_status_get_string(result->error_value()));
-    completer.Reply(fit::as_error(result->error_value()));
-    return;
-  }
-  peripheral_->dci_inspect().RecordEvent(std::format("endpoint 0x{:02x} stalled", ep_address));
   completer.Reply(fit::ok());
 }
 
@@ -289,20 +281,12 @@ void UsbFunction::EndpointClearStall(EndpointClearStallRequest& request,
     return;
   }
 
-  fidl::Arena arena;
-  auto result = peripheral_->dci().buffer(arena)->EndpointClearStall(ep_address);
-  if (!result.ok()) {
-    fdf::error("Failed to send EndpointClearStall request: {}", result.status_string());
-    completer.Reply(fit::as_error(result.status()));
+  zx_status_t status = peripheral_->UsbDciEndpointClearStall(ep_address);
+  if (status != ZX_OK) {
+    fdf::error("EndpointClearStall(0x{:02x}) failed: {}", ep_address, zx_status_get_string(status));
+    completer.Reply(fit::as_error(status));
     return;
   }
-  if (result->is_error()) {
-    fdf::error("EndpointClearStall failed: {}", zx_status_get_string(result->error_value()));
-    completer.Reply(fit::as_error(result->error_value()));
-    return;
-  }
-  peripheral_->dci_inspect().RecordEvent(
-      std::format("endpoint 0x{:02x} stall cleared", ep_address));
   completer.Reply(fit::ok());
 }
 
@@ -386,27 +370,11 @@ void UsbFunction::DisableEndpoint(DisableEndpointRequest& request,
     return;
   }
 
-  fidl::Arena arena;
-  auto result = peripheral_->dci().buffer(arena)->DisableEndpoint(ep_address);
-  if (!result.ok()) {
-    fdf::error("Failed to send DisableEndpoint request: {}", result.status_string());
-    completer.Reply(fit::as_error(result.status()));
+  zx_status_t status = peripheral_->UsbDciDisableEndpoint(ep_address);
+  if (status != ZX_OK) {
+    completer.Reply(fit::as_error(status));
     return;
   }
-  if (result->is_error()) {
-    // When the USB peripheral is disconnected or the DCI controller transitions
-    // to an unpowered/stopped state, hardware endpoints are no longer present,
-    // and the DCI driver returns ZX_ERR_IO_NOT_PRESENT. Because the endpoint
-    // is already inactive/inaccessible in hardware, treating this as a success (ZX_OK)
-    // allows teardown and disconnect cleanups to complete cleanly without logging
-    // spurious errors, while recording the inspect event.
-    if (result->error_value() != ZX_ERR_IO_NOT_PRESENT) {
-      fdf::error("Failed to disable endpoint: {}", zx_status_get_string(result->error_value()));
-      completer.Reply(fit::as_error(result->error_value()));
-      return;
-    }
-  }
-  peripheral_->dci_inspect().RecordEvent(std::format("endpoint 0x{:02x} disabled", ep_address));
   completer.Reply(fit::ok());
 }
 

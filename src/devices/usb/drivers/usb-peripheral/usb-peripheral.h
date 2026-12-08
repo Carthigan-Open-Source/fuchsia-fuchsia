@@ -194,8 +194,9 @@ class UsbPeripheral : public fdf::DriverBase2,
   void Stop(fdf::StopCompleter completer) override;
 
   zx_status_t UsbDciCancelAll(uint8_t ep_address);
-  zx_status_t UsbDciEndpointSetStall(uint8_t ep_address);
-  zx_status_t UsbDciEndpointClearStall(uint8_t ep_address);
+  zx_status_t UsbDciEndpointSetStall(uint8_t ep_address) __TA_EXCLUDES(ep_stall_lock_, lock_);
+  zx_status_t UsbDciEndpointClearStall(uint8_t ep_address) __TA_EXCLUDES(ep_stall_lock_, lock_);
+  zx_status_t UsbDciDisableEndpoint(uint8_t ep_address) __TA_EXCLUDES(ep_stall_lock_, lock_);
 
   // fuchsia_hardware_usb_peripheral::Device protocol implementation.
   void SetConfiguration(SetConfigurationRequestView request,
@@ -377,12 +378,20 @@ class UsbPeripheral : public fdf::DriverBase2,
   // when delegated to `SetConfiguration`, `SetInterface`, or function drivers).
   void CommonControl(const fdescriptor::wire::UsbSetup& setup,
                      std::span<const uint8_t> write_buffer,
-                     fit::callback<void(zx::result<std::vector<uint8_t>>)> completer);
+                     fit::callback<void(zx::result<std::vector<uint8_t>>)> completer)
+      __TA_EXCLUDES(ep_stall_lock_, lock_);
   zx_status_t InitializeDci(fidl::ClientEnd<fuchsia_hardware_usb_dci::UsbDci> dci_client_end);
 
   // For mapping b_endpoint_address value to/from index in range 0 - 31.
+  static_assert(USB_MAX_EPS == 32);
   static inline uint8_t EpAddressToIndex(uint8_t addr) {
     return static_cast<uint8_t>(((addr) & 0xF) | (((addr) & 0x80) >> 3));
+  }
+  static std::optional<uint8_t> TryEndpointAddressToIndex(uint8_t addr) {
+    if ((addr & ~0x8Fu) != 0) {
+      return std::nullopt;
+    }
+    return EpAddressToIndex(addr);
   }
   static inline uint8_t EpIndexToAddress(uint8_t index) {
     return static_cast<uint8_t>(((index) & 0xF) | (((index) & 0x10) << 3));
@@ -402,6 +411,9 @@ class UsbPeripheral : public fdf::DriverBase2,
       __TA_EXCLUDES(lock_);
 
   zx::result<std::string> GetSerialNumber();
+  zx_status_t UsbDciEndpointClearStallWithStallLock(uint8_t ep_address)
+      __TA_REQUIRES(ep_stall_lock_) __TA_EXCLUDES(lock_);
+
   zx_status_t AddFunctionDevices() __TA_REQUIRES(lock_);
   zx_status_t GetDescriptor(uint8_t request_type, uint16_t value, uint16_t index, void* buffer,
                             size_t length, size_t* out_actual);
@@ -493,7 +505,7 @@ class UsbPeripheral : public fdf::DriverBase2,
   // USB device descriptor set via SetConfiguration()
   usb_device_descriptor_t device_desc_ = {};
   // Map from endpoint index to function index.
-  std::optional<size_t> endpoint_map_[USB_MAX_EPS];
+  std::optional<size_t> endpoint_map_[USB_MAX_EPS] __TA_GUARDED(lock_);
   // Strings for USB string descriptors.
   std::vector<StringDescriptor> strings_ __TA_GUARDED(lock_);
   // List of usb_function_t.
@@ -501,6 +513,9 @@ class UsbPeripheral : public fdf::DriverBase2,
   // mutex for protecting our state
   // mutable to allow locking in const methods (e.g. state())
   mutable fbl::Mutex lock_;
+  // Serializes DCI stall/clear/disable FIDL calls with `stalled_eps_` reads and updates across
+  // `dispatcher()` and `intf_srv_.dispatcher_`. Always acquired before `lock_`.
+  mutable fbl::Mutex ep_stall_lock_ __TA_ACQUIRED_BEFORE(lock_);
   // Current USB mode.
   fdescriptor::UsbMode cur_usb_mode_ __TA_GUARDED(lock_) = fdescriptor::UsbMode::kNone;
   // True if we are connected to a host.
@@ -509,7 +524,7 @@ class UsbPeripheral : public fdf::DriverBase2,
   // (will be 0 or 1 since we currently do not support multiple configurations).
   // 0 indicates that the device is unconfigured and should not accept USB requests
   // other than StandardRequest::SET_CONFIGURATION or requests targeting descriptors
-  uint8_t configuration_ = 0;
+  uint8_t configuration_ __TA_GUARDED(lock_) = 0;
   // USB connection speed.
   usb_speed_t speed_ __TA_GUARDED(lock_) = 0;
 

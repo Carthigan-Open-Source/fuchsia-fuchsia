@@ -119,34 +119,98 @@ zx_status_t UsbPeripheral::UsbDciCancelAll(uint8_t ep_address) {
 zx_status_t UsbPeripheral::UsbDciEndpointSetStall(uint8_t ep_address) {
   TRACE_DURATION("usb-peripheral", __func__, "ep_address", ep_address);
   {
-    fbl::AutoLock _(&lock_);
-    stalled_eps_.insert(ep_address);
+    fbl::AutoLock stall_lock(&ep_stall_lock_);
+    fidl::Arena arena;
+    auto result = dci_.buffer(arena)->EndpointSetStall(ep_address);
+    if (!result.ok()) {
+      fdf::error("Failed to send EndpointSetStall(0x{:02x}) request: {}", ep_address,
+                 result.status_string());
+      return result.status();
+    }
+    if (result->is_error()) {
+      fdf::error("EndpointSetStall(0x{:02x}) failed: {}", ep_address,
+                 zx_status_get_string(result->error_value()));
+      return result->error_value();
+    }
+    std::optional<uint8_t> ep_index = TryEndpointAddressToIndex(ep_address);
+    {
+      fbl::AutoLock _(&lock_);
+      if (!IsStoppingOrClearingLocked() && !unconfiguring_functions_ && ep_index.has_value() &&
+          *ep_index != 0 && *ep_index != 16 && endpoint_map_[*ep_index].has_value()) {
+        stalled_eps_.insert(ep_address);
+      }
+    }
   }
-  fidl::Arena arena;
-  auto result = dci_.buffer(arena)->EndpointSetStall(ep_address);
-  if (!result.ok()) {
-    return result.status();
-  }
-  if (result->is_error()) {
-    return result->error_value();
-  }
+  dci_inspect_.RecordEvent(std::format("endpoint 0x{:02x} stalled", ep_address));
   return ZX_OK;
 }
 
 zx_status_t UsbPeripheral::UsbDciEndpointClearStall(uint8_t ep_address) {
-  TRACE_DURATION("usb-peripheral", __func__, "ep_address", ep_address);
+  zx_status_t status;
   {
-    fbl::AutoLock _(&lock_);
-    stalled_eps_.erase(ep_address);
+    fbl::AutoLock stall_lock(&ep_stall_lock_);
+    status = UsbDciEndpointClearStallWithStallLock(ep_address);
   }
+  if (status == ZX_OK) {
+    dci_inspect_.RecordEvent(std::format("endpoint 0x{:02x} stall cleared", ep_address));
+  }
+  return status;
+}
+
+zx_status_t UsbPeripheral::UsbDciEndpointClearStallWithStallLock(uint8_t ep_address) {
+  TRACE_DURATION("usb-peripheral", __func__, "ep_address", ep_address);
   fidl::Arena arena;
   auto result = dci_.buffer(arena)->EndpointClearStall(ep_address);
   if (!result.ok()) {
     return result.status();
   }
   if (result->is_error()) {
-    return result->error_value();
+    if (result->error_value() != ZX_ERR_NOT_SUPPORTED) {
+      return result->error_value();
+    }
+    // Some DCI drivers (such as dwc2) do not implement EndpointClearStall and return
+    // ZX_ERR_NOT_SUPPORTED. Treat that as non-fatal so CLEAR_FEATURE(ENDPOINT_HALT)
+    // and function stall clearing still clear tracked stall state.
+    fdf::debug("EndpointClearStall(0x{:02x}) returned ZX_ERR_NOT_SUPPORTED; clearing tracked stall",
+               ep_address);
   }
+  {
+    fbl::AutoLock _(&lock_);
+    stalled_eps_.erase(ep_address);
+  }
+  return ZX_OK;
+}
+
+zx_status_t UsbPeripheral::UsbDciDisableEndpoint(uint8_t ep_address) {
+  TRACE_DURATION("usb-peripheral", __func__, "ep_address", ep_address);
+  {
+    fbl::AutoLock stall_lock(&ep_stall_lock_);
+    fidl::Arena arena;
+    auto result = dci_.buffer(arena)->DisableEndpoint(ep_address);
+    if (!result.ok()) {
+      fdf::error("Failed to send DisableEndpoint(0x{:02x}) request: {}", ep_address,
+                 result.status_string());
+      return result.status();
+    }
+    if (result->is_error()) {
+      // When the USB peripheral is disconnected or the DCI controller transitions
+      // to an unpowered/stopped state, hardware endpoints are no longer present,
+      // and the DCI driver returns ZX_ERR_IO_NOT_PRESENT. Because the endpoint
+      // is already inactive/inaccessible in hardware, treating this as a success (ZX_OK)
+      // allows teardown and disconnect cleanups to complete cleanly without logging
+      // spurious errors, while recording the inspect event.
+      if (result->error_value() != ZX_ERR_IO_NOT_PRESENT) {
+        fdf::error("Failed to disable endpoint 0x{:02x}: {}", ep_address,
+                   zx_status_get_string(result->error_value()));
+        return result->error_value();
+      }
+    }
+    {
+      fbl::AutoLock _(&lock_);
+      stalled_eps_.erase(ep_address);
+    }
+  }
+  dci_inspect_.RecordEvent(std::format("endpoint 0x{:02x} disabled", ep_address));
   return ZX_OK;
 }
 
@@ -455,9 +519,9 @@ zx::result<uint8_t> UsbPeripheral::ValidateFunction(size_t function_index, void*
         return zx::error(ZX_ERR_INVALID_ARGS);
       }
       auto* desc = reinterpret_cast<const usb_endpoint_descriptor_t*>(header);
-      auto index = EpAddressToIndex(desc->b_endpoint_address);
-      if (index == 0 || index >= std::size(endpoint_map_) ||
-          endpoint_map_[index] != function_index) {
+      std::optional<uint8_t> index = TryEndpointAddressToIndex(desc->b_endpoint_address);
+      if (!index.has_value() || *index == 0 || *index == 16 ||
+          endpoint_map_[*index] != function_index) {
         fdf::error("Bad endpoint address {:#x}", desc->b_endpoint_address);
         return zx::error(ZX_ERR_INVALID_ARGS);
       }
@@ -784,6 +848,7 @@ zx_status_t UsbPeripheral::FunctionUnregistered(fit::callback<void()> on_complet
           state_);
       SetStateLocked(DeviceState::kUnregisteringFunction);
       configuration_ = 0;
+      stalled_eps_.clear();
       if (pending_set_configuration_.has_value()) {
         canceled_completer = std::move(pending_set_configuration_->completer);
         pending_set_configuration_.reset();
@@ -797,6 +862,7 @@ zx_status_t UsbPeripheral::FunctionUnregistered(fit::callback<void()> on_complet
             }
             {
               fbl::AutoLock lock(&lock_);
+              stalled_eps_.clear();
               if (state_ == DeviceState::kUnregisteringFunction) {
                 SetStateLocked(DeviceState::kWaitForFunctionBind);
               }
@@ -1447,11 +1513,12 @@ zx_status_t UsbPeripheral::InitializeDci(
 }
 
 bool UsbPeripheral::ValidateEndpoint(size_t function_index, uint8_t ep_address) const {
-  if ((ep_address & ~0x8Fu) != 0) {
+  std::optional<uint8_t> index = TryEndpointAddressToIndex(ep_address);
+  if (!index.has_value() || *index == 0 || *index == 16) {
     return false;
   }
-  uint8_t index = EpAddressToIndex(ep_address);
-  return index != 0 && index < std::size(endpoint_map_) && endpoint_map_[index] == function_index;
+  fbl::AutoLock lock(&lock_);
+  return endpoint_map_[*index] == function_index;
 }
 
 zx_status_t UsbPeripheral::GetDescriptor(uint8_t request_type, uint16_t value, uint16_t index,
@@ -1704,52 +1771,65 @@ void UsbPeripheral::SetConfiguration(uint8_t configuration,
               }
 
               std::vector<uint8_t> eps_to_clear;
+              std::vector<uint8_t> cleared_stalled_eps;
+              size_t previously_stalled_count = 0;
               std::optional<PendingSetConfiguration> next_set_config;
               {
-                fbl::AutoLock lock(&lock_);
-                configuring_functions_ = false;
-                if (IsStoppingOrClearingLocked() || unconfiguring_functions_) {
-                  final_status = ZX_ERR_CANCELED;
-                } else {
-                  if (final_status == ZX_OK) {
-                    configuration_ = configuration;
-                    dci_inspect_.RecordSetConfiguration(configuration);
+                fbl::AutoLock stall_lock(&ep_stall_lock_);
+                {
+                  fbl::AutoLock lock(&lock_);
+                  configuring_functions_ = false;
+                  if (IsStoppingOrClearingLocked() || unconfiguring_functions_) {
+                    final_status = ZX_ERR_CANCELED;
+                  } else {
+                    if (final_status == ZX_OK) {
+                      configuration_ = configuration;
+                      dci_inspect_.RecordSetConfiguration(configuration);
 
-                    // USB 2.0 § 9.4.7: SetConfiguration resets the halt status and data toggle of
-                    // each endpoint to not halted. Collect both active function endpoints and
-                    // previously stalled endpoints to ensure hardware state is cleared.
-                    for (uint8_t ep : stalled_eps_) {
-                      eps_to_clear.push_back(ep);
-                    }
-                    stalled_eps_.clear();
+                      // USB 2.0 § 9.4.7: SetConfiguration resets the halt status and data toggle of
+                      // each endpoint to not halted. Collect both active function endpoints and
+                      // previously stalled endpoints to ensure hardware state is cleared.
+                      for (uint8_t ep : stalled_eps_) {
+                        eps_to_clear.push_back(ep);
+                      }
+                      previously_stalled_count = eps_to_clear.size();
+                      stalled_eps_.clear();
 
-                    for (size_t ep_idx = 1; ep_idx < std::size(endpoint_map_); ++ep_idx) {
-                      if (endpoint_map_[ep_idx].has_value()) {
-                        uint8_t ep_addr = EpIndexToAddress(static_cast<uint8_t>(ep_idx));
-                        if (std::find(eps_to_clear.begin(), eps_to_clear.end(), ep_addr) ==
-                            eps_to_clear.end()) {
-                          eps_to_clear.push_back(ep_addr);
+                      for (size_t ep_idx = 1; ep_idx < std::size(endpoint_map_); ++ep_idx) {
+                        if (endpoint_map_[ep_idx].has_value()) {
+                          uint8_t ep_addr = EpIndexToAddress(static_cast<uint8_t>(ep_idx));
+                          if (std::ranges::find(eps_to_clear, ep_addr) == eps_to_clear.end()) {
+                            eps_to_clear.push_back(ep_addr);
+                          }
                         }
                       }
-                    }
 
-                    // USB 2.0 § 9.4.7: SetConfiguration also selects default alternate setting 0
-                    // for each interface.
-                    if (configuration_ > 0 && configuration_ <= configurations_.size()) {
-                      std::fill(std::begin(configurations_[configuration_ - 1].alternate_setting),
-                                std::end(configurations_[configuration_ - 1].alternate_setting), 0);
+                      // USB 2.0 § 9.4.7: SetConfiguration also selects default alternate setting 0
+                      // for each interface.
+                      if (configuration_ > 0 && configuration_ <= configurations_.size()) {
+                        std::fill(std::begin(configurations_[configuration_ - 1].alternate_setting),
+                                  std::end(configurations_[configuration_ - 1].alternate_setting),
+                                  0);
+                      }
+                    }
+                    if (pending_set_configuration_.has_value()) {
+                      next_set_config = std::move(pending_set_configuration_);
+                      pending_set_configuration_.reset();
                     }
                   }
-                  if (pending_set_configuration_.has_value()) {
-                    next_set_config = std::move(pending_set_configuration_);
-                    pending_set_configuration_.reset();
+                }
+                if (final_status == ZX_OK) {
+                  for (size_t i = 0; i < eps_to_clear.size(); ++i) {
+                    uint8_t ep_addr = eps_to_clear[i];
+                    if (UsbDciEndpointClearStallWithStallLock(ep_addr) == ZX_OK &&
+                        i < previously_stalled_count) {
+                      cleared_stalled_eps.push_back(ep_addr);
+                    }
                   }
                 }
               }
-              if (final_status == ZX_OK) {
-                for (uint8_t ep_addr : eps_to_clear) {
-                  UsbDciEndpointClearStall(ep_addr);
-                }
+              for (uint8_t ep_addr : cleared_stalled_eps) {
+                dci_inspect_.RecordEvent(std::format("endpoint 0x{:02x} stall cleared", ep_addr));
               }
               completer(final_status);
               if (next_set_config.has_value()) {
@@ -1831,36 +1911,52 @@ void UsbPeripheral::SetInterface(uint8_t interface, uint8_t alt_setting,
                       function->GetEndpointsForInterface(interface, alt_setting);
 
                   std::vector<uint8_t> eps_to_clear;
+                  std::set<uint8_t> previously_stalled_eps;
+                  std::vector<uint8_t> cleared_stalled_eps;
                   {
-                    fbl::AutoLock lock(&lock_);
-                    if (configuration_ == target_config && configuration_ > 0 &&
-                        configuration_ <= configurations_.size()) {
-                      configurations_[configuration_ - 1].alternate_setting[interface] =
-                          alt_setting;
+                    fbl::AutoLock stall_lock(&ep_stall_lock_);
+                    {
+                      fbl::AutoLock lock(&lock_);
+                      if (configuration_ == target_config && configuration_ > 0 &&
+                          configuration_ <= configurations_.size()) {
+                        configurations_[configuration_ - 1].alternate_setting[interface] =
+                            alt_setting;
 
-                      if (iface_eps.has_value()) {
-                        // Descriptors are present. Unconditionally clear stalls and reset data
-                        // toggles for all endpoints associated with this specific interface and
-                        // alternate setting.
-                        eps_to_clear = std::move(*iface_eps);
-                      } else {
-                        // Fallback ONLY if descriptors are genuinely missing (e.g. mock test
-                        // functions). Start from ep_idx = 1 since Endpoint 0 (control pipe) is
-                        // never assigned to functions.
-                        for (size_t ep_idx = 1; ep_idx < std::size(endpoint_map_); ++ep_idx) {
-                          if (endpoint_map_[ep_idx] == func_idx) {
-                            uint8_t ep_addr = EpIndexToAddress(static_cast<uint8_t>(ep_idx));
-                            eps_to_clear.push_back(ep_addr);
+                        if (iface_eps.has_value()) {
+                          // Descriptors are present. Unconditionally clear stalls and reset data
+                          // toggles for all endpoints associated with this specific interface and
+                          // alternate setting.
+                          eps_to_clear = std::move(*iface_eps);
+                        } else {
+                          // Fallback ONLY if descriptors are genuinely missing (e.g. mock test
+                          // functions). Start from ep_idx = 1 since Endpoint 0 (control pipe) is
+                          // never assigned to functions.
+                          for (size_t ep_idx = 1; ep_idx < std::size(endpoint_map_); ++ep_idx) {
+                            if (endpoint_map_[ep_idx] == func_idx) {
+                              uint8_t ep_addr = EpIndexToAddress(static_cast<uint8_t>(ep_idx));
+                              eps_to_clear.push_back(ep_addr);
+                            }
+                          }
+                        }
+                        // Erase each endpoint from stalled_eps_ under lock_ before calling DCI so
+                        // USB 2.0 § 9.4.5 protocol halt state is cleared even if DCI fails.
+                        for (uint8_t ep_addr : eps_to_clear) {
+                          if (stalled_eps_.erase(ep_addr) > 0) {
+                            previously_stalled_eps.insert(ep_addr);
                           }
                         }
                       }
                     }
+                    for (uint8_t ep_addr : eps_to_clear) {
+                      if (UsbDciEndpointClearStallWithStallLock(ep_addr) == ZX_OK &&
+                          previously_stalled_eps.erase(ep_addr) > 0) {
+                        cleared_stalled_eps.push_back(ep_addr);
+                      }
+                    }
                   }
-                  // Note: UsbDciEndpointClearStall explicitly acquires lock_ and removes each
-                  // ep_addr from stalled_eps_, maintaining driver protocol state tracking as well
-                  // as hardware state.
-                  for (uint8_t ep_addr : eps_to_clear) {
-                    UsbDciEndpointClearStall(ep_addr);
+                  for (uint8_t ep_addr : cleared_stalled_eps) {
+                    dci_inspect_.RecordEvent(
+                        std::format("endpoint 0x{:02x} stall cleared", ep_addr));
                   }
                 }
                 completer(status);
@@ -2016,6 +2112,7 @@ void UsbPeripheral::CompleteFunctionsTeardown(
       }
       endpoint_map_[i].reset();
     }
+    stalled_eps_.clear();
     old_strings = std::move(strings_);
     strings_.clear();
   }
@@ -2263,7 +2360,11 @@ void UsbPeripheral::CommonControl(const fdescriptor::wire::UsbSetup& setup,
       // wakeup) from the system or active peripheral configuration, and update these status flags
       // dynamically rather than returning static feature bits.
       if (request_type == kStandardDeviceIn &&
-          request == fdescriptor::StandardRequest::kGetStatus && length == 2) {
+          request == fdescriptor::StandardRequest::kGetStatus) {
+        if (value != 0 || index != 0 || length != 2) {
+          completer(zx::error(ZX_ERR_INVALID_ARGS));
+          return;
+        }
         std::vector<uint8_t> read_data_vec(length, 0);
         read_data_vec[0] = static_cast<uint8_t>(fdescriptor::kDeviceStatusSelfPowered);
         completer(zx::ok(std::move(read_data_vec)));
@@ -2360,7 +2461,11 @@ void UsbPeripheral::CommonControl(const fdescriptor::wire::UsbSetup& setup,
         return;
       }
       if (request_type == kStandardInterfaceIn &&
-          request == fdescriptor::StandardRequest::kGetStatus && length == 2) {
+          request == fdescriptor::StandardRequest::kGetStatus) {
+        if (value != 0 || (index & 0xFF00u) != 0 || length != 2) {
+          completer(zx::error(ZX_ERR_INVALID_ARGS));
+          return;
+        }
         std::vector<uint8_t> read_data_vec(length, 0);
         completer(zx::ok(std::move(read_data_vec)));
         return;
@@ -2380,43 +2485,39 @@ void UsbPeripheral::CommonControl(const fdescriptor::wire::UsbSetup& setup,
       break;
     }
     case fidl::ToUnderlying(fdescriptor::RequestRecipient::kEndpoint): {
-      uint8_t ep_addr = static_cast<uint8_t>(index);
-      bool is_ep0 = (ep_addr & fdescriptor::kEndpointNumberMask) == 0;
-      if (!is_ep0) {
-        zx_status_t unconfigured_status = ZX_OK;
-        {
-          fbl::AutoLock lock(&lock_);
-          if (configuration_ == 0) {
-            unconfigured_status = (IsStoppingOrClearingLocked() || unconfiguring_functions_)
-                                      ? ZX_ERR_NOT_SUPPORTED
-                                      : ZX_ERR_BAD_STATE;
-          }
-        }
-        if (unconfigured_status != ZX_OK) {
-          completer(zx::error(unconfigured_status));
-          return;
-        }
+      if ((index & 0xFF00u) != 0) {
+        fdf::warn("CommonControl: USB_RECIP_ENDPOINT invalid wIndex {:#04x}", index);
+        completer(zx::error(ZX_ERR_INVALID_ARGS));
+        return;
       }
+      uint8_t ep_addr = static_cast<uint8_t>(index);
+      std::optional<uint8_t> ep_index = TryEndpointAddressToIndex(ep_addr);
+      if (!ep_index.has_value()) {
+        fdf::warn("CommonControl: USB_RECIP_ENDPOINT reserved bits set in ep_addr {:#02x}",
+                  ep_addr);
+        completer(zx::error(ZX_ERR_INVALID_ARGS));
+        return;
+      }
+      bool is_ep0 = (*ep_index == 0 || *ep_index == 16);
       std::shared_ptr<UsbFunction> function;
       if (!is_ep0) {
-        uint8_t ep_index = EpAddressToIndex(ep_addr);
-        if (ep_index >= std::size(endpoint_map_)) {
-          fdf::warn(
-              "CommonControl: USB_RECIP_ENDPOINT ep index {} out of range (max {}) (raw index: {})",
-              ep_index, std::size(endpoint_map_), index);
-          completer(zx::error(ZX_ERR_INVALID_ARGS));
-          return;
-        }
         zx_status_t ep_error = ZX_OK;
         {
           fbl::AutoLock lock(&lock_);
-          auto function_index = endpoint_map_[ep_index];
-          if (!function_index.has_value()) {
-            fdf::warn("CommonControl: USB_RECIP_ENDPOINT ep index {} not allocated (raw index: {})",
-                      ep_index, index);
-            ep_error = ZX_ERR_NOT_FOUND;
-          } else if (function_index.value() < functions_.size()) {
-            function = functions_[function_index.value()];
+          if (configuration_ == 0) {
+            ep_error = (IsStoppingOrClearingLocked() || unconfiguring_functions_)
+                           ? ZX_ERR_NOT_SUPPORTED
+                           : ZX_ERR_BAD_STATE;
+          } else {
+            auto function_index = endpoint_map_[*ep_index];
+            if (!function_index.has_value()) {
+              fdf::warn(
+                  "CommonControl: USB_RECIP_ENDPOINT ep index {} not allocated (raw index: {})",
+                  *ep_index, index);
+              ep_error = ZX_ERR_NOT_FOUND;
+            } else if (function_index.value() < functions_.size()) {
+              function = functions_[function_index.value()];
+            }
           }
         }
         if (ep_error != ZX_OK) {
@@ -2426,9 +2527,14 @@ void UsbPeripheral::CommonControl(const fdescriptor::wire::UsbSetup& setup,
       }
 
       if (request_type == kStandardEndpointIn &&
-          request == fdescriptor::StandardRequest::kGetStatus && length == 2) {
+          request == fdescriptor::StandardRequest::kGetStatus) {
+        if (value != 0 || length != 2) {
+          completer(zx::error(ZX_ERR_INVALID_ARGS));
+          return;
+        }
         uint16_t status = 0;
         if (!is_ep0) {
+          fbl::AutoLock stall_lock(&ep_stall_lock_);
           fbl::AutoLock _(&lock_);
           if (stalled_eps_.contains(ep_addr)) {
             status = fdescriptor::kEndpointStatusHalted;
@@ -2440,23 +2546,44 @@ void UsbPeripheral::CommonControl(const fdescriptor::wire::UsbSetup& setup,
         return;
       }
       if (request_type == kStandardEndpointOut &&
-          request == fdescriptor::StandardRequest::kSetFeature &&
-          value == fdescriptor::FeatureSelector::kEndpointHalt && length == 0) {
+          request == fdescriptor::StandardRequest::kSetFeature) {
+        if (value != fdescriptor::FeatureSelector::kEndpointHalt || length != 0) {
+          completer(zx::error(ZX_ERR_INVALID_ARGS));
+          return;
+        }
+        if (is_ep0) {
+          completer(zx::error(ZX_ERR_NOT_SUPPORTED));
+          return;
+        }
+        UsbDciCancelAll(ep_addr);
+        zx_status_t status = UsbDciEndpointSetStall(ep_addr);
+        if (status != ZX_OK) {
+          completer(zx::error(status));
+        } else {
+          completer(zx::ok(std::vector<uint8_t>()));
+        }
+        return;
+      }
+      if (request_type == kStandardEndpointOut &&
+          request == fdescriptor::StandardRequest::kClearFeature) {
+        if (value != fdescriptor::FeatureSelector::kEndpointHalt || length != 0) {
+          completer(zx::error(ZX_ERR_INVALID_ARGS));
+          return;
+        }
         if (!is_ep0) {
-          UsbDciCancelAll(ep_addr);
-          UsbDciEndpointSetStall(ep_addr);
+          zx_status_t status = UsbDciEndpointClearStall(ep_addr);
+          if (status != ZX_OK) {
+            fdf::error("CommonControl: EndpointClearStall(0x{:02x}) failed: {}", ep_addr,
+                       zx_status_get_string(status));
+            completer(zx::error(status));
+            return;
+          }
         }
         completer(zx::ok(std::vector<uint8_t>()));
         return;
       }
-      if (request_type == kStandardEndpointOut &&
-          request == fdescriptor::StandardRequest::kClearFeature &&
-          value == fdescriptor::FeatureSelector::kEndpointHalt && length == 0) {
-        if (!is_ep0) {
-          UsbDciEndpointClearStall(ep_addr);
-        }
-        completer(zx::ok(std::vector<uint8_t>()));
-        return;
+      if (usb_request_type(request_type) == fdescriptor::RequestType::kStandard) {
+        break;
       }
       // delegate to the function driver for the endpoint
       if (function) {
@@ -2561,10 +2688,10 @@ void UsbPeripheral::OnDisconnectUnconfigureComplete(fit::callback<void()> on_com
   {
     fbl::AutoLock lock(&lock_);
     if (state_ == DeviceState::kHostConnected || state_ == DeviceState::kPeripheralReady) {
+      stalled_eps_.clear();
       if (!connected_) {
         fdf::info("All functions unconfigured on disconnect. Transitioning to kPeripheralReady.");
         configuration_ = 0;
-        stalled_eps_.clear();
         SetStateLocked(DeviceState::kPeripheralReady);
       } else {
         fdf::info("Host reconnected during async teardown. Remaining in kHostConnected.");
@@ -2882,6 +3009,7 @@ void UsbPeripheral::ReleaseResourcesLocked(size_t function_index) {
     if (endpoint_map_[i] == function_index) {
       FreeEndpointInternalLocked(static_cast<uint8_t>(i), "release");
       endpoint_map_[i].reset();
+      stalled_eps_.erase(EpIndexToAddress(static_cast<uint8_t>(i)));
     }
   }
 
