@@ -253,12 +253,9 @@ CONVERTIBLE_BAZEL_RULES = {
     "ffx_plugin",
 }
 
-# Plain GN `shared_library()` is excluded unless `build/tools/bazel2gn/constants.go`
-# maps `fx_cc_shared_library` to `shared_library`: when `fx_cc_shared_library` is not
-# in `KNOWN_BAZEL2GN_RULES`, `cc_library` and `fx_cc_library` map only to
-# `static_library` or `source_set` (and `idk_cc_shared_library` / `cc_shared_library_zx`
-# only to `sdk_shared_library` / `zx_library`), so a plain `shared_library()` in a
-# dual-build package has no bazel2gn equivalent and stays above `## BAZEL2GN SENTINEL`.
+# `fx_cc_shared_library()` maps to GN `shared_library()` when supported by
+# `build/tools/bazel2gn/constants.go`; otherwise a plain `shared_library()` in
+# a dual-build package stays above `## BAZEL2GN SENTINEL`.
 CONVERTIBLE_GN_TEMPLATES = {
     "fostr_fidl",
     "static_library",
@@ -5917,6 +5914,12 @@ for pkg_dir in sorted(candidate_dirs):
                     continue
 
                 attr_hints = []
+                if gtmpl == "shared_library":
+                    attr_hints.append(
+                        f"declare `fx_cc_shared_library(name = \"{gname}\", ...)` "
+                        "(loaded from `//build/bazel/rules/cc:fx_cc_shared_library.bzl`) "
+                        "and sync with `fx bazel2gn`"
+                    )
                 if gtmpl == "cm":
                     attr_hints.append(
                         f"declare `fx_compiled_manifest(name = \"{gname}\", manifest = ..., "

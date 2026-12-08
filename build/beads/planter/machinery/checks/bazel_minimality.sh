@@ -8013,13 +8013,10 @@ def _check_custom_cc_shared_library_macros():
             )
             rem = (
                 f"In '{norm_rel}', replace the `fx_cc_binary(linkshared = True)` and "
-                "custom wrapper rule with `fx_cc_library(name = name + \"_impl\", srcs = "
-                "srcs, deps = all_deps, alwayslink = True, ...)` plus "
-                "`fx_cc_shared_library(name = name, shared_lib_name = "
-                "\"lib{}.so\".format(out_name), user_link_flags = linkopts, deps = "
-                "[\":\" + name + \"_impl\"], ...)`, drop unused `hdrs`/`public_deps` "
-                "parameters, and drop the `CcSharedLibraryInfo` `fail()` in "
-                "`build/bazel/rules/packages/fx_packaged_binary.bzl`."
+                "custom wrapper rule with `fx_cc_shared_library(name = name, srcs = srcs, "
+                "hdrs = ..., deps = ..., implementation_deps = ..., "
+                'shared_lib_name = "lib{}.so".format(out_name), '
+                "user_link_flags = linkopts, ...)`."
             )
             _emit(
                 findings,
@@ -8323,7 +8320,7 @@ def _check_bazel2gn_rust_staticlib_hygiene():
 
 
 # Audit bazel2gn_test.go against newly added or modified Starlark macros so test
-# cases do not pass deprecated with_unit_tests or removed hdrs/public_deps attrs.
+# cases do not pass deprecated with_unit_tests attrs.
 def _check_bazel2gn_test_macro_attr_parity():
     b2gn_test = "build/tools/bazel2gn/bazel2gn_test.go"
     if b2gn_test not in changed or not os.path.isfile(os.path.join(workdir, b2gn_test)):
@@ -8360,28 +8357,6 @@ def _check_bazel2gn_test_macro_attr_parity():
                     rem = (
                         f"In '{b2gn_test}', remove `with_unit_tests` from the "
                         f"`{m_name}` `bazel` input and `wantGN` output."
-                    )
-                    _emit(
-                        findings,
-                        "bazel2gn_test_deprecated_macro_attrs",
-                        "error",
-                        b2gn_test,
-                        lineno,
-                        msg,
-                        rem,
-                    )
-                if (
-                    "fx_cc_shared_library" in bzl_txt
-                    and "hdrs" not in bzl_txt
-                    and re.search(r"\b(?:hdrs|public_deps)\s*=", call_blk)
-                ):
-                    msg = (
-                        f"'{b2gn_test}' passes removed `hdrs` or `public_deps` "
-                        f"attributes to `{m_name}()`, which '{norm_rel}' omits."
-                    )
-                    rem = (
-                        f"In '{b2gn_test}', remove `hdrs`/`public` and `public_deps` "
-                        f"from the `{m_name}` `bazel` input and `wantGN` output."
                     )
                     _emit(
                         findings,

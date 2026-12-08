@@ -61,9 +61,9 @@ emit findings to re-litigate rules owned by passing checks:
   syncs the pruned `deps` list below `## BAZEL2GN SENTINEL`).
 - **Unit test non-crate `test_deps` parity** (`gn_dep_parity`, `test_data_attribute`,
   `migration_sanity`): When these checks pass, do not flag missing `test_deps` on a `rustc_test` or
-  `host_rustc_test` for pre-migration GN `test_deps` entries carried in `link_deps` (directly for
-  `CcInfo` shared libraries/DSOs or via `# @bazel2gn:skip` `cc_import` wrappers annotated with
-  `# @bazel2gn:path_overwrite:` for `CcSharedLibraryInfo` targets), or for non-crate GN
+  `host_rustc_test` for pre-migration GN `test_deps` entries carried directly in `link_deps` (for
+  `fx_cc_shared_library`, `idk_cc_shared_library`, or `fuchsia_*_dso` targets providing `CcInfo`),
+  or for non-crate GN
   package/component/resource targets (`fuchsia_package`, `fuchsia_package_with_single_component`,
   `fuchsia_component`, `fuchsia_test_component`, `resource`), unused `host_test_data` targets, or
   unused non-crate GN binary/host-tool targets (`executable`, `rustc_binary`, `go_binary`,
@@ -89,7 +89,8 @@ emit findings to re-litigate rules owned by passing checks:
 ## 1. Target Completeness & Dual-Build Sentinel Sync
 1. **Complete Migration of Convertible Targets (No Partial Directory Migrations)**:
    - All non-dead targets and tests in `BUILD.gn` must be migrated together. Reject (`passed=false`)
-     any `bazel2gn`-convertible target (`fx_cc_library`, `cc_library`, `fx_cc_library_headers`,
+     any `bazel2gn`-convertible target (`fx_cc_library`, `fx_cc_shared_library`, `cc_library`,
+     `fx_cc_library_headers`,
      `fx_cc_binary`, `fx_cc_test_binary`, `cc_binary`, `rustc_library`, `rustc_binary`,
      `rustc_proc_macro`, `go_library`, `go_binary`, `py_library`, `py_zipapp_binary`, `py_binary`,
      `fidl_library`, `zither_fidl_library`, `fuchsia_structured_config_rust_lib`,
@@ -117,8 +118,6 @@ emit findings to re-litigate rules owned by passing checks:
      * A non-test binary or component consumed only by a Bazel-only `fx_package` (which
        `bazel2gn` does not translate).
      * A host binary wrapped by a pre-sentinel `bazel_host_tool()` target in `BUILD.gn`.
-     * A `cc_import(shared_library = ":<target>")` `CcInfo` wrapper adapting a
-       `CcSharedLibraryInfo` target for `rustc_*` `link_deps` with `# @bazel2gn:path_overwrite::<target>`.
      * A package-private `testonly` helper consumed only by Bazel-only tests in the same package.
      * A target using a local GN-only construct that no `@bazel2gn` annotation can express, or an
        internal-category GN SDK library (`sdk_source_set`, `sdk_static_library`,

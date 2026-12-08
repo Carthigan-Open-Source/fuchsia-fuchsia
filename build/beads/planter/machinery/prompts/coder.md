@@ -118,9 +118,11 @@ above (such as `build/bazel/toplevel.BUILD.bazel`), abort with `macro_change_nee
 - Declare each header in one target: never add to `srcs` a header that a dep already exports in
   `hdrs`.
 - **GN `shared_library` is never `fx_cc_binary(linkshared = True)`** (it drops `CcInfo` headers):
-  map in-tree shared libraries to `fx_cc_shared_library` (synced to GN `shared_library` by
-  `bazel2gn`; move any GN `sources` into a companion `fx_cc_library(..., alwayslink = True)` in
-  `deps`; never use `# @bazel2gn:skip` `fx_cc_library` or `linkshared = True`, which is only for
+  map in-tree shared libraries directly to `fx_cc_shared_library` (synced to GN `shared_library`
+  by `bazel2gn` -- pass `srcs`, `hdrs`, `deps`, `implementation_deps`, `public_configs`,
+  `user_link_flags`, and `shared_lib_name` directly; it provides `CcInfo` and runtime `.so`
+  runfiles without a companion `fx_cc_library(..., alwayslink = True)` or `cc_import()` wrapper;
+  never use `# @bazel2gn:skip` `fx_cc_library` or `linkshared = True`, which is only for
   standalone `dlopen()` test `.so` fixtures), system libraries to `fx_cc_shared_library_zx`, and
   drivers to `cc_driver` (or `deprecated_do_not_use_legacy_dfv1_cc_driver` for allowlisted
   `legacy = true` DFv1 drivers; see §5).
@@ -134,7 +136,7 @@ above (such as `build/bazel/toplevel.BUILD.bazel`), abort with `macro_change_nee
   `llvm-readelf -d` shows that the Bazel library needs nothing but `libc.so`, `libzircon.so`, and
   libraries in its `deps` (GN `public_deps`), since the import doesn't package private deps;
   otherwise leave it GN-built and say why in the commit message. `fx_cc_shared_library` can't be
-  imported yet (`bazel2gn` has no support for it): leave it GN-built.
+  imported via `bazel2gn` yet (`bazel2gn` rejects `allow_use_in_gn`): leave it dual-built.
 - **Platform constraints**: Only `if (is_fuchsia)`/`assert(is_fuchsia)` targets, packaged device
   `rustc_test`s, or unguarded Zircon/FIDL headers (comment why) set
   `target_compatible_with = ["@platforms//os:fuchsia"]` (never unguarded dual-built libs/binaries).

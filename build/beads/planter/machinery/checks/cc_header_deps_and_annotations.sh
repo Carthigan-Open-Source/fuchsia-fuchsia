@@ -114,7 +114,7 @@ def _emit(findings, category, severity, file, line, message, remediation=""):
 
 
 DIRECTIVE_RE = re.compile(r"#\s*@bazel2gn:([a-z_]+)(:.*)?$")
-CC_RULE_RE = re.compile(r"^(fx_cc_library|cc_library|idk_cc_source_library\w*)\(\s*$", re.M)
+CC_RULE_RE = re.compile(r"^(fx_cc_library|fx_cc_shared_library|cc_library|idk_cc_source_library\w*)\(\s*$", re.M)
 
 DIRECTIVE_REMEDIATION = """\
 Add a brief comment right above the target, attribute or list entry that carries
@@ -395,7 +395,7 @@ def check_header_deps(d, rel, text):
 
 
 NON_TEST_CC_RULE_RE = re.compile(
-    r"^(fx_cc_library|fx_cc_binary|cc_library|cc_binary|cc_driver|"
+    r"^(fx_cc_library|fx_cc_shared_library|fx_cc_binary|cc_library|cc_binary|cc_driver|"
     r"deprecated_do_not_use_legacy_dfv1_cc_driver|devicetree_visitor|"
     r"dml_parser_cc_library|fuchsia_cc_driver|"
     r"idk_cc_source_library\w*|idk_cc_shared_library\w*|idk_cc_static_library\w*|"
@@ -2021,7 +2021,10 @@ def _skip_on_bazel_test_suite(lines, i):
 def check_fx_cc_output_name_and_default_include_dirs(d, rel, text):
     lines = text.splitlines()
     has_angled_ws_inc = _pkg_has_angled_workspace_root_include(d)
-    fx_cc_re = re.compile(r"^(fx_cc_library|fx_cc_binary|fx_cc_test)\(\s*$", re.M)
+    fx_cc_re = re.compile(
+        r"^(fx_cc_library|fx_cc_shared_library|fx_cc_binary|fx_cc_test)\(\s*$",
+        re.M,
+    )
     for m in fx_cc_re.finditer(text):
         rule_name = m.group(1)
         block = block_at(text, m.end() - 1)
@@ -2505,6 +2508,7 @@ for _d in target_dirs:
 _CC_HDR_SYNC_RULES = {
     "cc_library",
     "fx_cc_library",
+    "fx_cc_shared_library",
     "idk_cc_source_library",
     "idk_cc_shared_library",
     "idk_cc_static_library",

@@ -6401,6 +6401,84 @@ class PythonRulesAndDataPackageTest(unittest.TestCase):
             ]
             self.assertEqual(len(hits_case1), 1, findings_case1)
 
+    def test_fx_cc_shared_library_header_deps_and_bazel2gn_test_parity(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = _init_repo(
+                tmpdir,
+                {
+                    "build/bazel/rules/cc/fx_cc_shared_library.bzl": (
+                        'load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")\n'
+                        "fx_cc_shared_library = macro(\n"
+                        "    inherit_attrs = fx_cc_library,\n"
+                        "    implementation = _fx_cc_shared_library_impl,\n"
+                        ")\n"
+                    ),
+                    "build/tools/bazel2gn/bazel2gn_test.go": (
+                        "package bazel2gn\n"
+                        'var _ = `fx_cc_shared_library(\n\tname = "foo",\n\thdrs = ["foo.h"],\n)`\n'
+                    ),
+                    "src/shlib/include/shlib/shlib.h": (
+                        "#pragma once\n#include <fidl/fuchsia.io/cpp/wire.h>\n"
+                    ),
+                    "src/shlib/BUILD.gn": 'shared_library("shlib") {}\n',
+                },
+            )
+            with open(
+                os.path.join(tmpdir, "src/shlib/BUILD.bazel"),
+                "w",
+                encoding="utf-8",
+            ) as f:
+                f.write(
+                    HEADER
+                    + 'load("//build/bazel/rules/cc:fx_cc_shared_library.bzl", "fx_cc_shared_library")\n\n'
+                    + "fx_cc_shared_library(\n"
+                    + '    name = "shlib",\n'
+                    + '    srcs = ["shlib.cc", "include/shlib/shlib.h"],\n'
+                    + '    hdrs = ["include/shlib/shlib.h"],\n'
+                    + '    copts = ["-I."],\n'
+                    + '    implementation_deps = ["//sdk/fidl/fuchsia.io:fuchsia.io_cpp"],\n'
+                    + ")\n"
+                )
+            with open(
+                os.path.join(
+                    tmpdir, "build/bazel/rules/cc/fx_cc_shared_library.bzl"
+                ),
+                "a",
+                encoding="utf-8",
+            ) as f:
+                f.write("# updated\n")
+            min_findings = _run_minimality(
+                tmpdir,
+                base,
+                "build/bazel/rules/cc",
+                [
+                    "build/bazel/rules/cc/fx_cc_shared_library.bzl",
+                    "build/tools/bazel2gn/bazel2gn_test.go",
+                ],
+            )
+            deprecated_hits = [
+                hit
+                for hit in min_findings
+                if hit["category"] == "bazel2gn_test_deprecated_macro_attrs"
+            ]
+            self.assertEqual(deprecated_hits, [], min_findings)
+
+            hdr_findings = self._run_check(
+                "cc_header_deps_and_annotations.sh",
+                tmpdir,
+                base,
+                "src/shlib",
+                ["src/shlib/BUILD.bazel"],
+            )
+            cats = {hit["category"] for hit in hdr_findings}
+            self.assertIn(
+                "public_header_dep_in_implementation_deps", cats, hdr_findings
+            )
+            self.assertIn(
+                "duplicate_header_in_srcs_and_hdrs", cats, hdr_findings
+            )
+            self.assertIn("copts_default_include_dirs", cats, hdr_findings)
+
 
 class BazelMinimalityPreexistingTodoTest(unittest.TestCase):
     def test_preexisting_todo_ignored_and_added_todo_flagged(self):

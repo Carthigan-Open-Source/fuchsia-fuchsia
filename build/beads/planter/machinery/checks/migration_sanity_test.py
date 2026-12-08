@@ -1676,6 +1676,49 @@ class DriverDmlBindAndDevicetreeRulesTest(unittest.TestCase):
             ]
             self.assertEqual(len(reordered_errs), 1, bad_res)
 
+    def test_shared_library_above_sentinel_flagged_with_hint(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = _init_repo(
+                tmpdir,
+                {
+                    "build/tools/bazel2gn/constants.go": (
+                        "package bazel2gn\n"
+                        "var bazelRuleToGNTemplate = map[string]string{\n"
+                        '\t"fx_cc_shared_library": "shared_library",\n'
+                        "}\n"
+                    ),
+                    "src/shlib/BUILD.gn": (
+                        HEADER
+                        + 'shared_library("shlib") {\n'
+                        + '  sources = [ "shlib.cc" ]\n'
+                        + "}\n\n"
+                        + "## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##\n"
+                    ),
+                },
+            )
+            _write_file(
+                tmpdir,
+                "src/shlib/BUILD.bazel",
+                HEADER
+                + 'load("//build/bazel/rules/cc:fx_cc_shared_library.bzl", "fx_cc_shared_library")\n\n'
+                + 'fx_cc_shared_library(\n    name = "other",\n    srcs = ["other.cc"],\n)\n',
+            )
+            findings = _run_migration_sanity(
+                tmpdir,
+                base,
+                "src/shlib",
+                ["src/shlib/BUILD.bazel"],
+            )
+            dup_hits = [
+                f
+                for f in findings
+                if f.get("category") == "duplicate_target_above_sentinel"
+            ]
+            self.assertEqual(len(dup_hits), 1, findings)
+            self.assertIn(
+                "fx_cc_shared_library", dup_hits[0].get("remediation", "")
+            )
+
 
 class GnAttrParityAreaSuiteGuardTest(unittest.TestCase):
     def _unrequested_conditions(self, guard_body: str) -> list[dict]:
