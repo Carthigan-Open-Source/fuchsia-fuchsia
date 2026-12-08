@@ -10,7 +10,6 @@ use crate::mock::{MockEvent, MockUsbFunction};
 use crate::{ParsedUsbConfig, configure_and_activate_endpoints};
 use fidl_fuchsia_hardware_usb_descriptor as fusb_descriptor;
 use fidl_fuchsia_hardware_usb_function as fusb_function;
-use fidl_fuchsia_hardware_usb_request as fusb_request;
 use fuchsia_async as fasync;
 use futures::FutureExt;
 use std::collections::{HashMap, HashSet};
@@ -141,51 +140,33 @@ pub async fn verify_endpoint_vmo_registration_and_teardown_order(
                 for region in regions {
                     let req_size = region.size.expect("BufferRegion missing size");
                     let req_offset = region.offset.unwrap_or(0);
-                    match &region.buffer {
-                        Some(fusb_request::Buffer::VmoId(vmo_id)) => {
-                            let registered_size =
-                                ep_state.vmo_sizes.get(vmo_id).copied().unwrap_or_else(|| {
-                                    panic!(
-                                        "Endpoint 0x{:02x} queued Request referencing unregistered vmo_id {}",
-                                        addr, vmo_id
-                                    )
-                                });
-                            assert!(
-                                req_size > 0
-                                    && req_offset
-                                        .checked_add(req_size)
-                                        .is_some_and(|end| end <= registered_size),
-                                "Endpoint 0x{:02x} queued Request range [{}..+{}) out of bounds for VMO size {}",
-                                addr,
-                                req_offset,
-                                req_size,
-                                registered_size
-                            );
-                            if is_bulk {
-                                assert_eq!(
-                                    req_size, registered_size,
-                                    "Bulk endpoint 0x{:02x} pre-queued Request size {} did not use full registered VMO size {}",
-                                    addr, req_size, registered_size
-                                );
-                            }
-                        }
-                        Some(fusb_request::Buffer::Data(data)) => {
-                            assert!(
-                                req_size > 0
-                                    && req_offset
-                                        .checked_add(req_size)
-                                        .is_some_and(|end| end <= data.len() as u64),
-                                "Endpoint 0x{:02x} queued inline Data Request range [{}..+{}) out of bounds for buffer len {}",
-                                addr,
-                                req_offset,
-                                req_size,
-                                data.len()
-                            );
-                        }
-                        other => panic!(
-                            "Endpoint 0x{:02x} queued Request with missing/unknown buffer: {:?}",
-                            addr, other
-                        ),
+                    let vmo_id = region.vmo_id.unwrap_or_else(|| {
+                        panic!("Endpoint 0x{:02x} queued Request missing vmo_id", addr)
+                    });
+                    let registered_size =
+                        ep_state.vmo_sizes.get(&vmo_id).copied().unwrap_or_else(|| {
+                            panic!(
+                                "Endpoint 0x{:02x} queued Request referencing unregistered vmo_id {}",
+                                addr, vmo_id
+                            )
+                        });
+                    assert!(
+                        req_size > 0
+                            && req_offset
+                                .checked_add(req_size)
+                                .is_some_and(|end| end <= registered_size),
+                        "Endpoint 0x{:02x} queued Request range [{}..+{}) out of bounds for VMO size {}",
+                        addr,
+                        req_offset,
+                        req_size,
+                        registered_size
+                    );
+                    if is_bulk {
+                        assert_eq!(
+                            req_size, registered_size,
+                            "Bulk endpoint 0x{:02x} pre-queued Request size {} did not use full registered VMO size {}",
+                            addr, req_size, registered_size
+                        );
                     }
                 }
             }

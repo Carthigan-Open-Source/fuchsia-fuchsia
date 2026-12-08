@@ -1047,10 +1047,7 @@ mod tests {
     /// Returns the `(VMO ID, offset, size)` of the buffer of `request`.
     fn request_region(request: &fusb_request::Request) -> (u64, u64, u64) {
         let region = request.data.as_ref().and_then(|d| d.first()).unwrap();
-        let id = match region.buffer {
-            Some(fusb_request::Buffer::VmoId(id)) => id,
-            _ => panic!("unexpected buffer"),
-        };
+        let id = region.vmo_id.expect("expected vmo_id");
         (id, region.offset.unwrap_or(0), region.size.unwrap_or(0))
     }
 

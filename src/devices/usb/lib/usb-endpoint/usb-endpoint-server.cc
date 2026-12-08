@@ -4,8 +4,8 @@
 
 #include "src/devices/usb/lib/usb-endpoint/include/usb-endpoint/usb-endpoint-server.h"
 
-#include <lib/fit/defer.h>
 #include <lib/io-buffer/phys-iter.h>
+#include <lib/zx/vmar.h>
 #include <zircon/assert.h>
 
 #include <algorithm>
@@ -220,7 +220,6 @@ zx::result<std::vector<io_buffer::PhysIter>> EndpointServer::get_iter(RequestVar
     iters.push_back(iter);
   } else {
     auto& fidl_request = std::get<usb::FidlRequest>(req);
-    size_t i = 0;
     std::scoped_lock lock(lock_);
     if (!IsOriginActiveLocked(fidl_request.origin_active())) {
       return zx::error(ZX_ERR_CANCELED);
@@ -232,96 +231,65 @@ zx::result<std::vector<io_buffer::PhysIter>> EndpointServer::get_iter(RequestVar
     if (sg_support_ == ScatterGatherSupport::kUnsupported && fidl_request->data()->size() > 1) {
       return zx::error(ZX_ERR_NOT_SUPPORTED);
     }
+    iters.reserve(fidl_request->data()->size());
     for (const auto& d : *fidl_request->data()) {
-      if (!d.buffer().has_value() || !d.size().has_value() || *d.size() == 0) {
+      if (!d.vmo_id().has_value() || !d.size().has_value() || *d.size() == 0) {
         return zx::error(ZX_ERR_INVALID_ARGS);
       }
-      switch (d.buffer()->Which()) {
-        case fuchsia_hardware_usb_request::Buffer::Tag::kVmoId: {
-          if (!d.buffer()->vmo_id().has_value()) {
-            return zx::error(ZX_ERR_INVALID_ARGS);
-          }
-          auto it = registered_vmos_.find(d.buffer()->vmo_id().value());
-          if (it == registered_vmos_.end()) {
-            return zx::error(ZX_ERR_NOT_FOUND);
-          }
-          const auto& registered_vmo = it->second;
-          const zx_off_t vmo_offset = d.offset().value_or(0);
-          const uint64_t req_size = *d.size();
-          if (vmo_offset >= registered_vmo->size || req_size > registered_vmo->size - vmo_offset) {
-            return zx::error(ZX_ERR_OUT_OF_RANGE);
-          }
-          auto iter = phys_iter(registered_vmo->phys_list, registered_vmo->phys_count, req_size,
-                                vmo_offset, max_length);
-          if (sg_support_ == ScatterGatherSupport::kUnsupported && req_size > 0) {
-            auto it_p = iter.begin();
-            if (it_p == iter.end() || (*it_p).second < req_size) {
-              return zx::error(ZX_ERR_NOT_SUPPORTED);
-            }
-          }
-          fidl_request.add_shared_vmo_context(
-              d.buffer()->vmo_id().value(), registered_vmo,
-              usb::MappedVmo{.addr = registered_vmo->virt_addr, .size = registered_vmo->size});
-          iters.push_back(iter);
-          break;
-        }
-        case fuchsia_hardware_usb_request::Buffer::Tag::kData: {
-          zx::result iter = fidl_request.phys_iter(i, max_length);
-          if (iter.is_error()) {
-            return iter.take_error();
-          }
-          if (sg_support_ == ScatterGatherSupport::kUnsupported && *d.size() > 0) {
-            auto it_p = iter->begin();
-            if (it_p == iter->end() || (*it_p).second < *d.size()) {
-              return zx::error(ZX_ERR_NOT_SUPPORTED);
-            }
-          }
-          iters.push_back(*std::move(iter));
-          break;
-        }
-        default:
-          zxlogf(ERROR, "Not supported buffer type");
-          return zx::error(ZX_ERR_NOT_SUPPORTED);
+      auto it = registered_vmos_.find(d.vmo_id().value());
+      if (it == registered_vmos_.end()) {
+        return zx::error(ZX_ERR_NOT_FOUND);
       }
-      i++;
+      const auto& registered_vmo = it->second;
+      const zx_off_t vmo_offset = d.offset().value_or(0);
+      const uint64_t req_size = *d.size();
+      if (vmo_offset >= registered_vmo->size || req_size > registered_vmo->size - vmo_offset) {
+        return zx::error(ZX_ERR_OUT_OF_RANGE);
+      }
+      auto iter = phys_iter(registered_vmo->phys_list, registered_vmo->phys_count, req_size,
+                            vmo_offset, max_length);
+      if (sg_support_ == ScatterGatherSupport::kUnsupported && req_size > 0) {
+        auto it_p = iter.begin();
+        if (it_p == iter.end() || (*it_p).second < req_size) {
+          return zx::error(ZX_ERR_NOT_SUPPORTED);
+        }
+      }
+      fidl_request.add_shared_vmo_context(
+          d.vmo_id().value(), registered_vmo,
+          usb::MappedVmo{.addr = registered_vmo->virt_addr, .size = registered_vmo->size});
+      iters.push_back(iter);
     }
   }
   return zx::success(std::move(iters));
 }
 
 // NOLINTNEXTLINE(readability-convert-member-functions-to-static)
-zx::result<std::optional<usb::MappedVmo>> EndpointServer::GetMapped(
-    const fuchsia_hardware_usb_request::Buffer& buffer) const {
+zx::result<usb::MappedVmo> EndpointServer::GetMapped(
+    fuchsia_hardware_usb_request::VmoId vmo_id) const {
   std::scoped_lock lock(lock_);
-  if (buffer.data().has_value()) {
-    return zx::ok(std::nullopt);
+  auto it = registered_vmos_.find(vmo_id);
+  if (it != registered_vmos_.end() && it->second->virt_addr != 0) {
+    return zx::ok(usb::MappedVmo{it->second->virt_addr, it->second->size});
   }
-  if (buffer.vmo_id().has_value()) {
-    auto it = registered_vmos_.find(buffer.vmo_id().value());
-    if (it != registered_vmos_.end() && it->second->virt_addr != 0) {
-      return zx::ok(usb::MappedVmo{it->second->virt_addr, it->second->size});
-    }
 
-    for (const auto& [id, vmo] : deferred_unpin_vmos_ | std::views::reverse) {
-      if (id == buffer.vmo_id().value() && vmo->virt_addr != 0) {
-        return zx::ok(usb::MappedVmo{.addr = vmo->virt_addr, .size = vmo->size});
-      }
+  for (const auto& [id, vmo] : deferred_unpin_vmos_ | std::views::reverse) {
+    if (id == vmo_id && vmo->virt_addr != 0) {
+      return zx::ok(usb::MappedVmo{.addr = vmo->virt_addr, .size = vmo->size});
     }
+  }
 
-    PruneExpiredInFlightVmosLocked();
-    for (auto rit = unregistered_in_flight_vmos_.rbegin();
-         rit != unregistered_in_flight_vmos_.rend(); ++rit) {
-      if (rit->first == buffer.vmo_id().value()) {
-        if (auto locked = rit->second.lock()) {
-          if (locked->virt_addr != 0) {
-            return zx::ok(usb::MappedVmo{locked->virt_addr, locked->size});
-          }
+  PruneExpiredInFlightVmosLocked();
+  for (auto rit = unregistered_in_flight_vmos_.rbegin(); rit != unregistered_in_flight_vmos_.rend();
+       ++rit) {
+    if (rit->first == vmo_id) {
+      if (auto locked = rit->second.lock()) {
+        if (locked->virt_addr != 0) {
+          return zx::ok(usb::MappedVmo{locked->virt_addr, locked->size});
         }
       }
     }
-    return zx::error(ZX_ERR_NOT_FOUND);
   }
-  return zx::error(ZX_ERR_NOT_SUPPORTED);
+  return zx::error(ZX_ERR_NOT_FOUND);
 }
 
 void EndpointServer::PruneExpiredInFlightVmosLocked() const {
@@ -670,7 +638,7 @@ void EndpointServer::RegisterVmos(RegisterVmosRequest& request,
       const bool client_supplied = vmo.is_valid();
       const uint64_t size = validated.size;
 
-      const size_t num_addrs = USB_ROUNDUP(size, kPageSize) / kPageSize;
+      const size_t num_addrs = (size + kPageSize - 1) / kPageSize;
       ZX_DEBUG_ASSERT(num_addrs > 0 && num_addrs <= max_addrs);
       const uint64_t pinned_size = static_cast<uint64_t>(num_addrs) * kPageSize;
       const uint64_t current_pinned = GetTotalPinnedBytesLocked();

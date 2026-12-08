@@ -1316,8 +1316,7 @@ zx::result<> UsbCdcFunction::Start(fdf::DriverContext context) {
     CheckStopComplete();
   });
 
-  size_t actual = intr_ep_.AddRequests(INTR_COUNT, BULK_REQ_SIZE,
-                                       fuchsia_hardware_usb_request::Buffer::Tag::kVmoId);
+  size_t actual = intr_ep_.AddRequests(INTR_COUNT, BULK_REQ_SIZE);
   if (actual != INTR_COUNT) {
     fdf::error("[bug] intr_ep_.AddRequests(): want {}, got {}", INTR_COUNT, actual);
     return zx::error(ZX_ERR_INTERNAL);
@@ -1336,8 +1335,7 @@ zx::result<> UsbCdcFunction::Start(fdf::DriverContext context) {
     CheckStopComplete();
   });
 
-  actual = bulk_in_ep_.AddRequests(kTxDepth, BULK_REQ_SIZE,
-                                   fuchsia_hardware_usb_request::Buffer::Tag::kVmoId);
+  actual = bulk_in_ep_.AddRequests(kTxDepth, BULK_REQ_SIZE);
   if (actual != kTxDepth) {
     fdf::error("[bug] bulk_in_ep_.AddRequests(): want {}, got {}", kTxDepth, actual);
     return zx::error(ZX_ERR_INTERNAL);
@@ -1355,8 +1353,7 @@ zx::result<> UsbCdcFunction::Start(fdf::DriverContext context) {
     CheckStopComplete();
   });
 
-  actual = bulk_out_ep_.AddRequests(kRxDepth, BULK_REQ_SIZE,
-                                    fuchsia_hardware_usb_request::Buffer::Tag::kVmoId);
+  actual = bulk_out_ep_.AddRequests(kRxDepth, BULK_REQ_SIZE);
   if (actual != kRxDepth) {
     fdf::error("[bug] bulk_out_ep_.AddRequests(): want {}, got {}", kRxDepth, actual);
     return zx::error(ZX_ERR_INTERNAL);

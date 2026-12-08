@@ -58,7 +58,6 @@ if (is_fuchsia) {
 if (is_fuchsia) {
   source_set("usb-fidl") {
     public = [
-      "align.h",
       "include/usb/internal/request-fidl.h",
       "include/usb/request-fidl.h",
     ]
@@ -70,7 +69,6 @@ if (is_fuchsia) {
     public_deps = [
       ":descriptors",
       "//sdk/fidl/fuchsia.hardware.usb.request:fuchsia.hardware.usb.request_cpp",
-      "//src/devices/lib/io-buffer",
       "//src/lib/ddk",
       "//zircon/system/ulib/zx",
     ]
@@ -79,7 +77,6 @@ if (is_fuchsia) {
 if (is_fuchsia) {
   source_set("usb-fidl-dfv2-compat-logging") {
     public = [
-      "align.h",
       "include/usb/internal/request-fidl.h",
       "include/usb/request-fidl.h",
     ]
@@ -92,7 +89,6 @@ if (is_fuchsia) {
       ":descriptors",
       "//sdk/fidl/fuchsia.hardware.usb.request:fuchsia.hardware.usb.request_cpp",
       "//sdk/lib/driver/compat/cpp",
-      "//src/devices/lib/io-buffer",
       "//zircon/system/ulib/zx",
     ]
   }
@@ -100,7 +96,6 @@ if (is_fuchsia) {
 if (is_fuchsia) {
   source_set("usb-fidl-syslog") {
     public = [
-      "align.h",
       "include/usb/internal/request-fidl.h",
       "include/usb/request-fidl.h",
     ]
@@ -113,7 +108,6 @@ if (is_fuchsia) {
       ":descriptors",
       "//sdk/fidl/fuchsia.hardware.usb.request:fuchsia.hardware.usb.request_cpp",
       "//sdk/lib/syslog/cpp",
-      "//src/devices/lib/io-buffer",
       "//zircon/system/ulib/zx",
     ]
   }
@@ -121,17 +115,13 @@ if (is_fuchsia) {
 if (is_fuchsia) {
   source_set("usb-fidl-sdk") {
     public = [
-      "align.h",
       "include/usb/internal/request-fidl.h",
       "include/usb/sdk/request-fidl.h",
     ]
     public_configs = [ ":includes" ]
     visibility = [ "//*" ]
     public_deps = []
-    public_deps += [
-      ":descriptors",
-      "//src/devices/lib/dma-buffer",
-    ]
+    public_deps += [ ":descriptors" ]
     if (is_fuchsia) {
       public_deps += [
         "//sdk/fidl/fuchsia.hardware.usb.request:fuchsia.hardware.usb.request_cpp",

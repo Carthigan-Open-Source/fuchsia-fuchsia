@@ -520,15 +520,11 @@ zx::result<> UsbFastbootFunction::Start(fdf::DriverContext context) {
     return zx::error(status);
   }
 
-  if (bulk_out_ep_.AddRequests(kMaxRequestCount, kBulkRequestSize,
-                               fuchsia_hardware_usb_request::Buffer::Tag::kVmoId) !=
-      kMaxRequestCount) {
+  if (bulk_out_ep_.AddRequests(kMaxRequestCount, kBulkRequestSize) != kMaxRequestCount) {
     fdf::error("Failed to allocate RX requests");
     return zx::error(ZX_ERR_INTERNAL);
   }
-  if (bulk_in_ep_.AddRequests(kMaxRequestCount, kBulkRequestSize,
-                              fuchsia_hardware_usb_request::Buffer::Tag::kVmoId) !=
-      kMaxRequestCount) {
+  if (bulk_in_ep_.AddRequests(kMaxRequestCount, kBulkRequestSize) != kMaxRequestCount) {
     fdf::error("Failed to allocate TX requests");
     return zx::error(ZX_ERR_INTERNAL);
   }

@@ -366,10 +366,7 @@ impl ReplayerUsbServerState {
 
 fn request_region(request: &fusb_request::Request) -> (u64, u64, u64) {
     let region = request.data.as_ref().and_then(|d| d.first()).expect("request region");
-    let id = match region.buffer {
-        Some(fusb_request::Buffer::VmoId(id)) => id,
-        _ => panic!("unexpected buffer"),
-    };
+    let id = region.vmo_id.expect("expected vmo_id");
     (id, region.offset.unwrap_or(0), region.size.unwrap_or(0))
 }
 

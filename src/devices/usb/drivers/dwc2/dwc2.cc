@@ -585,9 +585,6 @@ void Dwc2::QueueNextRequest(Endpoint* ep) {
 
   ep->pending_zlp = false;
 
-  auto status =
-      std::visit([this](auto&& req) -> zx_status_t { return req.PhysMap(bti_); }, *ep->current_req);
-  ZX_ASSERT_MSG(status == ZX_OK, "PhysMap failed");
   auto iters = ep->get_iter(*ep->current_req, zx_system_get_page_size());
   if (iters.is_error()) {
     fdf::error("get_iter failed: {}", iters.status_string());

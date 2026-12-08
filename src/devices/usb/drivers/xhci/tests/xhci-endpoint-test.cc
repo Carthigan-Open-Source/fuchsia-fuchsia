@@ -336,7 +336,7 @@ TEST_F(EndpointHarness, QueueControlRequest) {
       .emplace_back()
       .offset(0)
       .size(zx_system_get_page_size() * 2)
-      .buffer(frequest::Buffer::WithVmoId(8));
+      .vmo_id(8);
   fit::result<fidl::OneWayError> result = client_->QueueRequests(std::move(requests));
   ASSERT_TRUE(result.is_ok());
 
@@ -398,7 +398,7 @@ TEST_F(EndpointHarness, QueueControlOutAndNoDataRequests) {
         .emplace_back()
         .offset(0)
         .size(64)
-        .buffer(frequest::Buffer::WithVmoId(8));
+        .vmo_id(8);
     ASSERT_TRUE(client_->QueueRequests(std::move(requests)).is_ok());
   }
   sync_completion_wait(&doorbell_, zx::time::infinite().get());
@@ -468,7 +468,7 @@ TEST_F(EndpointHarness, QueueNormalRequest) {
       .emplace_back()
       .offset(0)
       .size(zx_system_get_page_size() * 2)
-      .buffer(frequest::Buffer::WithVmoId(8));
+      .vmo_id(8);
   fit::result<fidl::OneWayError> result = client_->QueueRequests(std::move(requests));
   ASSERT_TRUE(result.is_ok());
 
@@ -524,7 +524,7 @@ TEST_F(EndpointHarness, QueueRequestWithNullDeviceState) {
       .emplace_back()
       .offset(0)
       .size(zx_system_get_page_size())
-      .buffer(frequest::Buffer::WithVmoId(8));
+      .vmo_id(8);
   fit::result<fidl::OneWayError> result = client_->QueueRequests(std::move(requests));
   ASSERT_TRUE(result.is_ok());
 
@@ -626,7 +626,7 @@ TEST_F(EndpointHarness, ControllerStoppedReturnsBadState) {
       .emplace_back()
       .offset(0)
       .size(zx_system_get_page_size())
-      .buffer(frequest::Buffer::WithVmoId(8));
+      .vmo_id(8);
   fit::result<fidl::OneWayError> queue_res = client_->QueueRequests(std::move(requests));
   ASSERT_TRUE(queue_res.is_ok());
   ASSERT_NO_FATAL_FAILURE(ExpectOneCompletion(ZX_ERR_BAD_STATE));
@@ -669,7 +669,7 @@ TEST_F(EndpointHarness, ConcurrentResetHciDuringEndpointCalls) {
           .emplace_back()
           .offset(0)
           .size(zx_system_get_page_size())
-          .buffer(frequest::Buffer::WithVmoId(8));
+          .vmo_id(8);
       (void)client->QueueRequests(std::move(requests));
       (void)client->CancelAll();
     }

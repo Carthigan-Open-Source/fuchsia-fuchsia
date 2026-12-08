@@ -457,12 +457,7 @@ TEST_F(UsbEndpointServerTest, RegisterVmosTest) {
 
   VerifyRegisteredVmos(1);
   auto tmp_req = fuchsia_hardware_usb_request::Request();
-  tmp_req.data()
-      .emplace()
-      .emplace_back()
-      .buffer(fuchsia_hardware_usb_request::Buffer::WithVmoId(8))
-      .offset(0)
-      .size(32);
+  tmp_req.data().emplace().emplace_back().vmo_id(8).offset(0).size(32);
   auto req_var = usb::RequestVariant(usb::FidlRequest(std::move(tmp_req)));
   auto iters = ep_->get_iter(req_var, zx_system_get_page_size());
   ASSERT_TRUE(iters.is_ok());
@@ -488,17 +483,8 @@ TEST_F(UsbEndpointServerTest, RegisterMultipleVmosTest) {
 
   VerifyRegisteredVmos(2);
   auto tmp_req = fuchsia_hardware_usb_request::Request();
-  tmp_req.data()
-      .emplace()
-      .emplace_back()
-      .buffer(fuchsia_hardware_usb_request::Buffer::WithVmoId(8))
-      .offset(0)
-      .size(32);
-  tmp_req.data()
-      ->emplace_back()
-      .buffer(fuchsia_hardware_usb_request::Buffer::WithVmoId(5))
-      .offset(0)
-      .size(16);
+  tmp_req.data().emplace().emplace_back().vmo_id(8).offset(0).size(32);
+  tmp_req.data()->emplace_back().vmo_id(5).offset(0).size(16);
   auto req_var = usb::RequestVariant(usb::FidlRequest(std::move(tmp_req)));
   auto iters = ep_->get_iter(req_var, zx_system_get_page_size());
   ASSERT_TRUE(iters.is_ok());
@@ -527,12 +513,7 @@ TEST_F(UsbEndpointServerTest, RegisterVmoWithOffsetTest) {
 
   // Request with offset 0
   auto req0 = fuchsia_hardware_usb_request::Request();
-  req0.data()
-      .emplace()
-      .emplace_back()
-      .buffer(fuchsia_hardware_usb_request::Buffer::WithVmoId(8))
-      .offset(0)
-      .size(64);
+  req0.data().emplace().emplace_back().vmo_id(8).offset(0).size(64);
   auto req0_var = usb::RequestVariant(usb::FidlRequest(std::move(req0)));
   auto iters0 = ep_->get_iter(req0_var, page_size);
   ASSERT_TRUE(iters0.is_ok());
@@ -541,12 +522,7 @@ TEST_F(UsbEndpointServerTest, RegisterVmoWithOffsetTest) {
 
   // Request with non-zero page-aligned offset
   auto req1 = fuchsia_hardware_usb_request::Request();
-  req1.data()
-      .emplace()
-      .emplace_back()
-      .buffer(fuchsia_hardware_usb_request::Buffer::WithVmoId(8))
-      .offset(page_size)
-      .size(128);
+  req1.data().emplace().emplace_back().vmo_id(8).offset(page_size).size(128);
   auto req1_var = usb::RequestVariant(usb::FidlRequest(std::move(req1)));
   auto iters1 = ep_->get_iter(req1_var, page_size);
   ASSERT_TRUE(iters1.is_ok());
@@ -556,12 +532,7 @@ TEST_F(UsbEndpointServerTest, RegisterVmoWithOffsetTest) {
 
   // Request with non-page-aligned offset
   auto req2 = fuchsia_hardware_usb_request::Request();
-  req2.data()
-      .emplace()
-      .emplace_back()
-      .buffer(fuchsia_hardware_usb_request::Buffer::WithVmoId(8))
-      .offset(page_size + 64)
-      .size(128);
+  req2.data().emplace().emplace_back().vmo_id(8).offset(page_size + 64).size(128);
   auto req2_var = usb::RequestVariant(usb::FidlRequest(std::move(req2)));
   auto iters2 = ep_->get_iter(req2_var, page_size);
   ASSERT_TRUE(iters2.is_ok());
@@ -571,12 +542,7 @@ TEST_F(UsbEndpointServerTest, RegisterVmoWithOffsetTest) {
 
   // Request spanning page boundary (64 bytes in page 0, 64 bytes in page 1)
   auto req3 = fuchsia_hardware_usb_request::Request();
-  req3.data()
-      .emplace()
-      .emplace_back()
-      .buffer(fuchsia_hardware_usb_request::Buffer::WithVmoId(8))
-      .offset(page_size - 64)
-      .size(128);
+  req3.data().emplace().emplace_back().vmo_id(8).offset(page_size - 64).size(128);
   auto req3_var = usb::RequestVariant(usb::FidlRequest(std::move(req3)));
   auto iters3 = ep_->get_iter(req3_var, page_size);
   ASSERT_TRUE(iters3.is_ok());
@@ -590,12 +556,7 @@ TEST_F(UsbEndpointServerTest, RegisterVmoWithOffsetTest) {
 
   // Request on single-page VMO (id 9) with non-zero offset
   auto req4 = fuchsia_hardware_usb_request::Request();
-  req4.data()
-      .emplace()
-      .emplace_back()
-      .buffer(fuchsia_hardware_usb_request::Buffer::WithVmoId(9))
-      .offset(32)
-      .size(64);
+  req4.data().emplace().emplace_back().vmo_id(9).offset(32).size(64);
   auto req4_var = usb::RequestVariant(usb::FidlRequest(std::move(req4)));
   auto iters4 = ep_->get_iter(req4_var, page_size);
   ASSERT_TRUE(iters4.is_ok());
@@ -606,12 +567,7 @@ TEST_F(UsbEndpointServerTest, RegisterVmoWithOffsetTest) {
 TEST_F(UsbEndpointServerTest, GetIterInvalidVmoIdTest) {
   const size_t page_size = zx_system_get_page_size();
   auto req = fuchsia_hardware_usb_request::Request();
-  req.data()
-      .emplace()
-      .emplace_back()
-      .buffer(fuchsia_hardware_usb_request::Buffer::WithVmoId(999))
-      .offset(0)
-      .size(64);
+  req.data().emplace().emplace_back().vmo_id(999).offset(0).size(64);
   auto req_var = usb::RequestVariant(usb::FidlRequest(std::move(req)));
   auto iters = ep_->get_iter(req_var, page_size);
   ASSERT_TRUE(iters.is_error());
@@ -632,12 +588,7 @@ TEST_F(UsbEndpointServerTest, GetIterOutOfBoundsOffsetTest) {
 
   // Offset equal to VMO size
   auto req0 = fuchsia_hardware_usb_request::Request();
-  req0.data()
-      .emplace()
-      .emplace_back()
-      .buffer(fuchsia_hardware_usb_request::Buffer::WithVmoId(8))
-      .offset(page_size)
-      .size(64);
+  req0.data().emplace().emplace_back().vmo_id(8).offset(page_size).size(64);
   auto req0_var = usb::RequestVariant(usb::FidlRequest(std::move(req0)));
   auto iters0 = ep_->get_iter(req0_var, page_size);
   ASSERT_TRUE(iters0.is_error());
@@ -645,12 +596,7 @@ TEST_F(UsbEndpointServerTest, GetIterOutOfBoundsOffsetTest) {
 
   // Offset exceeding VMO size
   auto req1 = fuchsia_hardware_usb_request::Request();
-  req1.data()
-      .emplace()
-      .emplace_back()
-      .buffer(fuchsia_hardware_usb_request::Buffer::WithVmoId(8))
-      .offset(page_size * 2)
-      .size(64);
+  req1.data().emplace().emplace_back().vmo_id(8).offset(page_size * 2).size(64);
   auto req1_var = usb::RequestVariant(usb::FidlRequest(std::move(req1)));
   auto iters1 = ep_->get_iter(req1_var, page_size);
   ASSERT_TRUE(iters1.is_error());
@@ -671,12 +617,7 @@ TEST_F(UsbEndpointServerTest, GetIterOutOfBoundsRangeTest) {
 
   // Offset + size > VMO size
   auto req = fuchsia_hardware_usb_request::Request();
-  req.data()
-      .emplace()
-      .emplace_back()
-      .buffer(fuchsia_hardware_usb_request::Buffer::WithVmoId(8))
-      .offset(page_size - 32)
-      .size(64);
+  req.data().emplace().emplace_back().vmo_id(8).offset(page_size - 32).size(64);
   auto req_var = usb::RequestVariant(usb::FidlRequest(std::move(req)));
   auto iters = ep_->get_iter(req_var, page_size);
   ASSERT_TRUE(iters.is_error());
@@ -697,12 +638,7 @@ TEST_F(UsbEndpointServerTest, GetIterInvalidSizeTest) {
 
   // Size 0
   auto req = fuchsia_hardware_usb_request::Request();
-  req.data()
-      .emplace()
-      .emplace_back()
-      .buffer(fuchsia_hardware_usb_request::Buffer::WithVmoId(8))
-      .offset(0)
-      .size(0);
+  req.data().emplace().emplace_back().vmo_id(8).offset(0).size(0);
   auto req_var = usb::RequestVariant(usb::FidlRequest(std::move(req)));
   auto iters = ep_->get_iter(req_var, page_size);
   ASSERT_TRUE(iters.is_error());
@@ -944,24 +880,14 @@ TEST_F(UsbEndpointServerTest, GetIterUnsupportedScatterGatherTest) {
 
   // Single-page request should succeed
   auto req_single = fuchsia_hardware_usb_request::Request();
-  req_single.data()
-      .emplace()
-      .emplace_back()
-      .buffer(fuchsia_hardware_usb_request::Buffer::WithVmoId(8))
-      .offset(0)
-      .size(page_size);
+  req_single.data().emplace().emplace_back().vmo_id(8).offset(0).size(page_size);
   auto req_single_var = usb::RequestVariant(usb::FidlRequest(std::move(req_single)));
   auto iters_single = unsupported_ep->get_iter(req_single_var, page_size);
   ASSERT_TRUE(iters_single.is_ok());
 
   // Multi-page request should return ZX_ERR_NOT_SUPPORTED
   auto req_multi = fuchsia_hardware_usb_request::Request();
-  req_multi.data()
-      .emplace()
-      .emplace_back()
-      .buffer(fuchsia_hardware_usb_request::Buffer::WithVmoId(8))
-      .offset(0)
-      .size(page_size * 2);
+  req_multi.data().emplace().emplace_back().vmo_id(8).offset(0).size(page_size * 2);
   auto req_multi_var = usb::RequestVariant(usb::FidlRequest(std::move(req_multi)));
   auto iters_multi = unsupported_ep->get_iter(req_multi_var, page_size);
   ASSERT_TRUE(iters_multi.is_error());
@@ -969,17 +895,8 @@ TEST_F(UsbEndpointServerTest, GetIterUnsupportedScatterGatherTest) {
 
   // Multi-buffer request should return ZX_ERR_NOT_SUPPORTED
   auto req_multi_buf = fuchsia_hardware_usb_request::Request();
-  req_multi_buf.data()
-      .emplace()
-      .emplace_back()
-      .buffer(fuchsia_hardware_usb_request::Buffer::WithVmoId(8))
-      .offset(0)
-      .size(page_size);
-  req_multi_buf.data()
-      ->emplace_back()
-      .buffer(fuchsia_hardware_usb_request::Buffer::WithVmoId(8))
-      .offset(page_size)
-      .size(page_size);
+  req_multi_buf.data().emplace().emplace_back().vmo_id(8).offset(0).size(page_size);
+  req_multi_buf.data()->emplace_back().vmo_id(8).offset(page_size).size(page_size);
   auto req_multi_buf_var = usb::RequestVariant(usb::FidlRequest(std::move(req_multi_buf)));
   auto iters_multi_buf = unsupported_ep->get_iter(req_multi_buf_var, page_size);
   ASSERT_TRUE(iters_multi_buf.is_error());
@@ -1003,12 +920,7 @@ TEST_F(UsbEndpointServerTest, GetIterUnsupportedScatterGatherTest) {
   sync_completion_wait(&wait_supp, zx::time::infinite().get());
 
   auto req_supp_multi = fuchsia_hardware_usb_request::Request();
-  req_supp_multi.data()
-      .emplace()
-      .emplace_back()
-      .buffer(fuchsia_hardware_usb_request::Buffer::WithVmoId(8))
-      .offset(0)
-      .size(page_size * 2);
+  req_supp_multi.data().emplace().emplace_back().vmo_id(8).offset(0).size(page_size * 2);
   auto req_supp_var = usb::RequestVariant(usb::FidlRequest(std::move(req_supp_multi)));
   auto iters_supp = supported_ep->get_iter(req_supp_var, page_size);
   ASSERT_TRUE(iters_supp.is_ok());
@@ -1016,17 +928,8 @@ TEST_F(UsbEndpointServerTest, GetIterUnsupportedScatterGatherTest) {
 
   // Supported endpoint should also succeed with multi-buffer requests
   auto req_supp_multi_buf = fuchsia_hardware_usb_request::Request();
-  req_supp_multi_buf.data()
-      .emplace()
-      .emplace_back()
-      .buffer(fuchsia_hardware_usb_request::Buffer::WithVmoId(8))
-      .offset(0)
-      .size(page_size);
-  req_supp_multi_buf.data()
-      ->emplace_back()
-      .buffer(fuchsia_hardware_usb_request::Buffer::WithVmoId(8))
-      .offset(page_size)
-      .size(page_size);
+  req_supp_multi_buf.data().emplace().emplace_back().vmo_id(8).offset(0).size(page_size);
+  req_supp_multi_buf.data()->emplace_back().vmo_id(8).offset(page_size).size(page_size);
   auto req_supp_multi_buf_var =
       usb::RequestVariant(usb::FidlRequest(std::move(req_supp_multi_buf)));
   auto iters_supp_multi_buf = supported_ep->get_iter(req_supp_multi_buf_var, page_size);
@@ -1056,12 +959,7 @@ TEST_F(UsbEndpointServerTest, UnregisterVmoWhileRequestInFlightDefersUnpinTest) 
 
   frequest::Request req;
   req.defer_completion(false);
-  req.data()
-      .emplace()
-      .emplace_back()
-      .buffer(fuchsia_hardware_usb_request::Buffer::WithVmoId(8))
-      .offset(0)
-      .size(64);
+  req.data().emplace().emplace_back().vmo_id(8).offset(0).size(64);
   auto req_var = usb::RequestVariant(usb::FidlRequest(std::move(req)));
   auto iters = ep_->get_iter(req_var, page_size);
   ASSERT_TRUE(iters.is_ok());
@@ -1104,12 +1002,7 @@ TEST_F(UsbEndpointServerTest, UnbindWhileRequestInFlightDefersUnpinTest) {
 
   frequest::Request req;
   req.defer_completion(false);
-  req.data()
-      .emplace()
-      .emplace_back()
-      .buffer(fuchsia_hardware_usb_request::Buffer::WithVmoId(8))
-      .offset(0)
-      .size(64);
+  req.data().emplace().emplace_back().vmo_id(8).offset(0).size(64);
   auto req_var = usb::RequestVariant(usb::FidlRequest(std::move(req)));
   auto iters = ep_->get_iter(req_var, page_size);
   ASSERT_TRUE(iters.is_ok());
@@ -1157,16 +1050,13 @@ TEST_F(UsbEndpointServerTest, GetMappedRegisteredVmoAndCacheFlushTest) {
   ASSERT_OK(ep_->get_iter(req_var, zx_system_get_page_size()));
 
   auto& fidl_req = std::get<usb::FidlRequest>(req_var);
-  ASSERT_OK(
-      fidl_req.CacheFlushInvalidate([this](const fuchsia_hardware_usb_request::Buffer& buffer) {
-        return ep_->GetMapped(buffer);
-      }));
+  ASSERT_OK(fidl_req.CacheFlushInvalidate(
+      [this](fuchsia_hardware_usb_request::VmoId vmo_id) { return ep_->GetMapped(vmo_id); }));
 
   uint8_t buf[4] = {};
   auto copy_res = fidl_req.CachedCopyFrom(
-      0, buf, sizeof(buf), [this](const fuchsia_hardware_usb_request::Buffer& buffer) {
-        return ep_->GetMapped(buffer);
-      });
+      0, buf, sizeof(buf),
+      [this](fuchsia_hardware_usb_request::VmoId vmo_id) { return ep_->GetMapped(vmo_id); });
   ASSERT_OK(copy_res);
   ASSERT_EQ(copy_res.value().size(), 1u);
   ASSERT_EQ(copy_res.value()[0], 4u);
@@ -1212,16 +1102,13 @@ TEST_F(UsbEndpointServerTest, GetMappedSucceedsForInFlightRequestAfterUnregister
 
   // Still readable!
   auto& fidl_req = std::get<usb::FidlRequest>(req_var);
-  ASSERT_OK(
-      fidl_req.CacheFlushInvalidate([this](const fuchsia_hardware_usb_request::Buffer& buffer) {
-        return ep_->GetMapped(buffer);
-      }));
+  ASSERT_OK(fidl_req.CacheFlushInvalidate(
+      [this](fuchsia_hardware_usb_request::VmoId vmo_id) { return ep_->GetMapped(vmo_id); }));
 
   uint8_t buf[4] = {};
   auto copy_res = fidl_req.CachedCopyFrom(
-      0, buf, sizeof(buf), [this](const fuchsia_hardware_usb_request::Buffer& buffer) {
-        return ep_->GetMapped(buffer);
-      });
+      0, buf, sizeof(buf),
+      [this](fuchsia_hardware_usb_request::VmoId vmo_id) { return ep_->GetMapped(vmo_id); });
   ASSERT_OK(copy_res);
   ASSERT_EQ(copy_res.value().size(), 1u);
   ASSERT_EQ(copy_res.value()[0], 4u);
@@ -1232,8 +1119,7 @@ TEST_F(UsbEndpointServerTest, GetMappedSucceedsForInFlightRequestAfterUnregister
 
   // Complete the request to drop the shared_context
   ep_->RequestComplete(ZX_OK, 1024, std::move(req_var));
-  EXPECT_STATUS(ep_->GetMapped(fuchsia_hardware_usb_request::Buffer::WithVmoId(12)).status_value(),
-                ZX_ERR_NOT_FOUND);
+  EXPECT_STATUS(ep_->GetMapped(12).status_value(), ZX_ERR_NOT_FOUND);
 }
 
 TEST_F(UsbEndpointServerTest, GetMappedSucceedsForInFlightRequestAfterClientUnbindTest) {
@@ -1267,16 +1153,13 @@ TEST_F(UsbEndpointServerTest, GetMappedSucceedsForInFlightRequestAfterClientUnbi
 
   // Still readable!
   auto& fidl_req = std::get<usb::FidlRequest>(req_var);
-  ASSERT_OK(
-      fidl_req.CacheFlushInvalidate([this](const fuchsia_hardware_usb_request::Buffer& buffer) {
-        return ep_->GetMapped(buffer);
-      }));
+  ASSERT_OK(fidl_req.CacheFlushInvalidate(
+      [this](fuchsia_hardware_usb_request::VmoId vmo_id) { return ep_->GetMapped(vmo_id); }));
 
   uint8_t buf[4] = {};
   auto copy_res = fidl_req.CachedCopyFrom(
-      0, buf, sizeof(buf), [this](const fuchsia_hardware_usb_request::Buffer& buffer) {
-        return ep_->GetMapped(buffer);
-      });
+      0, buf, sizeof(buf),
+      [this](fuchsia_hardware_usb_request::VmoId vmo_id) { return ep_->GetMapped(vmo_id); });
   ASSERT_OK(copy_res);
   ASSERT_EQ(copy_res.value().size(), 1u);
   ASSERT_EQ(copy_res.value()[0], 4u);
@@ -1287,25 +1170,7 @@ TEST_F(UsbEndpointServerTest, GetMappedSucceedsForInFlightRequestAfterClientUnbi
 
   // Complete the request to drop the shared_context
   ep_->RequestComplete(ZX_OK, 1024, std::move(req_var));
-  EXPECT_STATUS(ep_->GetMapped(fuchsia_hardware_usb_request::Buffer::WithVmoId(12)).status_value(),
-                ZX_ERR_NOT_FOUND);
-}
-
-TEST_F(UsbEndpointServerTest, GetIterUnpinnedDataBufferReturnsNotFoundTest) {
-  const size_t page_size = zx_system_get_page_size();
-  usb::FidlRequest req;
-  req.add_data(std::vector<uint8_t>(64, 0xAB), 64, 0);
-
-  auto req_var = usb::RequestVariant(std::move(req));
-  auto iters = ep_->get_iter(req_var, page_size);
-  ASSERT_TRUE(iters.is_error());
-  EXPECT_STATUS(iters.status_value(), ZX_ERR_NOT_FOUND);
-
-  ASSERT_OK(std::get<usb::FidlRequest>(req_var).PhysMap(fake_bti_));
-  iters = ep_->get_iter(req_var, page_size);
-  ASSERT_OK(iters);
-  ASSERT_EQ(iters->size(), 1u);
-  EXPECT_EQ((*iters->at(0).begin()).second, 64u);
+  EXPECT_STATUS(ep_->GetMapped(12).status_value(), ZX_ERR_NOT_FOUND);
 }
 
 TEST_F(UsbEndpointServerTest, ReplaceBindingClearsDeferredCompletionsAndClosesSupersededClient) {
@@ -1399,8 +1264,8 @@ TEST_F(UsbEndpointServerTest, ReplaceBindingRetainsInFlightVmoAndUnpinsIdleVmo) 
   // 12 must still be resolvable via unregistered_in_flight_vmos_ before client2 registers.
   EXPECT_TRUE(ep_->GetRegisteredVmosInfo().empty());
   VerifyRegisteredVmos(1);
-  EXPECT_STATUS(ep_->GetMapped(frequest::Buffer::WithVmoId(10)).status_value(), ZX_ERR_NOT_FOUND);
-  EXPECT_OK(ep_->GetMapped(frequest::Buffer::WithVmoId(12)));
+  EXPECT_STATUS(ep_->GetMapped(10).status_value(), ZX_ERR_NOT_FOUND);
+  EXPECT_OK(ep_->GetMapped(12));
 
   // Register overlapping VMO IDs (including conflicting ID 12) on the replacement client BEFORE
   // inspecting the prior client's in-flight request, verifying that VMO ID reuse across bindings
@@ -1414,16 +1279,15 @@ TEST_F(UsbEndpointServerTest, ReplaceBindingRetainsInFlightVmoAndUnpinsIdleVmo) 
 
   EXPECT_EQ(ep_->GetRegisteredVmosInfo().size(), 2u);
   VerifyRegisteredVmos(3);
-  EXPECT_OK(ep_->GetMapped(frequest::Buffer::WithVmoId(10)));
-  EXPECT_OK(ep_->GetMapped(frequest::Buffer::WithVmoId(12)));
+  EXPECT_OK(ep_->GetMapped(10));
+  EXPECT_OK(ep_->GetMapped(12));
 
   auto& fidl_req = std::get<usb::FidlRequest>(req_var);
   ASSERT_OK(fidl_req.CacheFlushInvalidate(
-      [this](const frequest::Buffer& buffer) { return ep_->GetMapped(buffer); }));
+      [this](frequest::VmoId vmo_id) { return ep_->GetMapped(vmo_id); }));
   uint8_t buf[4] = {};
   auto copy_res = fidl_req.CachedCopyFrom(
-      0, buf, sizeof(buf),
-      [this](const frequest::Buffer& buffer) { return ep_->GetMapped(buffer); });
+      0, buf, sizeof(buf), [this](frequest::VmoId vmo_id) { return ep_->GetMapped(vmo_id); });
   ASSERT_OK(copy_res);
   ASSERT_EQ(copy_res.value().size(), 1u);
   ASSERT_EQ(copy_res.value()[0], 4u);
@@ -1433,9 +1297,9 @@ TEST_F(UsbEndpointServerTest, ReplaceBindingRetainsInFlightVmoAndUnpinsIdleVmo) 
   EXPECT_EQ(buf[3], 0xDD);
 
   const uint8_t write_pattern[] = {0x5A, 0x6B, 0x7C, 0x8D};
-  auto copy_to_res = fidl_req.CachedCopyTo(
-      0, write_pattern, sizeof(write_pattern),
-      [this](const frequest::Buffer& buffer) { return ep_->GetMapped(buffer); });
+  auto copy_to_res =
+      fidl_req.CachedCopyTo(0, write_pattern, sizeof(write_pattern),
+                            [this](frequest::VmoId vmo_id) { return ep_->GetMapped(vmo_id); });
   ASSERT_OK(copy_to_res);
   ASSERT_EQ(copy_to_res.value().size(), 1u);
   ASSERT_EQ(copy_to_res.value()[0], 4u);
@@ -1458,8 +1322,8 @@ TEST_F(UsbEndpointServerTest, ReplaceBindingRetainsInFlightVmoAndUnpinsIdleVmo) 
   // VMO 12 while preserving client2's VMOs 10 and 12.
   ep_->RequestComplete(ZX_ERR_CANCELED, 0, std::move(req_var));
   ASSERT_NO_FATAL_FAILURE(DrainServerDispatcher());
-  EXPECT_OK(ep_->GetMapped(frequest::Buffer::WithVmoId(12)));
-  EXPECT_OK(ep_->GetMapped(frequest::Buffer::WithVmoId(10)));
+  EXPECT_OK(ep_->GetMapped(12));
+  EXPECT_OK(ep_->GetMapped(10));
   VerifyRegisteredVmos(2);
   zx_signals_t spurious_signals = 0;
   EXPECT_STATUS(client2.client_end().channel().wait_one(
@@ -2331,7 +2195,7 @@ TEST_F(UsbEndpointServerTest, TagRequestDeferredGetIterRejectedAfterReplaceBindi
   ASSERT_NO_FATAL_FAILURE(ExpectSingleCompletion(client_b, 91u));
 }
 
-TEST_F(UsbEndpointServerTest, FidlRequestSharedVmoContextFallbackAndUnpinClearsState) {
+TEST_F(UsbEndpointServerTest, FidlRequestSharedVmoContextFallbackAndTakeRequestClearsState) {
   std::vector<uint8_t> buf_a(32, 0x11);
   std::vector<uint8_t> buf_b(64, 0x22);
   std::vector<uint8_t> fallback_buf(64, 0x33);
@@ -2359,14 +2223,13 @@ TEST_F(UsbEndpointServerTest, FidlRequestSharedVmoContextFallbackAndUnpinClearsS
       2, shared_b, usb::MappedVmo{reinterpret_cast<zx_vaddr_t>(buf_b.data()), buf_b.size()});
 
   size_t fallback_lookups = 0;
-  auto get_mapped =
-      [&](const frequest::Buffer& buffer) -> zx::result<std::optional<usb::MappedVmo>> {
+  auto get_mapped = [&](frequest::VmoId vmo_id) -> zx::result<usb::MappedVmo> {
     ++fallback_lookups;
-    if (buffer.vmo_id().value() == 1u) {
+    if (vmo_id == 1u) {
       return zx::ok(
           usb::MappedVmo{reinterpret_cast<zx_vaddr_t>(fallback_buf.data()), fallback_buf.size()});
     }
-    if (buffer.vmo_id().value() == 2u) {
+    if (vmo_id == 2u) {
       return zx::ok(usb::MappedVmo{reinterpret_cast<zx_vaddr_t>(buf_a.data()), buf_a.size()});
     }
     return zx::error(ZX_ERR_NOT_FOUND);
@@ -2396,47 +2259,18 @@ TEST_F(UsbEndpointServerTest, FidlRequestSharedVmoContextFallbackAndUnpinClearsS
   EXPECT_EQ(out[64], 0x22);
   EXPECT_EQ(fallback_lookups, 3u);
 
-  // PhysMap() failure rollback after partially pinning an earlier kData region must unpin
-  // pinned_vmos_ cleanly while preserving origin_active_ and shared_contexts_.
-  auto fail_ctx = std::make_shared<int>(3);
-  usb::FidlRequest fail_physmap_req;
-  fail_physmap_req.set_origin_active(active_ptr);
-  fail_physmap_req.add_shared_vmo_context(
-      1, fail_ctx, usb::MappedVmo{reinterpret_cast<zx_vaddr_t>(buf_a.data()), buf_a.size()});
-  fail_physmap_req->data().emplace();
-  fail_physmap_req->data()->emplace_back(std::move(
-      frequest::BufferRegion()
-          .buffer(frequest::Buffer::WithData(std::vector<uint8_t>{0x01, 0x02, 0x03, 0x04}))
-          .offset(0)
-          .size(4)));
-  fail_physmap_req->data()->emplace_back(
-      std::move(frequest::BufferRegion()
-                    .buffer(frequest::Buffer::WithData(std::vector<uint8_t>{0x01}))
-                    .offset(0)
-                    .size(frequest::kMaxTransferSize + 1)));
-  EXPECT_STATUS(fail_physmap_req.PhysMap(fake_bti_), ZX_ERR_INVALID_ARGS);
-  EXPECT_EQ(fail_physmap_req.origin_active(), active_ptr);
-  EXPECT_EQ(fail_ctx.use_count(), 2);
-  // Popping the failing second region and retrying PhysMap() must succeed (not ZX_ERR_BAD_STATE),
-  // confirming UnpinPinnedVmos() rolled back region 0's pin/map while keeping origin_active_.
-  fail_physmap_req->data()->pop_back();
-  ASSERT_OK(fail_physmap_req.PhysMap(fake_bti_));
-  EXPECT_EQ(fail_physmap_req.origin_active(), active_ptr);
-  EXPECT_EQ(fail_ctx.use_count(), 2);
-  ASSERT_OK(fail_physmap_req.Unpin());
-  EXPECT_EQ(fail_physmap_req.origin_active(), nullptr);
-  EXPECT_EQ(fail_ctx.use_count(), 1);
-
-  // Unpin() must release shared contexts, clear shared_mapped_vmos_, and reset origin_active_.
-  ASSERT_OK(req.Unpin());
+  // take_request() must release shared contexts, clear shared_mapped_vmos_, and reset
+  // origin_active_.
+  auto taken = req.take_request();
   EXPECT_EQ(shared_a.use_count(), 1);
   EXPECT_EQ(shared_b.use_count(), 1);
   EXPECT_EQ(req.origin_active(), nullptr);
 
-  auto copied_after_unpin = req.CopyFrom(0, out, sizeof(out), get_mapped);
-  ASSERT_EQ(copied_after_unpin.size(), 2u);
-  EXPECT_EQ(copied_after_unpin[0], 64u);
-  EXPECT_EQ(copied_after_unpin[1], 32u);
+  *req.operator->() = std::move(taken);
+  auto copied_after_take = req.CopyFrom(0, out, sizeof(out), get_mapped);
+  ASSERT_EQ(copied_after_take.size(), 2u);
+  EXPECT_EQ(copied_after_take[0], 64u);
+  EXPECT_EQ(copied_after_take[1], 32u);
   EXPECT_EQ(out[0], 0x33);
   EXPECT_EQ(out[64], 0x11);
   EXPECT_EQ(fallback_lookups, 5u);
@@ -2712,12 +2546,7 @@ TEST_F(UsbEndpointServerTest, RegisterVmosTotalPinnedBytesQuotaTest) {
 
   frequest::Request in_flight_req;
   in_flight_req.defer_completion(false);
-  in_flight_req.data()
-      .emplace()
-      .emplace_back()
-      .buffer(fuchsia_hardware_usb_request::Buffer::WithVmoId(3))
-      .offset(0)
-      .size(64);
+  in_flight_req.data().emplace().emplace_back().vmo_id(3).offset(0).size(64);
   auto req_var = usb::RequestVariant(usb::FidlRequest(std::move(in_flight_req)));
   ASSERT_OK(ep->get_iter(req_var, zx_system_get_page_size()));
 
@@ -2745,28 +2574,12 @@ TEST_F(UsbEndpointServerTest, RegisterVmosTotalPinnedBytesQuotaTest) {
   EXPECT_EQ(ep->GetTotalPinnedBytes(), zx_system_get_page_size());
 }
 
-TEST_F(UsbEndpointServerTest, UnpinnedDataAndAbsentDeferCompletionTest) {
-  auto data_req = fuchsia_hardware_usb_request::Request();
-  data_req.data()
-      .emplace()
-      .emplace_back()
-      .buffer(fuchsia_hardware_usb_request::Buffer::WithData(std::vector<uint8_t>(32, 0xAB)))
-      .offset(0)
-      .size(32);
-  auto req_var = usb::RequestVariant(usb::FidlRequest(std::move(data_req)));
-  auto iters = ep_->get_iter(req_var, zx_system_get_page_size());
-  ASSERT_TRUE(iters.is_error());
-  EXPECT_STATUS(iters.status_value(), ZX_ERR_NOT_FOUND);
-
+TEST_F(UsbEndpointServerTest, AbsentSizeAndAbsentDeferCompletionTest) {
   usb::FidlRequest empty_req;
   EXPECT_EQ(empty_req.length(), 0u);
 
   fuchsia_hardware_usb_request::Request missing_size_fidl;
-  missing_size_fidl.data()
-      .emplace()
-      .emplace_back()
-      .buffer(fuchsia_hardware_usb_request::Buffer::WithVmoId(1))
-      .offset(0);
+  missing_size_fidl.data().emplace().emplace_back().vmo_id(1).offset(0);
   usb::FidlRequest missing_size_req(std::move(missing_size_fidl));
   EXPECT_EQ(missing_size_req.length(), 0u);
 
@@ -2774,34 +2587,6 @@ TEST_F(UsbEndpointServerTest, UnpinnedDataAndAbsentDeferCompletionTest) {
   ep_->RequestComplete(ZX_OK, 0, usb::FidlRequest(fuchsia_hardware_usb_request::Request()));
   ASSERT_OK(sync_completion_wait(&event_handler_.received_on_completion_, zx::sec(10).get()));
   EXPECT_EQ(event_handler_.completion_count_.load(), 1u);
-}
-
-TEST_F(UsbEndpointServerTest, PhysMapBoundsAndRollbackTest) {
-  // Exceeding kMaxTransferSize on inline data must fail cleanly.
-  usb::FidlRequest over_max_req;
-  over_max_req.add_data(std::vector<uint8_t>(800, 0), 225, 800);
-  EXPECT_STATUS(over_max_req.PhysMap(fake_bti_), ZX_ERR_INVALID_ARGS);
-  VerifyRegisteredVmos(0);
-
-  // Multi-region PhysMap must roll back earlier pinned regions if a subsequent region fails.
-  usb::FidlRequest multi_req;
-  multi_req.add_data(std::vector<uint8_t>(64, 0x5A), 64, 0);
-  multi_req.add_data(std::vector<uint8_t>(64, 0x5A), 2048, 0);
-  EXPECT_STATUS(multi_req.PhysMap(fake_bti_), ZX_ERR_INVALID_ARGS);
-  VerifyRegisteredVmos(0);
-
-  // Valid inline data with non-zero offset maps, pins, and copies back within clamped bounds.
-  usb::FidlRequest valid_req;
-  valid_req.add_data(std::vector<uint8_t>(32, 0x11), 8, 16);
-  ASSERT_OK(valid_req.PhysMap(fake_bti_));
-  VerifyRegisteredVmos(1);
-  ASSERT_TRUE(valid_req->data().has_value());
-  ASSERT_FALSE(valid_req->data()->empty());
-  ASSERT_TRUE(valid_req->data()->at(0).buffer().has_value());
-  ASSERT_TRUE(valid_req->data()->at(0).buffer()->data().has_value());
-  valid_req->data()->at(0).buffer()->data()->resize(20);
-  ASSERT_OK(valid_req.Unpin());
-  VerifyRegisteredVmos(0);
 }
 
 TEST_F(UsbEndpointServerTest, UnregisterVmosDefersUnpinWhilePendingRequestsTest) {
@@ -3051,11 +2836,10 @@ TEST_F(UsbEndpointServerTest, RegisterClientProvidedVmoSharesPhysicalMemoryTest)
 
     auto& fidl_req = std::get<usb::FidlRequest>(req_var);
     std::vector<uint8_t> read_back(len, 0);
-    auto copy_res =
-        fidl_req.CachedCopyFrom(0, read_back.data(), read_back.size(),
-                                [endpoint](const fuchsia_hardware_usb_request::Buffer& buffer) {
-                                  return endpoint->GetMapped(buffer);
-                                });
+    auto copy_res = fidl_req.CachedCopyFrom(0, read_back.data(), read_back.size(),
+                                            [endpoint](fuchsia_hardware_usb_request::VmoId vmo_id) {
+                                              return endpoint->GetMapped(vmo_id);
+                                            });
     ASSERT_OK(copy_res);
     EXPECT_BYTES_EQ(read_back.data(), expected, len);
   };

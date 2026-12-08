@@ -105,8 +105,7 @@ zx::result<> FidlTestFunction::Start(fdf::DriverContext context) {
     fdf::error("Failed to init UsbEndpoint {}", zx_status_get_string(status));
     return zx::error(status);
   }
-  if (bulk_out_ep_.AddRequests(1, kMaxPacketSize,
-                               fuchsia_hardware_usb_request::Buffer::Tag::kVmoId) != 1) {
+  if (bulk_out_ep_.AddRequests(1, kMaxPacketSize) != 1) {
     fdf::error("Failed to add requests for bulk_out_ep_");
     return zx::error(ZX_ERR_INTERNAL);
   }
@@ -117,8 +116,7 @@ zx::result<> FidlTestFunction::Start(fdf::DriverContext context) {
     fdf::error("Failed to init UsbEndpoint {}", zx_status_get_string(status));
     return zx::error(status);
   }
-  if (bulk_in_ep_.AddRequests(1, kMaxPacketSize,
-                              fuchsia_hardware_usb_request::Buffer::Tag::kVmoId) != 1) {
+  if (bulk_in_ep_.AddRequests(1, kMaxPacketSize) != 1) {
     fdf::error("Failed to add requests for bulk_in_ep_");
     return zx::error(ZX_ERR_INTERNAL);
   }
@@ -453,7 +451,7 @@ void FidlTestFunction::ConnectEndpoint(ConnectEndpointRequest& request,
     completer.Reply(zx::error(status));
     return;
   }
-  if (ep.AddRequests(1, kMaxPacketSize, fuchsia_hardware_usb_request::Buffer::Tag::kVmoId) != 1) {
+  if (ep.AddRequests(1, kMaxPacketSize) != 1) {
     completer.Reply(zx::error(ZX_ERR_INTERNAL));
     return;
   }

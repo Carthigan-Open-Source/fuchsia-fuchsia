@@ -46,8 +46,7 @@ TEST_F(SyslogEndpointClientTest, RegisterCopyAndPeerCloseLogsViaSyslog) {
   ASSERT_OK(client.Init(std::move(endpoints.client), client_loop.dispatcher()));
 
   constexpr size_t kSlotSize = 64;
-  ASSERT_EQ(client.AddRequests(2, kSlotSize, fuchsia_hardware_usb_request::Buffer::Tag::kVmoId),
-            2u);
+  ASSERT_EQ(client.AddRequests(2, kSlotSize), 2u);
 
   std::optional<usb::FidlRequest> req = client.GetRequest();
   ASSERT_TRUE(req.has_value());

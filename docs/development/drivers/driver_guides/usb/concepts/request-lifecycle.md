@@ -146,8 +146,7 @@ class SampleUsbDriver : public fdf::DriverBase {
     // 2. Pre-register VMO buffers and populate request pool (e.g. 4 buffers of 512 bytes)
     constexpr size_t kBufferCount = 4;
     constexpr size_t kMaxPacketSize = 512;
-    size_t allocated = bulk_in_ep_.AddRequests(
-        kBufferCount, kMaxPacketSize, fuchsia_hardware_usb_request::Buffer::Tag::kVmoId);
+    size_t allocated = bulk_in_ep_.AddRequests(kBufferCount, kMaxPacketSize);
     if (allocated != kBufferCount) {
       return zx::error(ZX_ERR_NO_MEMORY);
     }

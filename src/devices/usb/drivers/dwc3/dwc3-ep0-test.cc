@@ -3073,7 +3073,7 @@ TEST_F(UnmanagedTestFixture, QueueRequestsEndpointDisabled) {
   fidl::SyncClient ep_sync_client{std::move(ep_client)};
 
   fuchsia_hardware_usb_request::BufferRegion region;
-  region.buffer(fuchsia_hardware_usb_request::Buffer::WithData(std::vector<uint8_t>{1}));
+  region.vmo_id(1);
   region.size(1);
   region.offset(0);
 

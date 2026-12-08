@@ -563,21 +563,13 @@ class VsockUsbTest : public ::testing::Test {
         ok = false;
         return;
       }
-      auto& buffer = data->front().buffer();
-      if (!buffer.has_value() ||
-          buffer->Which() != fuchsia_hardware_usb_request::Buffer::Tag::kVmoId) {
-        ADD_FAILURE() << "Buffer is not kVmoId";
-        out_ep.SendRequestComplete(std::move(request), ZX_ERR_INTERNAL, 0);
-        ok = false;
-        return;
-      }
-      if (!buffer->vmo_id().has_value()) {
+      if (!data->front().vmo_id().has_value()) {
         ADD_FAILURE() << "Buffer vmo_id is missing";
         out_ep.SendRequestComplete(std::move(request), ZX_ERR_INTERNAL, 0);
         ok = false;
         return;
       }
-      auto vmo_id = buffer->vmo_id().value();
+      auto vmo_id = data->front().vmo_id().value();
       if (tx != nullptr && size > 0) {
         size_t offset = data->front().offset().value_or(0);
         if (!out_ep.WithVmo(vmo_id, [&](zx::vmo& vmo) {
@@ -630,15 +622,7 @@ class VsockUsbTest : public ::testing::Test {
         ok = false;
         return;
       }
-      auto& buffer = data->front().buffer();
-      if (!buffer.has_value() ||
-          buffer->Which() != fuchsia_hardware_usb_request::Buffer::Tag::kVmoId) {
-        ADD_FAILURE() << "Buffer is not kVmoId";
-        in_ep.SendRequestComplete(std::move(*request), ZX_ERR_INTERNAL, 0);
-        ok = false;
-        return;
-      }
-      if (!buffer->vmo_id().has_value()) {
+      if (!data->front().vmo_id().has_value()) {
         ADD_FAILURE() << "Buffer vmo_id is missing";
         in_ep.SendRequestComplete(std::move(*request), ZX_ERR_INTERNAL, 0);
         ok = false;
@@ -650,7 +634,7 @@ class VsockUsbTest : public ::testing::Test {
         ok = false;
         return;
       }
-      uint64_t vmo_id = buffer->vmo_id().value();
+      uint64_t vmo_id = data->front().vmo_id().value();
       out_data->resize(data->front().size().value());
       EXPECT_EQ(request->short_().value_or(false), out_data->size() < kMtu);
       size_t offset = data->front().offset().value_or(0);

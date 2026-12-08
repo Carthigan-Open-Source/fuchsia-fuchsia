@@ -567,8 +567,7 @@ zx::result<> UsbHidbus::Start(fdf::DriverContext context) {
       fdf::error("Failed to init IN ep {}", status);
       return zx::error(status);
     }
-    auto actual = ep_out_->AddRequests(1, usb_ep_max_packet(endptout),
-                                       fuchsia_hardware_usb_request::Buffer::Tag::kVmoId);
+    auto actual = ep_out_->AddRequests(1, usb_ep_max_packet(endptout));
     if (actual == 0) {
       fdf::error("Could not add any requests!");
       return zx::error(ZX_ERR_INTERNAL);
@@ -588,8 +587,7 @@ zx::result<> UsbHidbus::Start(fdf::DriverContext context) {
   }
   info_ = info_builder.Build();
 
-  auto actual = ep_in_.AddRequests(1, usb_ep_max_packet(endptin),
-                                   fuchsia_hardware_usb_request::Buffer::Tag::kVmoId);
+  auto actual = ep_in_.AddRequests(1, usb_ep_max_packet(endptin));
   if (actual == 0) {
     fdf::error("Could not add any requests!");
     return zx::error(ZX_ERR_INTERNAL);

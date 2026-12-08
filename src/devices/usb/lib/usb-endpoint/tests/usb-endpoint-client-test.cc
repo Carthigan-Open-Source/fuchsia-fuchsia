@@ -99,7 +99,7 @@ class UsbEndpointClientTest : public zxtest::Test {
   }
 
  protected:
-  void RequestTest(fuchsia_hardware_usb_request::Buffer::Tag type, size_t req_count);
+  void RequestTest(size_t req_count);
 
   std::unique_ptr<usb::EndpointClient<UsbEndpointClientTest>> client_;
   std::unique_ptr<FakeUsbServer> server_;
@@ -128,11 +128,10 @@ class UsbEndpointClientTest : public zxtest::Test {
   async::Loop server_loop_{&kAsyncLoopConfigNeverAttachToThread};
 };
 
-void UsbEndpointClientTest::RequestTest(fuchsia_hardware_usb_request::Buffer::Tag type,
-                                        size_t req_count) {
+void UsbEndpointClientTest::RequestTest(size_t req_count) {
   const size_t kVmoSize = 32;
 
-  auto actual = client_->AddRequests(req_count, kVmoSize, type);
+  auto actual = client_->AddRequests(req_count, kVmoSize);
   EXPECT_EQ(actual, req_count);
   EXPECT_TRUE(client_->RequestsFull());
 
@@ -142,7 +141,7 @@ void UsbEndpointClientTest::RequestTest(fuchsia_hardware_usb_request::Buffer::Ta
     EXPECT_EQ(req->request().information()->Which(),
               fuchsia_hardware_usb_request::RequestInfo::Tag::kBulk);
     EXPECT_EQ(req->request().data()->size(), 1);
-    EXPECT_EQ(req->request().data()->at(0).buffer()->Which(), type);
+    EXPECT_TRUE(req->request().data()->at(0).vmo_id().has_value());
 
     count++;
 
@@ -163,49 +162,37 @@ TEST_F(UsbEndpointClientTest, VmoIdRequests) {
   const size_t kRequestCount = 3;
   server_->fake_endpoint(kEpAddr).ExpectRegisterVmos(kRequestCount);
   server_->fake_endpoint(kEpAddr).ExpectUnregisterVmos(kRequestCount);
-  RequestTest(fuchsia_hardware_usb_request::Buffer::Tag::kVmoId, kRequestCount);
-}
-
-TEST_F(UsbEndpointClientTest, DataRequests) {
-  const size_t kRequestCount = 3;
-  RequestTest(fuchsia_hardware_usb_request::Buffer::Tag::kData, kRequestCount);
+  RequestTest(kRequestCount);
 }
 
 TEST_F(UsbEndpointClientTest, Copy) {
   const size_t kVmoSize = 32;
 
   server_->fake_endpoint(kEpAddr).ExpectRegisterVmos(1);
-  auto actual =
-      client_->AddRequests(1, kVmoSize, fuchsia_hardware_usb_request::Buffer::Tag::kVmoId);
-  EXPECT_EQ(actual, 1);
-  EXPECT_TRUE(client_->RequestsFull());
-  actual = client_->AddRequests(1, kVmoSize, fuchsia_hardware_usb_request::Buffer::Tag::kData);
+  auto actual = client_->AddRequests(1, kVmoSize);
   EXPECT_EQ(actual, 1);
   EXPECT_TRUE(client_->RequestsFull());
 
   std::vector<usb::FidlRequest> requests;
   uint8_t in_buffer[] = {0x0, 0x1, 0x2, 0x3, 0x4, 0x5, 0x6, 0x7};
   while (auto req = client_->GetRequest()) {
-    req->clear_buffers();
-    ASSERT_TRUE(req.has_value());
-    {
-      auto actual = req->CopyTo(0, in_buffer, sizeof(in_buffer), client_->GetMapped());
-      EXPECT_EQ(actual.size(), 1);
-      EXPECT_EQ(actual[0], sizeof(in_buffer));
-      (*req)->data()->at(0).size(actual[0]);
-    }
-
-    uint8_t out_buffer[sizeof(in_buffer) + 4] = {0};
-    {
-      auto actual = req->CopyFrom(0, out_buffer, sizeof(out_buffer), client_->GetMapped());
-      EXPECT_EQ(actual.size(), 1);
-      EXPECT_EQ(actual[0], sizeof(in_buffer));
-      EXPECT_BYTES_EQ(out_buffer, in_buffer, actual[0]);
-    }
-
+    auto res = req->CachedCopyTo(0, in_buffer, sizeof(in_buffer), client_->GetMapped());
+    ASSERT_OK(res.status_value());
+    EXPECT_EQ(res.value().size(), 1);
+    EXPECT_EQ(res.value()[0], sizeof(in_buffer));
     requests.emplace_back(std::move(*req));
   }
 
+  for (auto& req : requests) {
+    uint8_t out_buffer[sizeof(in_buffer)] = {};
+    auto res = req.CachedCopyFrom(0, out_buffer, sizeof(out_buffer), client_->GetMapped());
+    ASSERT_OK(res.status_value());
+    EXPECT_EQ(res.value().size(), 1);
+    EXPECT_EQ(res.value()[0], sizeof(out_buffer));
+    EXPECT_BYTES_EQ(out_buffer, in_buffer, sizeof(out_buffer));
+  }
+
+  // Put requests back in queue for teardown
   for (auto& req : requests) {
     client_->PutRequest(std::move(req));
   }
@@ -217,25 +204,15 @@ TEST_F(UsbEndpointClientTest, Copy) {
 TEST_F(UsbEndpointClientTest, RxRequests) {
   const size_t kVmoSize = 32;
 
-  // Add a data request.
-  size_t actual_data =
-      client_->AddRequests(1, kVmoSize, fuchsia_hardware_usb_request::Buffer::Tag::kData);
-  ASSERT_EQ(actual_data, 1);
-
   // Add a VMO request.
   server_->fake_endpoint(kEpAddr).ExpectRegisterVmos(1);
-  size_t actual_vmo =
-      client_->AddRequests(1, kVmoSize, fuchsia_hardware_usb_request::Buffer::Tag::kVmoId);
+  size_t actual_vmo = client_->AddRequests(1, kVmoSize);
   ASSERT_EQ(actual_vmo, 1);
-
-  std::optional<usb::FidlRequest> req_data = client_->GetRequest();
-  ASSERT_TRUE(req_data.has_value());
 
   std::optional<usb::FidlRequest> req_vmo = client_->GetRequest();
   ASSERT_TRUE(req_vmo.has_value());
 
   std::vector<usb::FidlRequest> f_reqs;
-  f_reqs.push_back(std::move(*req_data));
   f_reqs.push_back(std::move(*req_vmo));
 
   fidl::OneWayStatus res = client_->QueueRequests(std::move(f_reqs));
@@ -251,24 +228,7 @@ TEST_F(UsbEndpointClientTest, RxRequests) {
     }
   });
 
-  std::vector<uint8_t> test_data1 = {0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f};
   std::vector<uint8_t> test_data2 = {0x10, 0x11, 0x12, 0x13, 0x14, 0x15};
-
-  // Complete data request.
-  server_->fake_endpoint(kEpAddr).RequestComplete(ZX_OK, test_data1);
-  completion.Wait();
-  completion.Reset();
-
-  ASSERT_EQ(completed_reqs.size(), 1);
-  {
-    EXPECT_EQ(completed_reqs[0].transfer_size(), test_data1.size());
-    usb::FidlRequest ret_req{std::move(completed_reqs[0].request().value())};
-    std::vector<uint8_t> read_buf(test_data1.size());
-    ret_req.CopyFrom(0, read_buf.data(), read_buf.size(), client_->GetMapped());
-    EXPECT_BYTES_EQ(read_buf.data(), test_data1.data(), test_data1.size());
-    client_->PutRequest(std::move(ret_req));
-  }
-  completed_reqs.clear();
 
   // Complete VMO request.
   server_->fake_endpoint(kEpAddr).RequestComplete(ZX_OK, test_data2);
@@ -279,7 +239,8 @@ TEST_F(UsbEndpointClientTest, RxRequests) {
     EXPECT_EQ(completed_reqs[0].transfer_size(), test_data2.size());
     usb::FidlRequest ret_req{std::move(completed_reqs[0].request().value())};
     std::vector<uint8_t> read_buf(test_data2.size());
-    ret_req.CopyFrom(0, read_buf.data(), read_buf.size(), client_->GetMapped());
+    auto res = ret_req.CachedCopyFrom(0, read_buf.data(), read_buf.size(), client_->GetMapped());
+    ASSERT_OK(res.status_value());
     EXPECT_BYTES_EQ(read_buf.data(), test_data2.data(), test_data2.size());
     client_->PutRequest(std::move(ret_req));
   }
@@ -301,47 +262,10 @@ TEST_F(UsbEndpointClientTest, TxRequests) {
     }
   });
 
-  // 1. Data Request
-  {
-    size_t actual =
-        client_->AddRequests(1, kVmoSize, fuchsia_hardware_usb_request::Buffer::Tag::kData);
-    ASSERT_EQ(actual, 1);
-
-    std::optional<usb::FidlRequest> req = client_->GetRequest();
-    ASSERT_TRUE(req.has_value());
-
-    std::vector<uint8_t> test_data = {0x1, 0x2, 0x3, 0x4};
-    req->CopyTo(0, test_data.data(), test_data.size(), client_->GetMapped());
-
-    server_->fake_endpoint(kEpAddr).set_on_queue_requests([&](FakeUsbEndpoint& ep) {
-      auto complete = fit::defer([&]() { read_completion.Signal(); });
-      zx::result read_res = ep.ReadPendingRequestData();
-      ASSERT_OK(read_res.status_value());
-      EXPECT_BYTES_EQ(read_res.value().data(), test_data.data(), test_data.size());
-    });
-
-    fidl::OneWayStatus res = client_->QueueRequest(std::move(*req));
-    ASSERT_TRUE(res.ok(), "%s", res.FormatDescription().c_str());
-
-    read_completion.Wait();
-    read_completion.Reset();
-
-    // Complete to clear it from server
-    server_->fake_endpoint(kEpAddr).RequestComplete(ZX_OK, 0);
-    event_completion.Wait();
-    event_completion.Reset();
-
-    ASSERT_EQ(completed_reqs.size(), 1);
-    usb::FidlRequest ret_req{std::move(completed_reqs[0].request().value())};
-    client_->PutRequest(std::move(ret_req));
-    completed_reqs.clear();
-  }
-
-  // 2. VMO Request
+  // VMO Request
   {
     server_->fake_endpoint(kEpAddr).ExpectRegisterVmos(1);
-    size_t actual =
-        client_->AddRequests(1, kVmoSize, fuchsia_hardware_usb_request::Buffer::Tag::kVmoId);
+    size_t actual = client_->AddRequests(1, kVmoSize);
     ASSERT_EQ(actual, 1);
 
     std::optional<usb::FidlRequest> req = client_->GetRequest();
@@ -547,36 +471,51 @@ TEST_F(UsbEndpointClientTest, QueueRequestsEmptyReturnsOk) {
 }
 
 TEST_F(UsbEndpointClientTest, QueueRequestsUnboundRecyclesToPool) {
-  struct StubDevice {
-    void Complete(std::vector<fuchsia_hardware_usb_endpoint::Completion>) {}
-  } stub;
-  usb::EndpointClient<StubDevice> unbound(usb::EndpointType::BULK, &stub,
-                                          std::mem_fn(&StubDevice::Complete));
-  ASSERT_EQ(unbound.AddRequests(2, 16, fuchsia_hardware_usb_request::Buffer::Tag::kData), 2u);
+  server_->fake_endpoint(kEpAddr).ExpectRegisterVmos(2);
+  ASSERT_EQ(client_->AddRequests(2, 16), 2u);
 
-  std::optional<usb::FidlRequest> req1 = unbound.GetRequest();
+  std::optional<usb::FidlRequest> req1 = client_->GetRequest();
+  std::optional<usb::FidlRequest> req2 = client_->GetRequest();
   ASSERT_TRUE(req1.has_value());
-  EXPECT_FALSE(unbound.QueueRequest(std::move(*req1)).ok());
-  EXPECT_TRUE(unbound.RequestsFull());
+  ASSERT_TRUE(req2.has_value());
+  const uint64_t id1 = (*req1)->data()->at(0).vmo_id().value();
+  EXPECT_TRUE(client_->RequestsEmpty());
+
+  client_->client().AsyncTeardown();
+  libsync::Completion teardown_done;
+  ASSERT_OK(async::PostTask(client_dispatcher(), [&]() { teardown_done.Signal(); }));
+  teardown_done.Wait();
+
+  EXPECT_FALSE(client_->QueueRequest(std::move(*req1)).ok());
+  std::optional<usb::FidlRequest> recycled1 = client_->GetRequest();
+  ASSERT_TRUE(recycled1.has_value());
+  EXPECT_EQ((*recycled1)->data()->at(0).vmo_id().value(), id1);
+  EXPECT_TRUE(client_->RequestsEmpty());
 
   std::vector<usb::FidlRequest> batch;
-  batch.push_back(std::move(*unbound.GetRequest()));
-  batch.push_back(std::move(*unbound.GetRequest()));
-  EXPECT_TRUE(unbound.RequestsEmpty());
-  EXPECT_FALSE(unbound.QueueRequests(std::move(batch)).ok());
-  EXPECT_TRUE(unbound.RequestsFull());
+  batch.push_back(std::move(*recycled1));
+  batch.push_back(std::move(*req2));
+  EXPECT_FALSE(client_->QueueRequests(std::move(batch)).ok());
+  std::optional<usb::FidlRequest> wire_src = client_->GetRequest();
+  ASSERT_TRUE(wire_src.has_value());
+  std::optional<usb::FidlRequest> keep = client_->GetRequest();
+  ASSERT_TRUE(keep.has_value());
+  EXPECT_TRUE(client_->RequestsEmpty());
 
   fidl::Arena arena;
   fidl::VectorView<fuchsia_hardware_usb_request::wire::Request> wire_reqs(arena, 1);
-  wire_reqs[0] = fidl::ToWire(arena, unbound.GetRequest()->take_request());
-  EXPECT_FALSE(unbound.QueueRequests(wire_reqs).ok());
-  EXPECT_TRUE(unbound.RequestsFull());
+  wire_reqs[0] = fidl::ToWire(arena, wire_src->take_request());
+  EXPECT_FALSE(client_->QueueRequests(wire_reqs).ok());
+  client_->PutRequest(std::move(*keep));
+  EXPECT_TRUE(client_->RequestsFull());
 }
 
 TEST_F(UsbEndpointClientTest, QueueRequestsExceedingMaxRecyclesAll) {
   constexpr size_t kOverMax = fuchsia_hardware_usb_endpoint::kRequestMax + 1;
-  ASSERT_EQ(client_->AddRequests(kOverMax, 16, fuchsia_hardware_usb_request::Buffer::Tag::kData),
-            kOverMax);
+  server_->fake_endpoint(kEpAddr).ExpectRegisterVmos(kOverMax);
+  ASSERT_EQ(client_->AddRequests(fuchsia_hardware_usb_endpoint::kRequestMax, 16),
+            fuchsia_hardware_usb_endpoint::kRequestMax);
+  ASSERT_EQ(client_->AddRequests(1, 16), 1u);
 
   std::vector<usb::FidlRequest> batch;
   batch.reserve(kOverMax);
@@ -591,15 +530,19 @@ TEST_F(UsbEndpointClientTest, QueueRequestsExceedingMaxRecyclesAll) {
   EXPECT_FALSE(status.ok());
   EXPECT_TRUE(client_->RequestsFull());
   EXPECT_EQ(client_->GetInFlightCount(), 0u);
+  // QueueRequests() exceeding kRequestMax triggers an asynchronous FIDL encode-error unbind.
+  // Close() deterministically drains and unmaps free requests so TearDown() does not race
+  // UnregisterVmos() against that unbind.
+  EXPECT_OK(client_->Close());
 }
 
 TEST_F(UsbEndpointClientTest, QueueRequestsAfterTeardownRecyclesVmoId) {
   server_->fake_endpoint(kEpAddr).ExpectRegisterVmos(1);
-  ASSERT_EQ(client_->AddRequests(1, 32, fuchsia_hardware_usb_request::Buffer::Tag::kVmoId), 1u);
+  ASSERT_EQ(client_->AddRequests(1, 32), 1u);
 
   std::optional<usb::FidlRequest> req = client_->GetRequest();
   ASSERT_TRUE(req.has_value());
-  const uint64_t expected_vmo_id = (*req)->data()->at(0).buffer()->vmo_id().value();
+  const uint64_t expected_vmo_id = (*req)->data()->at(0).vmo_id().value();
 
   client_->client().AsyncTeardown();
   libsync::Completion teardown_done;
@@ -613,7 +556,7 @@ TEST_F(UsbEndpointClientTest, QueueRequestsAfterTeardownRecyclesVmoId) {
 
   std::optional<usb::FidlRequest> recycled = client_->GetRequest();
   ASSERT_TRUE(recycled.has_value());
-  EXPECT_EQ((*recycled)->data()->at(0).buffer()->vmo_id().value(), expected_vmo_id);
+  EXPECT_EQ((*recycled)->data()->at(0).vmo_id().value(), expected_vmo_id);
   client_->PutRequest(std::move(*recycled));
 }
 
@@ -629,7 +572,7 @@ TEST_F(UsbEndpointClientTest, QueueFreeRequest) {
   EXPECT_STATUS(client_->QueueFreeRequest().status_value(), ZX_ERR_SHOULD_WAIT);
 
   server_->fake_endpoint(kEpAddr).ExpectRegisterVmos(1);
-  ASSERT_EQ(client_->AddRequests(1, 32, fuchsia_hardware_usb_request::Buffer::Tag::kVmoId), 1u);
+  ASSERT_EQ(client_->AddRequests(1, 32), 1u);
 
   // Prepare error recycles the request back into the pool.
   zx::result<> prep_err = client_->QueueFreeRequest(
@@ -710,8 +653,7 @@ void WaitForThreadBlockedOnFutex(const zx::thread& thread,
 TEST_F(UsbEndpointClientTest, ConcurrentDestructionDuringOnCompletion) {
   constexpr size_t kVmoSize = 32;
   server_->fake_endpoint(kEpAddr).ExpectRegisterVmos(1);
-  ASSERT_EQ(client_->AddRequests(1, kVmoSize, fuchsia_hardware_usb_request::Buffer::Tag::kVmoId),
-            1u);
+  ASSERT_EQ(client_->AddRequests(1, kVmoSize), 1u);
 
   std::optional<usb::FidlRequest> req = client_->GetRequest();
   ASSERT_TRUE(req.has_value());
@@ -776,8 +718,7 @@ TEST_F(UsbEndpointClientTest, ConcurrentDestructionDuringOnCompletion) {
 TEST_F(UsbEndpointClientTest, ConcurrentCloseDuringOnCompletion) {
   constexpr size_t kVmoSize = 32;
   server_->fake_endpoint(kEpAddr).ExpectRegisterVmos(1);
-  ASSERT_EQ(client_->AddRequests(1, kVmoSize, fuchsia_hardware_usb_request::Buffer::Tag::kVmoId),
-            1u);
+  ASSERT_EQ(client_->AddRequests(1, kVmoSize), 1u);
 
   std::optional<usb::FidlRequest> req = client_->GetRequest();
   ASSERT_TRUE(req.has_value());
@@ -949,7 +890,7 @@ TEST_F(UsbEndpointClientTest, CloseBeforeInitSucceeds) {
 
 TEST_F(UsbEndpointClientTest, ConcurrentCloseCalls) {
   server_->fake_endpoint(kEpAddr).ExpectRegisterVmos(1);
-  ASSERT_EQ(client_->AddRequests(1, 32, fuchsia_hardware_usb_request::Buffer::Tag::kVmoId), 1u);
+  ASSERT_EQ(client_->AddRequests(1, 32), 1u);
 
   libsync::Completion start;
   std::atomic<zx_status_t> status1 = ZX_ERR_INTERNAL;
@@ -985,7 +926,8 @@ TEST_F(UsbEndpointClientTest, ReinitAfterCloseDeliversCallbacksAndUnbindInfo) {
   ASSERT_OK(client_->Init(std::move(endpoints.client), client_dispatcher()));
 
   // Verify OnCompletion callbacks work on the new binding.
-  ASSERT_EQ(client_->AddRequests(1, 32, fuchsia_hardware_usb_request::Buffer::Tag::kData), 1u);
+  second_ep.ExpectRegisterVmos(1);
+  ASSERT_EQ(client_->AddRequests(1, 32), 1u);
   libsync::Completion request_completed;
   set_on_completion([&](std::vector<fuchsia_hardware_usb_endpoint::Completion> completions) {
     ASSERT_EQ(completions.size(), 1u);
@@ -1050,7 +992,7 @@ TEST_F(UsbEndpointClientTest, SetOnUnbindBetweenCloseAndReinitIsPreserved) {
 
 TEST_F(UsbEndpointClientTest, ReinitWithoutCloseDrainsStaleRequests) {
   server_->fake_endpoint(kEpAddr).ExpectRegisterVmos(1);
-  ASSERT_EQ(client_->AddRequests(1, 32, fuchsia_hardware_usb_request::Buffer::Tag::kVmoId), 1u);
+  ASSERT_EQ(client_->AddRequests(1, 32), 1u);
   EXPECT_EQ(client_->GetTotalCount(), 1u);
 
   FakeUsbEndpoint second_ep;
@@ -1066,7 +1008,7 @@ TEST_F(UsbEndpointClientTest, ReinitWithoutCloseDrainsStaleRequests) {
 
   // Fresh VMO requests work on the rebound endpoint.
   second_ep.ExpectRegisterVmos(1);
-  ASSERT_EQ(client_->AddRequests(1, 32, fuchsia_hardware_usb_request::Buffer::Tag::kVmoId), 1u);
+  ASSERT_EQ(client_->AddRequests(1, 32), 1u);
   libsync::Completion completed;
   set_on_completion([&](std::vector<fuchsia_hardware_usb_endpoint::Completion> completions) {
     ASSERT_EQ(completions.size(), 1u);
@@ -1400,7 +1342,8 @@ TEST_F(UsbEndpointClientTest, ReentrantCloseDuringInitDrainCancelsInit) {
   auto third_endpoints = fidl::Endpoints<fuchsia_hardware_usb_endpoint::Endpoint>::Create();
   third_ep.Connect(second_server_loop.dispatcher(), std::move(third_endpoints.server));
   ASSERT_OK(client_->Init(std::move(third_endpoints.client), client_dispatcher()));
-  ASSERT_EQ(client_->AddRequests(1, 32, fuchsia_hardware_usb_request::Buffer::Tag::kData), 1u);
+  third_ep.ExpectRegisterVmos(1);
+  ASSERT_EQ(client_->AddRequests(1, 32), 1u);
   libsync::Completion completed;
   auto close_before_locals = fit::defer([&] { client_->Close(); });
   set_on_completion([&](std::vector<fuchsia_hardware_usb_endpoint::Completion> completions) {

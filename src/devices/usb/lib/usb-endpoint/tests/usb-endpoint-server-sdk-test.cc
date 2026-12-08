@@ -242,12 +242,7 @@ TEST_F(UsbEndpointServerSdkTest, RetiredRequestsCannotAliasNewClientVmosOrDelive
   auto make_vmo_req = [](uint64_t vmo_id) {
     frequest::Request req;
     req.defer_completion(false);
-    req.data()
-        .emplace()
-        .emplace_back()
-        .buffer(frequest::Buffer::WithVmoId(vmo_id))
-        .offset(0)
-        .size(64);
+    req.data().emplace().emplace_back().vmo_id(vmo_id).offset(0).size(64);
     return req;
   };
   {
@@ -454,9 +449,9 @@ TEST_F(UsbEndpointServerSdkTest, RegisterClientProvidedVmoSharesPhysicalMemoryTe
 
   auto& fidl_req = std::get<usb::FidlRequest>(req_var);
   uint8_t read_back[sizeof(pattern)] = {};
-  auto copy_res = fidl_req.CachedCopyFrom(
-      0, read_back, sizeof(read_back),
-      [&](const frequest::Buffer& buffer) { return ep->GetMapped(buffer); });
+  auto copy_res =
+      fidl_req.CachedCopyFrom(0, read_back, sizeof(read_back),
+                              [&](frequest::VmoId vmo_id) { return ep->GetMapped(vmo_id); });
   ASSERT_OK(copy_res);
   EXPECT_BYTES_EQ(read_back, pattern, sizeof(pattern));
 }
@@ -509,7 +504,7 @@ TEST_F(UsbEndpointServerSdkTest, RegisterClientProvidedVmoSharedAcrossEndpointsT
     std::vector<uint8_t> read_back(len, 0);
     auto copy_res = fidl_req.CachedCopyFrom(
         0, read_back.data(), read_back.size(),
-        [endpoint](const frequest::Buffer& buffer) { return endpoint->GetMapped(buffer); });
+        [endpoint](frequest::VmoId vmo_id) { return endpoint->GetMapped(vmo_id); });
     ASSERT_OK(copy_res);
     EXPECT_BYTES_EQ(read_back.data(), expected, len);
   };

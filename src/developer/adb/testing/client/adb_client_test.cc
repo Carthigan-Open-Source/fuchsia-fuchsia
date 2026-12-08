@@ -135,8 +135,7 @@ class AdbClientTest : public gtest::RealLoopFixture {
     ASSERT_TRUE(req.data().has_value());
     ASSERT_EQ(req.data()->size(), 1u);
     const auto& region = (*req.data())[0];
-    ASSERT_TRUE(region.buffer().has_value());
-    ASSERT_TRUE(region.buffer()->vmo_id().has_value());
+    ASSERT_TRUE(region.vmo_id().has_value());
     EXPECT_EQ(region.size(), expected_read_size);
 
     ASSERT_LE(bytes.size(), kVmoSize);
@@ -159,8 +158,7 @@ class AdbClientTest : public gtest::RealLoopFixture {
     EXPECT_TRUE(req.data().has_value());
     EXPECT_EQ(req.data()->size(), 1u);
     const auto& region = (*req.data())[0];
-    EXPECT_TRUE(region.buffer().has_value());
-    EXPECT_TRUE(region.buffer()->vmo_id().has_value());
+    EXPECT_TRUE(region.vmo_id().has_value());
     const uint64_t offset = region.offset().value_or(0);
     const uint64_t size = region.size().value_or(0);
     EXPECT_GE(size, sizeof(amessage));

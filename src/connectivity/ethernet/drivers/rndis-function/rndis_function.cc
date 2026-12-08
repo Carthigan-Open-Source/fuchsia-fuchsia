@@ -1392,8 +1392,7 @@ zx::result<> RndisFunction::Start(fdf::DriverContext context) {
     fdf::error("Could not init intr endpoint client: {}", zx_status_get_string(status));
     return zx::error(status);
   }
-  if (notification_ep_.AddRequests(kRequestPoolSize, kNotificationMaxPacketSize,
-                                   fuchsia_hardware_usb_request::Buffer::Tag::kVmoId) !=
+  if (notification_ep_.AddRequests(kRequestPoolSize, kNotificationMaxPacketSize) !=
       kRequestPoolSize) {
     fdf::error("Failed to allocate intr requests");
     return zx::error(ZX_ERR_INTERNAL);
@@ -1404,9 +1403,7 @@ zx::result<> RndisFunction::Start(fdf::DriverContext context) {
     fdf::error("Could not init in endpoint client: {}", zx_status_get_string(status));
     return zx::error(status);
   }
-  if (bulk_in_ep_.AddRequests(kRequestPoolSize, RNDIS_MAX_XFER_SIZE,
-                              fuchsia_hardware_usb_request::Buffer::Tag::kVmoId) !=
-      kRequestPoolSize) {
+  if (bulk_in_ep_.AddRequests(kRequestPoolSize, RNDIS_MAX_XFER_SIZE) != kRequestPoolSize) {
     fdf::error("Failed to allocate in requests");
     return zx::error(ZX_ERR_INTERNAL);
   }
@@ -1416,9 +1413,7 @@ zx::result<> RndisFunction::Start(fdf::DriverContext context) {
     fdf::error("Could not init out endpoint client: {}", zx_status_get_string(status));
     return zx::error(status);
   }
-  if (bulk_out_ep_.AddRequests(kRequestPoolSize, RNDIS_MAX_XFER_SIZE,
-                               fuchsia_hardware_usb_request::Buffer::Tag::kVmoId) !=
-      kRequestPoolSize) {
+  if (bulk_out_ep_.AddRequests(kRequestPoolSize, RNDIS_MAX_XFER_SIZE) != kRequestPoolSize) {
     fdf::error("Failed to allocate out requests");
     return zx::error(ZX_ERR_INTERNAL);
   }

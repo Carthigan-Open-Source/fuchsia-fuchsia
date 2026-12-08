@@ -25,63 +25,39 @@
 
 namespace {
 
-using BufferTag = fuchsia_hardware_usb_request::Buffer::Tag;
-
-class FidlRequestMemoryTest : public testing::TestWithParam<BufferTag> {
+class FidlRequestMemoryTest : public testing::Test {
  protected:
-  zx::result<std::optional<usb::internal::MappedVmo>> MapBuffer(
-      const fuchsia_hardware_usb_request::Buffer& buffer) const {
-    if (buffer.Which() == BufferTag::kVmoId) {
-      auto vmo_id = buffer.vmo_id().value();
-      auto it = mocked_vmos_.find(vmo_id);
-      if (it != mocked_vmos_.end()) {
-        return zx::ok(usb::internal::MappedVmo{
-            .addr = reinterpret_cast<zx_vaddr_t>(it->second.data()),
-            .size = it->second.size(),
-        });
-      }
-      return zx::error(ZX_ERR_NOT_FOUND);
+  zx::result<usb::internal::MappedVmo> MapBuffer(fuchsia_hardware_usb_request::VmoId vmo_id) const {
+    auto it = mocked_vmos_.find(vmo_id);
+    if (it != mocked_vmos_.end()) {
+      return zx::ok(usb::internal::MappedVmo{
+          .addr = reinterpret_cast<zx_vaddr_t>(it->second.data()),
+          .size = it->second.size(),
+      });
     }
-    return zx::ok(std::nullopt);
+    return zx::error(ZX_ERR_NOT_FOUND);
   }
 
   usb::FidlRequest::get_mapped_func_t GetMappedCallback() {
-    return [this](const auto& b) { return MapBuffer(b); };
+    return [this](fuchsia_hardware_usb_request::VmoId id) { return MapBuffer(id); };
   }
 
   void AddBuffer(usb::FidlRequest& req, size_t alloc_size, std::optional<size_t> region_size,
                  size_t region_offset) {
-    if (GetParam() == BufferTag::kVmoId) {
-      uint64_t vmo_id = next_vmo_id_++;
-      mocked_vmos_[vmo_id] = std::vector<uint8_t>(alloc_size, 0);
-      req.add_vmo_id(vmo_id, region_size.value_or(alloc_size), region_offset);
-    } else {
-      const size_t effective_size = region_size.value_or(alloc_size);
-      if (effective_size == 0) {
-        // add_data() enforces actual_size > 0. To test CopyTo/CopyFrom against a BufferRegion
-        // whose size was mutated to 0, initialize with alloc_size and then set size(0) on the
-        // underlying FIDL BufferRegion.
-        req.add_data(std::vector<uint8_t>(alloc_size, 0), alloc_size, region_offset);
-        req->data()->back().size(0);
-        req->data()->back().buffer()->data()->resize(alloc_size);
-      } else {
-        req.add_data(std::vector<uint8_t>(alloc_size, 0), effective_size, region_offset);
-      }
-    }
+    uint64_t vmo_id = next_vmo_id_++;
+    mocked_vmos_[vmo_id] = std::vector<uint8_t>(alloc_size, 0);
+    req.add_vmo_id(vmo_id, region_size.value_or(alloc_size), region_offset);
   }
 
   const std::vector<uint8_t>& GetBufferData(const usb::FidlRequest& req, size_t index) const {
     ZX_ASSERT_MSG(req->data().has_value(), "Request data is empty");
     ZX_ASSERT_MSG(index < req->data()->size(), "Index out of bounds");
     const auto& d = req->data()->at(index);
-    ZX_ASSERT_MSG(d.buffer().has_value(), "Buffer is missing");
-    if (d.buffer()->Which() == BufferTag::kVmoId) {
-      auto vmo_id = d.buffer()->vmo_id().value();
-      auto it = mocked_vmos_.find(vmo_id);
-      ZX_ASSERT_MSG(it != mocked_vmos_.end(), "VMO ID %" PRIu64 " not mapped", vmo_id);
-      return it->second;
-    }
-    return d.buffer()->data().value();
+    ZX_ASSERT_MSG(d.vmo_id().has_value(), "vmo_id is missing");
+    auto vmo_id = d.vmo_id().value();
+    auto it = mocked_vmos_.find(vmo_id);
+    ZX_ASSERT_MSG(it != mocked_vmos_.end(), "VMO ID %" PRIu64 " not mapped", vmo_id);
+    return it->second;
   }
 
   void AssertContent(const usb::FidlRequest& req, size_t index,
@@ -95,7 +71,7 @@ class FidlRequestMemoryTest : public testing::TestWithParam<BufferTag> {
 };
 
 // Verifies standard single-buffer CopyTo and CopyFrom payload transfers.
-TEST_P(FidlRequestMemoryTest, StandardTransfer) {
+TEST_F(FidlRequestMemoryTest, StandardTransfer) {
   usb::FidlRequest req;
   AddBuffer(req, 16, 16, 0);
 
@@ -114,10 +90,7 @@ TEST_P(FidlRequestMemoryTest, StandardTransfer) {
 }
 
 // Verifies offset slicing and byte boundary constraints on fixed-size VMO allocations.
-TEST_P(FidlRequestMemoryTest, BoundariesAndSlicing) {
-  if (GetParam() != BufferTag::kVmoId) {
-    GTEST_SKIP() << "BoundariesAndSlicing is only applicable to kVmoId allocations";
-  }
+TEST_F(FidlRequestMemoryTest, BoundariesAndSlicing) {
   usb::FidlRequest req;
   // Buffer allocation: 32 bytes. Region size: 24 bytes. Offset within buffer: 4
   AddBuffer(req, 32, 24, 4);
@@ -153,9 +126,8 @@ TEST_P(FidlRequestMemoryTest, BoundariesAndSlicing) {
   EXPECT_EQ(buf[20], 0xAB);
 }
 
-// Verifies multi-region scatter-gather copies across adjacent request buffers while preserving
-// pre-allocated buffer capacity.
-TEST_P(FidlRequestMemoryTest, ScatterGather) {
+// Verifies multi-region scatter-gather copies across adjacent request buffers.
+TEST_F(FidlRequestMemoryTest, ScatterGather) {
   usb::FidlRequest req;
   AddBuffer(req, 10, 10, 0);
   AddBuffer(req, 10, 10, 0);
@@ -179,11 +151,11 @@ TEST_P(FidlRequestMemoryTest, ScatterGather) {
   EXPECT_EQ(buf1[9], 20);
 
   auto& buf2 = GetBufferData(req, 2);
+  EXPECT_EQ(buf2.size(), 10u);
+  EXPECT_EQ(req.request().data()->at(2).size().value(), 10u);
   EXPECT_EQ(buf2[0], 21);
   EXPECT_EQ(buf2[4], 25);
   EXPECT_EQ(buf2[5], 0);
-  EXPECT_EQ(buf2.size(), 10u);
-  EXPECT_EQ(req.request().data()->at(2).size().value(), 10u);
 
   std::vector<uint8_t> dst(25, 0);
   auto read = req.CopyFrom(0, dst.data(), 25, GetMappedCallback());
@@ -198,7 +170,7 @@ TEST_P(FidlRequestMemoryTest, ScatterGather) {
 }
 
 // Verifies copy behavior on zero-length regions and out-of-bounds offsets.
-TEST_P(FidlRequestMemoryTest, ZeroLengthAndOutOfBounds) {
+TEST_F(FidlRequestMemoryTest, ZeroLengthAndOutOfBounds) {
   usb::FidlRequest req;
   AddBuffer(req, 5, 0, 5);  // Zero size region
 
@@ -229,7 +201,7 @@ TEST_P(FidlRequestMemoryTest, ZeroLengthAndOutOfBounds) {
 
 // Verifies that request copy operations skip past intermediate preceding buffers when cur_offset
 // spans past them.
-TEST_P(FidlRequestMemoryTest, IntermediateBufferSkipping) {
+TEST_F(FidlRequestMemoryTest, IntermediateBufferSkipping) {
   usb::FidlRequest req;
   AddBuffer(req, 10, 10, 0);
   AddBuffer(req, 10, 10, 0);
@@ -256,31 +228,9 @@ TEST_P(FidlRequestMemoryTest, IntermediateBufferSkipping) {
   EXPECT_EQ(buf2[9], 0xAA);
 }
 
-// Verifies that CopyTo dynamically resizes kData vector buffers to account for region offsets.
-TEST_P(FidlRequestMemoryTest, DataResizeBehavior) {
-  if (GetParam() == BufferTag::kVmoId) {
-    GTEST_SKIP() << "DataResizeBehavior is only applicable to kData dynamic vectors";
-  }
-  usb::FidlRequest req;
-  // Explicitly provision memory boundary logic to test reallocation
-  AddBuffer(req, 5, 50, 5);  // Provide explicit 50 byte boundary
-
-  std::vector<uint8_t> src(50, 0xEE);
-  auto copied = req.CopyTo(0, src.data(), 50, GetMappedCallback());
-
-  ASSERT_EQ(copied.size(), 1u);
-  EXPECT_EQ(copied[0], 50u);
-
-  auto& buf = req->data()->at(0).buffer()->data().value();
-  ASSERT_EQ(buf.size(), 55u);
-  EXPECT_EQ(buf[4], 0);
-  EXPECT_EQ(buf[5], 0xEE);
-  EXPECT_EQ(buf[54], 0xEE);
-}
-
 // Verifies out-of-bounds error handling (ZX_ERR_OUT_OF_RANGE) for CacheFlush and
 // CacheFlushInvalidate across request-level capacity bounds.
-TEST_P(FidlRequestMemoryTest, CacheHelperValidation) {
+TEST_F(FidlRequestMemoryTest, CacheHelperValidation) {
   usb::FidlRequest req;
   AddBuffer(req, 10, 15, 0);
 
@@ -307,8 +257,8 @@ TEST_F(FidlRequestMemorySimpleTest, GetMappedErrorPropagation) {
   mocked_vmos_[1] = std::vector<uint8_t>(10, 0);
   req.add_vmo_id(1, 10, 0);
 
-  auto error_callback = [](const fuchsia_hardware_usb_request::Buffer& /*buffer*/)
-      -> zx::result<std::optional<usb::internal::MappedVmo>> {
+  auto error_callback =
+      [](fuchsia_hardware_usb_request::VmoId /*vmo_id*/) -> zx::result<usb::internal::MappedVmo> {
     return zx::error(ZX_ERR_BAD_STATE);
   };
 
@@ -342,55 +292,6 @@ TEST_F(FidlRequestMemorySimpleTest, EmptyRequestHandling) {
   EXPECT_TRUE(read.empty());
 }
 
-// Verifies that clear_buffers() clears size while preserving vector capacity, and reset_buffers()
-// restores payload limits.
-TEST_F(FidlRequestMemorySimpleTest, DataCapacityRetention) {
-  usb::FidlRequest req;
-  req.add_data(std::vector<uint8_t>(10, 0), 10, 0);
-
-  // Clearing the request destroys the elements and sets size to 0, but retains the underlying
-  // vector capacity
-  req.clear_buffers();
-  ASSERT_EQ(req->data()->at(0).buffer()->data()->size(), 0u);
-  ASSERT_GE(req->data()->at(0).buffer()->data()->capacity(), 10u);
-
-  // Simulating an enqueue/recycle operation for an IN transfer
-  // This MUST reallocate the vector limits up to hardware limits
-  req.reset_buffers(GetMappedCallback());
-
-  // The vector capacity should be restored to standard limits to natively accept IN payloads
-  EXPECT_EQ(req->data()->at(0).buffer()->data()->size(), 0u);
-  EXPECT_EQ(req->data()->at(0).size().value(), 10u);
-  EXPECT_GE(req->data()->at(0).buffer()->data()->capacity(), 10u);
-}
-
-// Verifies CopyTo after clear_buffers() when an explicit region offset is assigned.
-TEST_F(FidlRequestMemorySimpleTest, ClearedBufferWithOffsetCopyTo) {
-  usb::FidlRequest req;
-  // Allocate a non-empty 20-byte kData region, then call clear_buffers() to simulate recycling
-  // the request before reassigning offset and size.
-  req.add_data(std::vector<uint8_t>(20, 0), 20, 0);
-
-  req.clear_buffers();
-  ASSERT_TRUE(req->data()->at(0).buffer()->data()->empty());
-  req->data()->at(0).offset(5);
-  req->data()->at(0).size(15);
-
-  std::vector<uint8_t> src(10, 0xAA);
-  auto copied = req.CopyTo(0, src.data(), 10, GetMappedCallback());
-  ASSERT_EQ(copied.size(), 1u);
-  EXPECT_EQ(copied[0], 10u);
-
-  // CopyTo dynamically expands kData vectors to fit region_offset + bytes written (5 + 10 = 15)
-  // rather than eagerly allocating the full region capacity (20), avoiding over-allocation for
-  // partial transfers.
-  auto& buf = req->data()->at(0).buffer()->data().value();
-  ASSERT_EQ(buf.size(), 15u);
-  EXPECT_EQ(buf[4], 0);
-  EXPECT_EQ(buf[5], 0xAA);
-  EXPECT_EQ(buf[14], 0xAA);
-}
-
 // Verifies that length() correctly computes total payload length for kVmoId buffers larger than
 // 1024 bytes (e.g. MTUs 1514B, 2048B, and jumbo frames).
 TEST_F(FidlRequestMemorySimpleTest, LengthWithLargeVmoTest) {
@@ -420,33 +321,12 @@ TEST_F(FidlRequestMemorySimpleTest, CachedCopyFromWithLargeVmoTest) {
   EXPECT_EQ(dst[1513], 0x5A);
 }
 
-// Verifies that add_data handles near-overflow region offsets without causing out-of-memory dynamic
-// vector allocations.
-TEST_F(FidlRequestMemorySimpleTest, AddDataNearOverflowOffsetNoSize) {
-  usb::FidlRequest req;
-  // Pass an explicit non-zero size (200) with a near-max offset so offset + actual_size overflows
-  // size_t and exercises add_data()'s overflow guard without triggering the inferred-size assert.
-  req.add_data(std::vector<uint8_t>(10, 0), 200, std::numeric_limits<size_t>::max() - 100);
-
-  std::vector<uint8_t> src(10, 0xAA);
-  auto copied = req.CopyTo(0, src.data(), 10, GetMappedCallback());
-  ASSERT_EQ(copied.size(), 1u);
-  EXPECT_EQ(copied[0], 0u);
-}
-
 // Verifies length calculation when a kVmoId buffer has an omitted size field.
 TEST_F(FidlRequestMemorySimpleTest, LengthWithUnresolvedVmoSizeTest) {
   fuchsia_hardware_usb_request::Request request;
-  request.data()
-      .emplace()
-      .emplace_back()
-      .buffer(fuchsia_hardware_usb_request::Buffer::WithVmoId(0))
-      .offset(0);  // size is intentionally omitted
+  request.data().emplace().emplace_back().vmo_id(0).offset(0);  // size is intentionally omitted
   usb::FidlRequest fidl_request(std::move(request));
   EXPECT_EQ(fidl_request.length(), 0u);
 }
-
-INSTANTIATE_TEST_SUITE_P(FidlRequestTests, FidlRequestMemoryTest,
-                         testing::Values(BufferTag::kData, BufferTag::kVmoId));
 
 }  // namespace

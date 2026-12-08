@@ -401,7 +401,7 @@ void UsbAdbDevice::SendQueued() {
         actual_total += (*actual)[i];
       }
 
-      queued_vmo_ids.push_back((*req)->data()->at(0).buffer()->vmo_id().value());
+      queued_vmo_ids.push_back((*req)->data()->at(0).vmo_id().value());
       requests.emplace_back(std::move(*req));
       it->start += actual_total;
     }
@@ -759,10 +759,8 @@ void UsbAdbDevice::TxComplete(std::vector<fendpoint::Completion> completions) {
         usb::FidlRequest req(std::move(completion.request().value()));
         std::optional<uint64_t> completed_vmo_id;
         if (req->data().has_value() && !req->data()->empty() &&
-            req->data()->at(0).buffer().has_value() &&
-            req->data()->at(0).buffer()->Which() ==
-                fuchsia_hardware_usb_request::Buffer::Tag::kVmoId) {
-          completed_vmo_id = req->data()->at(0).buffer()->vmo_id().value();
+            req->data()->at(0).vmo_id().has_value()) {
+          completed_vmo_id = req->data()->at(0).vmo_id().value();
         }
         size_t size = req.length();
         if (status == ZX_OK) {
@@ -1112,8 +1110,7 @@ zx_status_t UsbAdbDevice::InitEndpoint(
 
   // TODO(127854): When we support active pinning of VMOs, adb may want to use VMOs that are not
   // perpetually pinned.
-  auto actual =
-      ep.AddRequests(req_count, vmo_data_size, fuchsia_hardware_usb_request::Buffer::Tag::kVmoId);
+  auto actual = ep.AddRequests(req_count, vmo_data_size);
   if (actual != req_count) {
     zxlogf(ERROR, "Wanted %u requests, only got %zu requests", req_count, actual);
   }

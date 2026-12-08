@@ -562,7 +562,7 @@ TEST_F(ManagedTestFixture, TestInspectMetrics) {
 
   fidl::VectorView<fuchsia_hardware_usb_request::wire::BufferRegion> regions(arena, 1);
   regions[0] = fuchsia_hardware_usb_request::wire::BufferRegion::Builder(arena)
-                   .buffer(fuchsia_hardware_usb_request::wire::Buffer::WithVmoId(arena, 1))
+                   .vmo_id(1)
                    .offset(0)
                    .size(1024)
                    .Build();
@@ -1407,33 +1407,32 @@ TEST_F(UnmanagedTestFixture, UntypedDictionaryMetadataIgnored) {
 
   dut_.RunInEnvironmentTypeContext([](Environment& env) {
     fuchsia_driver_metadata::Dictionary dictionary{{
-        .entries =
-            std::vector<fuchsia_driver_metadata::DictionaryEntry>{
-                {{
-                    .key = "interrupt-moderation-us",
-                    .value = fuchsia_driver_metadata::DictionaryValue::WithInt64(1000),
-                }},
-                {{
-                    .key = "quirk-frame-length-adjustment",
-                    .value = fuchsia_driver_metadata::DictionaryValue::WithInt64(0xa0),
-                }},
-                {{
-                    .key = "gfladj-refclk-lpm-sel-quirk",
-                    .value = fuchsia_driver_metadata::DictionaryValue::WithBoolean(true),
-                }},
-                {{
-                    .key = "interrupt_moderation_us",
-                    .value = fuchsia_driver_metadata::DictionaryValue::WithInt64(1000),
-                }},
-                {{
-                    .key = "quirk_frame_length_adjustment",
-                    .value = fuchsia_driver_metadata::DictionaryValue::WithInt64(0xa0),
-                }},
-                {{
-                    .key = "gfladj_refclk_lpm_sel_quirk",
-                    .value = fuchsia_driver_metadata::DictionaryValue::WithBoolean(true),
-                }},
-            },
+        .entries = std::vector<fuchsia_driver_metadata::DictionaryEntry>{
+            {{
+                .key = "interrupt-moderation-us",
+                .value = fuchsia_driver_metadata::DictionaryValue::WithInt64(1000),
+            }},
+            {{
+                .key = "quirk-frame-length-adjustment",
+                .value = fuchsia_driver_metadata::DictionaryValue::WithInt64(0xa0),
+            }},
+            {{
+                .key = "gfladj-refclk-lpm-sel-quirk",
+                .value = fuchsia_driver_metadata::DictionaryValue::WithBoolean(true),
+            }},
+            {{
+                .key = "interrupt_moderation_us",
+                .value = fuchsia_driver_metadata::DictionaryValue::WithInt64(1000),
+            }},
+            {{
+                .key = "quirk_frame_length_adjustment",
+                .value = fuchsia_driver_metadata::DictionaryValue::WithInt64(0xa0),
+            }},
+            {{
+                .key = "gfladj_refclk_lpm_sel_quirk",
+                .value = fuchsia_driver_metadata::DictionaryValue::WithBoolean(true),
+            }},
+        },
     }};
     env.AddDictionaryMetadata("fuchsia.driver.metadata.Dictionary", std::move(dictionary));
   });

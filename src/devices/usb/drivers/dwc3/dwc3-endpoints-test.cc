@@ -176,7 +176,7 @@ class Dwc3EndpointsTestFixture : public Base {
       std::vector<frequest::BufferRegion> regions;
       if (size > 0) {
         frequest::BufferRegion region;
-        region.buffer(frequest::Buffer::WithVmoId(vmo_id));
+        region.vmo_id(vmo_id);
         region.offset(offset + (size * i));
         region.size(size);
 
@@ -3011,7 +3011,7 @@ TEST_F(Dwc3EndpointsTestBase, ImplicitBufferRegionSize) {
 
   // Queue a request with explicit VMO ID but omitted region size
   frequest::BufferRegion region;
-  region.buffer(frequest::Buffer::WithVmoId(1));
+  region.vmo_id(1);
   region.offset(0);
 
   std::vector<frequest::BufferRegion> regions;
@@ -3059,12 +3059,12 @@ TEST_F(Dwc3EndpointsTestBase, MixedMultiRegionTransfer) {
 
   // Queue a request with [0B, 512B]
   frequest::BufferRegion region1;
-  region1.buffer(frequest::Buffer::WithVmoId(1));
+  region1.vmo_id(1);
   region1.offset(0);
   region1.size(0);
 
   frequest::BufferRegion region2;
-  region2.buffer(frequest::Buffer::WithVmoId(2));
+  region2.vmo_id(2);
   region2.offset(0);
   region2.size(512);
 
@@ -3156,12 +3156,12 @@ TEST_P(Dwc3EndpointsTest, ScatterGatherBulkTransfer) {
 
   // Queue request with multiple non-zero-length regions (512B each).
   frequest::BufferRegion region1;
-  region1.buffer(frequest::Buffer::WithVmoId(1));
+  region1.vmo_id(1);
   region1.offset(0);
   region1.size(512);
 
   frequest::BufferRegion region2;
-  region2.buffer(frequest::Buffer::WithVmoId(2));
+  region2.vmo_id(2);
   region2.offset(0);
   region2.size(512);
 
@@ -3252,12 +3252,12 @@ TEST_P(Dwc3EndpointsTest, ScatterGatherInterruptTransfer) {
   dut_.runtime().RunUntilIdle();
 
   frequest::BufferRegion region1;
-  region1.buffer(frequest::Buffer::WithVmoId(1));
+  region1.vmo_id(1);
   region1.offset(0);
   region1.size(64);
 
   frequest::BufferRegion region2;
-  region2.buffer(frequest::Buffer::WithVmoId(1));
+  region2.vmo_id(1);
   region2.offset(64);
   region2.size(64);
 
@@ -3329,12 +3329,12 @@ TEST_P(Dwc3EndpointsTest, ScatterGatherWithZlp) {
 
   // Total size is 256 + 256 = 512 (multiple of MPS) with short_bit set to true.
   frequest::BufferRegion region1;
-  region1.buffer(frequest::Buffer::WithVmoId(1));
+  region1.vmo_id(1);
   region1.offset(0);
   region1.size(256);
 
   frequest::BufferRegion region2;
-  region2.buffer(frequest::Buffer::WithVmoId(1));
+  region2.vmo_id(1);
   region2.offset(256);
   region2.size(256);
 
@@ -3471,12 +3471,12 @@ TEST_P(Dwc3EndpointsTest, ScatterGatherRollbackOnFifoFull) {
   });
 
   frequest::BufferRegion region1;
-  region1.buffer(frequest::Buffer::WithVmoId(1));
+  region1.vmo_id(1);
   region1.offset(0);
   region1.size(512);
 
   frequest::BufferRegion region2;
-  region2.buffer(frequest::Buffer::WithVmoId(2));
+  region2.vmo_id(2);
   region2.offset(0);
   region2.size(512);
 
@@ -3571,12 +3571,12 @@ TEST_P(Dwc3EndpointsTest, ScatterGatherBulkOutTransfer) {
 
   // Queue request with two regions (200B + 312B = 512B total).
   frequest::BufferRegion region1;
-  region1.buffer(frequest::Buffer::WithVmoId(1));
+  region1.vmo_id(1);
   region1.offset(0);
   region1.size(200);
 
   frequest::BufferRegion region2;
-  region2.buffer(frequest::Buffer::WithVmoId(2));
+  region2.vmo_id(2);
   region2.offset(0);
   region2.size(312);
 
@@ -3672,12 +3672,12 @@ TEST_P(Dwc3EndpointsTest, ScatterGatherBulkOutShortPacketFastForwardsFifo) {
   dut_.runtime().RunUntilIdle();
 
   frequest::BufferRegion region1;
-  region1.buffer(frequest::Buffer::WithVmoId(1));
+  region1.vmo_id(1);
   region1.offset(0);
   region1.size(512);
 
   frequest::BufferRegion region2;
-  region2.buffer(frequest::Buffer::WithVmoId(2));
+  region2.vmo_id(2);
   region2.offset(0);
   region2.size(512);
 
@@ -3794,12 +3794,12 @@ TEST_P(Dwc3EndpointsTest, ScatterGatherBulkOutShortPacketOnTrbBoundaryFastForwar
   dut_.runtime().RunUntilIdle();
 
   frequest::BufferRegion region1;
-  region1.buffer(frequest::Buffer::WithVmoId(1));
+  region1.vmo_id(1);
   region1.offset(0);
   region1.size(200);
 
   frequest::BufferRegion region2;
-  region2.buffer(frequest::Buffer::WithVmoId(2));
+  region2.vmo_id(2);
   region2.offset(0);
   region2.size(312);
 
@@ -3919,7 +3919,7 @@ TEST_P(Dwc3EndpointsTest, ScatterGatherRejectsRequestExceedingTotalFifoCapacity)
   regions.reserve(255);
   for (size_t i = 0; i < 255; ++i) {
     frequest::BufferRegion region;
-    region.buffer(frequest::Buffer::WithVmoId(1));
+    region.vmo_id(1);
     region.offset(0);
     region.size(512);
     regions.push_back(std::move(region));
@@ -4034,12 +4034,12 @@ TEST_P(Dwc3EndpointsTest, ReapTrailingTrbsOnShortPacket) {
   // Queue a 2-region scatter-gather Bulk OUT request, which generates 2 TRBs.
   {
     frequest::BufferRegion region1;
-    region1.buffer(frequest::Buffer::WithVmoId(1));
+    region1.vmo_id(1);
     region1.offset(0);
     region1.size(512);
 
     frequest::BufferRegion region2;
-    region2.buffer(frequest::Buffer::WithVmoId(2));
+    region2.vmo_id(2);
     region2.offset(0);
     region2.size(512);
 
@@ -4138,12 +4138,12 @@ TEST_P(Dwc3EndpointsTest, ShortPacketReapsTrailingTrbsAndExecutesNextRequest) {
   // and Request 2 (512B, generating 1 TRB) in a single batch.
   {
     frequest::BufferRegion region1;
-    region1.buffer(frequest::Buffer::WithVmoId(1));
+    region1.vmo_id(1);
     region1.offset(0);
     region1.size(512);
 
     frequest::BufferRegion region2;
-    region2.buffer(frequest::Buffer::WithVmoId(1));
+    region2.vmo_id(1);
     region2.offset(512);
     region2.size(512);
 
@@ -4159,7 +4159,7 @@ TEST_P(Dwc3EndpointsTest, ShortPacketReapsTrailingTrbsAndExecutesNextRequest) {
     req1.short_(false);
 
     frequest::BufferRegion req2_region;
-    req2_region.buffer(frequest::Buffer::WithVmoId(2));
+    req2_region.vmo_id(2);
     req2_region.offset(0);
     req2_region.size(512);
 
@@ -4293,12 +4293,12 @@ TEST_P(Dwc3EndpointsTest, ShortPacketZeroBytesTransferredReapsTrailingTrbs) {
   // Queue Request 1 (2-region scatter-gather Bulk OUT request -> 2 TRBs).
   {
     frequest::BufferRegion region1;
-    region1.buffer(frequest::Buffer::WithVmoId(1));
+    region1.vmo_id(1);
     region1.offset(0);
     region1.size(512);
 
     frequest::BufferRegion region2;
-    region2.buffer(frequest::Buffer::WithVmoId(2));
+    region2.vmo_id(2);
     region2.offset(0);
     region2.size(512);
 
@@ -4642,7 +4642,7 @@ TEST_F(Dwc3EndpointsTestBase, OngoingBulk_UpdateTransferDoorbellSeesCommittedTrb
   std::vector<frequest::BufferRegion> regions;
   for (uint64_t offset : {0ul, 1024ul, 2048ul}) {
     frequest::BufferRegion region;
-    region.buffer(frequest::Buffer::WithVmoId(1));
+    region.vmo_id(1);
     region.offset(offset);
     region.size(512);
     regions.push_back(std::move(region));
@@ -6760,12 +6760,12 @@ TEST_P(Dwc3EndpointsTest, MultiTrbOutShortPacketCompletesAndRetiresTrailingTrbs)
   dut_.runtime().RunUntilIdle();
 
   frequest::BufferRegion region1;
-  region1.buffer(frequest::Buffer::WithVmoId(1));
+  region1.vmo_id(1);
   region1.offset(0);
   region1.size(512);
 
   frequest::BufferRegion region2;
-  region2.buffer(frequest::Buffer::WithVmoId(2));
+  region2.vmo_id(2);
   region2.offset(0);
   region2.size(512);
 
@@ -7621,40 +7621,24 @@ TEST_F(Dwc3EndpointsTestBase, PendingStallAndCancelCallbacksAbortOnDisableOrBusR
   EXPECT_EQ(completions[0].status, ZX_ERR_IO_NOT_PRESENT);
 }
 
-TEST_F(Dwc3EndpointsTestBase, QueueRequestsValidationRejectsInlineDataAndOverflow) {
+TEST_F(Dwc3EndpointsTestBase, QueueRequestsValidationRejectsOverflow) {
   TriggerConnection();
 
   const uint8_t ep_address = 0x02;
   SetupEndpoint(ep_address, fdescriptor::EndpointType::kBulk, 512);
   RegisterVmo(1, 4096);
 
-  // Batch an inline Buffer::Data request (ZX_ERR_NOT_SUPPORTED) and an OUT request whose region
-  // sizes overflow size_t into an MPS-aligned sum (ZX_ERR_INVALID_ARGS) in a single QueueRequests
-  // call.
+  // Queue an OUT request whose region sizes overflow size_t into an MPS-aligned sum
+  // (ZX_ERR_INVALID_ARGS).
   std::vector<frequest::Request> reqs;
   {
-    frequest::BufferRegion region;
-    region.buffer(frequest::Buffer::WithData(std::vector<uint8_t>(512, 0xAB)));
-    region.offset(0);
-    region.size(512);
-
-    std::vector<frequest::BufferRegion> regions;
-    regions.push_back(std::move(region));
-
-    frequest::Request req;
-    req.data(std::move(regions));
-    req.defer_completion(false);
-    req.information(frequest::RequestInfo::WithBulk(frequest::BulkRequestInfo{}));
-    reqs.push_back(std::move(req));
-  }
-  {
     frequest::BufferRegion r1;
-    r1.buffer(frequest::Buffer::WithVmoId(1));
+    r1.vmo_id(1);
     r1.offset(0);
     r1.size(std::numeric_limits<size_t>::max() - 511);
 
     frequest::BufferRegion r2;
-    r2.buffer(frequest::Buffer::WithVmoId(1));
+    r2.vmo_id(1);
     r2.offset(0);
     r2.size(1024);
 
@@ -7671,10 +7655,9 @@ TEST_F(Dwc3EndpointsTestBase, QueueRequestsValidationRejectsInlineDataAndOverflo
 
   ASSERT_TRUE(ep_client_->QueueRequests({std::move(reqs)}).is_ok());
 
-  std::vector<CompletionResult> completions = event_handler_.WaitForCompletions(2);
-  ASSERT_EQ(completions.size(), 2u);
-  EXPECT_EQ(completions[0].status, ZX_ERR_NOT_SUPPORTED);
-  EXPECT_EQ(completions[1].status, ZX_ERR_INVALID_ARGS);
+  std::vector<CompletionResult> completions = event_handler_.WaitForCompletions(1);
+  ASSERT_EQ(completions.size(), 1u);
+  EXPECT_EQ(completions[0].status, ZX_ERR_INVALID_ARGS);
 }
 
 // Verifies that a Bulk OUT request at a non-MPS-aligned offset crossing a page boundary

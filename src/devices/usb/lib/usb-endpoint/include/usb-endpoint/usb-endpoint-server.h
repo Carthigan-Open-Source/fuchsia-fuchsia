@@ -106,8 +106,7 @@ class EndpointServer : public fidl::Server<fuchsia_hardware_usb_endpoint::Endpoi
   zx::result<std::vector<io_buffer::PhysIter>> get_iter(RequestVariant& req,
                                                         size_t max_length) const;
 
-  zx::result<std::optional<usb::MappedVmo>> GetMapped(
-      const fuchsia_hardware_usb_request::Buffer& buffer) const;
+  zx::result<usb::MappedVmo> GetMapped(fuchsia_hardware_usb_request::VmoId vmo_id) const;
 
   const zx::bti& bti() { return bti_; }
   uint8_t ep_addr() const { return ep_addr_; }

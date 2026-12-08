@@ -64,13 +64,17 @@ zx::result<void*> UsbEpServer::GetBuffer(RequestVariant& req, size_t min_size) {
 
   auto& freq = std::get<usb::FidlRequest>(req);
   if (!freq->data().has_value() || freq->data()->empty()) {
+    fdf::error("{}: Missing data buffer regions", __func__);
     return zx::error(ZX_ERR_INVALID_ARGS);
   }
   if (freq->data()->size() != 1) {
+    fdf::error("{}: Scatter-gather requests with {} regions are not supported", __func__,
+               freq->data()->size());
     return zx::error(ZX_ERR_NOT_SUPPORTED);
   }
-  auto& region = (*freq->data())[0];
-  if (!region.buffer().has_value() || !region.size().has_value()) {
+  const auto& region = (*freq->data())[0];
+  if (!region.vmo_id().has_value() || !region.size().has_value()) {
+    fdf::error("{}: Missing vmo_id or size", __func__);
     return zx::error(ZX_ERR_INVALID_ARGS);
   }
   const uint64_t offset = region.offset().value_or(0);
@@ -79,47 +83,22 @@ zx::result<void*> UsbEpServer::GetBuffer(RequestVariant& req, size_t min_size) {
   if (add_overflow(offset, size, &end)) {
     return zx::error(ZX_ERR_OUT_OF_RANGE);
   }
-
-  const auto buffer_type = region.buffer()->Which();
-  switch (buffer_type) {
-    case fuchsia_hardware_usb_request::Buffer::Tag::kVmoId: {
-      if (!region.buffer()->vmo_id().has_value()) {
-        return zx::error(ZX_ERR_INVALID_ARGS);
-      }
-      auto it = registered_vmos_.find(region.buffer()->vmo_id().value());
-      if (it == registered_vmos_.end()) {
-        fdf::error("Failed to find registered VMO {}", region.buffer()->vmo_id().value());
-        return zx::error(ZX_ERR_NOT_FOUND);
-      }
-      if (offset >= it->second->size || end > it->second->size) {
-        return zx::error(ZX_ERR_OUT_OF_RANGE);
-      }
-      if (size < min_size) {
-        return zx::error(ZX_ERR_BUFFER_TOO_SMALL);
-      }
-      freq.add_shared_context(it->second);
-      return zx::ok(reinterpret_cast<uint8_t*>(it->second->addr) + offset);
-    }
-    case fuchsia_hardware_usb_request::Buffer::Tag::kData: {
-      if (!region.buffer()->data().has_value()) {
-        return zx::error(ZX_ERR_INVALID_ARGS);
-      }
-      auto& data_vec = region.buffer()->data().value();
-      if (end > fuchsia_hardware_usb_request::kMaxTransferSize) {
-        return zx::error(ZX_ERR_OUT_OF_RANGE);
-      }
-      if (size < min_size) {
-        return zx::error(ZX_ERR_BUFFER_TOO_SMALL);
-      }
-      if (data_vec.size() < end) {
-        data_vec.resize(static_cast<size_t>(end));
-      }
-      return zx::ok(data_vec.data() + offset);
-    }
-    default:
-      fdf::error("{}: Unknown buffer type {}", __func__, static_cast<uint32_t>(buffer_type));
-      return zx::error(ZX_ERR_NOT_SUPPORTED);
+  auto it = registered_vmos_.find(region.vmo_id().value());
+  if (it == registered_vmos_.end()) {
+    fdf::error("Failed to find registered VMO {}", region.vmo_id().value());
+    return zx::error(ZX_ERR_NOT_FOUND);
   }
+  if (offset >= it->second->size || end > it->second->size) {
+    fdf::error("Request buffer range [{}, +{}) out of bounds for VMO size {}", offset, size,
+               it->second->size);
+    return zx::error(ZX_ERR_OUT_OF_RANGE);
+  }
+  if (size < min_size) {
+    fdf::error("Request buffer size {} smaller than required min {}", size, min_size);
+    return zx::error(ZX_ERR_BUFFER_TOO_SMALL);
+  }
+  freq.add_shared_context(it->second);
+  return zx::ok(reinterpret_cast<uint8_t*>(it->second->addr) + offset);
 }
 
 std::vector<RequestVariant> UsbEpServer::DrainRequestsLocked() {

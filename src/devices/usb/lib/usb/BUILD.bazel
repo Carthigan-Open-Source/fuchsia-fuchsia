@@ -29,7 +29,6 @@ fx_cc_library(
 fx_cc_library(
     name = "usb-fidl",
     hdrs = [
-        "align.h",
         "include/usb/internal/request-fidl.h",
         "include/usb/request-fidl.h",
     ],
@@ -46,7 +45,6 @@ fx_cc_library(
     deps = [
         ":descriptors",
         "//sdk/fidl/fuchsia.hardware.usb.request:fuchsia.hardware.usb.request_cpp",
-        "//src/devices/lib/io-buffer",
         "//src/lib/ddk",
         "//zircon/system/ulib/zx",
     ],
@@ -56,7 +54,6 @@ fx_cc_library(
 fx_cc_library(
     name = "usb-fidl-dfv2-compat-logging",
     hdrs = [
-        "align.h",
         "include/usb/internal/request-fidl.h",
         "include/usb/request-fidl.h",
     ],
@@ -74,7 +71,6 @@ fx_cc_library(
         ":descriptors",
         "//sdk/fidl/fuchsia.hardware.usb.request:fuchsia.hardware.usb.request_cpp",
         "//sdk/lib/driver/compat/cpp",
-        "//src/devices/lib/io-buffer",
         "//zircon/system/ulib/zx",
     ],
     alwayslink = True,
@@ -83,7 +79,6 @@ fx_cc_library(
 fx_cc_library(
     name = "usb-fidl-syslog",
     hdrs = [
-        "align.h",
         "include/usb/internal/request-fidl.h",
         "include/usb/request-fidl.h",
     ],
@@ -101,7 +96,6 @@ fx_cc_library(
         ":descriptors",
         "//sdk/fidl/fuchsia.hardware.usb.request:fuchsia.hardware.usb.request_cpp",
         "//sdk/lib/syslog/cpp",
-        "//src/devices/lib/io-buffer",
         "//zircon/system/ulib/zx",
     ],
     alwayslink = True,
@@ -110,7 +104,6 @@ fx_cc_library(
 fx_cc_library(
     name = "usb-fidl-sdk",
     hdrs = [
-        "align.h",
         "include/usb/internal/request-fidl.h",
         "include/usb/sdk/request-fidl.h",
     ],
@@ -120,7 +113,6 @@ fx_cc_library(
     visibility = ["//:__subpackages__"],
     deps = [
         ":descriptors",
-        "//src/devices/lib/dma-buffer",
     ] + select({
         "//build/bazel/platforms:is_fuchsia_platform": [
             "//sdk/fidl/fuchsia.hardware.usb.request:fuchsia.hardware.usb.request_cpp",

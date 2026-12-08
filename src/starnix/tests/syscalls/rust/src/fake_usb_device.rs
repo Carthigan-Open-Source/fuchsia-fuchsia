@@ -507,10 +507,7 @@ async fn handle_endpoint_stream(
                             Some(reg) => {
                                 let offset = reg.offset.unwrap_or(0);
                                 let size = reg.size.unwrap_or(0) as usize;
-                                let vmo_id = match reg.buffer {
-                                    Some(fusb_request::Buffer::VmoId(id)) => Some(id),
-                                    _ => None,
-                                };
+                                let vmo_id = reg.vmo_id;
                                 (offset, size, vmo_id)
                             }
                             None => (0, 0, None),

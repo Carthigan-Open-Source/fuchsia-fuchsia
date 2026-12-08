@@ -266,13 +266,11 @@ zx::result<> FakeUsbCdcAcmFunction::Start(fdf::DriverContext context) {
   if (status != ZX_OK)
     return zx::error(status);
 
-  if (bulk_in_ep_.AddRequests(2, kBulkMaxPacket,
-                              fuchsia_hardware_usb_request::Buffer::Tag::kVmoId) != 2) {
+  if (bulk_in_ep_.AddRequests(2, kBulkMaxPacket) != 2) {
     fdf::error("failed to allocate IN requests");
     return zx::error(ZX_ERR_INTERNAL);
   }
-  if (bulk_out_ep_.AddRequests(2, kBulkMaxPacket,
-                               fuchsia_hardware_usb_request::Buffer::Tag::kVmoId) != 2) {
+  if (bulk_out_ep_.AddRequests(2, kBulkMaxPacket) != 2) {
     fdf::error("failed to allocate OUT requests");
     return zx::error(ZX_ERR_INTERNAL);
   }

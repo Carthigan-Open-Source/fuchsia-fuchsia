@@ -251,10 +251,11 @@ zx_status_t Endpoint::ControlRequestAllocationPhase(UsbRequestState* state) {
                       ? std::get<usb::FidlRequest>(*state->context->request).length()
                       : std::get<Request>(*state->context->request).request()->header.length;
   if (length) {
-    auto status = std::visit([&](auto&& req) -> zx_status_t { return req.PhysMap(hci_->bti()); },
-                             *state->context->request);
-    if (status != ZX_OK) {
-      return status;
+    if (std::holds_alternative<Request>(*state->context->request)) {
+      auto status = std::get<Request>(*state->context->request).PhysMap(hci_->bti());
+      if (status != ZX_OK) {
+        return status;
+      }
     }
 
     auto iters = get_iter(*state->context->request, k64KiB);
@@ -404,7 +405,7 @@ void Endpoint::ControlRequestCommit(UsbRequestState* state) {
       auto& fidl_req = std::get<usb::FidlRequest>(*state->context->request);
       if (fidl_req.length() > 0) {
         zx_status_t status =
-            fidl_req.CacheFlushInvalidate([this](const auto& buffer) { return GetMapped(buffer); });
+            fidl_req.CacheFlushInvalidate([this](const auto& vmo_id) { return GetMapped(vmo_id); });
         if (status != ZX_OK) {
           fdf::warn("ControlRequestCommit CacheFlushInvalidate failed: {}",
                     zx_status_get_string(status));
@@ -539,10 +540,11 @@ zx_status_t Endpoint::StartNormalTransaction(UsbRequestState* state, uint8_t int
   size_t packet_count = 0;
 
   // Normal transfer
-  auto status = std::visit([&](auto&& req) -> zx_status_t { return req.PhysMap(hci_->bti()); },
-                           *state->context->request);
-  if (status != ZX_OK) {
-    return status;
+  if (std::holds_alternative<Request>(*state->context->request)) {
+    auto status = std::get<Request>(*state->context->request).PhysMap(hci_->bti());
+    if (status != ZX_OK) {
+      return status;
+    }
   }
   size_t pending_len = std::holds_alternative<usb::FidlRequest>(*state->context->request)
                            ? std::get<usb::FidlRequest>(*state->context->request).length()
@@ -693,7 +695,7 @@ void Endpoint::CommitNormalTransaction(UsbRequestState* state) {
       auto& fidl_req = std::get<usb::FidlRequest>(*state->context->request);
       if (fidl_req.length() > 0) {
         zx_status_t status =
-            fidl_req.CacheFlushInvalidate([this](const auto& buffer) { return GetMapped(buffer); });
+            fidl_req.CacheFlushInvalidate([this](const auto& vmo_id) { return GetMapped(vmo_id); });
         if (status != ZX_OK) {
           fdf::warn("CommitNormalTransaction CacheFlushInvalidate failed: {}",
                     zx_status_get_string(status));

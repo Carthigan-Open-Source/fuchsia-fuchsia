@@ -120,8 +120,7 @@ class EndpointHandler : public fidl::SyncEventHandler<fendpoint::Endpoint> {
         const auto& data = *event.completion()[0].request()->data();
         ASSERT_EQ(data.size(), 1UL);
         ASSERT_EQ(data[0].offset(), 0UL);
-        ASSERT_EQ(data[0].buffer()->Which(), frequest::Buffer::Tag::kVmoId);
-        ASSERT_EQ(data[0].buffer()->vmo_id().value(), 1UL);
+        ASSERT_EQ(data[0].vmo_id().value(), 1UL);
         for (size_t i = 0; i < data_size; i++) {
           ASSERT_EQ(data_ptr[i], static_cast<uint8_t>(i));
         }
@@ -361,7 +360,7 @@ class UsbVirtualBusTest : public testing::Test {
   static void QueueBulkVmoRequest(fidl::SyncClient<fendpoint::Endpoint>& client, uint64_t vmo_id,
                                   size_t size) {
     std::vector<frequest::BufferRegion> buffer;
-    buffer.emplace_back().buffer(frequest::Buffer::WithVmoId(vmo_id)).offset(0).size(size);
+    buffer.emplace_back().vmo_id(vmo_id).offset(0).size(size);
     std::vector<frequest::Request> requests;
     requests.emplace_back(
         std::move(frequest::Request()
@@ -842,10 +841,7 @@ TEST_F(UsbVirtualBusTest, FidlControlRequestTest) {
 
     std::vector<frequest::Request> requests;
     std::vector<frequest::BufferRegion> buffer;
-    buffer.emplace_back()
-        .buffer(frequest::Buffer::WithVmoId(1))
-        .offset(0)
-        .size(sizeof(usb_device_descriptor_t));
+    buffer.emplace_back().vmo_id(1).offset(0).size(sizeof(usb_device_descriptor_t));
     requests.emplace_back(std::move(
         frequest::Request()
             .information(frequest::RequestInfo::WithControl(frequest::ControlRequestInfo().setup(
@@ -883,7 +879,7 @@ TEST_F(UsbVirtualBusTest, FidlOutRequestTest) {
   {
     std::vector<frequest::Request> requests;
     std::vector<frequest::BufferRegion> buffer;
-    buffer.emplace_back().buffer(frequest::Buffer::WithVmoId(1)).offset(0).size(kDataSize);
+    buffer.emplace_back().vmo_id(1).offset(0).size(kDataSize);
     requests.emplace_back(
         std::move(frequest::Request()
                       .information(frequest::RequestInfo::WithBulk(frequest::BulkRequestInfo()))
@@ -901,7 +897,7 @@ TEST_F(UsbVirtualBusTest, FidlOutRequestTest) {
   {
     std::vector<frequest::Request> requests;
     std::vector<frequest::BufferRegion> buffer;
-    buffer.emplace_back().buffer(frequest::Buffer::WithVmoId(1)).offset(0).size(kDataSize);
+    buffer.emplace_back().vmo_id(1).offset(0).size(kDataSize);
     requests.emplace_back(
         std::move(frequest::Request()
                       .information(frequest::RequestInfo::WithBulk(frequest::BulkRequestInfo()))
@@ -933,7 +929,7 @@ TEST_F(UsbVirtualBusTest, FidlInRequestTest) {
   {
     std::vector<frequest::Request> requests;
     std::vector<frequest::BufferRegion> buffer;
-    buffer.emplace_back().buffer(frequest::Buffer::WithVmoId(1)).offset(0).size(kDataSize);
+    buffer.emplace_back().vmo_id(1).offset(0).size(kDataSize);
     requests.emplace_back(
         std::move(frequest::Request()
                       .information(frequest::RequestInfo::WithBulk(frequest::BulkRequestInfo()))
@@ -950,7 +946,7 @@ TEST_F(UsbVirtualBusTest, FidlInRequestTest) {
   {
     std::vector<frequest::Request> requests;
     std::vector<frequest::BufferRegion> buffer;
-    buffer.emplace_back().buffer(frequest::Buffer::WithVmoId(1)).offset(0).size(kDataSize);
+    buffer.emplace_back().vmo_id(1).offset(0).size(kDataSize);
     requests.emplace_back(
         std::move(frequest::Request()
                       .information(frequest::RequestInfo::WithBulk(frequest::BulkRequestInfo()))
@@ -985,7 +981,7 @@ TEST_F(UsbVirtualBusTest, FidlOutRequestUnderflowTransferTest) {
   {
     std::vector<frequest::Request> requests;
     std::vector<frequest::BufferRegion> buffer;
-    buffer.emplace_back().buffer(frequest::Buffer::WithVmoId(1)).offset(0).size(kDeviceDataSize);
+    buffer.emplace_back().vmo_id(1).offset(0).size(kDeviceDataSize);
     requests.emplace_back(
         std::move(frequest::Request()
                       .information(frequest::RequestInfo::WithBulk(frequest::BulkRequestInfo()))
@@ -1003,7 +999,7 @@ TEST_F(UsbVirtualBusTest, FidlOutRequestUnderflowTransferTest) {
   {
     std::vector<frequest::Request> requests;
     std::vector<frequest::BufferRegion> buffer;
-    buffer.emplace_back().buffer(frequest::Buffer::WithVmoId(1)).offset(0).size(kHostDataSize);
+    buffer.emplace_back().vmo_id(1).offset(0).size(kHostDataSize);
     requests.emplace_back(
         std::move(frequest::Request()
                       .information(frequest::RequestInfo::WithBulk(frequest::BulkRequestInfo()))
@@ -1037,7 +1033,7 @@ TEST_F(UsbVirtualBusTest, FidlInRequestShortTransferTest) {
   {
     std::vector<frequest::Request> requests;
     std::vector<frequest::BufferRegion> buffer;
-    buffer.emplace_back().buffer(frequest::Buffer::WithVmoId(1)).offset(0).size(kHostDataSize);
+    buffer.emplace_back().vmo_id(1).offset(0).size(kHostDataSize);
     requests.emplace_back(
         std::move(frequest::Request()
                       .information(frequest::RequestInfo::WithBulk(frequest::BulkRequestInfo()))
@@ -1054,7 +1050,7 @@ TEST_F(UsbVirtualBusTest, FidlInRequestShortTransferTest) {
   {
     std::vector<frequest::Request> requests;
     std::vector<frequest::BufferRegion> buffer;
-    buffer.emplace_back().buffer(frequest::Buffer::WithVmoId(1)).offset(0).size(kDeviceDataSize);
+    buffer.emplace_back().vmo_id(1).offset(0).size(kDeviceDataSize);
     requests.emplace_back(
         std::move(frequest::Request()
                       .information(frequest::RequestInfo::WithBulk(frequest::BulkRequestInfo()))
@@ -1089,7 +1085,7 @@ TEST_F(UsbVirtualBusTest, FidlInRequestOverrunTest) {
   {
     std::vector<frequest::Request> requests;
     std::vector<frequest::BufferRegion> buffer;
-    buffer.emplace_back().buffer(frequest::Buffer::WithVmoId(1)).offset(0).size(kHostDataSize);
+    buffer.emplace_back().vmo_id(1).offset(0).size(kHostDataSize);
     requests.emplace_back(
         std::move(frequest::Request()
                       .information(frequest::RequestInfo::WithBulk(frequest::BulkRequestInfo()))
@@ -1106,7 +1102,7 @@ TEST_F(UsbVirtualBusTest, FidlInRequestOverrunTest) {
   {
     std::vector<frequest::Request> requests;
     std::vector<frequest::BufferRegion> buffer;
-    buffer.emplace_back().buffer(frequest::Buffer::WithVmoId(1)).offset(0).size(kDeviceDataSize);
+    buffer.emplace_back().vmo_id(1).offset(0).size(kDeviceDataSize);
     requests.emplace_back(
         std::move(frequest::Request()
                       .information(frequest::RequestInfo::WithBulk(frequest::BulkRequestInfo()))
@@ -1149,7 +1145,7 @@ TEST_F(UsbVirtualBusTest, FidlOutRequestMultipleDeviceRequestsTest) {
   {
     std::vector<frequest::Request> requests;
     std::vector<frequest::BufferRegion> buffer;
-    buffer.emplace_back().buffer(frequest::Buffer::WithVmoId(1)).offset(0).size(kHostDataSize);
+    buffer.emplace_back().vmo_id(1).offset(0).size(kHostDataSize);
     requests.emplace_back(
         std::move(frequest::Request()
                       .information(frequest::RequestInfo::WithBulk(frequest::BulkRequestInfo()))
@@ -1168,10 +1164,7 @@ TEST_F(UsbVirtualBusTest, FidlOutRequestMultipleDeviceRequestsTest) {
   for (size_t i = 0; i < 2; i++) {
     std::vector<frequest::Request> requests;
     std::vector<frequest::BufferRegion> buffer;
-    buffer.emplace_back()
-        .buffer(frequest::Buffer::WithVmoId(i + 1))
-        .offset(0)
-        .size(kDeviceDataSize);
+    buffer.emplace_back().vmo_id(i + 1).offset(0).size(kDeviceDataSize);
     requests.emplace_back(
         std::move(frequest::Request()
                       .information(frequest::RequestInfo::WithBulk(frequest::BulkRequestInfo()))
@@ -1210,7 +1203,7 @@ TEST_F(UsbVirtualBusTest, FidlInRequestMultipleDeviceRequestsTest) {
   {
     std::vector<frequest::Request> requests;
     std::vector<frequest::BufferRegion> buffer;
-    buffer.emplace_back().buffer(frequest::Buffer::WithVmoId(1)).offset(0).size(kHostDataSize);
+    buffer.emplace_back().vmo_id(1).offset(0).size(kHostDataSize);
     requests.emplace_back(
         std::move(frequest::Request()
                       .information(frequest::RequestInfo::WithBulk(frequest::BulkRequestInfo()))
@@ -1234,10 +1227,7 @@ TEST_F(UsbVirtualBusTest, FidlInRequestMultipleDeviceRequestsTest) {
   for (size_t i = 0; i < 2; i++) {
     std::vector<frequest::Request> requests;
     std::vector<frequest::BufferRegion> buffer;
-    buffer.emplace_back()
-        .buffer(frequest::Buffer::WithVmoId(i + 1))
-        .offset(0)
-        .size(kDataTransferSize[i]);
+    buffer.emplace_back().vmo_id(i + 1).offset(0).size(kDataTransferSize[i]);
     requests.emplace_back(
         std::move(frequest::Request()
                       .information(frequest::RequestInfo::WithBulk(frequest::BulkRequestInfo()))
@@ -1299,7 +1289,7 @@ TEST_F(UsbVirtualBusTest, QueueNormalRequestBeforeConnectedTest) {
   {
     std::vector<frequest::Request> requests;
     std::vector<frequest::BufferRegion> buffer;
-    buffer.emplace_back().buffer(frequest::Buffer::WithVmoId(1)).offset(0).size(kDataSize);
+    buffer.emplace_back().vmo_id(1).offset(0).size(kDataSize);
     requests.emplace_back(
         std::move(frequest::Request()
                       .information(frequest::RequestInfo::WithBulk(frequest::BulkRequestInfo()))
@@ -1366,7 +1356,7 @@ TEST_F(UsbVirtualBusTest, UnexpectedDisconnectDuringHostNormalTest) {
   {
     std::vector<frequest::Request> requests;
     std::vector<frequest::BufferRegion> buffer;
-    buffer.emplace_back().buffer(frequest::Buffer::WithVmoId(1)).offset(0).size(kDataSize);
+    buffer.emplace_back().vmo_id(1).offset(0).size(kDataSize);
     requests.emplace_back(
         std::move(frequest::Request()
                       .information(frequest::RequestInfo::WithBulk(frequest::BulkRequestInfo()))
@@ -1401,7 +1391,7 @@ TEST_F(UsbVirtualBusTest, UnexpectedDisconnectDuringDeviceNormalTest) {
   {
     std::vector<frequest::Request> requests;
     std::vector<frequest::BufferRegion> buffer;
-    buffer.emplace_back().buffer(frequest::Buffer::WithVmoId(1)).offset(0).size(kDataSize);
+    buffer.emplace_back().vmo_id(1).offset(0).size(kDataSize);
     requests.emplace_back(
         std::move(frequest::Request()
                       .information(frequest::RequestInfo::WithBulk(frequest::BulkRequestInfo()))
@@ -1473,7 +1463,7 @@ TEST_F(UsbVirtualBusTest, EndpointBufferValidationAndOffsetTest) {
   // Out-of-bounds VMO offset + size is rejected with ZX_ERR_OUT_OF_RANGE.
   {
     std::vector<frequest::BufferRegion> bad_buffer;
-    bad_buffer.emplace_back().buffer(frequest::Buffer::WithVmoId(1)).offset(4096).size(16);
+    bad_buffer.emplace_back().vmo_id(1).offset(4096).size(16);
     std::vector<frequest::Request> bad_requests;
     bad_requests.emplace_back(
         std::move(frequest::Request()
@@ -1492,7 +1482,7 @@ TEST_F(UsbVirtualBusTest, EndpointBufferValidationAndOffsetTest) {
   {
     std::vector<frequest::BufferRegion> overflow_buffer;
     overflow_buffer.emplace_back()
-        .buffer(frequest::Buffer::WithVmoId(1))
+        .vmo_id(1)
         .offset(std::numeric_limits<uint64_t>::max() - 8)
         .size(16);
     std::vector<frequest::Request> overflow_requests;
@@ -1512,8 +1502,8 @@ TEST_F(UsbVirtualBusTest, EndpointBufferValidationAndOffsetTest) {
   // Multi-region requests are rejected with ZX_ERR_NOT_SUPPORTED.
   {
     std::vector<frequest::BufferRegion> multi_buffer;
-    multi_buffer.emplace_back().buffer(frequest::Buffer::WithVmoId(1)).offset(0).size(8);
-    multi_buffer.emplace_back().buffer(frequest::Buffer::WithVmoId(1)).offset(8).size(8);
+    multi_buffer.emplace_back().vmo_id(1).offset(0).size(8);
+    multi_buffer.emplace_back().vmo_id(1).offset(8).size(8);
     std::vector<frequest::Request> multi_requests;
     multi_requests.emplace_back(
         std::move(frequest::Request()
@@ -1536,7 +1526,7 @@ TEST_F(UsbVirtualBusTest, EndpointBufferValidationAndOffsetTest) {
       (*host_ptr)[i] = static_cast<uint8_t>(i);
     }
     std::vector<frequest::BufferRegion> host_buf;
-    host_buf.emplace_back().buffer(frequest::Buffer::WithVmoId(1)).offset(0).size(kMaxPacketSize);
+    host_buf.emplace_back().vmo_id(1).offset(0).size(kMaxPacketSize);
     std::vector<frequest::Request> host_reqs;
     host_reqs.emplace_back(
         std::move(frequest::Request()
@@ -1545,10 +1535,7 @@ TEST_F(UsbVirtualBusTest, EndpointBufferValidationAndOffsetTest) {
     ASSERT_TRUE(host_ep->QueueRequests(std::move(host_reqs)).is_ok());
 
     std::vector<frequest::BufferRegion> dev_buf;
-    dev_buf.emplace_back()
-        .buffer(frequest::Buffer::WithVmoId(1))
-        .offset(kOffset)
-        .size(kMaxPacketSize);
+    dev_buf.emplace_back().vmo_id(1).offset(kOffset).size(kMaxPacketSize);
     std::vector<frequest::Request> dev_reqs;
     dev_reqs.emplace_back(
         std::move(frequest::Request()
@@ -1568,7 +1555,7 @@ TEST_F(UsbVirtualBusTest, EndpointBufferValidationAndOffsetTest) {
   // A zero-length transfer completes cleanly.
   {
     std::vector<frequest::BufferRegion> host_buf;
-    host_buf.emplace_back().buffer(frequest::Buffer::WithVmoId(1)).offset(0).size(0);
+    host_buf.emplace_back().vmo_id(1).offset(0).size(0);
     std::vector<frequest::Request> host_reqs;
     host_reqs.emplace_back(
         std::move(frequest::Request()
@@ -1577,7 +1564,7 @@ TEST_F(UsbVirtualBusTest, EndpointBufferValidationAndOffsetTest) {
     ASSERT_TRUE(host_ep->QueueRequests(std::move(host_reqs)).is_ok());
 
     std::vector<frequest::BufferRegion> dev_buf;
-    dev_buf.emplace_back().buffer(frequest::Buffer::WithVmoId(1)).offset(0).size(0);
+    dev_buf.emplace_back().vmo_id(1).offset(0).size(0);
     std::vector<frequest::Request> dev_reqs;
     dev_reqs.emplace_back(
         std::move(frequest::Request()
@@ -1656,10 +1643,7 @@ TEST_F(UsbVirtualBusTest, FidlControlNonZeroOffsetTest) {
   memset(*data_ptr, 0, kVmoSize);
 
   std::vector<frequest::BufferRegion> buffer;
-  buffer.emplace_back()
-      .buffer(frequest::Buffer::WithVmoId(1))
-      .offset(kOffset)
-      .size(sizeof(usb_device_descriptor_t));
+  buffer.emplace_back().vmo_id(1).offset(kOffset).size(sizeof(usb_device_descriptor_t));
   std::vector<frequest::Request> requests;
   requests.emplace_back(std::move(
       frequest::Request()
@@ -1708,7 +1692,7 @@ TEST_F(UsbVirtualBusTest, FidlControlOutNonZeroOffsetTest) {
   }
 
   std::vector<frequest::BufferRegion> buffer;
-  buffer.emplace_back().buffer(frequest::Buffer::WithVmoId(1)).offset(kOffset).size(kPayloadSize);
+  buffer.emplace_back().vmo_id(1).offset(kOffset).size(kPayloadSize);
   std::vector<frequest::Request> requests;
   requests.emplace_back(std::move(
       frequest::Request()
@@ -1792,23 +1776,23 @@ TEST_F(UsbVirtualBusTest, FidlControlValidationErrorsTest) {
   }
   {
     std::vector<frequest::BufferRegion> multi(2);
-    multi[0].buffer(frequest::Buffer::WithVmoId(1)).offset(0).size(4);
-    multi[1].buffer(frequest::Buffer::WithVmoId(2)).offset(0).size(4);
+    multi[0].vmo_id(1).offset(0).size(4);
+    multi[1].vmo_id(2).offset(0).size(4);
     submit_control(kVendorDeviceOut, 8, std::move(multi), false, ZX_ERR_NOT_SUPPORTED);
   }
   {
     std::vector<frequest::BufferRegion> oob_offset(1);
-    oob_offset[0].buffer(frequest::Buffer::WithVmoId(1)).offset(kVmoSize).size(0);
+    oob_offset[0].vmo_id(1).offset(kVmoSize).size(0);
     submit_control(kVendorDeviceOut, 8, std::move(oob_offset), false, ZX_ERR_OUT_OF_RANGE);
   }
   {
     std::vector<frequest::BufferRegion> overflow(1);
-    overflow[0].buffer(frequest::Buffer::WithVmoId(1)).offset(28).size(8);
+    overflow[0].vmo_id(1).offset(28).size(8);
     submit_control(kVendorDeviceOut, 8, std::move(overflow), false, ZX_ERR_OUT_OF_RANGE);
   }
   {
     std::vector<frequest::BufferRegion> undersized(1);
-    undersized[0].buffer(frequest::Buffer::WithVmoId(1)).offset(0).size(4);
+    undersized[0].vmo_id(1).offset(0).size(4);
     submit_control(kVendorDeviceOut, 8, std::move(undersized), false, ZX_ERR_BUFFER_TOO_SMALL);
   }
 
@@ -1817,7 +1801,7 @@ TEST_F(UsbVirtualBusTest, FidlControlValidationErrorsTest) {
   submit_control(kStandardDeviceIn, 8, std::nullopt, true, ZX_ERR_INVALID_ARGS);
   {
     std::vector<frequest::BufferRegion> undersized(1);
-    undersized[0].buffer(frequest::Buffer::WithVmoId(1)).offset(0).size(4);
+    undersized[0].vmo_id(1).offset(0).size(4);
     submit_control(kStandardDeviceIn, 8, std::move(undersized), true, ZX_ERR_BUFFER_TOO_SMALL);
   }
   submit_control(kStandardDeviceIn, 0, std::nullopt, true, ZX_OK, 0);
@@ -2099,7 +2083,7 @@ TEST_F(UsbVirtualBusTest, RegisterClientProvidedVmoSharedLoopbackTest) {
   auto queue_vmo_req = [](fidl::SyncClient<fendpoint::Endpoint>& ep, uint64_t vmo_id, size_t size) {
     std::vector<frequest::Request> requests;
     std::vector<frequest::BufferRegion> buffer;
-    buffer.emplace_back().buffer(frequest::Buffer::WithVmoId(vmo_id)).offset(0).size(size);
+    buffer.emplace_back().vmo_id(vmo_id).offset(0).size(size);
     requests.emplace_back(
         std::move(frequest::Request()
                       .information(frequest::RequestInfo::WithBulk(frequest::BulkRequestInfo()))
@@ -2313,7 +2297,7 @@ TEST_F(UsbVirtualBusTest, StaleEp0ControlCompletionDoesNotAffectReboundClientTes
 
   {
     std::vector<frequest::BufferRegion> buffer;
-    buffer.emplace_back().buffer(frequest::Buffer::WithVmoId(1)).offset(0).size(kDataSize);
+    buffer.emplace_back().vmo_id(1).offset(0).size(kDataSize);
     std::vector<frequest::Request> requests;
     requests.emplace_back(std::move(
         frequest::Request()

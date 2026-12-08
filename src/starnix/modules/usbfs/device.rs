@@ -801,10 +801,7 @@ fn clear_halt_setup(ep_addr: u8) -> fusb_descriptor::UsbSetup {
 
 /// Returns the ID of the VMO used by the request of `completion`, if known.
 fn completion_vmo_id(completion: &fusb_endpoint::Completion) -> Option<u64> {
-    match completion.request.as_ref()?.data.as_ref()?.first()?.buffer {
-        Some(fusb_request::Buffer::VmoId(id)) => Some(id),
-        _ => None,
-    }
+    completion.request.as_ref()?.data.as_ref()?.first()?.vmo_id
 }
 
 /// State of an endpoint protected by its transfer lock.
@@ -1392,7 +1389,7 @@ impl UsbEndpointClient {
     ) -> PartialTransfer<usize> {
         let request = fusb_request::Request {
             data: Some(vec![fusb_request::BufferRegion {
-                buffer: Some(fusb_request::Buffer::VmoId(transfer.vmo_id)),
+                vmo_id: Some(transfer.vmo_id),
                 offset: Some(0),
                 size: Some(len as u64),
                 ..Default::default()
@@ -1409,7 +1406,7 @@ impl UsbEndpointClient {
             if let Some(error) = Self::cancellation_error_locked(&state, cancel, expected_reset) {
                 return PartialTransfer::failed(0, error);
             }
-            if let Err(e) = self.proxy.queue_requests(vec![request]) {
+            if let Err(e) = self.proxy.queue_requests(&[request]) {
                 drop(state);
                 return PartialTransfer::failed(0, self.channel_error(&e));
             }

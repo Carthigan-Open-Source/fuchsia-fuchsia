@@ -1124,8 +1124,7 @@ zx_status_t UsbAudioStream::StartRequests() {
     return status;
   }
 
-  auto actual = ep_.AddRequests(MAX_OUTSTANDING_REQ, ifc_->max_req_size(),
-                                fuchsia_hardware_usb_request::Buffer::Tag::kVmoId);
+  auto actual = ep_.AddRequests(MAX_OUTSTANDING_REQ, ifc_->max_req_size());
   if (actual == 0) {
     zxlogf(ERROR, "Could not add any requests!");
     return ZX_ERR_INTERNAL;

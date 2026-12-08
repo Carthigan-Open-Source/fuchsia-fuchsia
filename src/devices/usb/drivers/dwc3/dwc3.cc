@@ -2074,23 +2074,6 @@ void Dwc3::EpServer::QueueRequests(QueueRequestsRequest& request,
   for (auto& req : request.req()) {
     usb::FidlRequest freq{std::move(req)};
 
-    if (freq->data().has_value()) {
-      bool unsupported_buffer = false;
-      for (const auto& region : *freq->data()) {
-        if (region.buffer().has_value() &&
-            region.buffer()->Which() != fuchsia_hardware_usb_request::Buffer::Tag::kVmoId) {
-          unsupported_buffer = true;
-          break;
-        }
-      }
-      if (unsupported_buffer) {
-        fdf::error("Dwc3: ep({}) only supports registered VMO buffers", uep_->ep.ep_num);
-        RequestComplete(ZX_ERR_NOT_SUPPORTED, 0, std::move(freq), /*send_now=*/false);
-        rejected = true;
-        continue;
-      }
-    }
-
     if (uep_->ep.IsOutput()) {
       // Dig the total length out of the request data blocks.
       size_t length = 0;

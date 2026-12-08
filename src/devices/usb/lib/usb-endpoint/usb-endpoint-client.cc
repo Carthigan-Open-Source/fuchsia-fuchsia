@@ -10,24 +10,6 @@
 
 namespace usb::internal {
 
-namespace {
-
-zx::result<std::optional<uint64_t>> GetMappedKey(
-    const fuchsia_hardware_usb_request::Buffer& buffer) {
-  switch (buffer.Which()) {
-    case fuchsia_hardware_usb_request::Buffer::Tag::kVmoId:
-      return zx::ok(buffer.vmo_id().value());
-    case fuchsia_hardware_usb_request::Buffer::Tag::kData:
-      // Is not unmapped at this point.
-      return zx::ok(std::nullopt);
-    default:
-      FDF_LOG(ERROR, "Unrecognized buffer type %lu", static_cast<unsigned long>(buffer.Which()));
-      return zx::error(ZX_ERR_INTERNAL);
-  }
-}
-
-}  // namespace
-
 EndpointClientBase::~EndpointClientBase() {
   std::map<uint64_t, usb::MappedVmo> vmo_mapped_addrs;
   {
@@ -51,15 +33,11 @@ EndpointClientBase::~EndpointClientBase() {
 }
 
 zx_status_t EndpointClientBase::Unmap(const fuchsia_hardware_usb_request::BufferRegion& buffer) {
-  auto key = GetMappedKey(*buffer.buffer());
-  if (key.is_error()) {
-    return key.error_value();
-  }
-  if (!key.value()) {
-    return ZX_OK;
+  if (!buffer.vmo_id().has_value()) {
+    return ZX_ERR_INVALID_ARGS;
   }
 
-  auto node = vmo_mapped_addrs_.extract(*key.value());
+  auto node = vmo_mapped_addrs_.extract(*buffer.vmo_id());
   if (node.empty()) {
     return ZX_OK;
   }
@@ -73,19 +51,8 @@ zx_status_t EndpointClientBase::Unmap(const fuchsia_hardware_usb_request::Buffer
   return ZX_OK;
 }
 
-size_t EndpointClientBase::AddRequests(size_t req_count, size_t size,
-                                       fuchsia_hardware_usb_request::Buffer::Tag type) {
-  switch (type) {
-    case fuchsia_hardware_usb_request::Buffer::Tag::kVmoId:
-      return RegisterVmos(req_count, size);
-    case fuchsia_hardware_usb_request::Buffer::Tag::kData:
-      for (size_t i = 0; i < req_count; i++) {
-        free_reqs_.Add(std::move(usb::FidlRequest(ep_type_).add_data(std::vector<uint8_t>(size))));
-      }
-      return req_count;
-    default:
-      return 0;
-  }
+size_t EndpointClientBase::AddRequests(size_t req_count, size_t size) {
+  return RegisterVmos(req_count, size);
 }
 
 fidl::OneWayStatus EndpointClientBase::QueueRequests(
@@ -135,8 +102,8 @@ zx_status_t EndpointClientBase::DeleteRequest(usb::FidlRequest&& request) {
       ret_status = status;
     }
 
-    if (d.buffer()->Which() == fuchsia_hardware_usb_request::Buffer::Tag::kVmoId) {
-      vmo_ids.push_back(d.buffer()->vmo_id().value());
+    if (d.vmo_id().has_value()) {
+      vmo_ids.push_back(*d.vmo_id());
     }
   }
 
@@ -240,17 +207,13 @@ size_t EndpointClientBase::RegisterVmos(size_t vmo_count, size_t vmo_size) {
   return actual;
 }
 
-zx::result<std::optional<usb::MappedVmo>> EndpointClientBase::get_mapped(
-    const fuchsia_hardware_usb_request::Buffer& buffer) {
-  auto key = GetMappedKey(buffer);
-  if (key.is_error()) {
-    return zx::error(key.error_value());
+zx::result<usb::MappedVmo> EndpointClientBase::get_mapped(
+    fuchsia_hardware_usb_request::VmoId vmo_id) {
+  auto it = vmo_mapped_addrs_.find(vmo_id);
+  if (it == vmo_mapped_addrs_.end()) {
+    return zx::error(ZX_ERR_NOT_FOUND);
   }
-  if (!key.value()) {
-    return zx::ok(std::nullopt);
-  }
-
-  return zx::ok(vmo_mapped_addrs_.at(*key.value()));
+  return zx::ok(it->second);
 }
 
 }  // namespace usb::internal

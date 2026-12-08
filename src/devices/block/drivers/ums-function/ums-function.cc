@@ -185,7 +185,7 @@ void UmsFunction::InEpCallback(std::vector<fendpoint::Completion> completion) {
   in_ep_pending_--;
 
   // Identify if this is a CSW or Data IN completion by comparing the VMO ID.
-  if (completion[0].request()->data()->at(0).buffer()->vmo_id().value() == csw_vmo_id_) {
+  if (completion[0].request()->data()->at(0).vmo_id().value() == csw_vmo_id_) {
     csw_req_.emplace(std::move(*completion[0].request()));
     csw_in_flight_ = false;
 
@@ -212,7 +212,7 @@ void UmsFunction::OutEpCallback(std::vector<fendpoint::Completion> completion) {
   out_ep_pending_--;
 
   // Identify if this is a CBW or Data OUT completion by comparing the VMO ID.
-  if (completion[0].request()->data()->at(0).buffer()->vmo_id().value() == cbw_vmo_id_) {
+  if (completion[0].request()->data()->at(0).vmo_id().value() == cbw_vmo_id_) {
     cbw_req_.emplace(std::move(*completion[0].request()));
     CbwComplete(std::move(completion[0]));
   } else {
@@ -886,35 +886,35 @@ zx_status_t UmsFunction::Init(fdf::DriverContext& context) {
     CheckStopComplete();
   });
 
-  size_t actual = out_ep_.AddRequests(1, kBulkMaxPacket, frequest::Buffer::Tag::kVmoId);
+  size_t actual = out_ep_.AddRequests(1, kBulkMaxPacket);
   if (actual != 1) {
     fdf::error("Failed to allocate CBW request");
     return ZX_ERR_INTERNAL;
   }
   cbw_req_.emplace(*out_ep_.GetRequest());
-  cbw_vmo_id_ = (*cbw_req_)->data()->at(0).buffer()->vmo_id().value();
+  cbw_vmo_id_ = (*cbw_req_)->data()->at(0).vmo_id().value();
 
-  actual = in_ep_.AddRequests(1, kDataReqSize, frequest::Buffer::Tag::kVmoId);
+  actual = in_ep_.AddRequests(1, kDataReqSize);
   if (actual != 1) {
     fdf::error("Failed to allocate in-data request");
     return ZX_ERR_INTERNAL;
   }
   data_in_req_.emplace(*in_ep_.GetRequest());
 
-  actual = out_ep_.AddRequests(1, kDataReqSize, frequest::Buffer::Tag::kVmoId);
+  actual = out_ep_.AddRequests(1, kDataReqSize);
   if (actual != 1) {
     fdf::error("Failed to allocate out-data request");
     return ZX_ERR_INTERNAL;
   }
   data_out_req_.emplace(*out_ep_.GetRequest());
 
-  actual = in_ep_.AddRequests(1, kBulkMaxPacket, frequest::Buffer::Tag::kVmoId);
+  actual = in_ep_.AddRequests(1, kBulkMaxPacket);
   if (actual != 1) {
     fdf::error("Failed to allocate CSW request");
     return ZX_ERR_INTERNAL;
   }
   csw_req_.emplace(*in_ep_.GetRequest());
-  csw_vmo_id_ = (*csw_req_)->data()->at(0).buffer()->vmo_id().value();
+  csw_vmo_id_ = (*csw_req_)->data()->at(0).vmo_id().value();
 
   // create and map a VMO
   if (!vmo_.is_valid()) {

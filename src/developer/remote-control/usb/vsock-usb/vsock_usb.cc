@@ -146,14 +146,12 @@ zx::result<> VsockUsb::Start(fdf::DriverContext context) {
     return zx::error(status);
   }
 
-  auto actual = bulk_in_ep_.AddRequests(kRequestPoolSize, kMtu,
-                                        fuchsia_hardware_usb_request::Buffer::Tag::kVmoId);
+  auto actual = bulk_in_ep_.AddRequests(kRequestPoolSize, kMtu);
   if (actual != kRequestPoolSize) {
     FDF_SLOG(ERROR, "Could not allocate all requests for IN endpoint",
              KV("wanted", kRequestPoolSize), KV("got", actual));
   }
-  actual = bulk_out_ep_.AddRequests(kRequestPoolSize, kMtu,
-                                    fuchsia_hardware_usb_request::Buffer::Tag::kVmoId);
+  actual = bulk_out_ep_.AddRequests(kRequestPoolSize, kMtu);
   if (actual != kRequestPoolSize) {
     FDF_SLOG(ERROR, "Could not allocate all requests for OUT endpoint",
              KV("wanted", kRequestPoolSize), KV("got", actual));

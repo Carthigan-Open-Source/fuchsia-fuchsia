@@ -233,8 +233,7 @@ zx::result<> FakeUsbAx88179Function::Start(fdf::DriverContext context) {
     return zx::error(status);
   }
 
-  size_t actual =
-      intr_ep_.AddRequests(1, INTR_MAX_PACKET, fuchsia_hardware_usb_request::Buffer::Tag::kVmoId);
+  size_t actual = intr_ep_.AddRequests(1, INTR_MAX_PACKET);
   if (actual != 1) {
     fdf::error("Could not allocate endpoint request");
     return zx::error(ZX_ERR_INTERNAL);

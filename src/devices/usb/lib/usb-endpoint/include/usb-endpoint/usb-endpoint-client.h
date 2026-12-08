@@ -11,6 +11,7 @@
 
 #include <condition_variable>
 #include <cstddef>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -43,11 +44,10 @@ class EndpointClientBase {
   fidl::SharedClient<fuchsia_hardware_usb_endpoint::Endpoint>& client() { return client_; }
 
   // Helper functions that manage access to the request pool. Buffer regions of a request will be
-  // mapped upon addition to the pool. If mapping upon addition is not desired, one may use
-  // fuchsia_hardware_usb_request::Buffer::Tag::kData types or manage its own requests (i.e. not
-  // using a pool). Note that all functions specified in EndpointClient expect that the requests
-  // have been previously mapped and the mapped addresses are saved and managed by EndpointClient.
-  size_t AddRequests(size_t req_count, size_t size, fuchsia_hardware_usb_request::Buffer::Tag type);
+  // mapped upon addition to the pool. Note that all functions specified in EndpointClient expect
+  // that the requests have been previously mapped and the mapped addresses are saved and managed
+  // by EndpointClient.
+  size_t AddRequests(size_t req_count, size_t size);
   std::optional<usb::FidlRequest> GetRequest() { return free_reqs_.Get(); }
   void PutRequest(usb::FidlRequest&& request) { free_reqs_.Put(std::move(request)); }
 
@@ -106,15 +106,15 @@ class EndpointClientBase {
   std::mutex& mutex() __TA_RETURN_CAPABILITY(mutex_) { return mutex_; }
 
   constexpr auto GetMapped() {
-    return [this](const fuchsia_hardware_usb_request::Buffer& buffer) {
+    return [this](fuchsia_hardware_usb_request::VmoId vmo_id) {
       std::lock_guard<std::mutex> _(mutex_);
-      return get_mapped(buffer);
+      return get_mapped(vmo_id);
     };
   }
 
   constexpr auto GetMappedLocked() {
-    return [this](const fuchsia_hardware_usb_request::Buffer& buffer)
-               __TA_REQUIRES(mutex_) { return get_mapped(buffer); };
+    return [this](fuchsia_hardware_usb_request::VmoId vmo_id)
+               __TA_REQUIRES(mutex_) { return get_mapped(vmo_id); };
   }
 
   std::optional<zx_vaddr_t> GetMappedAddr(const fuchsia_hardware_usb_request::Request& request,
@@ -124,10 +124,11 @@ class EndpointClientBase {
   }
   std::optional<zx_vaddr_t> GetMappedAddrLocked(
       const fuchsia_hardware_usb_request::Request& request, size_t idx) __TA_REQUIRES(mutex_) {
-    if (!request.data().has_value() || idx >= request.data()->size()) {
+    if (!request.data().has_value() || idx >= request.data()->size() ||
+        !request.data()->at(idx).vmo_id().has_value()) {
       return std::nullopt;
     }
-    auto mapped = get_mapped(*request.data()->at(idx).buffer());
+    auto mapped = get_mapped(*request.data()->at(idx).vmo_id());
     return mapped.is_ok() ? std::make_optional<zx_vaddr_t>(mapped->addr) : std::nullopt;
   }
 
@@ -162,8 +163,8 @@ class EndpointClientBase {
   zx_status_t Unmap(const fuchsia_hardware_usb_request::BufferRegion& buffer) __TA_REQUIRES(mutex_);
 
   // Gets mapped address
-  zx::result<std::optional<usb::MappedVmo>> get_mapped(
-      const fuchsia_hardware_usb_request::Buffer& buffer) __TA_REQUIRES(mutex_);
+  zx::result<usb::MappedVmo> get_mapped(fuchsia_hardware_usb_request::VmoId vmo_id)
+      __TA_REQUIRES(mutex_);
 
   const usb::EndpointType ep_type_;
 

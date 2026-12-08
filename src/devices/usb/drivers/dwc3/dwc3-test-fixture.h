@@ -1037,15 +1037,9 @@ class TestFixture : public gtest_base {
     ZX_ASSERT(reg_result->vmos().size() == 1UL);
 
     auto make_request = [](uint8_t id, size_t b_size) {
-      fuchsia_hardware_usb_request::BufferRegion region;
-      region.buffer(fuchsia_hardware_usb_request::Buffer::WithVmoId(id));
-      region.size(b_size);
-      region.offset(0);
-
       std::vector<fuchsia_hardware_usb_request::BufferRegion> regions;
-      regions.reserve(1);
-      regions.push_back(std::move(region));
-
+      regions.emplace_back(std::move(
+          fuchsia_hardware_usb_request::BufferRegion().vmo_id(id).size(b_size).offset(0)));
       fuchsia_hardware_usb_request::Request req;
       req.data(std::move(regions)).defer_completion(false);
       return req;

@@ -1324,7 +1324,7 @@ fn make_request(
 ) -> fusb_request::Request {
     fusb_request::Request {
         data: Some(vec![fusb_request::BufferRegion {
-            buffer: Some(fusb_request::Buffer::VmoId(vmo_id.get())),
+            vmo_id: Some(vmo_id.get()),
             offset: Some(offset),
             size: Some(size),
             ..Default::default()
@@ -1346,7 +1346,7 @@ fn make_sg_request(
             regions
                 .iter()
                 .map(|r| fusb_request::BufferRegion {
-                    buffer: Some(fusb_request::Buffer::VmoId(vmo_id.get())),
+                    vmo_id: Some(vmo_id.get()),
                     offset: Some(r.offset),
                     size: Some(r.size),
                     ..Default::default()
@@ -1365,7 +1365,7 @@ fn queue_requests_batch(
     reqs: Vec<fusb_request::Request>,
 ) -> Result<(), fidl::Error> {
     if !reqs.is_empty() {
-        if let Err(e) = ep.queue_requests(reqs) {
+        if let Err(e) = ep.queue_requests(&reqs) {
             error!("Failed to queue endpoint requests batch: {:?}", e);
             return Err(e);
         }
@@ -1374,11 +1374,7 @@ fn queue_requests_batch(
 }
 
 fn completion_vmo_id(c: &fusb_endpoint::Completion) -> Option<VmoId> {
-    let region = c.request.as_ref()?.data.as_ref()?.first()?;
-    match region.buffer.as_ref()? {
-        fusb_request::Buffer::VmoId(id) => Some(VmoId::new(*id)),
-        _ => None,
-    }
+    c.request.as_ref()?.data.as_ref()?.first()?.vmo_id.map(VmoId::new)
 }
 
 fn spawn_endpoint_pump_ring(

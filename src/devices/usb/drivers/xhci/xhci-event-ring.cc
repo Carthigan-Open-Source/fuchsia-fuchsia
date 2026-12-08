@@ -1384,7 +1384,7 @@ void EventRing::HandleTransferInterrupt() {
       usb_request_cache_flush_invalidate(req, 0, req->header.length);
     } else if (length > 0) {
       zx_status_t status = std::get<usb::FidlRequest>(req_var).CacheFlushInvalidate(
-          [ep](const auto& buffer) { return ep->GetMapped(buffer); });
+          [ep](const auto& vmo_id) { return ep->GetMapped(vmo_id); });
       if (status != ZX_OK) {
         fdf::warn("HandleTransferInterrupt CacheFlushInvalidate failed: {}",
                   zx_status_get_string(status));

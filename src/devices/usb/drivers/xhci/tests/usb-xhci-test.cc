@@ -2327,7 +2327,7 @@ TEST_F(XhciMmioHarness, DeviceOfflineWithBoundFidlEndpointAndPendingRequest) {
         .emplace_back()
         .offset(0)
         .size(zx_system_get_page_size())
-        .buffer(fuchsia_hardware_usb_request::Buffer::WithVmoId(1));
+        .vmo_id(1);
     auto queue_res = ep_client->QueueRequests(std::move(requests));
     ASSERT_TRUE(queue_res.is_ok());
   }));
@@ -2806,7 +2806,7 @@ TEST_F(XhciMmioHarness, UsbBusAndUsbDeviceMultiCycleHotplugWithInFlightFidlEndpo
           .emplace_back()
           .offset(0)
           .size(zx_system_get_page_size())
-          .buffer(fuchsia_hardware_usb_request::Buffer::WithVmoId(1));
+          .vmo_id(1);
       auto queue_res = ep_client->QueueRequests(std::move(requests));
       ASSERT_TRUE(queue_res.is_ok());
     }));

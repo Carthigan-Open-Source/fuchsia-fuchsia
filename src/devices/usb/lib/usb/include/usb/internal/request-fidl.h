@@ -58,25 +58,19 @@ inline std::string FormatSyslogPrintf(const char* fmt, ...) {
 #include <lib/driver/logging/cpp/logger.h>  // nogncheck
 #endif
 
-#include <lib/fit/defer.h>
-#include <lib/zx/bti.h>
 #include <lib/zx/result.h>
-#include <lib/zx/vmar.h>
 #include <zircon/status.h>
 
 #include <atomic>
 #include <cstring>
 #include <functional>
 #include <limits>
-#include <map>
 #include <memory>
 #include <optional>
 #include <queue>
 #include <span>
 #include <utility>
 #include <vector>
-
-#include "src/devices/usb/lib/usb/align.h"
 
 namespace usb::internal {
 
@@ -123,13 +117,11 @@ class ScopedOrigin {
 };
 
 // FidlRequest is a wrapper around a fuchsia_hardware_usb_request::Request implementing common
-// functionality. Especially, FidlRequest keeps track of VMOs that were pinned upon PhysMap() and
-// unpins them upon destruction.
-template <typename PhysIterType>
+// functionality.
 class FidlRequest {
  public:
-  using get_mapped_func_t = std::function<zx::result<std::optional<MappedVmo>>(
-      const fuchsia_hardware_usb_request::Buffer& buffer)>;
+  using get_mapped_func_t =
+      std::function<zx::result<MappedVmo>(fuchsia_hardware_usb_request::VmoId vmo_id)>;
 
   FidlRequest() = default;
   explicit FidlRequest(EndpointType ep_type) {
@@ -159,7 +151,7 @@ class FidlRequest {
   FidlRequest(const FidlRequest&) = delete;
   FidlRequest& operator=(const FidlRequest&) = delete;
 
-  ~FidlRequest() { Unpin(); }
+  ~FidlRequest() = default;
 
   FidlRequest& set_control(fuchsia_hardware_usb_descriptor::UsbSetup setup = {}) {
     request_.information(fuchsia_hardware_usb_request::RequestInfo::WithControl(
@@ -188,45 +180,7 @@ class FidlRequest {
       request_.data().emplace();
     }
 
-    request_.data()
-        ->emplace_back()
-        .buffer(fuchsia_hardware_usb_request::Buffer::WithVmoId(vmo_id))
-        .offset(offset)
-        .size(size);
-    return *this;
-  }
-  // Appends an inline kData BufferRegion to the request. If `size` is omitted, infers the region
-  // size as `data.size() - offset` (requiring `offset < data.size()`). Enforces a non-zero region
-  // size (`actual_size > 0`).
-  FidlRequest& add_data(std::vector<uint8_t> data, std::optional<size_t> size = std::nullopt,
-                        size_t offset = 0) {
-    _length.reset();
-    if (!request_.data().has_value()) {
-      request_.data().emplace();
-    }
-
-    size_t actual_size;
-    if (size.has_value()) {
-      actual_size = *size;
-    } else {
-      ZX_ASSERT(offset < data.size());
-      actual_size = data.size() - offset;
-    }
-    ZX_ASSERT(actual_size > 0);
-
-    size_t required_size;
-    if (!__builtin_add_overflow(offset, actual_size, &required_size) &&
-        required_size <= fuchsia_hardware_usb_request::kMaxTransferSize) {
-      if (data.size() < required_size) {
-        data.resize(required_size);
-      }
-    }
-
-    request_.data()
-        ->emplace_back()
-        .buffer(fuchsia_hardware_usb_request::Buffer::WithData(std::move(data)))
-        .offset(offset)
-        .size(actual_size);
+    request_.data()->emplace_back().vmo_id(vmo_id).offset(offset).size(size);
     return *this;
   }
   FidlRequest& clear_buffers() {
@@ -237,11 +191,6 @@ class FidlRequest {
     for (auto& d : *request_.data()) {
       d.offset(0);
       d.size(0);
-      if (d.buffer().has_value() &&
-          d.buffer()->Which() == fuchsia_hardware_usb_request::Buffer::Tag::kData &&
-          d.buffer()->data().has_value()) {
-        d.buffer()->data()->clear();
-      }
     }
     return *this;
   }
@@ -252,31 +201,15 @@ class FidlRequest {
     }
     for (auto& d : *request_.data()) {
       d.offset(0);
-      if (!d.buffer().has_value()) {
+      if (!d.vmo_id().has_value()) {
         d.size(0);
         continue;
       }
-      switch (d.buffer()->Which()) {
-        case fuchsia_hardware_usb_request::Buffer::Tag::kVmoId: {
-          auto mapped = ResolveMapped(*d.buffer(), get_mapped);
-          if (mapped.is_ok() && mapped.value().has_value()) {
-            d.size(mapped.value()->size);
-          } else {
-            d.size(0);
-          }
-        } break;
-        case fuchsia_hardware_usb_request::Buffer::Tag::kData: {
-          const size_t kMaxTransfer =
-              static_cast<size_t>(fuchsia_hardware_usb_request::kMaxTransferSize);
-          size_t cap = kMaxTransfer;
-          if (d.buffer()->data().has_value() && d.buffer()->data()->capacity() > 0) {
-            cap = std::min(d.buffer()->data()->capacity(), kMaxTransfer);
-          }
-          d.size(cap);
-        } break;
-        default:
-          d.size(0);
-          break;
+      auto mapped = ResolveMapped(*d.vmo_id(), get_mapped);
+      if (mapped.is_ok()) {
+        d.size(mapped->size);
+      } else {
+        d.size(0);
       }
     }
     return *this;
@@ -285,22 +218,18 @@ class FidlRequest {
   // RegionCapacity returns the writable capacity of a BufferRegion from its region offset.
   // When `d.size() > 0`, `d.size()` bounds the region capacity to the configured transfer size.
   // When `d.size() == 0` (such as after `clear_buffers()`), capacity resolves to the backing VMO
-  // or `kMaxTransferSize` limit. `CopyTo` expands unpopulated (`d.size() == 0`) regions to this
-  // capacity only when writing at local offset 0, and skips them as 0-length at positive offsets.
+  // limit. `CopyTo` expands unpopulated (`d.size() == 0`) regions to this capacity only when
+  // writing at local offset 0, and skips them as 0-length at positive offsets.
   size_t RegionCapacity(const fuchsia_hardware_usb_request::BufferRegion& d,
                         const get_mapped_func_t& get_mapped) const {
-    if (!d.buffer().has_value()) {
+    if (!d.vmo_id().has_value()) {
       return 0;
     }
-    std::optional<MappedVmo> mapped_vmo;
-    if (d.buffer()->Which() == fuchsia_hardware_usb_request::Buffer::Tag::kVmoId) {
-      auto mapped = ResolveMapped(*d.buffer(), get_mapped);
-      if (mapped.is_error()) {
-        return 0;
-      }
-      mapped_vmo = mapped.value();
+    auto mapped = ResolveMapped(*d.vmo_id(), get_mapped);
+    if (mapped.is_error()) {
+      return 0;
     }
-    return RegionCapacity(d, mapped_vmo);
+    return RegionCapacity(d, mapped.value());
   }
 
   // CopyTo: tries to copy `size` bytes from `buffer` to contiguous `request` buffers from
@@ -327,21 +256,18 @@ class FidlRequest {
     size_t cur_offset = offset;
     for (size_t i = 0; i < request_.data()->size(); ++i) {
       auto& d = (*request_.data())[i];
-      if (!d.buffer().has_value()) {
+      if (!d.vmo_id().has_value()) {
         continue;
       }
       if (d.size().value_or(0) == 0 && cur_offset > 0) {
         continue;
       }
 
-      std::optional<MappedVmo> mapped;
-      if (d.buffer()->Which() == fuchsia_hardware_usb_request::Buffer::Tag::kVmoId) {
-        auto mapped_res = ResolveMapped(*d.buffer(), get_mapped);
-        if (mapped_res.is_error()) {
-          return cp_sizes;
-        }
-        mapped = mapped_res.value();
+      auto mapped_res = ResolveMapped(*d.vmo_id(), get_mapped);
+      if (mapped_res.is_error()) {
+        return cp_sizes;
       }
+      const MappedVmo& mapped = mapped_res.value();
 
       const size_t reg_offset = d.offset().value_or(0);
       const size_t reg_cap = RegionCapacity(d, mapped);
@@ -351,32 +277,8 @@ class FidlRequest {
       }
 
       const size_t cp_size = std::min(todo, reg_cap - cur_offset);
-      uint8_t* dst_ptr = nullptr;
-      switch (d.buffer()->Which()) {
-        case fuchsia_hardware_usb_request::Buffer::Tag::kVmoId: {
-          if (mapped.has_value()) {
-            dst_ptr = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(mapped->addr)) +
-                      reg_offset + cur_offset;
-          }
-          break;
-        }
-        case fuchsia_hardware_usb_request::Buffer::Tag::kData: {
-          if (d.buffer()->data().has_value()) {
-            const size_t needed = reg_offset + cur_offset + cp_size;
-            if (d.buffer()->data()->size() < needed) {
-              d.buffer()->data()->resize(needed);
-            }
-            dst_ptr = d.buffer()->data()->data() + reg_offset + cur_offset;
-          }
-          break;
-        }
-        default:
-          break;
-      }
-
-      if (dst_ptr == nullptr) {
-        break;
-      }
+      uint8_t* dst_ptr =
+          reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(mapped.addr)) + reg_offset + cur_offset;
 
       std::memcpy(dst_ptr, start, cp_size);
       const size_t written_end = cur_offset + cp_size;
@@ -426,7 +328,7 @@ class FidlRequest {
     size_t cur_offset = offset;
     for (size_t i = 0; i < request_.data()->size(); ++i) {
       const auto& d = (*request_.data())[i];
-      if (!d.buffer().has_value()) {
+      if (!d.vmo_id().has_value()) {
         continue;
       }
       const size_t reg_size = d.size().value_or(0);
@@ -435,41 +337,18 @@ class FidlRequest {
         continue;
       }
 
-      auto mapped = ResolveMapped(*d.buffer(), get_mapped);
+      auto mapped = ResolveMapped(*d.vmo_id(), get_mapped);
       if (mapped.is_error()) {
         return cp_sizes;
       }
 
       const size_t reg_offset = d.offset().value_or(0);
-      size_t avail_cap = 0;
-      const uint8_t* src_ptr = nullptr;
-      switch (d.buffer()->Which()) {
-        case fuchsia_hardware_usb_request::Buffer::Tag::kVmoId: {
-          if (mapped.value().has_value() && reg_offset < mapped.value()->size) {
-            avail_cap = mapped.value()->size - reg_offset;
-            src_ptr =
-                reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(mapped.value()->addr)) +
-                reg_offset;
-          }
-          break;
-        }
-        case fuchsia_hardware_usb_request::Buffer::Tag::kData: {
-          if (d.buffer()->data().has_value()) {
-            const auto& vec = d.buffer()->data().value();
-            if (reg_offset < vec.size()) {
-              avail_cap = vec.size() - reg_offset;
-              src_ptr = vec.data() + reg_offset;
-            }
-          }
-          break;
-        }
-        default:
-          break;
-      }
-
-      if (src_ptr == nullptr || avail_cap == 0) {
+      if (reg_offset >= mapped->size) {
         break;
       }
+      const size_t avail_cap = mapped->size - reg_offset;
+      const uint8_t* src_ptr =
+          reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(mapped->addr)) + reg_offset;
 
       const size_t buffer_size = std::min(reg_size, avail_cap);
       if (cur_offset >= buffer_size) {
@@ -503,21 +382,22 @@ class FidlRequest {
   // and CacheFlushInvalidate should be called for operations where data needs to be read in.
   // CacheFlush and CacheFlushInvalidate flush and invalidate cache for all buffer regions of a
   // request.
-  zx_status_t CacheFlushInvalidate(get_mapped_func_t get_mapped) {
+  zx_status_t CacheFlushInvalidate(const get_mapped_func_t& get_mapped) {
     return CacheRangeHelper(0, length(), ZX_CACHE_FLUSH_DATA | ZX_CACHE_FLUSH_INVALIDATE,
                             get_mapped);
   }
 
-  zx_status_t CacheFlushInvalidate(get_mapped_func_t get_mapped, size_t offset, size_t size) {
+  zx_status_t CacheFlushInvalidate(const get_mapped_func_t& get_mapped, size_t offset,
+                                   size_t size) {
     return CacheRangeHelper(offset, size, ZX_CACHE_FLUSH_DATA | ZX_CACHE_FLUSH_INVALIDATE,
                             get_mapped);
   }
 
-  zx_status_t CacheFlush(get_mapped_func_t get_mapped) {
+  zx_status_t CacheFlush(const get_mapped_func_t& get_mapped) {
     return CacheRangeHelper(0, length(), ZX_CACHE_FLUSH_DATA, get_mapped);
   }
 
-  zx_status_t CacheFlush(get_mapped_func_t get_mapped, size_t offset, size_t size) {
+  zx_status_t CacheFlush(const get_mapped_func_t& get_mapped, size_t offset, size_t size) {
     return CacheRangeHelper(offset, size, ZX_CACHE_FLUSH_DATA, get_mapped);
   }
 
@@ -537,7 +417,7 @@ class FidlRequest {
   //  * offset: Byte offset into the request buffers to start writing.
   //  * buffer: Source buffer to read data from.
   //  * size: Number of bytes to copy.
-  //  * get_mapped: Callback to resolve virtual mapping information for buffer tags.
+  //  * get_mapped: Callback to resolve virtual mapping information for VMO IDs.
   // Returns a vector of byte counts copied to each request buffer on success, or an error status
   // if `CacheFlush` fails, mapping resolution fails, or `offset` is out of bounds
   // (`ZX_ERR_OUT_OF_RANGE`).
@@ -572,7 +452,7 @@ class FidlRequest {
   //  * offset: Byte offset into the request buffers to start reading.
   //  * buffer: Destination buffer to write data into.
   //  * size: Number of bytes to copy.
-  //  * get_mapped: Callback to resolve virtual mapping information for buffer tags.
+  //  * get_mapped: Callback to resolve virtual mapping information for VMO IDs.
   //
   // Returns a vector of byte counts copied from each request buffer on success, or an error status
   // if `CacheFlushInvalidate` fails, mapping resolution fails, or `offset` is out of bounds
@@ -609,29 +489,25 @@ class FidlRequest {
   zx_status_t CacheHelper(const fuchsia_hardware_usb_request::BufferRegion& buffer,
                           size_t offset_in_region, size_t flush_size, uint32_t options,
                           const get_mapped_func_t& get_mapped) {
-    if (flush_size == 0 || buffer.size().value_or(0) == 0 || !buffer.buffer().has_value()) {
+    if (flush_size == 0 || buffer.size().value_or(0) == 0 || !buffer.vmo_id().has_value()) {
       return ZX_OK;
     }
-    auto mapped = ResolveMapped(*buffer.buffer(), get_mapped);
+    auto mapped = ResolveMapped(*buffer.vmo_id(), get_mapped);
     if (mapped.is_error()) {
       return mapped.error_value();
-    }
-    if (!mapped.value().has_value()) {
-      return ZX_OK;
     }
 
     const size_t reg_offset = buffer.offset().value_or(0);
     size_t flush_offset;
     size_t flush_end;
     if (__builtin_add_overflow(reg_offset, offset_in_region, &flush_offset) ||
-        __builtin_add_overflow(flush_offset, flush_size, &flush_end) ||
-        flush_end > mapped.value()->size) {
+        __builtin_add_overflow(flush_offset, flush_size, &flush_end) || flush_end > mapped->size) {
       return ZX_ERR_OUT_OF_RANGE;
     }
 
-    zx_status_t status = zx_cache_flush(
-        reinterpret_cast<void*>(static_cast<uintptr_t>(mapped.value()->addr) + flush_offset),
-        flush_size, options);
+    zx_status_t status =
+        zx_cache_flush(reinterpret_cast<void*>(static_cast<uintptr_t>(mapped->addr) + flush_offset),
+                       flush_size, options);
     if (status != ZX_OK) {
       return status;
     }
@@ -648,7 +524,7 @@ class FidlRequest {
       return ZX_OK;
     }
     for (const auto& d : *request_.data()) {
-      if (d.buffer().has_value() && (!d.size().has_value() || !d.offset().has_value())) {
+      if (d.vmo_id().has_value() && !d.size().has_value()) {
         return ZX_ERR_INVALID_ARGS;
       }
     }
@@ -684,133 +560,13 @@ class FidlRequest {
     return ret_status;
   }
 
-  // Pins VMOs if needed. For
-  //  - fuchsia_hardware_usb_request::Buffer::Tag::kVmoId -- Uses preregistered VMO. Does nothing.
-  //  - fuchsia_hardware_usb_request::Buffer::Tag::kVmo   -- Pins VMO.
-  //  - fuchsia_hardware_usb_request::Buffer::Tag::kData  -- Creates, maps, pins, VMO. Copies data
-  //                                                         to VMO. (Unmapped and unpinned on
-  //                                                         Unpin()).
-  // Returns ZX_ERR_BAD_STATE if kData regions are already pinned without a prior Unpin() call.
-  zx_status_t PhysMap(const zx::bti& bti) {
-    if (!pinned_vmos_.empty()) {
-      return ZX_ERR_BAD_STATE;
-    }
-    if (!request_.data().has_value()) {
-      return ZX_OK;
-    }
-    auto cleanup = fit::defer([this] { UnpinPinnedVmos(); });
-
-    int64_t idx = -1;
-    for (auto& d : *request_.data()) {
-      idx++;
-      if (!d.buffer().has_value()) {
-        continue;
-      }
-      if (!d.size().has_value() || !d.offset().has_value()) {
-        return ZX_ERR_INVALID_ARGS;
-      }
-      zx::vmo vmo;
-      zx_vaddr_t mapped_addr = 0;
-      const size_t req_size = d.size().value();
-      const size_t reg_offset = d.offset().value();
-      size_t end_offset;
-      if (__builtin_add_overflow(reg_offset, req_size, &end_offset)) {
-        return ZX_ERR_INVALID_ARGS;
-      }
-      switch (d.buffer()->Which()) {
-        case fuchsia_hardware_usb_request::Buffer::Tag::kVmoId:
-          // Pre-registered and already pinned. Does not need to be pinned again.
-          continue;
-        case fuchsia_hardware_usb_request::Buffer::Tag::kData: {
-          if (req_size == 0) {
-            continue;
-          }
-          if (end_offset > fuchsia_hardware_usb_request::kMaxTransferSize) {
-            return ZX_ERR_INVALID_ARGS;
-          }
-          if (d.buffer()->data().has_value() && d.buffer()->data()->size() < end_offset) {
-            d.buffer()->data()->resize(end_offset);
-          }
-          zx_status_t status = zx::vmo::create(end_offset, 0, &vmo);
-          if (status != ZX_OK) {
-            return status;
-          }
-
-          uintptr_t mapped = 0;
-          status = zx::vmar::root_self()->map(ZX_VM_PERM_READ | ZX_VM_PERM_WRITE, 0, vmo, 0,
-                                              end_offset, &mapped);
-          if (status != ZX_OK) {
-            return status;
-          }
-
-          if (d.buffer()->data().has_value() && !d.buffer()->data()->empty()) {
-            const size_t available = d.buffer()->data()->size() > reg_offset
-                                         ? d.buffer()->data()->size() - reg_offset
-                                         : 0;
-            const size_t copy_bytes = std::min(req_size, available);
-            if (copy_bytes > 0) {
-              std::memcpy(reinterpret_cast<void*>(mapped + reg_offset),
-                          d.buffer()->data()->data() + reg_offset, copy_bytes);
-            }
-          }
-          zx_cache_flush(reinterpret_cast<void*>(mapped + reg_offset), req_size,
-                         ZX_CACHE_FLUSH_DATA | ZX_CACHE_FLUSH_INVALIDATE);
-          mapped_addr = mapped;
-        } break;
-        default:
-          return ZX_ERR_NOT_SUPPORTED;
-      }
-
-      // Record the VMAR mapping before zx_bti_pin so cleanup can unmap it if pinning fails.
-      pinned_vmos_[idx] = {
-          ZX_HANDLE_INVALID,
-          nullptr,
-          0,
-          {mapped_addr, end_offset},
-      };
-
-      uint64_t page_offset = USB_ROUNDDOWN(reg_offset, kPageSize);
-      uint64_t page_length = (reg_offset + req_size) - page_offset;
-      uint64_t pages = USB_ROUNDUP(page_length, kPageSize) / kPageSize;
-
-      std::unique_ptr<zx_paddr_t[]> paddrs{new zx_paddr_t[pages]};
-      const size_t pin_offset = page_offset;
-      const size_t pin_length = pages * kPageSize;
-
-      zx_handle_t pmt = ZX_HANDLE_INVALID;
-      uint32_t options = ZX_BTI_PERM_READ | ZX_BTI_PERM_WRITE;
-      zx_status_t status = zx_bti_pin(bti.get(), options, vmo.get(), pin_offset, pin_length,
-                                      paddrs.get(), pages, &pmt);
-      if (status != ZX_OK) {
-        FDF_LOG(ERROR, "zx_bti_pin(): %s", zx_status_get_string(status));
-        return status;
-      }
-
-      pinned_vmos_[idx].pmt = pmt;
-      pinned_vmos_[idx].page_list = paddrs.release();
-      pinned_vmos_[idx].phys_count = pages;
-    }
-
-    cleanup.cancel();
-    return ZX_OK;
-  }
-
-  // Unpins VMOs pinned by PhysMap.
-  zx_status_t Unpin() {
-    UnpinPinnedVmos();
-    shared_contexts_.clear();
-    shared_mapped_vmos_.clear();
-    origin_active_.reset();
-    return ZX_OK;
-  }
-
   void add_shared_context(std::shared_ptr<void> ctx) { shared_contexts_.push_back(std::move(ctx)); }
 
   // Retains |ctx| for the lifetime of this in-flight request and caches the resolved virtual
   // mapping for |vmo_id| so cache/copy helpers remain isolated from replacement clients reusing
   // |vmo_id|.
   void add_shared_vmo_context(uint64_t vmo_id, std::shared_ptr<void> ctx, MappedVmo mapped) {
-    shared_contexts_.push_back(std::move(ctx));
+    add_shared_context(std::move(ctx));
     if (mapped.addr == 0) {
       std::erase_if(shared_mapped_vmos_,
                     [vmo_id](const SharedMappedVmo& entry) { return entry.vmo_id == vmo_id; });
@@ -830,22 +586,17 @@ class FidlRequest {
   }
 
   const std::shared_ptr<const std::atomic<bool>>& origin_active() const { return origin_active_; }
-
-  // Gets a PhysIterType for the buffer at request.data()->at(idx). PhysIterTypes return a
-  // std::pair<zx_paddr_t, size_t> on iteration. For template specialization, see the public
-  // headers outside the internal namespace.
-  zx::result<PhysIterType> phys_iter(size_t idx, size_t max_length) const;
-
   fuchsia_hardware_usb_request::Request* operator->() {
     _length.reset();
     return &request_;
   }
   const fuchsia_hardware_usb_request::Request* operator->() const { return &request_; }
   const fuchsia_hardware_usb_request::Request& request() const { return request_; }
-  // Ensures any removal of `request` is intentional and `Unpin` is called.
+  // Ensures any removal of `request` is intentional.
   fuchsia_hardware_usb_request::Request take_request() {
-    zx_status_t status = Unpin();
-    ZX_DEBUG_ASSERT(status == ZX_OK);
+    shared_contexts_.clear();
+    shared_mapped_vmos_.clear();
+    origin_active_.reset();
     _length.reset();
     return std::move(request_);
   }
@@ -885,127 +636,36 @@ class FidlRequest {
   }
 
  private:
-  void UnpinPinnedVmos() {
-    auto pinned_vmos = std::move(pinned_vmos_);
-    for (const auto& [idx, pinned] : pinned_vmos) {
-      if (auto& data = request_.data(); data.has_value() && idx < data->size()) {
-        auto& d = (*data)[idx];
-        if (auto& buffer = d.buffer();
-            buffer.has_value() &&
-            buffer->Which() == fuchsia_hardware_usb_request::Buffer::Tag::kData) {
-          if (auto vec = buffer->data(); vec.has_value()) {
-            const size_t reg_offset = d.offset().value_or(0);
-            const size_t vec_avail = (vec->size() > reg_offset) ? vec->size() - reg_offset : 0;
-            const size_t mapped_avail =
-                (pinned.mapped.size > reg_offset) ? pinned.mapped.size - reg_offset : 0;
-            const size_t copy_size = std::min({d.size().value_or(0), mapped_avail, vec_avail});
-            if (copy_size > 0) {
-              // NOLINTNEXTLINE(performance-no-int-to-ptr)
-              const void* mapped_src = reinterpret_cast<const void*>(
-                  static_cast<uintptr_t>(pinned.mapped.addr) + reg_offset);
-              zx_cache_flush(mapped_src, copy_size,
-                             ZX_CACHE_FLUSH_DATA | ZX_CACHE_FLUSH_INVALIDATE);
-              std::memcpy(vec->data() + reg_offset, mapped_src, copy_size);
-            }
-          }
-        }
-      }
-      if (pinned.mapped.addr != 0) {
-        zx_status_t status = zx::vmar::root_self()->unmap(
-            reinterpret_cast<uintptr_t>(pinned.mapped.addr), pinned.mapped.size);
-        ZX_DEBUG_ASSERT(status == ZX_OK);
-      }
-
-      if (pinned.pmt != ZX_HANDLE_INVALID) {
-        zx_status_t status = zx_pmt_unpin(pinned.pmt);
-        ZX_DEBUG_ASSERT(status == ZX_OK);
-      }
-      delete[] pinned.page_list;
-    }
-  }
-
-  zx::result<std::optional<MappedVmo>> ResolveMapped(
-      const fuchsia_hardware_usb_request::Buffer& buffer,
-      const get_mapped_func_t& get_mapped) const {
-    if (buffer.Which() == fuchsia_hardware_usb_request::Buffer::Tag::kVmoId &&
-        buffer.vmo_id().has_value()) {
-      const uint64_t vmo_id = buffer.vmo_id().value();
-      for (const auto& entry : shared_mapped_vmos_) {
-        if (entry.vmo_id == vmo_id) {
-          return zx::ok(std::optional<MappedVmo>(entry.mapped));
-        }
+  zx::result<MappedVmo> ResolveMapped(uint64_t vmo_id, const get_mapped_func_t& get_mapped) const {
+    for (const auto& entry : shared_mapped_vmos_) {
+      if (entry.vmo_id == vmo_id) {
+        return zx::ok(entry.mapped);
       }
     }
-    return get_mapped(buffer);
+    return get_mapped(vmo_id);
   }
 
   size_t RegionCapacity(const fuchsia_hardware_usb_request::BufferRegion& d,
-                        const std::optional<MappedVmo>& mapped) const {
-    if (!d.buffer().has_value()) {
+                        const MappedVmo& mapped) const {
+    const size_t reg_offset = d.offset().value_or(0);
+    if (reg_offset >= mapped.size) {
       return 0;
     }
-    const size_t reg_offset = d.offset().value_or(0);
-    switch (d.buffer()->Which()) {
-      case fuchsia_hardware_usb_request::Buffer::Tag::kVmoId: {
-        if (!mapped.has_value()) {
-          return 0;
-        }
-        const size_t mapped_size = mapped->size;
-        if (reg_offset >= mapped_size) {
-          return 0;
-        }
-        const size_t vmo_avail = mapped_size - reg_offset;
-        if (d.size().has_value() && d.size().value() > 0) {
-          return std::min(d.size().value(), vmo_avail);
-        }
-        return vmo_avail;
-      }
-      case fuchsia_hardware_usb_request::Buffer::Tag::kData: {
-        const size_t kMaxTransfer =
-            static_cast<size_t>(fuchsia_hardware_usb_request::kMaxTransferSize);
-        if (reg_offset >= kMaxTransfer) {
-          return 0;
-        }
-        const size_t max_avail = kMaxTransfer - reg_offset;
-        if (d.size().has_value() && d.size().value() > 0) {
-          return std::min(d.size().value(), max_avail);
-        }
-        if (d.buffer()->data().has_value() && !d.buffer()->data()->empty()) {
-          if (d.buffer()->data()->size() > reg_offset) {
-            return std::min(d.buffer()->data()->size() - reg_offset, max_avail);
-          }
-          return 0;
-        }
-        return max_avail;
-      }
-      default:
-        return 0;
+    const size_t vmo_avail = mapped.size - reg_offset;
+    if (d.size().has_value() && d.size().value() > 0) {
+      return std::min(d.size().value(), vmo_avail);
     }
+    return vmo_avail;
   }
-
-  const size_t kPageSize = zx_system_get_page_size();
 
   // request_: FIDL request object.
   fuchsia_hardware_usb_request::Request request_;
-
-  struct pinned_vmo_t {
-    zx_handle_t pmt;
-    uint64_t* page_list;
-    size_t phys_count;
-    // mapped: only used for fuchsia_hardware_usb_request::Buffer::Tag::kData.
-    MappedVmo mapped;
-  };
-  // pinned_vmos_: VMOs that were pinned by this request when PhysMap() was called. Will be
-  // unpinned by when this request is destructed or when Unpin() is called. Indexed in the same
-  // order as request_.data(), where only buffers that are
-  // fuchsia_hardware_usb_request::Buffer::Tag::kVmoId are left empty.
-  std::map<size_t, pinned_vmo_t> pinned_vmos_ = {};
 
   // _length: Total length saved so calculation doesn't have to be done multiple times.
   mutable std::optional<size_t> _length = std::nullopt;
 
   // shared_contexts_: Reference-counted external objects (such as registered VMOs) whose lifetime
-  // must extend until this request is unpinned or destroyed.
+  // must extend until this request is released or destroyed.
   std::vector<std::shared_ptr<void>> shared_contexts_;
 
   struct SharedMappedVmo {
@@ -1022,18 +682,17 @@ class FidlRequest {
 };
 
 // FidlRequestPool: pool of FidlRequests.
-template <typename RequestType>
 class FidlRequestPool {
  public:
   // Add: called when adding a new request to the pool.
-  void Add(RequestType&& request) __TA_EXCLUDES(mutex_) {
+  void Add(FidlRequest&& request) __TA_EXCLUDES(mutex_) {
     std::scoped_lock _(mutex_);
     size_++;
     PutLocked(std::move(request));
   }
 
   // Remove: called when removing a request from the pool.
-  std::optional<RequestType> Remove() __TA_EXCLUDES(mutex_) {
+  std::optional<FidlRequest> Remove() __TA_EXCLUDES(mutex_) {
     std::scoped_lock _(mutex_);
     auto req = GetLocked();
     if (req.has_value()) {
@@ -1042,13 +701,13 @@ class FidlRequestPool {
     return req;
   }
 
-  std::optional<RequestType> Get() __TA_EXCLUDES(mutex_) {
+  std::optional<FidlRequest> Get() __TA_EXCLUDES(mutex_) {
     std::scoped_lock _(mutex_);
     return GetLocked();
   }
 
   // Put: called when a request (originally obtained from `get`) is returned to the pool.
-  void Put(RequestType&& request) __TA_EXCLUDES(mutex_) {
+  void Put(FidlRequest&& request) __TA_EXCLUDES(mutex_) {
     std::scoped_lock _(mutex_);
     PutLocked(std::move(request));
   }
@@ -1079,7 +738,7 @@ class FidlRequestPool {
   }
 
  private:
-  std::optional<RequestType> GetLocked() __TA_REQUIRES(mutex_) {
+  std::optional<FidlRequest> GetLocked() __TA_REQUIRES(mutex_) {
     if (free_reqs_.empty()) {
       return std::nullopt;
     }
@@ -1089,13 +748,13 @@ class FidlRequestPool {
     return std::move(req);
   }
 
-  void PutLocked(RequestType&& request) __TA_REQUIRES(mutex_) {
+  void PutLocked(FidlRequest&& request) __TA_REQUIRES(mutex_) {
     free_reqs_.emplace(std::move(request));
     ZX_DEBUG_ASSERT(free_reqs_.size() <= size_);
   }
 
   std::mutex mutex_;
-  std::queue<RequestType> free_reqs_ __TA_GUARDED(mutex_);
+  std::queue<FidlRequest> free_reqs_ __TA_GUARDED(mutex_);
   uint32_t size_ __TA_GUARDED(mutex_) = 0;
 };
 

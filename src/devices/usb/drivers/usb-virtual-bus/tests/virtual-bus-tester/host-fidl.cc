@@ -147,14 +147,12 @@ zx::result<> FidlDevice::Start(fdf::DriverContext context) {
     return zx::error(status);
   }
 
-  if (bulk_out_ep_.AddRequests(1, config_->vmo_data_size(),
-                               fuchsia_hardware_usb_request::Buffer::Tag::kVmoId) != 1) {
+  if (bulk_out_ep_.AddRequests(1, config_->vmo_data_size()) != 1) {
     fdf::error("Failed to register VMOs");
     return zx::error(ZX_ERR_INTERNAL);
   }
 
-  if (bulk_in_ep_.AddRequests(1, config_->vmo_data_size(),
-                              fuchsia_hardware_usb_request::Buffer::Tag::kVmoId) != 1) {
+  if (bulk_in_ep_.AddRequests(1, config_->vmo_data_size()) != 1) {
     fdf::error("Failed to register VMOs");
     return zx::error(ZX_ERR_INTERNAL);
   }

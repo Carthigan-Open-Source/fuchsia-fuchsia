@@ -1610,10 +1610,7 @@ async fn test_mapped_vmo_and_completion_helpers() {
 
     let vmo_buffer_completion = fusb_endpoint::Completion {
         request: Some(fusb_request::Request {
-            data: Some(vec![fusb_request::BufferRegion {
-                buffer: Some(fusb_request::Buffer::unknown_variant_for_testing()),
-                ..Default::default()
-            }]),
+            data: Some(vec![fusb_request::BufferRegion { vmo_id: None, ..Default::default() }]),
             ..Default::default()
         }),
         ..Default::default()
@@ -2490,10 +2487,7 @@ async fn test_loopback_reconfigure_drains_stale_cancel_completions() {
     let (read_req, vmo_out) = {
         let mut state = state_out.lock().expect("state_out");
         let req = state.requests.remove(0);
-        let vmo_id = match req.data.as_ref().expect("data")[0].buffer.as_ref().expect("buffer") {
-            fusb_request::Buffer::VmoId(id) => *id,
-            _ => panic!("expected VmoId"),
-        };
+        let vmo_id = req.data.as_ref().expect("data")[0].vmo_id.expect("vmo_id");
         let vmo = state
             .vmos
             .get(&vmo_id)
@@ -2517,10 +2511,7 @@ async fn test_loopback_reconfigure_drains_stale_cancel_completions() {
     let (write_req, vmo_in) = {
         let mut state = state_in.lock().expect("state_in");
         let req = state.requests.pop().expect("write_req");
-        let vmo_id = match req.data.as_ref().expect("data")[0].buffer.as_ref().expect("buffer") {
-            fusb_request::Buffer::VmoId(id) => *id,
-            _ => panic!("expected VmoId"),
-        };
+        let vmo_id = req.data.as_ref().expect("data")[0].vmo_id.expect("vmo_id");
         let vmo = state
             .vmos
             .get(&vmo_id)
@@ -3618,7 +3609,7 @@ fn test_sg_region_clamping_boundaries() {
                 regions
                     .into_iter()
                     .map(|(offset, size)| fusb_request::BufferRegion {
-                        buffer: Some(fusb_request::Buffer::VmoId(1)),
+                        vmo_id: Some(1),
                         offset: Some(offset),
                         size: Some(size),
                         ..Default::default()

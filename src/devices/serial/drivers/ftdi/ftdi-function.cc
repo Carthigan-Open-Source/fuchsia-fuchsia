@@ -104,7 +104,7 @@ void FakeFtdiFunction::OutComplete(
     std::vector<uint8_t> data(size);
 
     usb::FidlRequest req(std::move(*completion.request()));
-    req.CopyFrom(0, data.data(), size, bulk_out_ep_.GetMappedLocked());
+    req.CopyFrom(0, data.data(), size, bulk_out_ep_.GetMapped());
 
     zx::result<> in_result = bulk_in_ep_.QueueFreeRequest([&](usb::FidlRequest& in_req) {
       in_req.CopyTo(FTDI_STATUS_SIZE, data.data(), size, bulk_in_ep_.GetMappedLocked());
@@ -290,13 +290,11 @@ zx::result<> FakeFtdiFunction::Start(fdf::DriverContext context) {
   }
 
   // Add requests to pool
-  if (bulk_in_ep_.AddRequests(2, BULK_MAX_PACKET,
-                              fuchsia_hardware_usb_request::Buffer::Tag::kVmoId) != 2) {
+  if (bulk_in_ep_.AddRequests(2, BULK_MAX_PACKET) != 2) {
     logger().log(fdf::ERROR, "Failed to allocate all IN requests");
     return zx::error(ZX_ERR_INTERNAL);
   }
-  if (bulk_out_ep_.AddRequests(2, BULK_MAX_PACKET,
-                               fuchsia_hardware_usb_request::Buffer::Tag::kVmoId) != 2) {
+  if (bulk_out_ep_.AddRequests(2, BULK_MAX_PACKET) != 2) {
     logger().log(fdf::ERROR, "Failed to allocate all OUT requests");
     return zx::error(ZX_ERR_INTERNAL);
   }

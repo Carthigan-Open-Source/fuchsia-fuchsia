@@ -236,7 +236,7 @@ zx::result<> FakeUsbHidFunction::Start(fdf::DriverContext context) {
 
   active_ = true;
 
-  out_ep_.AddRequests(1, BULK_MAX_PACKET, fuchsia_hardware_usb_request::Buffer::Tag::kVmoId);
+  out_ep_.AddRequests(1, BULK_MAX_PACKET);
 
   zx::result<> queue_result = out_ep_.QueueFreeRequest();
   FDF_ASSERT(queue_result.status_value() != ZX_ERR_SHOULD_WAIT);

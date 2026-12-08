@@ -332,7 +332,7 @@ void AdbClientImpl::OnCompletion(
     }
 
     auto& region = (*completion.request()->data())[0];
-    if (!region.buffer().has_value() || !region.buffer()->vmo_id().has_value()) {
+    if (!region.vmo_id().has_value()) {
       ResetSessionState(ZX_ERR_IO);
       return;
     }
@@ -904,7 +904,7 @@ zx_status_t AdbClientImpl::SendPacket(apacket* p) {
     return ZX_ERR_SHOULD_WAIT;
   }
 
-  const uint64_t vmo_id = (*req)->data()->at(0).buffer()->vmo_id().value();
+  const uint64_t vmo_id = (*req)->data()->at(0).vmo_id().value();
   auto vmo_it = write_vmos_.find(vmo_id);
   if (vmo_it == write_vmos_.end()) {
     FX_LOGS(ERROR) << "Missing VMO for bulk OUT vmo_id=" << vmo_id;
@@ -971,7 +971,7 @@ zx_status_t AdbClientImpl::QueueReadRequest() {
   fuchsia_hardware_usb_request::Request req;
   req.data().emplace();
   fuchsia_hardware_usb_request::BufferRegion region;
-  region.buffer(fuchsia_hardware_usb_request::Buffer::WithVmoId(kBulkReadVmoId));
+  region.vmo_id(kBulkReadVmoId);
   region.offset(0);
   region.size(read_size);
   req.data()->emplace_back(std::move(region));

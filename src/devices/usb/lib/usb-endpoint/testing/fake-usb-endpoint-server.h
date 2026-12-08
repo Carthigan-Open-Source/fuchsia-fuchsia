@@ -260,33 +260,20 @@ class FakeEndpoint : public fidl::Server<fuchsia_hardware_usb_endpoint::Endpoint
       return zx::error(ZX_ERR_IO_INVALID);
     }
     for (auto& region : request.data().value()) {
-      if (!region.buffer().has_value()) {
+      if (!region.vmo_id().has_value() || !region.offset().has_value() ||
+          !region.size().has_value()) {
         return zx::error(ZX_ERR_IO_INVALID);
       }
-      auto& buffer = region.buffer().value();
-      switch (buffer.Which()) {
-        case fuchsia_hardware_usb_request::Buffer::Tag::kVmoId: {
-          if (!region.offset().has_value() || !region.size().has_value()) {
-            return zx::error(ZX_ERR_IO_INVALID);
-          }
-          auto it = vmos_.find(buffer.vmo_id().value());
-          if (it == vmos_.end()) {
-            return zx::error(ZX_ERR_NOT_FOUND);
-          }
-          zx::vmo& vmo = it->second;
-          ret.resize(ret.size() + region.size().value());
-          zx_status_t status = vmo.read(ret.data() + ret.size() - region.size().value(),
-                                        region.offset().value(), region.size().value());
-          if (status != ZX_OK) {
-            return zx::error(status);
-          }
-        } break;
-        case fuchsia_hardware_usb_request::Buffer::Tag::kData: {
-          const std::vector<uint8_t>& data = buffer.data().value();
-          ret.insert(ret.end(), data.begin(), data.end());
-        } break;
-        default:
-          return zx::error(ZX_ERR_NOT_SUPPORTED);
+      auto it = vmos_.find(region.vmo_id().value());
+      if (it == vmos_.end()) {
+        return zx::error(ZX_ERR_NOT_FOUND);
+      }
+      zx::vmo& vmo = it->second;
+      ret.resize(ret.size() + region.size().value());
+      zx_status_t status = vmo.read(ret.data() + ret.size() - region.size().value(),
+                                    region.offset().value(), region.size().value());
+      if (status != ZX_OK) {
+        return zx::error(status);
       }
     }
     return zx::ok(std::move(ret));
@@ -338,41 +325,20 @@ class FakeEndpoint : public fidl::Server<fuchsia_hardware_usb_endpoint::Endpoint
 
       size_t written = 0;
       for (auto& region : request.data().value()) {
-        auto& buffer = region.buffer().value();
-        switch (buffer.Which()) {
-          case fuchsia_hardware_usb_request::Buffer::Tag::kVmoId: {
-            if (written >= transfer_size) {
-              region.size(0);
-            } else {
-              auto it = vmos_.find(buffer.vmo_id().value());
-              if (it != vmos_.end()) {
-                zx::vmo& vmo = it->second;
-                size_t chunk = std::min(region.size().value(), transfer_size - written);
-                vmo.write(vec.data() + written, region.offset().value(), chunk);
-                written += chunk;
-                region.size(chunk);
-              }
-            }
-          } break;
-          case fuchsia_hardware_usb_request::Buffer::Tag::kData: {
-            if (written >= transfer_size) {
-              region.buffer(fuchsia_hardware_usb_request::Buffer::WithData(std::vector<uint8_t>{}));
-              region.size(0);
-            } else {
-              size_t chunk =
-                  std::min(static_cast<size_t>(fuchsia_hardware_usb_request::kMaxTransferSize),
-                           transfer_size - written);
-              auto start_it = vec.begin() + static_cast<std::ptrdiff_t>(written);
-              auto end_it = vec.begin() + static_cast<std::ptrdiff_t>(written + chunk);
-              std::vector<uint8_t> chunk_vec(start_it, end_it);
-              region.buffer(fuchsia_hardware_usb_request::Buffer::WithData(std::move(chunk_vec)));
-              region.size(chunk);
-              written += chunk;
-            }
-          } break;
-          default:
-            ZX_PANIC("unsupported buffer type %d", buffer.Which());
-            break;
+        if (!region.vmo_id().has_value()) {
+          continue;
+        }
+        if (written >= transfer_size) {
+          region.size(0);
+        } else {
+          auto it = vmos_.find(region.vmo_id().value());
+          if (it != vmos_.end()) {
+            zx::vmo& vmo = it->second;
+            size_t chunk = std::min(region.size().value(), transfer_size - written);
+            vmo.write(vec.data() + written, region.offset().value(), chunk);
+            written += chunk;
+            region.size(chunk);
+          }
         }
       }
     }
