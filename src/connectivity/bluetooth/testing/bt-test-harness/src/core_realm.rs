@@ -175,7 +175,6 @@ impl CoreRealm {
                     .capability(Capability::protocol::<fbsys::AccessMarker>())
                     .capability(Capability::protocol::<fbsys::HostWatcherMarker>())
                     .capability(Capability::protocol::<fbredr::ProfileMarker>())
-                    .capability(Capability::protocol::<fbsys::BootstrapMarker>())
                     .from(&bt_init)
                     .to(Ref::parent()),
             )

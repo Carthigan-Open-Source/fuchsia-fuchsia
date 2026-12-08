@@ -5,7 +5,6 @@
 use zx::MonotonicDuration;
 
 pub mod access;
-pub mod bootstrap;
 pub mod core_realm;
 pub mod emulator;
 pub mod host;

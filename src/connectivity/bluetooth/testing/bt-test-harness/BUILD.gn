@@ -46,7 +46,6 @@ if (is_fuchsia) {
     testonly = true
     sources = [
       "src/access.rs",
-      "src/bootstrap.rs",
       "src/core_realm.rs",
       "src/emulator.rs",
       "src/host.rs",

@@ -58,7 +58,6 @@ rustc_library(
     testonly = True,
     srcs = [
         "src/access.rs",
-        "src/bootstrap.rs",
         "src/core_realm.rs",
         "src/emulator.rs",
         "src/host.rs",
