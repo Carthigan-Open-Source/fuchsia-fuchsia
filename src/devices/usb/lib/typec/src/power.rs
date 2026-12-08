@@ -7,7 +7,7 @@
 use crate::actor::{PortActor, TimerKind};
 use crate::cc::{CcTermination, PowerRole, RoleControl};
 use crate::port::PortType;
-use crate::runner::retry_once;
+use crate::runner::{PortState, retry_once};
 use crate::typec::{Typec, TypecExt};
 use anyhow::Result;
 use fidl_next_fuchsia_hardware_usb_connector::Orientation;
@@ -237,7 +237,8 @@ pub(crate) enum UnattachedVbus {
     PartnerLive,
 }
 
-/// Power-path actions [`PortActor::apply_unattached_power_plan`] takes when entering `Unattached`.
+/// Power-path actions [`PortActor::plan_unattached_power`] selects when entering `Unattached`,
+/// reconciled by [`PortActor::reconcile_hw`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct UnattachedPowerPlan {
     /// Whether to close any open or unknown VBUS sink path (`write_vbus_sink(false)`).
@@ -268,10 +269,77 @@ impl UnattachedPowerPlan {
     }
 }
 
+/// Hardware register or power-path target paired with its transient-error retry behavior.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Target<T> {
+    value: T,
+    retry: bool,
+}
+
+impl<T> Target<T> {
+    /// Attempts the hardware write once without retrying on error.
+    pub(crate) const fn once(value: T) -> Self {
+        Self { value, retry: false }
+    }
+
+    /// Retries the hardware write once on a transient error via [`retry_once`].
+    pub(crate) const fn retry(value: T) -> Self {
+        Self { value, retry: true }
+    }
+}
+
+/// Desired `ROLE_CONTROL` write phase relative to power-path updates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RoleTarget {
+    /// Enforce terminations (`FORCE_OPEN` or session `DRP = 0` commit) before touching power paths.
+    BeforePower(Target<RoleControl>),
+    /// Re-synchronize `ROLE_CONTROL::FORCE_OPEN` while disabled before closing power paths.
+    Disabled(Target<RoleControl>),
+    /// Present `Unattached` terminations after sink/discharge updates.
+    Unattached(Target<RoleControl>),
+}
+
+/// Target hardware configuration reconciled by [`PortActor::reconcile_hw`] /
+/// [`PortActor::reconcile_hw_strict`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DesiredHw {
+    pub(crate) role: Option<RoleTarget>,
+    pub(crate) sink: Option<Target<bool>>,
+    pub(crate) discharge: Option<Target<bool>>,
+}
+
+/// Non-fatal per-step errors from [`PortActor::reconcile_hw`].
+#[derive(Default)]
+pub(crate) struct ReconcileOutcome {
+    pub(crate) role_err: Option<anyhow::Error>,
+    pub(crate) sink_err: Option<anyhow::Error>,
+}
+
+/// Returns the static `ROLE_CONTROL` (`DRP = 0`) to commit on attaching as `role` (single-pin
+/// `Rd/Open` or `Open/Rd` for standard Sink attach, `Rd/Rd` for `DebugAccessory.SNK` or fixed
+/// `PortType::Sink`, or `Rp/Rp` for Source), or `None` if hardware already matches (TCPCI Rev 2.0
+/// Ver 1.3 Figure 4-24).
+pub(crate) fn desired_attach_role(state: &PortState, role: PowerRole) -> Option<RoleControl> {
+    let sink_pin = state.machine.standard_sink_orientation();
+    if !state.runner.hw.needs_role_commit(state.machine.port_type, role, sink_pin) {
+        return None;
+    }
+    Some(state.runner.hw.desired_attach_role(state.machine.port_type, role, sink_pin))
+}
+
+async fn attempt<R, Fut>(retry: bool, action: &str, mut op: impl FnMut() -> Fut) -> Result<R>
+where
+    Fut: std::future::Future<Output = Result<R>> + Send,
+{
+    if retry { retry_once(action, op).await } else { op().await }
+}
+
 impl<T: Typec> PortActor<'_, T> {
-    /// Applies [`UnattachedPowerPlan::decide`] to the sink path and VBUS discharge, bounding any
-    /// armed discharge with `discharge_timeout`.
-    pub(crate) async fn apply_unattached_power_plan(self, detached_from: Option<PowerRole>) {
+    /// Reads VBUS thresholds and computes the [`UnattachedPowerPlan`] for entering `Unattached`.
+    pub(crate) async fn plan_unattached_power(
+        self,
+        detached_from: Option<PowerRole>,
+    ) -> (UnattachedVbus, UnattachedPowerPlan) {
         let detached = detached_from.is_some();
         let already_discharging = self.state().runner.hw.vbus_discharge.matches_confirmed(true);
         let safe0v = self.is_vbus_safe0v().await.unwrap_or_else(|e| {
@@ -292,16 +360,18 @@ impl<T: Typec> PortActor<'_, T> {
         } else {
             UnattachedVbus::SubPresentGap
         };
-        let plan = UnattachedPowerPlan::decide(vbus);
-        if plan.close_sink
-            && let Err(e) = self.set_vbus_sink(false).await
-        {
-            log::error!("Failed to close VBUS sink path on Unattached: {e:?}");
-        }
-        if let Err(e) = self.set_vbus_discharge(plan.arm_discharge).await {
-            let action = if plan.arm_discharge { "arm" } else { "disarm" };
-            log::warn!("Failed to {action} VBUS discharge: {e:?}");
-        }
+        (vbus, UnattachedPowerPlan::decide(vbus))
+    }
+
+    /// Updates `vbus_seen_below_present` and arms `DischargeTimeout` if an unconfirmed-enabled
+    /// discharge remains active after `!plan.arm_discharge` reconciliation (armed cases are bounded
+    /// inside [`Self::reconcile_hw`]).
+    pub(crate) fn finish_unattached_power_tracking(
+        self,
+        detached_from: Option<PowerRole>,
+        vbus: UnattachedVbus,
+        plan: UnattachedPowerPlan,
+    ) {
         match detached_from {
             Some(PowerRole::Source) => {
                 self.state().runner.hw.vbus_seen_below_present = false;
@@ -314,27 +384,112 @@ impl<T: Typec> PortActor<'_, T> {
             }
             Some(PowerRole::Sink) | None => {}
         }
-        if self.is_vbus_discharge_armed() {
+        if !plan.arm_discharge && self.is_vbus_discharge_armed() {
             self.arm_timer(TimerKind::DischargeTimeout { allow_retry: true });
         }
     }
 
-    /// Presents the `Unattached` sub-state's `ROLE_CONTROL` (retrying once on a transient bus
-    /// error) and invokes [`Typec::on_unattached`] when `ROLE_CONTROL` is synchronized.
-    pub(crate) async fn present_unattached(self) -> Result<()> {
-        let target = self.state().machine.unattached_role_control();
-        let res = retry_once("present Unattached ROLE_CONTROL", || {
-            self.write_role_control_if_changed(target)
-        })
-        .await;
-        if let Err(ref e) = res {
-            log::warn!("Failed to present Unattached ROLE_CONTROL {target:?}: {e:?}");
+    async fn apply_role_target(self, target: RoleTarget, abort_on_err: bool) -> Result<()> {
+        let (is_unattached, action, role_target) = match target {
+            RoleTarget::BeforePower(t) => (false, "commit ROLE_CONTROL", t),
+            RoleTarget::Disabled(t) => (false, "resynchronize disabled ROLE_CONTROL", t),
+            RoleTarget::Unattached(t) => (true, "present Unattached ROLE_CONTROL", t),
+        };
+        let role = role_target.value;
+        let res =
+            attempt(role_target.retry, action, || self.write_role_control_if_changed(role)).await;
+        if let Err(ref e) = res
+            && is_unattached
+        {
             self.state().runner.hw.role_sync.mark_detection_pending();
-        }
-        if self.state().runner.hw.role_sync.is_role_synced() {
-            self.on_unattached().await;
+            if !abort_on_err {
+                log::warn!("Failed to present Unattached ROLE_CONTROL {role:?}: {e:?}");
+            }
         }
         res
+    }
+
+    async fn reconcile_hw_inner(
+        self,
+        desired: DesiredHw,
+        abort_on_err: bool,
+    ) -> (ReconcileOutcome, Option<anyhow::Error>) {
+        let mut outcome = ReconcileOutcome::default();
+
+        if let Some(role @ (RoleTarget::BeforePower(_) | RoleTarget::Disabled(_))) = desired.role
+            && let Err(e) = self.apply_role_target(role, abort_on_err).await
+        {
+            if abort_on_err {
+                return (outcome, Some(e));
+            }
+            outcome.role_err = Some(e);
+        }
+
+        if let Some(Target { value: false, retry }) = desired.sink
+            && let Err(e) =
+                attempt(retry, "close VBUS sink path", || self.set_vbus_sink(false)).await
+        {
+            if abort_on_err {
+                return (outcome, Some(e));
+            }
+            log::error!("Failed to close VBUS sink path: {e:?}");
+            outcome.sink_err = Some(e);
+        }
+
+        if let Some(Target { value: arm, retry }) = desired.discharge {
+            let action = if arm { "arm VBUS discharge" } else { "disarm VBUS discharge" };
+            if let Err(e) = attempt(retry, action, || self.set_vbus_discharge(arm)).await {
+                if abort_on_err {
+                    return (outcome, Some(e));
+                }
+                log::warn!("Failed to {action}: {e:?}");
+            }
+            // Re-arm the safety bound whenever discharge remains armed or unconfirmed-enabled, even
+            // if this arm write failed after a prior `DischargeTimeout` expiry.
+            if arm && self.is_vbus_discharge_armed() {
+                self.arm_timer(TimerKind::DischargeTimeout { allow_retry: true });
+            }
+        }
+
+        if let Some(role @ RoleTarget::Unattached(_)) = desired.role
+            && let Err(e) = self.apply_role_target(role, abort_on_err).await
+        {
+            if abort_on_err {
+                return (outcome, Some(e));
+            }
+            outcome.role_err = Some(e);
+        }
+
+        if let Some(Target { value: true, retry }) = desired.sink
+            && let Err(e) = attempt(retry, "open VBUS sink path", || self.set_vbus_sink(true)).await
+        {
+            if abort_on_err {
+                return (outcome, Some(e));
+            }
+            outcome.sink_err = Some(e);
+        }
+
+        (outcome, None)
+    }
+
+    /// Reconciles hardware registers (`ROLE_CONTROL`, sink path, and VBUS discharge) toward
+    /// `desired` in safe teardown-before-bringup order (`BeforePower`/`Disabled` role → close sink
+    /// → discharge → `Unattached` role → open sink).
+    ///
+    /// Close-sink, discharge, and `Unattached` `ROLE_CONTROL` failures are logged directly without
+    /// aborting later steps; pre-power/disabled `role` and `sink` failures are returned in
+    /// [`ReconcileOutcome`] for caller handling.
+    pub(crate) async fn reconcile_hw(self, desired: DesiredHw) -> ReconcileOutcome {
+        self.reconcile_hw_inner(desired, false).await.0
+    }
+
+    /// Reconciles hardware registers toward `desired` in safe teardown-before-bringup order,
+    /// aborting immediately on the first failed step.
+    pub(crate) async fn reconcile_hw_strict(self, desired: DesiredHw) -> Result<()> {
+        match self.reconcile_hw_inner(desired, true).await.1 {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
     /// Writes `target` through [`Self::set_role_control`] unless it is already presented and
@@ -351,33 +506,16 @@ impl<T: Typec> PortActor<'_, T> {
         Ok(())
     }
 
-    /// Commits the `ROLE_CONTROL` of a connection decided as `role`: `DRP = 0` with single-pin
-    /// `Rd/Open` or `Open/Rd` on standard Sink attach, `Rd/Rd` on `DebugAccessory.SNK` or fixed
-    /// `PortType::Sink`, or `Rp/Rp` on Source attach (TCPCI Rev 2.0 Ver 1.3 Figure 4-24).
-    ///
-    /// [`crate::runner::PortActor::attach_partner`] commits this after `tCCDebounce` (retrying on
-    /// Source so VBUS is never sourced while toggling).
-    pub(crate) async fn commit_role_control(self, role: PowerRole) -> Result<()> {
-        let target = {
-            let state = self.state();
-            let sink_pin = state.machine.standard_sink_orientation();
-            if !state.runner.hw.needs_role_commit(state.machine.port_type, role, sink_pin) {
-                return Ok(());
-            }
-            state.runner.hw.desired_attach_role(state.machine.port_type, role, sink_pin)
-        };
-        self.write_role_control_if_changed(target).await
-    }
-
-    /// Replaces a stale `FORCE_OPEN` or mismatched static `ROLE_CONTROL` (e.g. left by a
-    /// bootloader) when entering `AttachWait(role)`, leaving normal `DRP = 1` roles untouched
-    /// until attach (TCPCI Figure 4-24).
-    pub(crate) async fn fix_attach_wait_role_if_incompatible(self, role: PowerRole) -> Result<()> {
-        let target = self.state().runner.hw.attach_wait_role_fix(role);
-        if let Some(target) = target {
-            self.write_role_control_if_changed(target).await?;
+    /// Bleeds residual VBUS on our own rail toward `vSafe0V`, returning `true` when VBUS was
+    /// above `vSafe0V`.
+    pub(crate) async fn arm_residual_vbus_discharge(self, context: &str) -> bool {
+        if !self.should_bleed_residual_vbus(context).await {
+            return false;
         }
-        Ok(())
+        let _ = self
+            .reconcile_hw(DesiredHw { discharge: Some(Target::once(true)), ..DesiredHw::default() })
+            .await;
+        true
     }
 
     /// Restarts connection detection with `COMMAND.Look4Connection` once the port is enabled and
@@ -435,23 +573,13 @@ impl<T: Typec> PortActor<'_, T> {
         }
     }
 
-    /// Bleeds residual VBUS on our own rail toward `vSafe0V` (`was_sourcing`, `AttachWait.SRC`, or
-    /// an already-armed discharge across a controller reset), bounding armed discharge with
-    /// `DischargeTimeout`; returns `true` when VBUS was still above `vSafe0V`.
-    pub(crate) async fn arm_residual_vbus_discharge(self, context: &str) -> bool {
-        let safe0v = self.is_vbus_safe0v().await.unwrap_or_else(|e| {
+    /// Reads whether residual VBUS discharge should be armed above `vSafe0V` (`was_sourcing`,
+    /// `AttachWait.SRC`, or an already-armed discharge across a controller reset).
+    pub(crate) async fn should_bleed_residual_vbus(self, context: &str) -> bool {
+        !self.is_vbus_safe0v().await.unwrap_or_else(|e| {
             log::warn!("Failed to read vSafe0V {context}; arming discharge: {e:?}");
             false
-        });
-        if !safe0v {
-            if let Err(e) = self.set_vbus_discharge(true).await {
-                log::warn!("Failed to arm VBUS discharge {context}: {e:?}");
-            }
-            if self.is_vbus_discharge_armed() {
-                self.arm_timer(TimerKind::DischargeTimeout { allow_retry: true });
-            }
-        }
-        !safe0v
+        })
     }
 
     /// Disarms VBUS discharge at `vSafe0V` and, if still in `Unattached` (including while

@@ -194,10 +194,10 @@ impl Typec for MyTcpc {
     discharge stops without calling `on_vsafe0v`. The timer holds a wake lease without keeping
     `is_busy()` / `wait_for_debounce()` active.
 - **Disable & re-enable:** `set_enabled(false, lease)` writes `RoleControl::FORCE_OPEN` first
-  (`> zOPEN` without driving VBUS or VCONN, R2.5 §4.5.2.2.1), then detaches any partner, arms
-  `write_vbus_discharge(true)` only when tearing down `Attached.SRC`, closes the sink path via
-  `write_vbus_sink(false)` (retrying once; on persistent `Err`, returns `Err` after finishing
-  `on_port_disabled` so a later `set_enabled(false)` or VBUS alert retries), and invokes
+  (`> zOPEN` without driving VBUS or VCONN, R2.5 §4.5.2.2.1), then detaches any partner, closes
+  the sink path via `write_vbus_sink(false)` (retrying once; on persistent `Err`, returns `Err`
+  after finishing `on_port_disabled` so a later `set_enabled(false)` or VBUS alert retries), arms
+  `write_vbus_discharge(true)` only when tearing down `Attached.SRC`, and invokes
   `on_port_disabled`. Because TCPCI `COMMAND.DisableSinkVbus` (`0x44`) also discharges VBUS
   (Table 4-27), avoid disabling a port that powers a battery-less system. If `FORCE_OPEN` fails,
   non-Source states stay unchanged, while an active Source session detaches and holds a steady Sink

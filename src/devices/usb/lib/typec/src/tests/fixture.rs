@@ -303,6 +303,14 @@ const fn mask_cc_by_role(cc: CcStatus, role: RoleControl, toggling: bool) -> CcS
     }
 }
 
+/// Single hardware write recorded by [`FakeTcpc`] in execution order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::tests) enum HwWrite {
+    Role(RoleControl),
+    Sink(bool),
+    Discharge(bool),
+}
+
 /// A port controller fake.
 pub(in crate::tests) struct FakeTcpc {
     pub(in crate::tests) port: TypecPort,
@@ -333,8 +341,10 @@ pub(in crate::tests) struct FakeTcpc {
     pub(in crate::tests) hw_sink: Mutex<Option<bool>>,
     pub(in crate::tests) hw_role: Mutex<Option<RoleControl>>,
     pub(in crate::tests) discharge_writes: Mutex<Vec<bool>>,
+    pub(in crate::tests) discharge_write_attempts: AtomicUsize,
     pub(in crate::tests) sink_writes: Mutex<Vec<bool>>,
     pub(in crate::tests) role_writes: Mutex<Vec<RoleControl>>,
+    pub(in crate::tests) hw_writes: Mutex<Vec<HwWrite>>,
     pub(in crate::tests) fail_role_write: AtomicBool,
     pub(in crate::tests) fail_role_write_once: AtomicBool,
     pub(in crate::tests) fail_role_read_once: AtomicBool,
@@ -365,6 +375,7 @@ impl FakeTcpc {
         *self.presented_role.lock() = role;
         self.toggling.store(role.drp, Ordering::SeqCst);
         self.vbus.lock().override_level = None;
+        self.vbus_sourced.store(false, Ordering::SeqCst);
         self.supports_vbus_discharge.store(true, Ordering::SeqCst);
         self.discharge_stuck_on.store(false, Ordering::SeqCst);
         self.supports_vbus_sink.store(true, Ordering::SeqCst);
@@ -373,6 +384,8 @@ impl FakeTcpc {
         self.hw_discharge_bleeding.store(false, Ordering::SeqCst);
         *self.hw_sink.lock() = None;
         *self.hw_role.lock() = None;
+        self.hw_writes.lock().clear();
+        self.discharge_write_attempts.store(0, Ordering::SeqCst);
         self.pending_apply_rc_looking.store(0, Ordering::SeqCst);
         self.fail_role_read_once.store(false, Ordering::SeqCst);
     }
@@ -431,8 +444,10 @@ impl FakeTcpc {
             hw_sink: Mutex::new(None),
             hw_role: Mutex::new(None),
             discharge_writes: Mutex::new(Vec::new()),
+            discharge_write_attempts: AtomicUsize::new(0),
             sink_writes: Mutex::new(Vec::new()),
             role_writes: Mutex::new(Vec::new()),
+            hw_writes: Mutex::new(Vec::new()),
             fail_role_write: AtomicBool::new(false),
             fail_role_write_once: AtomicBool::new(false),
             fail_role_read_once: AtomicBool::new(false),
@@ -630,6 +645,7 @@ impl PortController for FakeTcpc {
     }
 
     async fn write_vbus_discharge(&self, armed: bool) -> Result<bool> {
+        self.discharge_write_attempts.fetch_add(1, Ordering::SeqCst);
         if self.fail_discharge_until_port_reset.load(Ordering::SeqCst)
             || self.fail_discharge_write_once.swap(false, Ordering::SeqCst)
             || self.fail_discharge_write.load(Ordering::SeqCst)
@@ -640,10 +656,17 @@ impl PortController for FakeTcpc {
             return Ok(false);
         }
         let active = armed || self.discharge_stuck_on.load(Ordering::SeqCst);
+        if armed {
+            assert!(
+                !self.vbus_sourced.load(Ordering::SeqCst),
+                "cannot arm VBUS discharge while sourcing VBUS"
+            );
+        }
         *self.hw_discharge.lock() = Some(active);
         self.hw_discharge_bleeding
             .store(active && self.current_vbus_level() != VbusLevel::Safe0V, Ordering::SeqCst);
         self.discharge_writes.lock().push(armed);
+        self.hw_writes.lock().push(HwWrite::Discharge(armed));
         Ok(active)
     }
 
@@ -652,6 +675,21 @@ impl PortController for FakeTcpc {
             || self.fail_role_write.load(Ordering::SeqCst)
         {
             return Err(anyhow::anyhow!("simulated ROLE_CONTROL write failure"));
+        }
+        if role.drp {
+            assert!(
+                role.cc1 == role.cc2 && matches!(role.cc1, CcTermination::Rp | CcTermination::Rd),
+                "DRP ROLE_CONTROL requires symmetric Rp/Rp or Rd/Rd (got {role:?})"
+            );
+        }
+        if self.vbus_sourced.load(Ordering::SeqCst) {
+            assert!(
+                role == RoleControl::FORCE_OPEN
+                    || (!role.drp
+                        && role.cc1 == CcTermination::Rp
+                        && role.cc2 == CcTermination::Rp),
+                "cannot write non-Source ROLE_CONTROL {role:?} while sourcing VBUS"
+            );
         }
         *self.hw_role.lock() = Some(role);
         *self.presented_role.lock() = role;
@@ -666,6 +704,7 @@ impl PortController for FakeTcpc {
         };
         self.pending_apply_rc_looking.store(apply_rc_reads, Ordering::SeqCst);
         self.role_writes.lock().push(role);
+        self.hw_writes.lock().push(HwWrite::Role(role));
         Ok(())
     }
 
@@ -683,6 +722,15 @@ impl PortController for FakeTcpc {
             return Err(anyhow::anyhow!("simulated COMMAND.Look4Connection write failure"));
         }
         let role = *self.presented_role.lock();
+        assert_ne!(
+            role,
+            RoleControl::FORCE_OPEN,
+            "cannot call look_for_connection while ROLE_CONTROL is FORCE_OPEN"
+        );
+        assert!(
+            !self.vbus_sourced.load(Ordering::SeqCst),
+            "cannot call look_for_connection while sourcing VBUS"
+        );
         if role.drp
             && role.cc1 == role.cc2
             && matches!(role.cc1, CcTermination::Rp | CcTermination::Rd)
@@ -702,9 +750,16 @@ impl PortController for FakeTcpc {
         if !self.supports_vbus_sink.load(Ordering::SeqCst) {
             return Ok(false);
         }
+        if enable {
+            assert!(
+                !self.vbus_sourced.load(Ordering::SeqCst),
+                "cannot open VBUS sink path while sourcing VBUS"
+            );
+        }
         let open = enable || self.sink_stuck_open.load(Ordering::SeqCst);
         *self.hw_sink.lock() = Some(open);
         self.sink_writes.lock().push(enable);
+        self.hw_writes.lock().push(HwWrite::Sink(enable));
         Ok(open)
     }
 }

@@ -171,9 +171,11 @@ async fn test_detach_role_write_failure_sets_pending_detection_and_recovers_on_a
 
     settle_cc(&tcpc, SRC_CC1).await;
     assert_eq!(tcpc.typec_state(), TypecState::AttachedSrc);
+    let unattached = tcpc.unattached_count.load(Ordering::SeqCst);
     tcpc.fail_role_write.store(true, Ordering::SeqCst);
     settle_cc(&tcpc, OPEN).await;
     assert_eq!(tcpc.typec_state(), TypecState::UnattachedSnk);
+    assert_eq!(tcpc.unattached_count.load(Ordering::SeqCst), unattached + 1);
     assert_eq!(tcpc.role_control(), Some(RESOLVED_SRC));
     assert!(!tcpc.toggling.load(Ordering::SeqCst));
     assert!(tcpc.is_detection_pending());
@@ -905,5 +907,64 @@ fn test_detection_retry_cancels_on_disable() {
     assert!(h.tcpc.is_disabled());
     assert_eq!(h.tcpc.port.state.lock().pending_timer(), "none");
     assert!(!h.advance(detection_retry_delay(1)));
+    h.cancel_scope();
+}
+
+/// Verifies `PreAlertFaults`: a disarm fault newly incurred during a settled alert turn is not
+/// retried in the same turn, and instead waits for the next alert turn to retry.
+#[fuchsia::test(logging = false)]
+async fn test_pre_alert_faults_defers_new_fault_to_next_alert() {
+    let scope = fasync::Scope::new();
+    let tcpc = unattached_tcpc(&scope, PortType::Drp).await;
+    settle_cc(&tcpc, SRC_CC1).await;
+    assert_eq!(tcpc.typec_state(), TypecState::AttachedSrc);
+
+    tcpc.set_vsafe0v(false);
+    settle_cc(&tcpc, OPEN).await;
+    assert!(tcpc.is_vbus_discharge_armed());
+
+    tcpc.set_vbus_level(VbusLevel::Gap);
+    tcpc.handle_vbus_change(None).await.unwrap();
+    assert!(tcpc.port.state.lock().runner.hw.vbus_seen_below_present);
+
+    // The failed `disarm_vbus_discharge` retries once (2 attempts) and leaves `vbus_discharge`
+    // unconfirmed-enabled, without triggering `reconcile_settled_faults` in the same turn.
+    tcpc.set_vbus_level(VbusLevel::Present);
+    tcpc.fail_discharge_write.store(true, Ordering::SeqCst);
+    tcpc.discharge_write_attempts.store(0, Ordering::SeqCst);
+    tcpc.handle_vbus_change(None).await.unwrap();
+    assert_eq!(tcpc.discharge_write_attempts.load(Ordering::SeqCst), 2);
+    assert!(tcpc.port.state.lock().runner.hw.vbus_discharge.is_unconfirmed_enabled());
+
+    // The next alert observes the pre-existing fault and disarms via `reconcile_settled_faults`.
+    tcpc.fail_discharge_write.store(false, Ordering::SeqCst);
+    tcpc.handle_cc_status(None).await.unwrap();
+    assert_eq!(tcpc.discharge_write_attempts.load(Ordering::SeqCst), 3);
+    assert!(!tcpc.is_vbus_discharge_armed());
+}
+
+/// Verifies the `reconcile_hw` write order on `AttachWait.SRC` and `Attached.SRC`.
+#[fuchsia::test]
+fn test_source_attach_wait_and_attach_hw_write_order() {
+    const CC_DEB: zx::BootDuration = zx::BootDuration::from_millis(100);
+    let mut h = FakeTimeHarness::new(OPEN, |port| port.with_cc_debounce(CC_DEB));
+    h.sync(None).unwrap();
+
+    h.tcpc.set_vsafe0v(false);
+    h.tcpc.port.state.lock().runner.hw.vbus_sink = PowerPathState::Unknown;
+    h.tcpc.hw_writes.lock().clear();
+    h.cc_alert(SRC_CC1, None).unwrap();
+    assert_eq!(h.tcpc.typec_state(), TypecState::AttachWaitSrc);
+    assert_eq!(*h.tcpc.hw_writes.lock(), vec![HwWrite::Sink(false), HwWrite::Discharge(true)]);
+
+    h.tcpc.port.state.lock().runner.hw.vbus_sink = PowerPathState::Unknown;
+    h.tcpc.hw_writes.lock().clear();
+    h.tcpc.set_vsafe0v(true);
+    h.advance_to_expiry(CC_DEB);
+    assert_eq!(h.tcpc.typec_state(), TypecState::AttachedSrc);
+    assert_eq!(
+        *h.tcpc.hw_writes.lock(),
+        vec![HwWrite::Role(RESOLVED_SRC), HwWrite::Sink(false), HwWrite::Discharge(false)]
+    );
     h.cancel_scope();
 }

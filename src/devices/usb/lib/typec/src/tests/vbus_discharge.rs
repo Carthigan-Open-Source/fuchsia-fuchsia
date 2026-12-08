@@ -3,7 +3,8 @@
 // found in the LICENSE file.
 
 use super::*;
-use crate::power::{UnattachedPowerPlan, UnattachedVbus};
+use crate::actor::PortActor;
+use crate::power::{DesiredHw, RoleTarget, Target, UnattachedPowerPlan, UnattachedVbus};
 
 const OPEN: CcStatus = CcStatus::new(CcPinState::Open, CcPinState::Open);
 const SNK_CC1: CcStatus = CcStatus::new(CcPinState::SnkDefault, CcPinState::Open);
@@ -2000,4 +2001,151 @@ async fn test_write_vbus_sink_unsupported_and_stuck_open() {
     assert_data_tree!(inspector, root: contains {
         vbus_sink_enabled: false,
     });
+}
+
+/// Verifies that `reconcile_hw` applies hardware updates in safe teardown-before-bringup order:
+/// `BeforePower` `ROLE_CONTROL`, close sink path, VBUS discharge, `Unattached` `ROLE_CONTROL`,
+/// then open sink path.
+#[fuchsia::test]
+async fn test_reconcile_hw_write_ordering() {
+    let scope = fasync::Scope::new();
+    let tcpc = FakeTcpc::new(&scope, OPEN);
+
+    // `BeforePower` role -> close sink -> arm discharge.
+    let outcome = PortActor::new(&tcpc, None)
+        .reconcile_hw(DesiredHw {
+            role: Some(RoleTarget::BeforePower(Target::once(RoleControl::STATIC_RD))),
+            sink: Some(Target::once(false)),
+            discharge: Some(Target::once(true)),
+        })
+        .await;
+    assert!(outcome.role_err.is_none());
+    assert!(outcome.sink_err.is_none());
+    assert_eq!(
+        *tcpc.hw_writes.lock(),
+        vec![HwWrite::Role(RoleControl::STATIC_RD), HwWrite::Sink(false), HwWrite::Discharge(true),]
+    );
+
+    // Close sink -> disarm discharge -> `Unattached` role.
+    tcpc.reset_to_disconnected();
+    let outcome = PortActor::new(&tcpc, None)
+        .reconcile_hw(DesiredHw {
+            role: Some(RoleTarget::Unattached(Target::once(RoleControl::DRP_RP))),
+            sink: Some(Target::once(false)),
+            discharge: Some(Target::once(false)),
+        })
+        .await;
+    assert!(outcome.role_err.is_none());
+    assert!(outcome.sink_err.is_none());
+    assert_eq!(
+        *tcpc.hw_writes.lock(),
+        vec![HwWrite::Sink(false), HwWrite::Discharge(false), HwWrite::Role(RoleControl::DRP_RP),]
+    );
+
+    // `BeforePower` role -> disarm discharge -> open sink.
+    tcpc.reset_to_disconnected();
+    let outcome = PortActor::new(&tcpc, None)
+        .reconcile_hw(DesiredHw {
+            role: Some(RoleTarget::BeforePower(Target::once(RoleControl::STATIC_RD))),
+            sink: Some(Target::once(true)),
+            discharge: Some(Target::once(false)),
+        })
+        .await;
+    assert!(outcome.role_err.is_none());
+    assert!(outcome.sink_err.is_none());
+    assert_eq!(
+        *tcpc.hw_writes.lock(),
+        vec![HwWrite::Role(RoleControl::STATIC_RD), HwWrite::Discharge(false), HwWrite::Sink(true),]
+    );
+}
+
+/// Verifies that `reconcile_hw_strict` retries transient `Target::retry` failures once and aborts
+/// immediately on permanent errors without executing later power-path writes.
+#[fuchsia::test(logging = false)]
+async fn test_reconcile_hw_strict_aborts_on_first_error() {
+    let scope = fasync::Scope::new();
+    let tcpc = FakeTcpc::new(&scope, OPEN);
+
+    tcpc.fail_role_write_once.store(true, Ordering::SeqCst);
+    PortActor::new(&tcpc, None)
+        .reconcile_hw_strict(DesiredHw {
+            role: Some(RoleTarget::BeforePower(Target::retry(RoleControl::STATIC_RD))),
+            sink: Some(Target::retry(false)),
+            discharge: Some(Target::retry(false)),
+        })
+        .await
+        .expect("transient role error should recover on retry");
+    assert_eq!(
+        *tcpc.hw_writes.lock(),
+        vec![
+            HwWrite::Role(RoleControl::STATIC_RD),
+            HwWrite::Sink(false),
+            HwWrite::Discharge(false),
+        ]
+    );
+
+    tcpc.reset_to_disconnected();
+    tcpc.fail_role_write.store(true, Ordering::SeqCst);
+    let res = PortActor::new(&tcpc, None)
+        .reconcile_hw_strict(DesiredHw {
+            role: Some(RoleTarget::BeforePower(Target::retry(RoleControl::STATIC_RD))),
+            sink: Some(Target::retry(false)),
+            discharge: Some(Target::retry(false)),
+        })
+        .await;
+    assert!(res.is_err());
+    assert!(tcpc.hw_writes.lock().is_empty());
+
+    tcpc.reset_to_disconnected();
+    tcpc.fail_role_write.store(false, Ordering::SeqCst);
+    tcpc.fail_sink_write.store(true, Ordering::SeqCst);
+    let res = PortActor::new(&tcpc, None)
+        .reconcile_hw_strict(DesiredHw {
+            role: Some(RoleTarget::BeforePower(Target::once(RoleControl::STATIC_RD))),
+            sink: Some(Target::once(false)),
+            discharge: Some(Target::once(false)),
+        })
+        .await;
+    assert!(res.is_err());
+    assert_eq!(*tcpc.hw_writes.lock(), vec![HwWrite::Role(RoleControl::STATIC_RD)]);
+}
+
+/// Verifies that infallible `reconcile_hw` records `role_err` and `sink_err` in `ReconcileOutcome`
+/// while continuing through remaining discharge updates.
+#[fuchsia::test(logging = false)]
+async fn test_reconcile_hw_best_effort_continues_and_records_errors() {
+    let scope = fasync::Scope::new();
+    let tcpc = FakeTcpc::new(&scope, OPEN);
+    tcpc.fail_role_write.store(true, Ordering::SeqCst);
+    tcpc.fail_sink_write.store(true, Ordering::SeqCst);
+
+    let outcome = PortActor::new(&tcpc, None)
+        .reconcile_hw(DesiredHw {
+            role: Some(RoleTarget::BeforePower(Target::once(RoleControl::STATIC_RD))),
+            sink: Some(Target::once(false)),
+            discharge: Some(Target::once(true)),
+        })
+        .await;
+    assert!(outcome.role_err.is_some());
+    assert!(outcome.sink_err.is_some());
+    assert_eq!(*tcpc.hw_writes.lock(), vec![HwWrite::Discharge(true)]);
+}
+
+/// Verifies that `reconcile_hw` still arms `DischargeTimeout` when an arm write fails from an
+/// already `Enabled { confirmed: false }` discharge state so an active hardware bleed stays bounded.
+#[fuchsia::test(logging = false)]
+fn test_reconcile_hw_arms_discharge_timeout_after_failed_arm_from_unconfirmed_enabled() {
+    let mut h = FakeTimeHarness::new(OPEN, |p| p.with_discharge_timeout(DEFAULT_DISCHARGE_TIMEOUT));
+    h.tcpc.port.state.lock().runner.hw.vbus_discharge =
+        PowerPathState::Enabled { confirmed: false };
+    h.tcpc.fail_discharge_write.store(true, Ordering::SeqCst);
+
+    let tcpc = Arc::clone(&h.tcpc);
+    let _outcome =
+        h.run(PortActor::new(&tcpc, None).reconcile_hw(DesiredHw {
+            discharge: Some(Target::once(true)),
+            ..DesiredHw::default()
+        }));
+    assert!(h.tcpc.is_vbus_discharge_armed());
+    assert!(h.tcpc.port.state.lock().runner.discharge_timer.is_active());
 }

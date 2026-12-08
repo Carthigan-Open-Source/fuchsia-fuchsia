@@ -7,7 +7,7 @@
 use crate::actor::{CcSampleMode, Command, CommandReplies, PortActor, TimerKind, TimerSlot};
 use crate::cc::{CcStatus, CcTermination, PowerRole, RoleControl};
 use crate::port::DebounceDirection;
-use crate::power::{HardwareState, RoleSync};
+use crate::power::{DesiredHw, HardwareState, RoleSync, RoleTarget, Target, desired_attach_role};
 use crate::state::{DebounceTimer, Effect, Event, Machine, Step, VbusAction};
 use crate::typec::{DisableReason, Typec, TypecExt};
 use anyhow::Result;
@@ -28,24 +28,17 @@ struct StepExec {
 impl StepExec {
     const RUNTIME: Self = Self { allow_recovery: true, propagate_unattached_err: false };
     const INITIAL_SYNC: Self = Self { allow_recovery: true, propagate_unattached_err: true };
-    const RECOVERY_RESAMPLE: Self = Self { allow_recovery: false, propagate_unattached_err: false };
 }
 
-/// Detection policy for [`PortActor::start_unattached_detection`] and its callers.
+/// Scope and telemetry policy for [`PortActor::reconcile_disabled_hw`].
 #[derive(Clone, Copy)]
-struct DetectionPolicy {
-    /// Whether to re-sample `CC_STATUS` around `Look4Connection` so an already-present partner
-    /// advances into `AttachWait` immediately.
-    resample: bool,
-    /// Whether to increment `enable_failure_count` when presenting `ROLE_CONTROL` or issuing
-    /// `Look4Connection` fails (omitted on background alert-driven retries).
-    count_failure: bool,
-}
-
-impl DetectionPolicy {
-    const LIFECYCLE: Self = Self { resample: true, count_failure: true };
-    const BACKGROUND_RETRY: Self = Self { resample: true, count_failure: false };
-    const NO_RESAMPLE: Self = Self { resample: false, count_failure: true };
+enum DisabledSync {
+    /// Resynchronize `ROLE_CONTROL::FORCE_OPEN` without counting `disable_failure_count` or
+    /// touching the sink path (used on unrelated alerts).
+    RoleOnly,
+    /// Resynchronize `FORCE_OPEN` and close any unclosed sink path, counting
+    /// `disable_failure_count` on `ROLE_CONTROL` failure (used on `set_enabled(false)`).
+    Full,
 }
 
 /// Outcome of [`PortActor::sync_unattached_role_control`].
@@ -61,58 +54,57 @@ impl RoleSyncOutcome {
     }
 }
 
-/// Outcome of [`PortActor::start_unattached_detection`].
-enum DetectionOutcome {
-    /// A partner termination matched before or right after `Look4Connection` entered `AttachWait`.
-    Partner(Step),
-    /// The port remained unattached; carries the result of presenting `ROLE_CONTROL` and starting
-    /// connection detection (`Look4Connection`).
-    Unattached(Result<()>),
-}
-
-/// Pre-alert hardware fault state retried once an alert settles without a transition.
+/// Pre-alert hardware fault flags captured before an alert turn runs so
+/// [`PortActor::reconcile_settled_faults`] only retries faults that already existed before the
+/// alert when the turn settles without transitioning.
 #[derive(Clone, Copy)]
-struct AlertRetries {
+struct PreAlertFaults {
     uncommitted_sink_role: bool,
     disarm_failed: bool,
-    step_handled_discharge: bool,
 }
 
-impl AlertRetries {
+impl PreAlertFaults {
     fn capture(state: &PortState) -> Self {
         Self {
             uncommitted_sink_role: state.has_uncommitted_sink_role(),
             disarm_failed: state.runner.hw.vbus_discharge.is_unconfirmed_enabled(),
-            step_handled_discharge: false,
-        }
-    }
-
-    fn note_step(&mut self, step: Step) {
-        self.step_handled_discharge = !step.is_settled_non_transition();
-    }
-
-    async fn finish<T: Typec>(self, actor: PortActor<'_, T>) {
-        if self.step_handled_discharge {
-            return;
-        }
-        if self.uncommitted_sink_role {
-            actor.retry_uncommitted_sink_role().await;
-        }
-        if self.disarm_failed {
-            actor.retry_failed_disarm().await;
         }
     }
 }
 
+/// Options controlling [`PortActor::finish_unattached_detection`] and
+/// [`PortActor::retry_pending_detection`].
+#[derive(Clone, Copy)]
+struct DetectOpts {
+    /// Re-sample `CC_STATUS` around `Look4Connection` to detect an already-present partner.
+    resample: bool,
+    /// Increment `enable_failure_count` if `ROLE_CONTROL` or `Look4Connection` fails.
+    count_failure: bool,
+    /// Arm `TimerKind::Debounce { allow_recovery }` if the port stays in `Unattached`.
+    allow_recovery: bool,
+}
+
+impl DetectOpts {
+    const LIFECYCLE: Self = Self { resample: true, count_failure: true, allow_recovery: true };
+    const BACKGROUND_RETRY: Self =
+        Self { resample: true, count_failure: false, allow_recovery: true };
+}
+
 impl<T: Typec> PortActor<'_, T> {
     pub(crate) async fn handle_cc_status(self, mode: CcSampleMode) -> Result<()> {
-        if self.state().machine.is_disabled() {
-            if !self.state().runner.hw.role_sync.is_role_synced() {
-                self.ensure_disabled_role_synced().await?;
+        let (disabled_unsynced, pre_faults) = {
+            let state = self.state();
+            (
+                state.machine.is_disabled().then(|| !state.runner.hw.role_sync.is_role_synced()),
+                PreAlertFaults::capture(&state),
+            )
+        };
+        if let Some(unsynced) = disabled_unsynced {
+            if unsynced {
+                self.reconcile_disabled_hw(DisabledSync::RoleOnly).await?;
             }
             return Ok(());
         }
-        let mut retries = AlertRetries::capture(&self.state());
         let initial_sync = mode == CcSampleMode::InitialSync;
         if initial_sync {
             self.state().runner.clear_detection_retry();
@@ -205,21 +197,26 @@ impl<T: Typec> PortActor<'_, T> {
             )
         {
             if initial_sync && sync_outcome.is_some_and(|s| s.was_unsynced) && !self.is_disabled() {
-                self.apply_unattached_power_plan(None).await;
+                let (vbus, plan) = self.plan_unattached_power(None).await;
+                let _ = self
+                    .reconcile_hw(DesiredHw {
+                        role: None,
+                        sink: plan.close_sink.then_some(Target::once(false)),
+                        discharge: Some(Target::once(plan.arm_discharge)),
+                    })
+                    .await;
+                self.finish_unattached_power_tracking(None, vbus, plan);
             }
             let step_resample = matches!(
                 step,
                 Step::Advanced(Some(Effect::EnterUnattached { resample_cc: true, .. }))
             );
-            let policy = DetectionPolicy {
+            let opts = DetectOpts {
                 resample: step_resample || role_changed,
                 count_failure: initial_sync,
+                allow_recovery: true,
             };
-            self.detect_and_advance(
-                policy,
-                if initial_sync { StepExec::INITIAL_SYNC } else { StepExec::RUNTIME },
-            )
-            .await
+            self.finish_unattached_detection(opts).await
         } else {
             let step = if role_changed
                 && let Step::Advanced(Some(Effect::EnterUnattached { detached_from: None, .. })) =
@@ -235,8 +232,9 @@ impl<T: Typec> PortActor<'_, T> {
             let exec = if initial_sync { StepExec::INITIAL_SYNC } else { StepExec::RUNTIME };
             self.execute_step(step, exec).await
         };
-        retries.note_step(step);
-        retries.finish(self).await;
+        if step.is_settled_non_transition() {
+            self.reconcile_settled_faults(pre_faults).await;
+        }
         match vbus_err {
             Some(e) => Err(e),
             None => res.and(retry_res),
@@ -244,62 +242,71 @@ impl<T: Typec> PortActor<'_, T> {
     }
 
     pub(crate) async fn handle_vbus_change(self) -> Result<()> {
-        let (mut retries, action) = {
+        let (pre_faults, action) = {
             let state = self.state();
-            (AlertRetries::capture(&state), state.machine.vbus_action())
+            (PreAlertFaults::capture(&state), state.machine.vbus_action())
         };
-        let res = match action {
-            VbusAction::QualifyAttach(role) => self.qualify_vbus_attach(role, &mut retries).await,
+        let (settled, res) = match action {
+            VbusAction::QualifyAttach(role) => self.qualify_vbus_attach(role).await,
             VbusAction::CheckSinkDisconnect => self.check_sink_vbus_loss().await,
-            VbusAction::NoTransition => self.poll_unattached_vbus().await,
+            VbusAction::NoTransition => (true, self.poll_unattached_vbus().await),
         };
-        retries.finish(self).await;
+        if settled {
+            self.reconcile_settled_faults(pre_faults).await;
+        }
         res
     }
 
-    /// Retries committing `DRP = 0` for a Sink session whose prior `commit_role_control(Sink)`
-    /// failed.
-    async fn retry_uncommitted_sink_role(self) {
-        if !self.state().has_uncommitted_sink_role() {
-            return;
-        }
-        if let Err(e) = self.commit_role_control(PowerRole::Sink).await {
+    /// Reconciles pre-alert Sink `DRP = 0` or unconfirmed-enabled discharge disarm faults when an
+    /// alert settles without entering a transition.
+    async fn reconcile_settled_faults(self, pre_faults: PreAlertFaults) {
+        let desired = {
+            let state = self.state();
+            let role = (pre_faults.uncommitted_sink_role && state.has_uncommitted_sink_role())
+                .then(|| desired_attach_role(&state, PowerRole::Sink))
+                .flatten()
+                .map(|r| RoleTarget::BeforePower(Target::once(r)));
+            let discharge = (pre_faults.disarm_failed
+                && state.runner.hw.vbus_discharge.is_unconfirmed_enabled()
+                && state.machine.should_retry_failed_disarm())
+            .then_some(Target::once(false));
+            if role.is_none() && discharge.is_none() {
+                return;
+            }
+            DesiredHw { role, discharge, ..DesiredHw::default() }
+        };
+        let outcome = self.reconcile_hw(desired).await;
+        if let Some(e) = outcome.role_err {
             log::warn!("Failed to retry Sink ROLE_CONTROL commit: {e:?}");
         }
     }
 
-    /// Retries an unconfirmed-enabled disarm when an alert settles in a phase that must not keep
-    /// VBUS discharge armed.
-    async fn retry_failed_disarm(self) {
-        let should_retry = {
-            let state = self.state();
-            state.runner.hw.vbus_discharge.is_unconfirmed_enabled()
-                && state.machine.should_retry_failed_disarm()
-        };
-        if should_retry && let Err(e) = self.set_vbus_discharge(false).await {
-            log::warn!("Failed to retry disarming VBUS discharge: {e:?}");
-        }
-    }
-
     /// Qualifies a pending `AttachWait.{SNK,SRC}` (`WaitingForVbus`) once its VBUS predicate holds,
-    /// recording on `retries` whether `execute_step` handled discharge for a transition or attach.
-    async fn qualify_vbus_attach(self, role: PowerRole, retries: &mut AlertRetries) -> Result<()> {
+    /// returning whether downstream settled-fault retries should still run.
+    async fn qualify_vbus_attach(self, role: PowerRole) -> (bool, Result<()>) {
         let vbus_res = self.is_vbus_ready(Some(role)).await;
         if self.state().machine.vbus_action() != VbusAction::QualifyAttach(role) {
-            return Ok(());
+            return (true, Ok(()));
         }
-        if !vbus_res? {
-            if role == PowerRole::Source && self.state().cancel_vsafe0v_timer() {
-                self.rearm_vbus_discharge_after_bounce().await;
+        match vbus_res {
+            Ok(false) => {
+                if role == PowerRole::Source && self.state().cancel_vsafe0v_timer() {
+                    self.rearm_vbus_discharge_after_bounce().await;
+                }
+                return (true, Ok(()));
             }
-            return Ok(());
+            Err(e) => return (true, Err(e)),
+            Ok(true) => {}
         }
 
-        let cc = self.read_cc_status().await?;
+        let cc = match self.read_cc_status().await {
+            Ok(cc) => cc,
+            Err(e) => return (true, Err(e)),
+        };
         let (step, arm_vsafe0v) = {
             let mut state = self.state();
             if state.machine.vbus_action() != VbusAction::QualifyAttach(role) {
-                return Ok(());
+                return (true, Ok(()));
             }
             let step = state.transition(Event::VbusChanged { cc, vbus_ready: true });
             // If `WaitingForVbus` re-evaluated into `AttachWait.SRC` (e.g. CC pin swap or `Ra/Ra`)
@@ -309,23 +316,25 @@ impl<T: Typec> PortActor<'_, T> {
                 && state.can_disarm_vsafe0v();
             (step, arm_vsafe0v)
         };
-        retries.note_step(step);
-        self.execute_step(step, StepExec::RUNTIME).await?;
-        if arm_vsafe0v {
+        let res = self.execute_step(step, StepExec::RUNTIME).await;
+        if res.is_ok() && arm_vsafe0v {
             self.arm_timer(TimerKind::Vsafe0v);
         }
-        Ok(())
+        (step.is_settled_non_transition(), res)
     }
 
     /// Detaches an `Attached.SNK` or `DebugAccessory.SNK` session when VBUS falls below
-    /// `vSinkDisconnect` (USB Type-C R2.5 §4.5.2.2.5.2, §4.5.2.2.19.2).
-    async fn check_sink_vbus_loss(self) -> Result<()> {
+    /// `vSinkDisconnect` (USB Type-C R2.5 §4.5.2.2.5.2, §4.5.2.2.19.2), returning whether
+    /// settled-fault retries should still run.
+    async fn check_sink_vbus_loss(self) -> (bool, Result<()>) {
         let present_res = self.is_vbus_present().await;
         if self.state().machine.vbus_action() != VbusAction::CheckSinkDisconnect {
-            return Ok(());
+            return (true, Ok(()));
         }
-        if present_res? {
-            return Ok(());
+        match present_res {
+            Ok(true) => return (true, Ok(())),
+            Err(e) => return (true, Err(e)),
+            Ok(false) => {}
         }
 
         let (cc, cc_err) = match self.read_cc_status().await {
@@ -340,15 +349,16 @@ impl<T: Typec> PortActor<'_, T> {
         let step = {
             let mut state = self.state();
             if state.machine.vbus_action() != VbusAction::CheckSinkDisconnect {
-                return Ok(());
+                return (true, Ok(()));
             }
             state.transition(Event::VbusChanged { cc, vbus_ready: false })
         };
         let res = self.execute_step(step, StepExec::RUNTIME).await;
-        match cc_err {
+        let out = match cc_err {
             Some(e) => Err(e),
             None => res,
-        }
+        };
+        (step.is_settled_non_transition(), out)
     }
 
     /// Re-synchronizes `ROLE_CONTROL` if a prior register reset failed to rewrite it, closes an
@@ -388,13 +398,13 @@ impl<T: Typec> PortActor<'_, T> {
 
         if self.is_disabled() {
             if !self.state().runner.hw.role_sync.is_role_synced()
-                && let Err(e) = self.ensure_disabled_role_synced().await
+                && let Err(e) = self.reconcile_disabled_hw(DisabledSync::RoleOnly).await
                 && res.is_ok()
             {
                 res = Err(e);
             }
         } else if self.state().runner.hw.role_sync != RoleSync::Synced {
-            if let Err(e) = self.retry_pending_detection(DetectionPolicy::BACKGROUND_RETRY).await
+            if let Err(e) = self.retry_pending_detection(DetectOpts::BACKGROUND_RETRY).await
                 && res.is_ok()
             {
                 res = Err(e);
@@ -539,91 +549,88 @@ impl<T: Typec> PortActor<'_, T> {
             log::error!("Failed to check {what} status after attach debounce: {err:?}");
             state.cancel_debounce();
         }
-        // Single-shot recovery without follow-up resample recovery when `!allow_recovery`;
-        // callers preserve partner VBUS while returning to Unattached.
-        let policy =
-            if allow_recovery { DetectionPolicy::LIFECYCLE } else { DetectionPolicy::NO_RESAMPLE };
-        let _ = self.recover_to_unattached(policy, StepExec::RECOVERY_RESAMPLE).await;
+        // Single-shot recovery without follow-up resample recovery when `!allow_recovery`.
+        let target = self.state().machine.unattached_role_control();
+        let outcome = self
+            .reconcile_hw(DesiredHw {
+                role: Some(RoleTarget::Unattached(Target::retry(target))),
+                ..DesiredHw::default()
+            })
+            .await;
+        if self.state().runner.hw.role_sync.is_role_synced() {
+            self.on_unattached().await;
+        }
+        if outcome.role_err.is_some() {
+            self.record_detection_failure(true);
+            self.arm_timer(TimerKind::Debounce { allow_recovery: false });
+            return;
+        }
+        let opts =
+            DetectOpts { resample: allow_recovery, count_failure: true, allow_recovery: false };
+        let _ = self.finish_unattached_detection(opts).await;
     }
 
-    fn record_detection_failure(self, policy: DetectionPolicy) {
-        if policy.count_failure {
+    fn record_detection_failure(self, count_failure: bool) {
+        if count_failure {
             self.state().machine.telemetry.enable_failure_count += 1;
         }
     }
 
-    /// Runs `CC_STATUS` pre-toggle re-sampling (static `DRP = 0` roles), `Look4Connection`, and
-    /// (when DRP toggling started) post-toggle re-sampling in `Unattached`, counting any
-    /// `Look4Connection` error in `enable_failure_count` when `policy.count_failure` is `true`.
-    async fn start_unattached_detection(self, policy: DetectionPolicy) -> DetectionOutcome {
+    /// Starts `Unattached` connection detection (`Look4Connection` and optional pre-/post-toggle
+    /// `CC_STATUS` re-sampling), returning `Ok(Some(step))` when a still-present partner enters
+    /// `AttachWait`.
+    async fn run_unattached_detection(
+        self,
+        resample: bool,
+        count_failure: bool,
+    ) -> Result<Option<Step>> {
         // Re-sample before `Look4Connection` when `ROLE_CONTROL` has `DRP = 0`: static `DRP = 0`
         // writes present terminations directly (`Apply_Rd` / `Apply_Rp`; TCPCI Rev 2.0 Ver 1.3
         // §4.6 Figure 4-19), whereas `DRP = 1` does not start autonomous toggling until
         // `COMMAND.Look4Connection` (§4.4.5.2 p.52, Table 4-16 p.53, Table 4-27 p.68).
-        if policy.resample
+        if resample
             && !self.role_control().is_some_and(|rc| rc.drp)
             && let Some(next) = self.resample_cc_in_unattached().await
         {
-            return DetectionOutcome::Partner(next);
+            return Ok(Some(next));
         }
-        let res = self.start_look_for_connection().await;
-        if res.is_err() {
-            self.record_detection_failure(policy);
-        } else if policy.resample
+        if let Err(e) = self.start_look_for_connection().await {
+            self.record_detection_failure(count_failure);
+            return Err(e);
+        }
+        if resample
             && self.role_control().is_some_and(|rc| rc.drp)
             && let Some(next) = self.resample_cc_in_unattached().await
         {
             // Conforming TCPCI hardware reports `Looking4Connection = 1` here until
             // `Alert.CCStatus` (Figure 4-19), while fast-settling or non-TCPCI controllers can
             // surface an already-present partner immediately.
-            return DetectionOutcome::Partner(next);
+            return Ok(Some(next));
         }
-        DetectionOutcome::Unattached(res)
+        Ok(None)
     }
 
-    /// Prepares `Unattached` without restarting detection: applies [`UnattachedPowerPlan::decide`]
-    /// to the sink path and VBUS discharge, presents the `Unattached` sub-state's `ROLE_CONTROL`,
-    /// and invokes [`Typec::on_unattached`] when `ROLE_CONTROL` is synchronized.
-    async fn prepare_unattached(self, detached_from: Option<PowerRole>) -> Result<()> {
-        if self.is_disabled() {
-            return Ok(());
-        }
-        self.apply_unattached_power_plan(detached_from).await;
-        self.present_unattached().await
-    }
-
-    /// Runs `Unattached` handling after the port was reset to `Unattached` outside a normal detach,
-    /// presents `Unattached` terminations, starts connection detection per `policy`, and keeps any
-    /// active `vSafe0V` debounce alive.
-    ///
-    /// Neither closes the sink path (`COMMAND.DisableSinkVbus` `0x44` disables sinking power over
-    /// VBUS and discharges VBUS to `vSafe0V`, TCPCI Rev 2.0 Ver 1.3 §4.4.8 Table 4-27) nor starts
-    /// VBUS discharge, so a still-present Source partner's VBUS is never clamped during recovery.
-    async fn recover_to_unattached(self, policy: DetectionPolicy, exec: StepExec) -> Result<()> {
-        if self.is_disabled() {
-            return Ok(());
-        }
-        if let Err(e) = self.present_unattached().await {
-            self.record_detection_failure(policy);
-            self.arm_timer(TimerKind::Debounce { allow_recovery: exec.allow_recovery });
-            return Err(e);
-        }
-        self.detect_and_advance(policy, exec).await
-    }
-
-    /// Starts connection detection in `Unattached` and advances into `AttachWait` if re-sampling
-    /// detects a still-present partner.
-    async fn detect_and_advance(self, policy: DetectionPolicy, exec: StepExec) -> Result<()> {
-        match self.start_unattached_detection(policy).await {
-            DetectionOutcome::Partner(next) => {
+    /// Runs [`Self::run_unattached_detection`], advancing into `AttachWait` if a partner matched or
+    /// arming `TimerKind::Debounce` otherwise.
+    async fn finish_unattached_detection(self, opts: DetectOpts) -> Result<()> {
+        match self.run_unattached_detection(opts.resample, opts.count_failure).await {
+            Ok(Some(next)) => {
                 // Resampling from `Unattached` only enters `AttachWait`, so no partner callback
                 // can fail.
-                let _ = self.execute_step(next, exec).await;
+                let _ = self
+                    .execute_step(
+                        next,
+                        StepExec {
+                            allow_recovery: opts.allow_recovery,
+                            propagate_unattached_err: false,
+                        },
+                    )
+                    .await;
                 Ok(())
             }
-            DetectionOutcome::Unattached(res) => {
-                self.arm_timer(TimerKind::Debounce { allow_recovery: exec.allow_recovery });
-                res
+            res => {
+                self.arm_timer(TimerKind::Debounce { allow_recovery: opts.allow_recovery });
+                res.map(|_| ())
             }
         }
     }
@@ -651,19 +658,15 @@ impl<T: Typec> PortActor<'_, T> {
             let needs_write = was_unsynced || state.runner.hw.role_control != Some(target);
             (was_unsynced, needs_write, target)
         };
-        let present_res = if was_unsynced {
-            retry_once("resynchronize ROLE_CONTROL", || self.write_role_control_if_changed(target))
-                .await
-        } else {
-            self.write_role_control_if_changed(target).await
-        };
-        if let Err(e) = present_res {
-            if !was_unsynced {
-                log::warn!("Failed to present Unattached ROLE_CONTROL {target:?}: {e:?}");
-            }
-            if count_failure {
-                self.state().machine.telemetry.enable_failure_count += 1;
-            }
+        let role_target = if was_unsynced { Target::retry(target) } else { Target::once(target) };
+        let outcome = self
+            .reconcile_hw(DesiredHw {
+                role: Some(RoleTarget::Unattached(role_target)),
+                ..DesiredHw::default()
+            })
+            .await;
+        if let Some(e) = outcome.role_err {
+            self.record_detection_failure(count_failure);
             self.arm_timer(TimerKind::Debounce { allow_recovery: true });
             return Err(e);
         }
@@ -674,12 +677,12 @@ impl<T: Typec> PortActor<'_, T> {
     }
 
     /// Retries presenting `Unattached` `ROLE_CONTROL` and `Look4Connection` when `role_sync` is
-    /// not [`RoleSync::Synced`], returning `Ok(())` when disabled, in a session, or already synced.
-    async fn retry_pending_detection(self, policy: DetectionPolicy) -> Result<()> {
-        if self.sync_unattached_role_control(policy.count_failure).await?.is_none() {
+    /// not [`RoleSync::Synced`], returning `Ok(())` if disabled, in a session, or already synced.
+    async fn retry_pending_detection(self, opts: DetectOpts) -> Result<()> {
+        if self.sync_unattached_role_control(opts.count_failure).await?.is_none() {
             return Ok(());
         }
-        self.detect_and_advance(policy, StepExec::RUNTIME).await
+        self.finish_unattached_detection(opts).await
     }
 
     /// Arms the next bounded `DetectionRetry` backoff timer when an enabled `Unattached` port has
@@ -708,7 +711,7 @@ impl<T: Typec> PortActor<'_, T> {
     /// inflating `enable_failure_count`, logging once if the final attempt still fails.
     async fn handle_detection_retry(self, attempt: u8) {
         debug_assert!(self.state().can_retry_detection());
-        let _ = self.retry_pending_detection(DetectionPolicy::BACKGROUND_RETRY).await;
+        let _ = self.retry_pending_detection(DetectOpts::BACKGROUND_RETRY).await;
         if self.state().can_retry_detection()
             && self.state().runner.detection_retry_attempts
                 >= self.port().config.detection_retry.max_attempts
@@ -719,15 +722,59 @@ impl<T: Typec> PortActor<'_, T> {
         }
     }
 
-    /// Rewrites `ROLE_CONTROL::FORCE_OPEN` while disabled when a prior reset or failed
-    /// `set_enabled(true)` left `hw.role_sync` as [`RoleSync::ResetUnsynced`], retrying once on a
-    /// transient bus error. `set_role_control` refreshes `disabled_at` once `FORCE_OPEN` lands.
-    async fn ensure_disabled_role_synced(self) -> Result<()> {
+    /// Prepares `Unattached` hardware (`ROLE_CONTROL`, sink path, and discharge) after any forced
+    /// or natural teardown, leaving `outcome.role_err` for the caller's detection-failure policy.
+    async fn apply_unattached_hw(
+        self,
+        detached_from: Option<PowerRole>,
+    ) -> crate::power::ReconcileOutcome {
+        let (vbus, plan) = self.plan_unattached_power(detached_from).await;
+        let target = self.state().machine.unattached_role_control();
+        let outcome = self
+            .reconcile_hw(DesiredHw {
+                role: Some(RoleTarget::Unattached(Target::retry(target))),
+                sink: plan.close_sink.then_some(Target::once(false)),
+                discharge: Some(Target::once(plan.arm_discharge)),
+            })
+            .await;
+        self.finish_unattached_power_tracking(detached_from, vbus, plan);
+        outcome
+    }
+
+    /// Rewrites `ROLE_CONTROL::FORCE_OPEN` (and optionally closes an unclosed disabled sink path)
+    /// while disabled.
+    async fn reconcile_disabled_hw(self, sync: DisabledSync) -> Result<()> {
         debug_assert!(self.is_disabled());
-        retry_once("resynchronize disabled ROLE_CONTROL", || {
-            self.set_role_control(RoleControl::FORCE_OPEN)
-        })
-        .await
+        let full = matches!(sync, DisabledSync::Full);
+        let (needs_role, needs_sink) = {
+            let state = self.state();
+            (
+                !state.runner.hw.role_sync.is_role_synced(),
+                full && state.has_unclosed_disabled_sink(),
+            )
+        };
+        if !needs_role && !needs_sink {
+            return Ok(());
+        }
+        let outcome = self
+            .reconcile_hw(DesiredHw {
+                role: needs_role
+                    .then_some(RoleTarget::Disabled(Target::retry(RoleControl::FORCE_OPEN))),
+                sink: needs_sink.then_some(Target::retry(false)),
+                discharge: None,
+            })
+            .await;
+        if let Some(e) = outcome.role_err {
+            log::error!("Failed to resynchronize disabled ROLE_CONTROL: {e:?}");
+            if full {
+                self.state().machine.telemetry.disable_failure_count += 1;
+            }
+            return Err(e);
+        }
+        if let Some(e) = outcome.sink_err {
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// Invokes [`Typec::on_partner_detached`] and clears `committed_callback`.
@@ -736,8 +783,8 @@ impl<T: Typec> PortActor<'_, T> {
         self.state().runner.committed_callback = None;
     }
 
-    /// Disables the port: forces `ROLE_CONTROL` open first, then detaches any partner, bleeds any
-    /// residual Source VBUS, closes the sink path, and invokes [`Typec::on_port_disabled`]. If
+    /// Disables the port: forces `ROLE_CONTROL` open first, then detaches any partner, closes the
+    /// sink path, bleeds any residual Source VBUS, and invokes [`Typec::on_port_disabled`]. If
     /// `FORCE_OPEN` fails, non-Source states stay unchanged, while an active Source session
     /// detaches to stop external Source VBUS and holds a steady Sink in `AttachWait.SRC` (`Held`)
     /// (or resets an already-disconnecting Source session to `Unattached`) until CC changes or
@@ -751,25 +798,8 @@ impl<T: Typec> PortActor<'_, T> {
         if self.state().machine.is_disabled() {
             let mut replies =
                 self.state().cancel_enable_hold("port disabled before tErrorRecovery elapsed");
-            let mut role_res = Ok(());
-            if !self.state().runner.hw.role_sync.is_role_synced() {
-                role_res = self.ensure_disabled_role_synced().await;
-                if let Err(ref e) = role_res {
-                    log::error!("Failed to resynchronize disabled ROLE_CONTROL: {e:?}");
-                    self.state().machine.telemetry.disable_failure_count += 1;
-                }
-            }
-            let mut sink_res = Ok(());
-            if self.state().has_unclosed_disabled_sink() {
-                sink_res = retry_once("close VBUS sink path on port disable", || {
-                    self.set_vbus_sink(false)
-                })
-                .await;
-                if let Err(ref e) = sink_res {
-                    log::error!("Failed to close VBUS sink path on port disable: {e:?}");
-                }
-            }
-            replies.push((reply, role_res.and(sink_res)));
+            let res = self.reconcile_disabled_hw(DisabledSync::Full).await;
+            replies.push((reply, res));
             return replies;
         }
         if let Err(e) = self.set_role_control(RoleControl::FORCE_OPEN).await {
@@ -829,30 +859,35 @@ impl<T: Typec> PortActor<'_, T> {
         if was_attached {
             self.notify_detached().await;
         }
-        // Bleed our own residual Source rail toward `vSafe0V` (R2.5 §4.5.2.2.9.2); for non-Source
-        // sessions, only retry a stuck disarm fault without arming `ForceDischarge` across live
-        // partner VBUS.
-        if was_sourcing {
-            let _ = self.arm_residual_vbus_discharge("after disabling Source session").await;
-        } else if disarm_failed_in_sink_session && let Err(e) = self.set_vbus_discharge(false).await
+        // Close the sink path before updating discharge: CC is open (`> zOPEN`, R2.5 §4.5.2.2.1),
+        // so `COMMAND.DisableSinkVbus` (`0x44`, TCPCI Table 4-27) safely cuts the sink path, and
+        // tearing down the Source rail uses bleed discharge (R2.5 §4.5.2.2.9.2) while non-Source
+        // sessions only retry a stuck disarm fault without clamping live partner VBUS.
+        let discharge = if was_sourcing
+            && self.should_bleed_residual_vbus("after disabling Source session").await
         {
-            log::warn!("Failed to retry disarming VBUS discharge on port disable: {e:?}");
-        }
-        // CC is open (`> zOPEN`, R2.5 §4.5.2.2.1), so close the sink path even though
-        // `COMMAND.DisableSinkVbus` (`0x44`) also discharges VBUS on coupled controllers (TCPCI
-        // Table 4-27).
-        let sink_res =
-            retry_once("close VBUS sink path on port disable", || self.set_vbus_sink(false)).await;
-        if let Err(ref e) = sink_res {
-            log::error!("Failed to close VBUS sink path on port disable: {e:?}");
-        }
+            Some(Target::once(true))
+        } else if !was_sourcing && disarm_failed_in_sink_session {
+            Some(Target::once(false))
+        } else {
+            None
+        };
+        let outcome = self
+            .reconcile_hw(DesiredHw { role: None, sink: Some(Target::retry(false)), discharge })
+            .await;
         self.maybe_start_vsafe0v_timer("after disabling the port").await;
         self.on_port_disabled(
             DisableReason::Requested { detached_partner: was_attached },
             self.wake_lease,
         )
         .await;
-        vec![(reply, sink_res)]
+        vec![(
+            reply,
+            match outcome.sink_err {
+                Some(e) => Err(e),
+                None => Ok(()),
+            },
+        )]
     }
 
     /// Re-enables the port by restoring the [`PortType`]'s `ROLE_CONTROL`.
@@ -898,7 +933,7 @@ impl<T: Typec> PortActor<'_, T> {
             EnableAction::AlreadyEnabled(reply) => {
                 let res = if self.state().runner.hw.role_sync != RoleSync::Synced {
                     self.state().runner.clear_detection_retry();
-                    let res = self.retry_pending_detection(DetectionPolicy::LIFECYCLE).await;
+                    let res = self.retry_pending_detection(DetectOpts::LIFECYCLE).await;
                     self.maybe_start_vsafe0v_timer("after syncing port enable").await;
                     res
                 } else {
@@ -930,9 +965,15 @@ impl<T: Typec> PortActor<'_, T> {
         }
         self.on_port_enabling(self.wake_lease).await;
         // Read `target` while `is_disabled()` stays `true` until hardware accepts the restored
-        // terminations (`detect_and_advance` re-samples `CC_STATUS` unconditionally afterwards).
+        // terminations (`finish_unattached_detection` re-samples `CC_STATUS` afterwards).
         let target = self.state().machine.unattached_role_control();
-        if let Err(e) = self.write_role_control_if_changed(target).await {
+        let outcome = self
+            .reconcile_hw(DesiredHw {
+                role: Some(RoleTarget::Unattached(Target::once(target))),
+                ..DesiredHw::default()
+            })
+            .await;
+        if let Some(e) = outcome.role_err {
             log::error!("Failed to enable the port: {e:?}");
             {
                 let mut state = self.state();
@@ -958,20 +999,9 @@ impl<T: Typec> PortActor<'_, T> {
             log::warn!("Failed to confirm VBUS discharge disarmed on port re-enable: {e:?}");
         }
         self.on_unattached().await;
-        let look_res = self.detect_and_advance(DetectionPolicy::LIFECYCLE, StepExec::RUNTIME).await;
+        let look_res = self.finish_unattached_detection(DetectOpts::LIFECYCLE).await;
         self.maybe_start_vsafe0v_timer("after enabling the port").await;
         look_res
-    }
-
-    /// Restores or disarms VBUS discharge after `on_port_reset`.
-    async fn update_post_reset_discharge(self, should_bleed_residual: bool) {
-        if should_bleed_residual && self.arm_residual_vbus_discharge("after a register reset").await
-        {
-            return;
-        }
-        if let Err(e) = self.disarm_vbus_discharge().await {
-            log::warn!("Failed to stop VBUS discharge after a register reset: {e:?}");
-        }
     }
 
     /// Restores the port after a controller register reset returned its registers to defaults.
@@ -1000,15 +1030,21 @@ impl<T: Typec> PortActor<'_, T> {
         // Let the driver restore cleared controller configuration (such as fault clears or bus
         // enables) before writing power-path or `ROLE_CONTROL` registers.
         actor.on_port_reset(actor.wake_lease).await;
-        actor.update_post_reset_discharge(rearm_discharge).await;
-        // Enabled ports intentionally write the `PortType`'s `ROLE_CONTROL` directly rather than
-        // forcing `FORCE_OPEN` + `tErrorRecovery` so fixed-`Rd` controllers can recover; callers
-        // wanting `tErrorRecovery` can call `set_enabled(false)` then `set_enabled(true)`.
+        let bleed =
+            rearm_discharge && actor.should_bleed_residual_vbus("after a register reset").await;
+        let discharge = if bleed { Target::once(true) } else { Target::retry(false) };
         let res = if actor.is_disabled() {
-            let role_res = retry_once("rewrite ROLE_CONTROL after a register reset", || {
-                actor.set_role_control(RoleControl::FORCE_OPEN)
-            })
-            .await;
+            // Disabled forces `FORCE_OPEN` and closes the sink path before restoring/disarming
+            // discharge; enabled updates discharge first and writes `PortType`'s `ROLE_CONTROL`
+            // directly (rather than forcing `FORCE_OPEN` + `tErrorRecovery`) so fixed-`Rd`
+            // controllers can recover (callers wanting `tErrorRecovery` can toggle `set_enabled`).
+            let outcome = actor
+                .reconcile_hw(DesiredHw {
+                    role: Some(RoleTarget::Disabled(Target::retry(RoleControl::FORCE_OPEN))),
+                    sink: Some(Target::retry(false)),
+                    discharge: Some(discharge),
+                })
+                .await;
             let rearm_enable_hold = {
                 let mut state = actor.state();
                 let now = fasync::BootInstant::now();
@@ -1018,9 +1054,9 @@ impl<T: Typec> PortActor<'_, T> {
                 state.runner.disabled_at = Some(now);
                 if state.runner.pending_enable_until.is_some() {
                     state.runner.pending_enable_until =
-                        Some(now + self.port().config.error_recovery);
+                        Some(now + actor.port().config.error_recovery);
                 }
-                if let Err(ref e) = role_res {
+                if let Some(ref e) = outcome.role_err {
                     log::error!(
                         "Failed to rewrite ROLE_CONTROL {:?} after a register reset: {e:?}",
                         RoleControl::FORCE_OPEN
@@ -1036,26 +1072,37 @@ impl<T: Typec> PortActor<'_, T> {
                     .with_wake_lease(enable_lease.as_ref().or(actor.wake_lease))
                     .arm_timer(TimerKind::EnableHold);
             }
-            let sink_res = retry_once("close VBUS sink path after a register reset", || {
-                actor.set_vbus_sink(false)
-            })
-            .await;
-            if let Err(ref e) = sink_res {
-                log::error!("Failed to close VBUS sink path after a register reset: {e:?}");
+            match outcome.role_err.or(outcome.sink_err) {
+                Some(e) => Err(e),
+                None => Ok(()),
             }
-            role_res.and(sink_res)
         } else {
-            let recovery_res =
-                actor.recover_to_unattached(DetectionPolicy::LIFECYCLE, StepExec::RUNTIME).await;
-            match &recovery_res {
-                Err(e) => {
-                    log::error!("Failed to restore Unattached after a register reset: {e:?}");
+            let target = actor.state().machine.unattached_role_control();
+            let outcome = actor
+                .reconcile_hw(DesiredHw {
+                    role: Some(RoleTarget::Unattached(Target::retry(target))),
+                    sink: None,
+                    discharge: Some(discharge),
+                })
+                .await;
+            if let Some(e) = outcome.role_err {
+                actor.record_detection_failure(true);
+                actor.arm_timer(TimerKind::Debounce { allow_recovery: true });
+                log::error!("Failed to restore Unattached after a register reset: {e:?}");
+                Err(e)
+            } else {
+                actor.on_unattached().await;
+                let res = actor.finish_unattached_detection(DetectOpts::LIFECYCLE).await;
+                match &res {
+                    Err(e) => {
+                        log::error!("Failed to restore Unattached after a register reset: {e:?}");
+                    }
+                    Ok(()) => {
+                        actor.state().machine.telemetry.reset_recovery_count += 1;
+                    }
                 }
-                Ok(()) => {
-                    actor.state().machine.telemetry.reset_recovery_count += 1;
-                }
+                res
             }
-            recovery_res
         };
         actor.maybe_start_vsafe0v_timer("after a register reset").await;
         res
@@ -1200,73 +1247,74 @@ impl<T: Typec> PortActor<'_, T> {
         }
     }
 
-    /// Applies the hardware side effects of entering `AttachWait.{SNK,SRC}`.
+    /// Applies the hardware side effects of entering `AttachWait.{SNK,SRC}` via
+    /// [`Self::reconcile_hw`].
     async fn enter_attach_wait(self, role: PowerRole) {
-        // Normal detach and `Unattached` close the sink path already; `AttachWait.SNK` skips
-        // `COMMAND.DisableSinkVbus` (`0x44`), which disables sinking VBUS and discharges VBUS to
-        // `vSafe0V` (TCPCI Rev 2.0 Ver 1.3 §4.4.8 Table 4-27), so re-detection never discharges a
-        // still-present Source partner's VBUS.
-        if role == PowerRole::Source
-            && let Err(e) = self.set_vbus_sink(false).await
-        {
-            log::error!("Failed to close VBUS sink path on AttachWait.SRC: {e:?}");
-        }
-        // Normal `DRP = 1` stays untouched through `tCCDebounce` and commits `DRP = 0` upon attach
-        // (TCPCI Rev 2.0 Ver 1.3 Figure 4-24); only replace a stale `FORCE_OPEN` or opposite static
-        // role left by a bootloader.
-        if let Err(e) = self.fix_attach_wait_role_if_incompatible(role).await {
-            log::debug!("Deferring {role:?} ROLE_CONTROL fix from AttachWait to attach: {e:?}");
-        }
-        if role == PowerRole::Source {
+        let (sink, discharge, desired_role) = if role == PowerRole::Source {
             // Apply a discharge load when entering `AttachWait.SRC` above `vSafe0V` so residual
             // VBUS reaches `vSafe0V` within `tVsafe0V` (USB Type-C R2.5 §4.5.2.2.8.1).
-            self.arm_residual_vbus_discharge("on AttachWait.SRC").await;
-        } else if let Err(e) = self.set_vbus_discharge(false).await {
-            // Do not clamp the VBUS a Source partner is about to supply.
-            log::warn!("Failed to disarm VBUS discharge on AttachWait.SNK: {e:?}");
+            let bleed = self.should_bleed_residual_vbus("on AttachWait.SRC").await;
+            let state = self.state();
+            (
+                Some(Target::once(false)),
+                bleed.then_some(Target::once(true)),
+                state.runner.hw.attach_wait_role_fix(role),
+            )
+        } else {
+            // `AttachWait.SNK` skips `COMMAND.DisableSinkVbus` (`0x44`), which also discharges
+            // VBUS to `vSafe0V` (TCPCI Rev 2.0 Ver 1.3 §4.4.8 Table 4-27), so re-detection never
+            // discharges a still-present Source partner's VBUS, and disarms discharge so it never
+            // clamps partner VBUS.
+            let state = self.state();
+            (None, Some(Target::once(false)), state.runner.hw.attach_wait_role_fix(role))
+        };
+        let outcome = self
+            .reconcile_hw(DesiredHw {
+                role: desired_role.map(|r| RoleTarget::BeforePower(Target::once(r))),
+                sink,
+                discharge,
+            })
+            .await;
+        if let Some(e) = outcome.role_err {
+            log::debug!("Deferring {role:?} ROLE_CONTROL fix from AttachWait to attach: {e:?}");
         }
     }
 
     /// Commits hardware VBUS routing and `ROLE_CONTROL`, and invokes [`Typec::on_partner_attached`],
-    /// holding the partner if any step fails.
+    /// holding the partner if any required step fails.
     async fn attach_partner(self, role: PowerRole) -> Result<()> {
+        let desired_role = desired_attach_role(&self.state(), role);
         let res = async {
             // A cold-boot attach or an `AttachWait` whose `ROLE_CONTROL` write failed may still
             // have `DRP = 1`: commit `DRP = 0` before touching `POWER_CONTROL` (TCPCI Figure 4-19)
             // or attaching (`Attached.SRC` must fail rather than source 5 V while toggling), then
-            // disarm any active discharge. Disarm strictly before sourcing VBUS; warn and continue
-            // on Sink attach so a sticky disarm fault does not block charging against live partner
-            // VBUS.
+            // close/open the sink path and disarm any active discharge. Disarm strictly before
+            // sourcing `vSafe5V`; warn and continue on Sink attach so a sticky disarm fault does
+            // not block charging against live partner VBUS.
             match role {
                 PowerRole::Source => {
-                    retry_once("commit Source ROLE_CONTROL", || {
-                        self.commit_role_control(PowerRole::Source)
-                    })
-                    .await?;
-                    self.disarm_vbus_discharge().await?;
-                    // Ensure the sink path is closed before committing `Attached.SRC` (TCPCI Rev 2.0
-                    // Ver 1.3 §4.4.8 Table 4-27), retrying once on a transient bus error if
-                    // `enter_attach_wait` failed to close it.
-                    retry_once("close VBUS sink path before Source attach", || {
-                        self.set_vbus_sink(false)
+                    self.reconcile_hw_strict(DesiredHw {
+                        role: desired_role.map(|r| RoleTarget::BeforePower(Target::retry(r))),
+                        sink: Some(Target::retry(false)),
+                        discharge: Some(Target::retry(false)),
                     })
                     .await?;
                 }
                 PowerRole::Sink => {
-                    if let Err(e) = retry_once("commit Sink ROLE_CONTROL", || {
-                        self.commit_role_control(PowerRole::Sink)
-                    })
-                    .await
-                    {
+                    let outcome = self
+                        .reconcile_hw(DesiredHw {
+                            role: desired_role.map(|r| RoleTarget::BeforePower(Target::retry(r))),
+                            sink: Some(Target::retry(true)),
+                            discharge: Some(Target::retry(false)),
+                        })
+                        .await;
+                    if let Some(e) = outcome.role_err {
                         log::warn!("Failed to commit Sink ROLE_CONTROL: {e:?}");
                         self.state().machine.telemetry.sink_role_commit_failure_count += 1;
                     }
-                    if let Err(e) = self.disarm_vbus_discharge().await {
-                        log::warn!("Failed to disarm VBUS discharge on Sink attach: {e:?}");
+                    if let Some(e) = outcome.sink_err {
+                        return Err(e);
                     }
-                    // Sink VBUS once attached as a Sink (TCPCI Rev 2.0 Ver 1.3 Figure 4-24).
-                    retry_once("open VBUS sink path on Sink attach", || self.set_vbus_sink(true))
-                        .await?;
                 }
             }
             self.on_partner_attached(role, self.wake_lease).await
@@ -1277,11 +1325,12 @@ impl<T: Typec> PortActor<'_, T> {
             // Hold the partner in `AttachWait` until its CC terminations change, so the port
             // neither retries an attach that cannot complete nor loses a partner still presenting
             // its termination (R2.5 §4.5.2.2.4.2, §4.5.2.2.8.2).
-            self.state().hold_failed_attach(role);
+            //
             // A failed Sink attach leaves the sink path as it is: closing it with
             // `COMMAND.DisableSinkVbus` (`0x44`) would also discharge VBUS to `vSafe0V` while the
             // Source still supplies it (TCPCI Rev 2.0 Ver 1.3 §4.4.8 Table 4-27). It closes once
             // VBUS drops or the partner detaches.
+            self.state().hold_failed_attach(role);
             return Err(e);
         }
         let mut state = self.state();
@@ -1313,17 +1362,20 @@ impl<T: Typec> PortActor<'_, T> {
                                 log::error!("Failed to close VBUS sink path on detach: {e:?}");
                             }
                             self.notify_detached().await;
-                            if self.is_disabled() {
-                                return attach_res;
-                            }
+                        }
+                        if self.is_disabled() {
+                            self.arm_timer(TimerKind::Debounce {
+                                allow_recovery: exec.allow_recovery,
+                            });
+                            return attach_res;
                         }
                         // `Unattached` updates the sink path, VBUS discharge, and `ROLE_CONTROL`
-                        // before `start_unattached_detection` re-samples static (`DRP = 0`) roles
+                        // before `run_unattached_detection` re-samples static (`DRP = 0`) roles
                         // or starts connection detection (`Look4Connection`). Runtime transitions
                         // remain best-effort (`detection_pending` triggers retry);
                         // `sync_initial_state` propagates errors.
                         // Single-pin Sink attach (`Rd/Open` or `Open/Rd`) leaves the idle CC pin
-                        // unmonitored until `prepare_unattached` restores dual-pin terminations, so
+                        // unmonitored until `reconcile_hw` restores dual-pin terminations, so
                         // re-sample after presenting the `Unattached` role on Sink detach.
                         let masked_other_cc = detached_from == Some(PowerRole::Sink)
                             && self
@@ -1332,27 +1384,27 @@ impl<T: Typec> PortActor<'_, T> {
                                 .hw
                                 .role_control
                                 .is_some_and(|rc| rc.cc1 != rc.cc2);
-                        let policy = DetectionPolicy {
-                            resample: resample_cc || masked_other_cc,
-                            count_failure: true,
-                        };
-                        if let Err(e) = self.prepare_unattached(detached_from).await {
-                            self.record_detection_failure(policy);
+                        let outcome = self.apply_unattached_hw(detached_from).await;
+                        if self.state().runner.hw.role_sync.is_role_synced() {
+                            self.on_unattached().await;
+                        }
+                        if let Some(e) = outcome.role_err {
+                            self.record_detection_failure(true);
                             if exec.propagate_unattached_err {
                                 attach_res = Err(e);
                             }
                         } else {
-                            match self.start_unattached_detection(policy).await {
-                                DetectionOutcome::Partner(next_step) => {
-                                    if let Step::Advanced(effect) = next_step {
-                                        next_effect = effect;
-                                        continue;
-                                    }
+                            match self
+                                .run_unattached_detection(resample_cc || masked_other_cc, true)
+                                .await
+                            {
+                                Ok(Some(Step::Advanced(effect))) => {
+                                    next_effect = effect;
+                                    continue;
                                 }
-                                DetectionOutcome::Unattached(res) => {
-                                    if exec.propagate_unattached_err
-                                        && let Err(e) = res
-                                    {
+                                Ok(_) => {}
+                                Err(e) => {
+                                    if exec.propagate_unattached_err {
                                         attach_res = Err(e);
                                     }
                                 }

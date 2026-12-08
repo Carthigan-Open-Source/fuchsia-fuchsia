@@ -348,8 +348,17 @@ fn test_recover_from_reset_while_disabled_forces_open() {
 
     let role_writes = h.tcpc.role_writes.lock().len();
     let sink_writes = h.tcpc.sink_writes.lock().len();
+    h.tcpc.hw_writes.lock().clear();
     let tcpc = Arc::clone(&h.tcpc);
     h.run(async move { tcpc.recover_from_reset(None).await }).unwrap();
+    assert_eq!(
+        *h.tcpc.hw_writes.lock(),
+        vec![
+            HwWrite::Role(RoleControl::FORCE_OPEN),
+            HwWrite::Sink(false),
+            HwWrite::Discharge(false)
+        ]
+    );
     assert!(h.tcpc.is_disabled());
     assert!(h.tcpc.port.state.lock().runner.disabled_at.is_some());
     assert_eq!(h.tcpc.port.state.lock().runner.hw.vbus_sink, PowerPathState::Disabled);
@@ -775,12 +784,22 @@ fn test_disable_from_attached_source_discharges_residual_vbus() {
 
     // Residual VBUS remains above `vSafe0V` right after `on_partner_detached` stops sourcing.
     h.tcpc.set_vsafe0v(false);
+    h.tcpc.port.state.lock().runner.hw.vbus_sink = PowerPathState::Unknown;
+    h.tcpc.hw_writes.lock().clear();
     let (lease, observer) = zx::EventPair::create();
     let tcpc = Arc::clone(&h.tcpc);
     h.run(async move { tcpc.set_enabled(false, Some(lease)).await }).unwrap();
     assert_eq!(h.tcpc.typec_state(), TypecState::Disabled);
     assert!(h.tcpc.is_vbus_discharge_armed());
     assert_eq!(*h.tcpc.discharge_writes.lock(), vec![true]);
+    assert_eq!(
+        *h.tcpc.hw_writes.lock(),
+        vec![
+            HwWrite::Role(RoleControl::FORCE_OPEN),
+            HwWrite::Sink(false),
+            HwWrite::Discharge(true),
+        ]
+    );
     assert_eq!(h.tcpc.port.state.lock().pending_timer(), "discharge_timeout");
     assert!(!is_lease_closed(&observer));
 

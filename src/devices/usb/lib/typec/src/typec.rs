@@ -451,12 +451,13 @@ pub trait TypecExt: Typec {
     ///    `Unattached`) so `Rp` still on CC cannot re-source VBUS until CC changes or disable
     ///    succeeds.
     /// 2. Detaches any attached partner via [`Typec::on_partner_detached`].
-    /// 3. Arms `write_vbus_discharge(true)` only when tearing down an `Attached.SRC` session, then
-    ///    closes the sink path unconditionally via `write_vbus_sink(false)` (retrying once on a
+    /// 3. Closes the sink path unconditionally via `write_vbus_sink(false)` (retrying once on a
     ///    transient error; if both writes fail, `set_enabled(false)` still finishes
     ///    `on_port_disabled` and returns `Err`, retried by a subsequent `set_enabled(false)` or
-    ///    VBUS alert). Because TCPCI `COMMAND.DisableSinkVbus` (`0x44`) also discharges VBUS
-    ///    (Table 4-27), do not disable a port that powers a battery-less system.
+    ///    VBUS alert), then arms `write_vbus_discharge(true)` when tearing down an `Attached.SRC`
+    ///    session (or retries disarming a stuck discharge in non-Source sessions). Because TCPCI
+    ///    `COMMAND.DisableSinkVbus` (`0x44`) also discharges VBUS (Table 4-27), do not disable a
+    ///    port that powers a battery-less system.
     /// 4. Invokes [`Typec::on_port_disabled`].
     ///
     /// Enabling runs in order:
@@ -487,13 +488,13 @@ pub trait TypecExt: Typec {
     /// 1. Detaches any attached partner (including `Attached.SNK`, because the reset cleared
     ///    power-path and CC register state and may have briefly exposed power-on terminations).
     /// 2. Invokes [`Typec::on_port_reset`].
-    /// 3. Re-arms residual VBUS discharge if the port was sourcing or already discharging, or stops
-    ///    discharge so partner VBUS is not clamped.
-    /// 4. Rewrites `ROLE_CONTROL` (retrying once on a transient error). When disabled, this writes
-    ///    [`RoleControl::FORCE_OPEN`], refreshes the `tErrorRecovery` hold, and closes the sink
-    ///    path (also retrying once and returning `Err` if both writes fail). When enabled, this
-    ///    writes the [`PortType`]'s `ROLE_CONTROL` directly (rather than forcing `FORCE_OPEN` +
-    ///    `tErrorRecovery`) so fixed-`Rd` controllers can still recover (callers wanting a
+    /// 3. When disabled, rewrites [`RoleControl::FORCE_OPEN`] (retrying once), closes the sink
+    ///    path (retrying once, returning `Err` if role or sink recovery fails), updates VBUS
+    ///    discharge (bleeding residual Source/discharging VBUS or disarming so partner VBUS is
+    ///    not clamped), and refreshes the `tErrorRecovery` hold.
+    /// 4. When enabled, updates VBUS discharge first, then rewrites the [`PortType`]'s
+    ///    `ROLE_CONTROL` directly (retrying once, rather than forcing `FORCE_OPEN` +
+    ///    `tErrorRecovery`, so fixed-`Rd` controllers can still recover; callers wanting a
     ///    `tErrorRecovery` detach can call `set_enabled(false)` then `set_enabled(true)`), calls
     ///    [`Typec::on_unattached`], and starts connection detection before re-sampling
     ///    `CC_STATUS`.

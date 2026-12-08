@@ -55,6 +55,10 @@ impl<T: Typec> Deref for PortActor<'_, T> {
 }
 
 impl<'a, T: Typec> PortActor<'a, T> {
+    pub(crate) const fn new(driver: &'a Arc<T>, wake_lease: Option<&'a zx::EventPair>) -> Self {
+        Self { driver, wake_lease }
+    }
+
     pub(crate) fn port(self) -> &'a TypecPort {
         self.driver.typec()
     }
@@ -341,7 +345,7 @@ pub(crate) type CommandReplies = Vec<(oneshot::Sender<Result<()>>, Result<()>)>;
 async fn execute_command<T: Typec>(driver: &Arc<T>, cmd: Command) -> CommandReplies {
     match cmd {
         Command::Action { action, wake_lease, reply } => {
-            let actor = PortActor { driver, wake_lease: wake_lease.as_ref() };
+            let actor = PortActor::new(driver, wake_lease.as_ref());
             let replies = match action {
                 Action::CcStatus(mode) => vec![(reply, actor.handle_cc_status(mode).await)],
                 Action::VbusChange => vec![(reply, actor.handle_vbus_change().await)],
@@ -366,7 +370,7 @@ async fn execute_command<T: Typec>(driver: &Arc<T>, cmd: Command) -> CommandRepl
                 }
                 (wake_lease, state.machine.debounce_timer())
             };
-            let actor = PortActor { driver, wake_lease: wake_lease.as_ref() };
+            let actor = PortActor::new(driver, wake_lease.as_ref());
             let replies = actor.handle_timer_expired(kind, debounce_timer).await;
             actor.maybe_arm_detection_retry();
             replies
