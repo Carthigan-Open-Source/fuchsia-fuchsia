@@ -117,8 +117,8 @@ class BazelActionResult(object):
         source_files:  A dict of lists of input file paths keyed by Bazel
             target. Primary action targets hold the `genquery`-collected build
             files for the whole action group plus their own aspect-collected
-            sources; extra targets and expanded `test_suite()` members hold
-            only their aspect-collected sources.
+            sources; extra targets hold only their aspect-collected
+            sources.
 
         rust_crates: A list of CrateSpec dictionaries describing the crates of the
             the build targets and their dependencies.
@@ -1265,9 +1265,8 @@ class BazelActionRunner(object):
                 if source_path:
                     sources.append(source_prefix + source_path)
             # Only primary action targets are initialized from genqueries before
-            # this loop; extra targets (from extra_bazel_targets_file) and
-            # expanded test_suite() members only appear in aspect manifests and
-            # have no entry yet.
+            # this loop; extra targets (from extra_bazel_targets_file) only
+            # appear in aspect manifests and have no entry yet.
             input_files.setdefault(target, []).extend(sources)
 
         time_profile.stop()

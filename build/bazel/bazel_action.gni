@@ -67,11 +67,14 @@ declare_args() {
 #     line, in addition to `bazel_target`.
 #
 #     These labels are passed to Bazel as top-level command line targets, which
-#     differs from reaching a target through a dependency edge in two ways that
-#     matter here: command line targets are exempt from visibility checking,
-#     and `test_suite()` labels are expanded into their member tests. A
-#     `test_suite()` has no default outputs, so depending on one from a
-#     `filegroup()` builds nothing at all.
+#     differs from reaching a target through a dependency edge: command line
+#     targets are exempt from visibility checking, which matters because tests
+#     are typically private to their own package.
+#
+#     IMPORTANT: List only concrete leaf targets, never `test_suite()`s. Bazel
+#     reports results for a suite's member tests rather than for the suite, and
+#     the delayed-action runner can only attribute results (and decide whether
+#     the action succeeded) for labels listed here.
 #
 #     The file must exist before Ninja runs (for example, as the output of a
 #     `generated_file()` written at `gn gen` time, rather than a build-time

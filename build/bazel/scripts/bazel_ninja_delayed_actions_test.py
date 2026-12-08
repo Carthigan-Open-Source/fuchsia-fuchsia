@@ -253,19 +253,18 @@ class ValidateExtraBazelTargetsTest(unittest.TestCase):
                 _target_infos(("//a:stamp", _HOST), ("//b:stamp", _HOST)),
             )
 
-    def test_multiple_extra_targets_owners_on_same_platform_disallowed(
+    def test_multiple_extra_targets_owners_on_same_platform_allowed(
         self,
     ) -> None:
-        with self.assertRaisesRegex(
-            ValueError, r"At most one bazel_action\(\) per platform"
-        ):
-            validate_extra_bazel_targets(
-                {
-                    TargetWithPlatform("//a:stamp", _HOST): ["//foo:tests"],
-                    TargetWithPlatform("//b:stamp", _HOST): ["//bar:tests"],
-                },
-                _target_infos(("//a:stamp", _HOST), ("//b:stamp", _HOST)),
-            )
+        # E.g. //build/bazel/host_tests and //build/bazel/assembly_host_tests
+        # both build on the host platform.
+        validate_extra_bazel_targets(
+            {
+                TargetWithPlatform("//a:stamp", _HOST): ["//foo:foo_test"],
+                TargetWithPlatform("//b:stamp", _HOST): ["//bar:bar_test"],
+            },
+            _target_infos(("//a:stamp", _HOST), ("//b:stamp", _HOST)),
+        )
 
 
 class ValidateExportTestPackagesOwnersTest(unittest.TestCase):
@@ -322,22 +321,6 @@ class ComputeSourcesByOwnerTest(unittest.TestCase):
             {TargetWithPlatform("//a:stamp", _HOST): []},
         )
 
-    def test_expanded_suite_members_belong_to_the_extras_owner(self) -> None:
-        owner = TargetWithPlatform("//host_tests:stamp", _HOST)
-        self.assertEqual(
-            compute_sources_by_owner(
-                {
-                    "//host_tests:stamp": ["stamp.sh"],
-                    "//foo:foo_test": ["foo_test.cc"],
-                    "//bar:bar_test": ["bar_test.cc"],
-                },
-                ["//host_tests:stamp"],
-                {owner: ["//foo:tests", "//bar:tests"]},
-                _HOST,
-            ),
-            {owner: ["stamp.sh", "foo_test.cc", "bar_test.cc"]},
-        )
-
     def test_directly_named_extra_targets_belong_only_to_their_owner(
         self,
     ) -> None:
@@ -357,27 +340,6 @@ class ComputeSourcesByOwnerTest(unittest.TestCase):
                 first: ["foo/BUILD.bazel"],
                 second: ["bar/BUILD.bazel"],
             },
-        )
-
-    def test_expanded_members_go_to_every_extras_owner_in_batch(self) -> None:
-        # Bazel does not report which command line target a member was
-        # expanded from, so the depfile is over-approximated rather than
-        # under-approximated when several actions supplied extra targets.
-        first = TargetWithPlatform("//a:stamp", _HOST)
-        second = TargetWithPlatform("//b:stamp", _HOST)
-        unbatched = TargetWithPlatform("//c:stamp", _HOST)
-        self.assertEqual(
-            compute_sources_by_owner(
-                {"//foo:foo_test": ["foo_test.cc"]},
-                ["//a:stamp", "//b:stamp"],
-                {
-                    first: ["//foo:tests"],
-                    second: ["//bar:tests"],
-                    unbatched: ["//baz:tests"],
-                },
-                _HOST,
-            ),
-            {first: ["foo_test.cc"], second: ["foo_test.cc"]},
         )
 
     def test_unaccountable_target_is_an_error(self) -> None:
@@ -449,7 +411,7 @@ class ComputeDebugSymbolsByOwnerTest(unittest.TestCase):
         )
 
         # Batched alongside an extra_bazel_targets_file action must not leak
-        # //src/foo/bar:bar into target_tests via fallback_owners.
+        # //src/foo/bar:bar into target_tests.
         self.assertEqual(
             compute_debug_symbols_by_owner(
                 {
@@ -457,7 +419,7 @@ class ComputeDebugSymbolsByOwnerTest(unittest.TestCase):
                     "//some/suite:test": [test_entry],
                 },
                 ["//src/foo/bar", "//target_tests:stamp"],
-                {tests_owner: ["//some/suite"]},
+                {tests_owner: ["//some/suite:test"]},
                 _FUCHSIA,
             ),
             {
@@ -492,7 +454,7 @@ class ComputeDebugSymbolsByOwnerTest(unittest.TestCase):
             {TargetWithPlatform("//a:stamp", _HOST): []},
         )
 
-    def test_expanded_suite_members_dedupe_and_merge_dest_path(self) -> None:
+    def test_extra_targets_dedupe_and_merge_dest_path(self) -> None:
         owner = TargetWithPlatform("//target_tests:stamp", _FUCHSIA)
         shared_without_dest = {"debug": "obj/libfdio.so", "elf_build_id": "11"}
         shared_with_dest = {
@@ -508,7 +470,7 @@ class ComputeDebugSymbolsByOwnerTest(unittest.TestCase):
                     "//bar:bar_test": [shared_with_dest, bar_entry],
                 },
                 ["//target_tests:stamp"],
-                {owner: ["//foo:tests", "//bar:tests"]},
+                {owner: ["//foo:foo_test", "//bar:bar_test"]},
                 _FUCHSIA,
             ),
             {owner: [shared_with_dest, bar_entry]},
@@ -549,7 +511,7 @@ class ComputeDebugSymbolsByOwnerTest(unittest.TestCase):
                 "//a:a_test": [shared_a, a_only],
             },
             ["//target_tests:stamp"],
-            {owner: ["//a:tests", "//z:tests"]},
+            {owner: ["//a:a_test", "//z:z_test"]},
             _FUCHSIA,
         )
         res_az = compute_debug_symbols_by_owner(
@@ -558,7 +520,7 @@ class ComputeDebugSymbolsByOwnerTest(unittest.TestCase):
                 "//z:z_test": [shared_z, z_only],
             },
             ["//target_tests:stamp"],
-            {owner: ["//a:tests", "//z:tests"]},
+            {owner: ["//a:a_test", "//z:z_test"]},
             _FUCHSIA,
         )
         self.assertEqual(res_za, expected)
@@ -580,22 +542,6 @@ class ComputeDebugSymbolsByOwnerTest(unittest.TestCase):
             ),
             {first: [foo_entry], second: [bar_entry]},
         )
-
-    def test_expanded_members_with_multiple_extras_owners_raises_error(
-        self,
-    ) -> None:
-        first = TargetWithPlatform("//a:stamp", _HOST)
-        second = TargetWithPlatform("//b:stamp", _HOST)
-        entry = {"debug": "obj/foo_test", "elf_build_id": "aaaa"}
-        with self.assertRaisesRegex(
-            ValueError, r"multiple actions set extra_bazel_targets_file"
-        ):
-            compute_debug_symbols_by_owner(
-                {"//foo:foo_test": [entry]},
-                ["//a:stamp", "//b:stamp"],
-                {first: ["//foo:tests"], second: ["//bar:tests"]},
-                _HOST,
-            )
 
     def test_unaccountable_target_is_an_error(self) -> None:
         with self.assertRaisesRegex(
@@ -1644,23 +1590,38 @@ class FindFailedActionIdsTest(unittest.TestCase):
         )
         self.assertEqual(failed, {2})
 
-    def test_matches_expanded_test_suite_member_to_extras_owner(self) -> None:
+    def test_matches_failed_extra_target_to_its_owner(self) -> None:
         platform_targets, target_request_map = self._make_batch(
             ["//tools:pkgstats", "//build/bazel/host_tests:host_tests_stamp"]
         )
         extra_targets_by_owner = {
             TargetWithPlatform(
                 "//build/bazel/host_tests:host_tests_stamp", _HOST
-            ): ["//build/bazel/host_tests:host_tests"]
+            ): ["//tools/devshell/contrib:min_owners_test"]
         }
         failed = find_failed_action_ids(
             _HOST,
             platform_targets,
             target_request_map,
             extra_targets_by_owner=extra_targets_by_owner,
-            failed_targets={"@@//tools/devshell/contrib:min_owners_test_bin"},
+            failed_targets={"@@//tools/devshell/contrib:min_owners_test"},
         )
         self.assertEqual(failed, {2})
+
+    def test_falls_back_to_all_platform_actions_for_unmatched_failure(
+        self,
+    ) -> None:
+        platform_targets, target_request_map = self._make_batch(
+            ["//pkg:a", "//pkg:b"]
+        )
+        failed = find_failed_action_ids(
+            _HOST,
+            platform_targets,
+            target_request_map,
+            extra_targets_by_owner={},
+            failed_targets={"@@//other:target"},
+        )
+        self.assertEqual(failed, {1, 2})
 
     def test_falls_back_to_all_platform_actions_when_no_bep_failures(
         self,
@@ -2370,7 +2331,7 @@ class BazelActionRunnerPartialFailureTest(unittest.TestCase):
                 ninja_depfile=str(self.build_dir / "gen/tests.d"),
                 gn_targets_manifest=str(self.build_dir / "gen/tests.manifest"),
                 stamp_path=str(self.build_dir / "obj/tests.stamp"),
-                extra_bazel_targets_file="bazel_target_test_suites_to_build.txt",
+                extra_bazel_targets_file="bazel_test_targets.txt",
                 export_test_packages=True,
                 copy_outputs=[
                     bazel_action_utils.FileOutput(
@@ -2641,6 +2602,45 @@ class ExecuteDelayedActionsTest(unittest.TestCase):
             targets_by_platform,
             target_request_map,
         )
+
+    @mock.patch.object(
+        bazel_ninja_delayed_actions,
+        "update_gn_targets_symlink",
+        autospec=True,
+    )
+    def test_unreached_primary_target_skips_stamp_despite_successful_extras(
+        self, _mock_symlink: mock.MagicMock
+    ) -> None:
+        request, targets_by_platform, target_request_map = self._make_batch(
+            ((1, "//pkg:tests_stamp", _HOST),)
+        )
+        owner = TargetWithPlatform("//pkg:tests_stamp", _HOST)
+        runner = mock.create_autospec(
+            bazel_action_impl.BazelActionRunner, instance=True
+        )
+        # Bazel built the extra target but never reached the action's own
+        # target, e.g. because another target in the batch failed first.
+        runner.run.return_value = bazel_action_impl.BazelActionResult(
+            configured_args=[],
+            output_files=[],
+            source_files={"//pkg:some_test": ["src/some_test.cc"]},
+            rust_crates=[],
+            successful_targets={"//pkg:some_test"},
+        )
+
+        _execute_delayed_actions(
+            ninja_request=request,
+            targets_by_platform=targets_by_platform,
+            target_request_map=target_request_map,
+            extra_targets_by_owner={owner: ["//pkg:some_test"]},
+            bazel_paths=self.bazel_paths,
+            global_bazel_args=self.global_args,
+            bazel_action_runner=runner,
+            time_profile=build_utils.TimeProfile(),
+            env={},
+        )
+
+        self.assertFalse((self.build_dir / "obj/tests_stamp.stamp").exists())
 
     @mock.patch.object(
         bazel_ninja_delayed_actions,

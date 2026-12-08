@@ -124,10 +124,9 @@ def find_failed_action_ids(
     """Identify which Ninja delayed actions in a platform batch caused a failure.
 
     Matches Bazel BEP `failed_targets` back to their owning Ninja action. Falls
-    back to the platform's extra-targets owner when a leaf target expanded from
-    a `test_suite()` failed, and to all actions in the failing platform batch
-    when Bazel failed before emitting any target completion events (e.g. a
-    loading or analysis error).
+    back to all actions in the failing platform batch when no failed target
+    matches, e.g. when Bazel failed before emitting any target completion
+    events (a loading or analysis error).
 
     Args:
         platform_label: Bazel platform label for the failing batch.
@@ -136,15 +135,13 @@ def find_failed_action_ids(
         target_request_map: Mapping from TargetWithPlatform to the originating
             (DelayedAction, stamp_path) pair in the Ninja request.
         extra_targets_by_owner: Mapping from TargetWithPlatform to any extra
-            Bazel target labels (such as test_suite() targets) built by that
-            action.
+            Bazel target labels built by that action.
         failed_targets: Set of Bazel target labels reported as failed in BEP.
 
     Returns:
         Set of Ninja `DelayedAction.action_id`s to attribute the failure to.
     """
     direct_matches: set[int] = set()
-    extras_owners: set[int] = set()
     all_platform_actions: set[int] = set()
 
     for target_label in platform_targets:
@@ -153,19 +150,12 @@ def find_failed_action_ids(
         all_platform_actions.add(action.action_id)
 
         owner_extras = extra_targets_by_owner.get(owner, ())
-        if owner_extras:
-            extras_owners.add(action.action_id)
-
         if _is_target_in(target_label, failed_targets) or any(
             _is_target_in(extra, failed_targets) for extra in owner_extras
         ):
             direct_matches.add(action.action_id)
 
-    if direct_matches:
-        return direct_matches
-    if failed_targets and extras_owners:
-        return extras_owners
-    return all_platform_actions
+    return direct_matches or all_platform_actions
 
 
 def _format_bazel_action_error(err: bazel_action_impl.BazelActionError) -> str:
@@ -190,14 +180,11 @@ def validate_extra_bazel_targets(
     Nothing keys off an extra target the way the stamp file keys off
     `bazel_target`, so an overlap would silently give one label two owners:
     results for it would be attributed to the wrong action, or to several.
-    Also enforces at most one `extra_bazel_targets_file` owner per platform so
-    expanded suite debug symbols cannot cross-contaminate sibling actions.
 
     Raises:
         ValueError: if a label is both declared as some action's
             `bazel_target` and named by another action's extra targets file,
-            is named by two actions' extra targets files, or if multiple
-            actions on the same platform set `extra_bazel_targets_file`.
+            or is named by two actions' extra targets files.
     """
     declared_actions: set[TargetWithPlatform] = {
         TargetWithPlatform(
@@ -224,17 +211,6 @@ def validate_extra_bazel_targets(
                     f"extra_bazel_targets_file of both {previous_owner.target} "
                     f"and {owner.target}, for platform {owner.platform}."
                 )
-
-    owners_by_platform: dict[str, list[str]] = {}
-    for owner in sorted(extra_targets_by_owner):
-        owners_by_platform.setdefault(owner.platform, []).append(owner.target)
-    for platform, owners in owners_by_platform.items():
-        if len(owners) > 1:
-            raise ValueError(
-                "At most one bazel_action() per platform may set "
-                f"extra_bazel_targets_file (platform {platform}): "
-                f"{', '.join(owners)}"
-            )
 
 
 def validate_export_test_packages_owners(
@@ -268,7 +244,6 @@ def _build_owner_lookup(
     list[TargetWithPlatform],
     dict[TargetWithPlatform, TargetWithPlatform],
     dict[TargetWithPlatform, TargetWithPlatform],
-    list[TargetWithPlatform],
 ]:
     requested_owners = list(
         dict.fromkeys(
@@ -285,7 +260,6 @@ def _build_owner_lookup(
         for owner in requested_owners
     }
     extra_target_to_owner_map: dict[TargetWithPlatform, TargetWithPlatform] = {}
-    fallback_owners: list[TargetWithPlatform] = []
     for owner, extra_targets in extra_targets_by_owner.items():
         matched_owner = requested_owner_by_qualified.get(
             TargetWithPlatform(
@@ -294,7 +268,6 @@ def _build_owner_lookup(
         )
         if matched_owner is None:
             continue
-        fallback_owners.append(matched_owner)
         for extra_target in extra_targets:
             extra_target_to_owner_map[
                 TargetWithPlatform(
@@ -305,11 +278,10 @@ def _build_owner_lookup(
         requested_owners,
         requested_owner_by_qualified,
         extra_target_to_owner_map,
-        fallback_owners,
     )
 
 
-def _resolve_target_owners(
+def _resolve_target_owner(
     target: str,
     platform_label: str,
     requested_owner_by_qualified: T.Mapping[
@@ -318,34 +290,22 @@ def _resolve_target_owners(
     extra_target_to_owner_map: T.Mapping[
         TargetWithPlatform, TargetWithPlatform
     ],
-    fallback_owners: T.Sequence[TargetWithPlatform],
-    *,
-    allow_multiple_fallbacks: bool = True,
-) -> T.Sequence[TargetWithPlatform]:
+) -> TargetWithPlatform:
     target_with_platform = TargetWithPlatform(
         _qualify_bazel_label(target), platform_label
     )
     if (
         owner := requested_owner_by_qualified.get(target_with_platform)
     ) is not None:
-        return [owner]
+        return owner
     if (
         owner := extra_target_to_owner_map.get(target_with_platform)
     ) is not None:
-        return [owner]
-    if fallback_owners:
-        if not allow_multiple_fallbacks and len(fallback_owners) > 1:
-            raise ValueError(
-                f"Bazel reported debug symbols for expanded target {target} "
-                f"on platform {platform_label}, but multiple actions set "
-                "extra_bazel_targets_file: "
-                f"{', '.join(o.target for o in fallback_owners)}"
-            )
-        return fallback_owners
+        return owner
     raise ValueError(
         f"Bazel reported results for target {target} on platform "
         f"{platform_label}, which no bazel_action() requested and no "
-        "extra_bazel_targets_file could have expanded to."
+        "extra_bazel_targets_file lists."
     )
 
 
@@ -357,19 +317,14 @@ def compute_sources_by_owner(
 ) -> dict[TargetWithPlatform, list[str]]:
     """Maps each requested Bazel target to the source files it is accountable for.
 
-    Bazel expands the `test_suite()` labels named by an
-    `extra_bazel_targets_file` into their member tests, so it reports results
-    for targets that no action declared. `buildfiles_genquery` keys all
-    build-file inputs for an action by its primary `bazel_target`; concrete
-    labels that appear verbatim in an action's extra targets list have their
-    aspect-collected source files attributed directly to that action; expanded
-    member targets, for which Bazel does not report the originating command
-    line suite, are attributed to every action in the batch that supplied extra
-    targets so the depfile over-approximates rather than drops inputs.
+    `buildfiles_genquery` keys all build-file inputs for an action by its
+    primary `bazel_target`, and the labels in an action's
+    `extra_bazel_targets_file` have their aspect-collected source files
+    attributed to that action.
 
     Every requested target appears in the result even when it has no sources,
     because the caller writes stamp files while iterating and an action whose
-    targets report nothing - an empty list of test suites, say - still owes
+    targets report nothing - an empty list of extra targets, say - still owes
     Ninja the stamp it declared as an output.
 
     Raises:
@@ -379,7 +334,6 @@ def compute_sources_by_owner(
         requested_owners,
         requested_owner_by_qualified,
         extra_target_to_owner_map,
-        fallback_owners,
     ) = _build_owner_lookup(
         requested_targets, extra_targets_by_owner, platform_label
     )
@@ -387,16 +341,13 @@ def compute_sources_by_owner(
         owner: [] for owner in requested_owners
     }
     for target, sources in source_files.items():
-        owners = _resolve_target_owners(
+        owner = _resolve_target_owner(
             target,
             platform_label,
             requested_owner_by_qualified,
             extra_target_to_owner_map,
-            fallback_owners,
-            allow_multiple_fallbacks=True,
         )
-        for owner in owners:
-            sources_by_owner[owner].extend(sources)
+        sources_by_owner[owner].extend(sources)
     return sources_by_owner
 
 
@@ -408,11 +359,11 @@ def compute_debug_symbols_by_owner(
 ) -> dict[TargetWithPlatform, list[dict[str, T.Any]]]:
     """Maps each requested Bazel target to the debug symbols it owns.
 
-    Mirrors `compute_sources_by_owner()` so debug symbols from expanded
-    `extra_bazel_targets_file` targets (such as `//build/bazel/host_tests`
-    and `//build/bazel/target_tests`) are attributed to their owning action's
-    `<action>.debug_symbols.json` manifest instead of only matching
-    `owner.target` directly.
+    Mirrors `compute_sources_by_owner()` so debug symbols from
+    `extra_bazel_targets_file` targets (such as those of
+    `//build/bazel/host_tests` and `//build/bazel/target_tests`) are attributed
+    to their owning action's `<action>.debug_symbols.json` manifest instead of
+    only matching `owner.target` directly.
 
     Targets are iterated in canonical label order so `<action>.debug_symbols.json`
     manifests and first-entry-wins deduplication are deterministic regardless of
@@ -422,15 +373,12 @@ def compute_debug_symbols_by_owner(
 
     Raises:
         ValueError: if Bazel reported debug symbols for a target that no
-            action requested or could have expanded from an
-            `extra_bazel_targets_file`, or if an expanded target has multiple
-            `extra_bazel_targets_file` owners in the same batch.
+            action requested or listed in its `extra_bazel_targets_file`.
     """
     (
         requested_owners,
         requested_owner_by_qualified,
         extra_target_to_owner_map,
-        fallback_owners,
     ) = _build_owner_lookup(
         requested_targets, extra_targets_by_owner, platform_label
     )
@@ -440,23 +388,20 @@ def compute_debug_symbols_by_owner(
     for target, entries in sorted(
         debug_symbols.items(), key=lambda kv: _qualify_bazel_label(kv[0])
     ):
-        owners = _resolve_target_owners(
+        owner = _resolve_target_owner(
             target,
             platform_label,
             requested_owner_by_qualified,
             extra_target_to_owner_map,
-            fallback_owners,
-            allow_multiple_fallbacks=False,
         )
-        for owner in owners:
-            owner_entries = entries_by_owner[owner]
-            for entry in entries:
-                src_debug = entry["debug"]
-                existing = owner_entries.get(src_debug)
-                if existing is None:
-                    owner_entries[src_debug] = dict(entry)
-                elif "dest_path" in entry and "dest_path" not in existing:
-                    existing["dest_path"] = entry["dest_path"]
+        owner_entries = entries_by_owner[owner]
+        for entry in entries:
+            src_debug = entry["debug"]
+            existing = owner_entries.get(src_debug)
+            if existing is None:
+                owner_entries[src_debug] = dict(entry)
+            elif "dest_path" in entry and "dest_path" not in existing:
+                existing["dest_path"] = entry["dest_path"]
     return {
         owner: list(owner_entries.values())
         for owner, owner_entries in entries_by_owner.items()
@@ -816,10 +761,6 @@ def _execute_delayed_actions(
             # `extra_bazel_targets_file` (e.g. `bazel_tests_utils.py` for the
             # test actions) is responsible for only listing targets intended
             # for that platform.
-            # Note that when an extra target is a `test_suite()`, Bazel expands
-            # it and silently skips any member tests whose
-            # `target_compatible_with` constraints do not match the platform
-            # (see https://fxbug.dev/540003943).
             action_target_groups = {
                 target_info.bazel_target: (
                     target_info.bazel_target,
@@ -897,11 +838,8 @@ def _execute_delayed_actions(
                         action_result.configured_args,
                         # Query the targets in `action_result.source_files`
                         # rather than the requested `bazel_target` labels so
-                        # that all targets found by the source-collection
-                        # aspect, including member tests expanded from command
-                        # line `test_suite()`s, are included in the compilation
-                        # database (`bazel aquery` finds no actions under a
-                        # `test_suite()` label itself).
+                        # that targets from `extra_bazel_targets_file`s are
+                        # included in the compilation database too.
                         list(action_result.source_files.keys()),
                     )
                 )
@@ -984,32 +922,19 @@ def _execute_delayed_actions(
                 raise bazel_action_impl.BazelActionError(str(e)) from e
 
             for owner, sources in sources_by_owner.items():
-                owner_extra_targets = extra_targets_by_owner.get(owner)
-                if owner_extra_targets:
-                    # Bazel expands test_suite() rules into constituent test targets under
-                    # --expand_test_suites=true, emitting TargetCompleted events for child tests
-                    # but never for the top-level test_suite itself.
-                    #
-                    # When a batch partially fails, Bazel may abort before scheduling or finishing
-                    # all child tests in the suite. Bazel does not emit failure events for unreached
-                    # or canceled child targets. Because a truncated BEP event stream cannot reliably
-                    # prove that all constituent tests completed, conservatively treat any action with
-                    # extra targets as incomplete on partial batch failure (build_exception is not None)
-                    # so Ninja never records a false-green stamp or skips unbuilt tests on incremental rebuilds.
-                    if build_exception is not None:
-                        is_owner_successful = False
-                    elif _is_target_in(owner.target, failed_targets):
-                        is_owner_successful = False
-                    else:
-                        is_owner_successful = all(
-                            _is_target_in(t, successful_targets)
-                            and not _is_target_in(t, failed_targets)
-                            for t in owner_extra_targets
-                        )
-                else:
-                    is_owner_successful = _is_target_in(
-                        owner.target, successful_targets
-                    ) and not _is_target_in(owner.target, failed_targets)
+                # An action succeeded only if Bazel reported every one of its
+                # targets as built. Bazel doesn't report targets that it never
+                # reached after another target in the batch failed, so
+                # requiring success (rather than just the absence of failure)
+                # keeps Ninja from recording a stamp for unbuilt targets.
+                is_owner_successful = all(
+                    _is_target_in(t, successful_targets)
+                    and not _is_target_in(t, failed_targets)
+                    for t in (
+                        owner.target,
+                        *extra_targets_by_owner.get(owner, ()),
+                    )
+                )
 
                 if not is_owner_successful:
                     # Do not write depfile or stamp for targets that failed or were unreached.
@@ -1069,7 +994,7 @@ def _execute_delayed_actions(
                 # not be recorded: its GN action (a no-op that marks the file
                 # as written by `fx gen`) depends on this one, so it would be a
                 # Ninja dependency cycle. Its contents are derived from the
-                # test suites in `extra_targets_file` anyway.
+                # test targets in `extra_targets_file` anyway.
 
                 # And then write out the depfile
                 with open(action.ninja_depfile, "w") as f:
