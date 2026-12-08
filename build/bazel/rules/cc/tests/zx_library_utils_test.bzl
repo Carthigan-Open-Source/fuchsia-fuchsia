@@ -13,7 +13,7 @@ visibility("private")
 def _zx_library_utils_unit_test_impl(ctx):
     env = unittest.begin(ctx)
 
-    # 1. `:headers` and `:<lib>.headers` in `deps` + `.as-needed` or direct
+    # 1. `:headers` and `:<lib>.headers` in `deps` overlapping with a direct
     # target in `implementation_deps` keeps `deps` and drops `implementation_deps`.
     rewritten_overlap = apply_common_zx_library_modifications({
         "deps": [
@@ -22,10 +22,9 @@ def _zx_library_utils_unit_test_impl(ctx):
             Label("//zircon/system/ulib/qux:qux"),
         ],
         "implementation_deps": [
-            Label("//zircon/system/ulib/foo:foo.as-needed"),
+            Label("//zircon/system/ulib/foo"),
             Label("//zircon/system/ulib/bar:bar"),
-            Label("//zircon/system/ulib/qux:qux.as-needed"),
-            Label("//zircon/system/ulib/priv:priv.as-needed"),
+            Label("//zircon/system/ulib/priv:priv"),
         ],
         "defines": ["EXISTING_DEFINE"],
     })
@@ -101,7 +100,7 @@ def _zx_library_utils_unit_test_impl(ctx):
         "fuchsia_deps": [Label("//pkg/f:f.headers")],
         "non_fuchsia_deps": [Label("//pkg/nf:nf.headers")],
         "implementation_deps": [
-            Label("//pkg/f:f.as-needed"),
+            Label("//pkg/f:f"),
             Label("//pkg/nf:nf"),
         ],
         "defines": [],
@@ -134,25 +133,20 @@ def _zx_library_utils_unit_test_impl(ctx):
         "fuchsia_deps": [
             Label("//pkg/both_f:both_f.headers"),
             Label("//pkg/both_nf:both_nf"),
-            Label("//pkg/both_as_needed:both_as_needed"),
             Label("//pkg/f_only:f_only.headers"),
-            Label("//pkg/f_raw:f_raw"),
         ],
         "non_fuchsia_deps": [
             Label("//pkg/both_f:both_f"),
             Label("//pkg/both_nf:both_nf.headers"),
-            Label("//pkg/both_as_needed:both_as_needed"),
         ],
         "implementation_deps": [
             Label("//pkg/both_f:both_f"),
             Label("//pkg/both_nf:both_nf"),
-            Label("//pkg/both_as_needed:both_as_needed.as-needed"),
         ],
         "fuchsia_implementation_deps": [
             Label("//pkg/common:common"),
             Label("//pkg/f_only:f_only"),
-            Label("//pkg/f_raw:f_raw.as-needed"),
-            Label("//pkg/f_priv:f_priv.as-needed"),
+            Label("//pkg/f_priv:f_priv"),
         ],
         "defines": [],
     })

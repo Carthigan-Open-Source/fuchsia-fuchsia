@@ -719,9 +719,7 @@ idk_cc_source_library_zx(
         # Zircon toolchain cases).
         # This also tests handling of duplicate dependencies when the headers targets are converted.
         ":test_source_set_dependency_zx",
-
-        # Test conversion of `foo:foo.as-needed` to `foo:foo` for atom IDK deps in `implementation_deps`.
-        ":test_source_set_dependency2_zx.as-needed",
+        ":test_source_set_dependency2_zx",
     ],
     non_fuchsia_deps = [
         ":test_source_set_dependency_zx",
@@ -754,8 +752,7 @@ idk_cc_shared_library_zx(
     ],
     idk_name = "test_shared_library_zx",
     implementation_deps = [
-        # Test conversion of `foo:foo.as-needed` to `foo:foo` in `implementation_deps`.
-        ":test_source_set_dependency2_zx.as-needed",
+        ":test_source_set_dependency2_zx",
     ],
     deps = [
         # Test conversion of `foo:headers` to `foo:foo` for atom IDK deps in `deps`.
@@ -783,8 +780,7 @@ idk_cc_static_library_zx(
     ],
     idk_name = "test_static_library_zx",
     implementation_deps = [
-        # Test conversion of `foo:foo.as-needed` to `foo:foo` in `implementation_deps`.
-        ":test_source_set_dependency2_zx.as-needed",
+        ":test_source_set_dependency2_zx",
     ],
     deps = [
         # Test conversion of `foo:headers` to `foo:foo` for atom IDK deps in `deps`.

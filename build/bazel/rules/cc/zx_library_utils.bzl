@@ -51,48 +51,27 @@ unmodified.
 
     return main_target_labels, converted_labels
 
-def _get_main_target_for_as_needed(target_label):
-    if target_label.name.endswith(".as-needed"):
-        return Label("//" + target_label.package + ":" + target_label.name[:-len(".as-needed")])
-    return target_label
-
-def _get_main_targets_for_as_needed(target_labels, exclude_labels = [], converted_public_labels = []):
-    """Converts any as-needed targets to their library targets.
-
-For example, a target "//zircon/system/ulib/bar:bar.as-needed"
-will be converted to "//zircon/system/ulib/bar:bar". Other targets will be
-unmodified.
+def _drop_converted_public_deps(target_labels, converted_public_labels):
+    """Drops private deps already covered by public `:headers` conversions.
 
     Args:
-        target_labels: A list of target labels, some of which may be as-needed targets.
-        exclude_labels: A list of public dependency targets to exclude from the
-            result when the converted label is already covered publicly.
-        converted_public_labels: A list of labels in `exclude_labels` that were
-            converted from header targets, so matching private dependencies are
-            also dropped in favor of the public dependency.
+        target_labels: A list of private dependency target labels (or `None`).
+        converted_public_labels: A list of library labels that were rewritten
+            from `:headers` or `:<library>.headers` public dependencies.
 
     Returns:
-        A new list of target labels with as-needed targets replaced by their
-        library targets.
+        A new list of target labels with labels present in
+        `converted_public_labels` removed (or `None` when `target_labels` is
+        `None`), preserving raw duplicate targets that were not rewritten.
     """
-
-    # The deps lists can sometimes be None rather than empty.
     if target_labels == None:
         return None
 
-    # The labels for the main targets of labels in `target_labels`.
-    main_target_labels = []
-
-    for target_label in target_labels:
-        main_target_label = _get_main_target_for_as_needed(target_label)
-        if main_target_label in exclude_labels and (
-            main_target_label != target_label or main_target_label in converted_public_labels
-        ):
-            # Already covered by a public dependency; keep public visibility.
-            continue
-        main_target_labels.append(main_target_label)
-
-    return main_target_labels
+    return [
+        target_label
+        for target_label in target_labels
+        if target_label not in converted_public_labels
+    ]
 
 # LINT.IfChange
 def apply_common_zx_library_modifications(kwargs):
@@ -109,12 +88,6 @@ def apply_common_zx_library_modifications(kwargs):
             deps = [ "//zircon/system/ulib/foo:headers", "//zircon/system/ulib/bar:bar.headers" ]
         will be replaced by:
             deps = [ "//zircon/system/ulib/foo", "//zircon/system/ulib/bar" ]
-    * Any ":<library>.as-needed" targets that appear in private dependencies
-    will be rewritten into a dependency on the library itself.
-    For example:
-            implementation_deps = [ "//zircon/system/ulib/bar:bar.as-needed" ]
-        will be replaced by:
-            implementation_deps = [ "//zircon/system/ulib/bar" ]
     * When not Fuchsia, add a public dependency on "//zircon/system/public".
     * Define "_ALL_SOURCE".
 
@@ -167,19 +140,16 @@ def apply_common_zx_library_modifications(kwargs):
         if lbl in converted_fuchsia_public_deps or lbl in converted_non_fuchsia_public_deps
     ]
 
-    # Convert any ":<library>.as-needed" targets in private deps to the library
-    # target, skipping rewritten overlaps already covered publicly while
-    # preserving raw duplicate targets.
-    kwargs["implementation_deps"] = _get_main_targets_for_as_needed(
+    # Drop private deps already covered by a rewritten public `:headers` dep
+    # while preserving raw duplicate targets.
+    kwargs["implementation_deps"] = _drop_converted_public_deps(
         kwargs["implementation_deps"],
-        public_deps + both_platform_public_deps,
         converted_public_deps + converted_both_platform_public_deps,
     )
 
     if "fuchsia_implementation_deps" in kwargs:
-        kwargs["fuchsia_implementation_deps"] = _get_main_targets_for_as_needed(
+        kwargs["fuchsia_implementation_deps"] = _drop_converted_public_deps(
             kwargs["fuchsia_implementation_deps"],
-            public_deps + fuchsia_public_deps,
             converted_public_deps + converted_fuchsia_public_deps,
         )
 

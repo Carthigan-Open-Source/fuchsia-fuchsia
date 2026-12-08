@@ -66,13 +66,14 @@ fx_cc_static_library_zx(
     deps = ["//sdk/lib/fit:headers"],
 )
 
-# Exercises `:headers` in `deps` overlapping with `.as-needed` in `implementation_deps`.
+# Exercises `:headers` in `deps` overlapping with a direct target in
+# `implementation_deps`.
 fx_cc_source_library_zx(
     name = "test_source_library_headers_overlap_zx",
     srcs = ["zx_lib.cc"],
     hdrs = ["include/zx_lib/public.h"],
     implementation_deps = [
-        "//sdk/lib/fit:fit.as-needed",
+        "//sdk/lib/fit",
         "//sdk/lib/stdcompat",
     ],
     includes = ["include"],

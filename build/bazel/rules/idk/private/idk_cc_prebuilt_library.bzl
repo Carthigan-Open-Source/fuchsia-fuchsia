@@ -771,13 +771,6 @@ When not using a Zircon-specific toolchain:
         deps = [ "//zircon/system/ulib/foo:headers", "//zircon/system/ulib/bar:bar.headers" ]
     will be replaced by:
         deps = [ "//zircon/system/ulib/foo", "//zircon/system/ulib/bar" ]
-
- * Any ":<library>.as-needed" targets that appear in private dependencies
-   will be rewritten into a dependency on the library itself.
-   For example:
-        implementation_deps = [ "//zircon/system/ulib/bar:bar.as-needed" ]
-    will be replaced by:
-        implementation_deps = [ "//zircon/system/ulib/bar" ]
 """,
     inherit_attrs = idk_cc_shared_library,
     implementation = _idk_cc_shared_library_zx_impl,
@@ -844,13 +837,6 @@ When not using a Zircon-specific toolchain:
         deps = [ "//zircon/system/ulib/foo:headers", "//zircon/system/ulib/bar:bar.headers" ]
     will be replaced by:
         deps = [ "//zircon/system/ulib/foo", "//zircon/system/ulib/bar" ]
-
- * Any ":<library>.as-needed" targets that appear in private dependencies
-   will be rewritten into a dependency on the library itself.
-   For example:
-        implementation_deps = [ "//zircon/system/ulib/bar:bar.as-needed" ]
-    will be replaced by:
-        implementation_deps = [ "//zircon/system/ulib/bar" ]
 """,
     inherit_attrs = idk_cc_static_library,
     implementation = _idk_cc_static_library_zx_impl,
