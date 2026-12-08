@@ -5,7 +5,9 @@
 declare_args() {
   # **NOTE: Experimental** Opt supported packages into linking against the new
   # libc and startup dynamic linker (https://fxbug.dev/492249787).
+  # LINT.IfChange(experimental_libc_opt_in)
   experimental_libc_opt_in = false
+  # LINT.ThenChange(//build/bazel/BUILD.gn:experimental_libc_opt_in)
 }
 
 # Packages that want to use the new libc can opt in by simply adding

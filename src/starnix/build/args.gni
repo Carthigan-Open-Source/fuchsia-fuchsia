@@ -29,7 +29,10 @@ declare_args() {
   # Whether to default the RUST_BACKTRACE environment variable to 1 for the
   # Starnix kernel. This is useful for identifying the stacks that acquired a
   # lock in a deadlock cycle.
+  # LINT.IfChange(starnix_enable_rust_backtrace)
   starnix_enable_rust_backtrace = false
+
+  # LINT.ThenChange(//build/bazel/BUILD.gn:starnix_enable_rust_backtrace)
 
   # We want to use a newer sysroot than is available by default in
   # $host_toolchain.

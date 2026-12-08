@@ -169,6 +169,20 @@ generated_file("gn_build_variables_for_bazel") {
 
   # LINT.ThenChange(//src/starnix/build/args.gni:starnix_enable_trace_and_debug_logs_in_release)
 
+  # LINT.IfChange(starnix_enable_rust_backtrace)
+  declaration = "//src/starnix/build/args.gni"
+  import(declaration)
+  contents += [
+    {
+      name = "starnix_enable_rust_backtrace"
+      value = starnix_enable_rust_backtrace
+      type = "bool"
+      location = declaration
+    },
+  ]
+
+  # LINT.ThenChange(//src/starnix/build/args.gni:starnix_enable_rust_backtrace)
+
   # LINT.IfChange(starnix_enable_console_tool)
   declaration = "//src/developer/ffx/tools/starnix/args.gni"
   import(declaration)
@@ -442,6 +456,20 @@ generated_file("gn_build_variables_for_bazel") {
   ]
 
   # LINT.ThenChange(//build/testing/config.gni)
+
+  # LINT.IfChange(experimental_libc_opt_in)
+  declaration = "//sdk/lib/c/experimental.gni"
+  import(declaration)
+  contents += [
+    {
+      name = "experimental_libc_opt_in"
+      value = experimental_libc_opt_in
+      type = "bool"
+      location = declaration
+    },
+  ]
+
+  # LINT.ThenChange(//sdk/lib/c/experimental.gni:experimental_libc_opt_in)
 
   # LINT.IfChange
   declaration = "//build/rust/config.gni"
