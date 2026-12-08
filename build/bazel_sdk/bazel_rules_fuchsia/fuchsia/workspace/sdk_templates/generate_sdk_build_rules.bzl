@@ -900,7 +900,7 @@ def _generate_cc_source_library_build_rules(
             if binding_type == "hlcpp":
                 suffixes = ["cc"]
             else:
-                suffixes = ["cpp", "cpp_driver", "cpp_driver_wire", "cpp_wire"]
+                suffixes = ["cpp"]
             for fidl in deps_per_type["deps"]:
                 dep_path = _find_dep_path(
                     fidl,
