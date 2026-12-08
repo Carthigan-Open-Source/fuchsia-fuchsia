@@ -163,6 +163,56 @@ TEST_F(ProcUptimeTest, UptimeByChar) {
   EXPECT_LE(v3, v2);
 }
 
+class ProcMeminfoTest : public ProcTestBase {
+ protected:
+  std::vector<std::string> ReadMeminfoKeys() const {
+    std::string contents;
+    EXPECT_TRUE(files::ReadFileToString(proc_path() + "/meminfo", &contents)) << strerror(errno);
+    std::vector<std::string> keys;
+    std::istringstream stream(contents);
+    std::string line;
+    while (std::getline(stream, line)) {
+      if (line.empty()) {
+        continue;
+      }
+      size_t colon = line.find(':');
+      if (colon == std::string::npos) {
+        continue;
+      }
+      keys.push_back(line.substr(0, colon));
+    }
+    return keys;
+  }
+};
+
+TEST_F(ProcMeminfoTest, MeminfoFieldOrder) {
+  const std::vector<std::string> keys = ReadMeminfoKeys();
+  std::unordered_map<std::string, size_t> index_by_key;
+  for (size_t i = 0; i < keys.size(); ++i) {
+    EXPECT_TRUE(index_by_key.emplace(keys[i], i).second) << "Duplicate key: " << keys[i];
+  }
+
+  // Verify relative (subsequence) order against Linux's /proc/meminfo output, allowing additional
+  // Linux-only keys between these fields.
+  const std::vector<const char*> expected_order = {
+      "MemTotal",     "MemFree",        "MemAvailable", "Buffers",        "Cached",    "SwapCached",
+      "Active(anon)", "Inactive(anon)", "Active(file)", "Inactive(file)", "SwapTotal", "SwapFree",
+  };
+  std::optional<size_t> prev_index;
+  const char* prev_key = nullptr;
+  for (const char* key : expected_order) {
+    auto it = index_by_key.find(key);
+    ASSERT_NE(it, index_by_key.end()) << "Missing /proc/meminfo key: " << key;
+    if (prev_index.has_value()) {
+      EXPECT_LT(*prev_index, it->second)
+          << prev_key << " (line " << *prev_index << ") must precede " << key << " (line "
+          << it->second << ")";
+    }
+    prev_index = it->second;
+    prev_key = key;
+  }
+}
+
 struct Loadavg {
   double load1 = 0;
   double load5 = 0;
