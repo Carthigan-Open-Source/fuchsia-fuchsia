@@ -91,6 +91,7 @@ UNSTABLE_CC_SOURCE_LIBRARY_ATOMS = [
     "//sdk/lib/driver/fake-interconnect/cpp:cpp_idk",
     "//sdk/lib/driver/fake-pin/cpp:cpp_idk",
     "//sdk/lib/driver/fake-platform-device/cpp:cpp_idk",
+    "//sdk/lib/driver/fake-powerdomain/cpp:cpp_idk",
     "//sdk/lib/driver/fake-reset/cpp:cpp_idk",
     "//sdk/lib/driver/fake-resource/cpp:cpp_idk",
     "//sdk/lib/driver/fake-vreg/cpp:cpp_idk",
