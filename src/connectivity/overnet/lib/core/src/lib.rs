@@ -6,6 +6,8 @@
 
 #![deny(missing_docs)]
 
+extern crate fidl_fuchsia_overnet_protocol_common as fidl_fuchsia_overnet_protocol;
+
 mod coding;
 mod future_help;
 #[allow(missing_docs)]

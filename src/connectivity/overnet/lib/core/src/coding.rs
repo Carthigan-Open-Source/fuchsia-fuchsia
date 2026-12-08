@@ -19,7 +19,7 @@ pub fn encode_fidl<'a, T: fidl::Persistable>(value: &'a mut T) -> Result<Vec<u8>
 #[cfg(test)]
 mod test {
     use super::*;
-    use fidl_test_coding::Foo;
+    use fidl_test_coding_common::Foo;
 
     #[fuchsia::test]
     fn encode_decode() {
