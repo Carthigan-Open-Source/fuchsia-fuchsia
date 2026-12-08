@@ -1,0 +1,53 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "retriever-dml",
+    dml = "meta/retriever.dml",
+    driver_name = "retriever",
+)
+
+driver_bind_bytecode(
+    name = "bind",
+    testonly = True,
+    bind_output = "retriever.bindbc",
+    dml = ":retriever-dml",
+    deps = [
+        "//examples/drivers/metadata:fuchsia_examples_metadata_bind_library",
+    ],
+)
+
+cc_driver(
+    name = "driver",
+    testonly = True,
+    srcs = ["retriever-driver.cc"],
+    output_name = "retriever_driver",
+    deps = [
+        "//examples/drivers/metadata/fuchsia.examples.metadata:fuchsia.examples.metadata_cpp",
+        "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/metadata/cpp",
+        "//src/devices/lib/driver:driver_runtime",
+    ],
+)
+
+driver_component(
+    name = "component",
+    testonly = True,
+    dml = ":retriever-dml",
+    visibility = [
+        "//examples/drivers/metadata:__subpackages__",
+    ],
+    deps = [
+        ":bind",
+        ":driver",
+    ],
+)
