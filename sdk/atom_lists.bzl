@@ -87,6 +87,9 @@ STABLE_CC_SOURCE_LIBRARY_ATOMS = [
 UNSTABLE_CC_SOURCE_LIBRARY_ATOMS = [
     # buildifier: keep sorted
     "//sdk/lib/driver/fake-clock/cpp:cpp_idk",
+    "//sdk/lib/driver/fake-gpio/cpp:cpp_idk",
+    "//sdk/lib/driver/fake-interconnect/cpp:cpp_idk",
+    "//sdk/lib/driver/fake-pin/cpp:cpp_idk",
     "//sdk/lib/driver/fake-platform-device/cpp:cpp_idk",
     "//sdk/lib/driver/fake-reset/cpp:cpp_idk",
     "//sdk/lib/driver/fake-resource/cpp:cpp_idk",

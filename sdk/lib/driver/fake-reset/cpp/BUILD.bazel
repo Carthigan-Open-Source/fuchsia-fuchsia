@@ -6,7 +6,6 @@ load("//build/bazel/rules/idk:idk_cc_source_library.bzl", "idk_cc_source_library
 
 package(default_applicable_licenses = ["//:license"])
 
-# TODO(https://fxbug.dev/570694755): Verify whether cpp should use target_compatible_with (was not gated by if (is_fuchsia) in GN).
 idk_cc_source_library(
     name = "cpp",
     srcs = ["fake-reset.cc"],

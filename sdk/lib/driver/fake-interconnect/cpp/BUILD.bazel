@@ -1,0 +1,32 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/idk:idk_cc_source_library.bzl", "idk_cc_source_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+# TODO(https://fxbug.dev/570694755): Verify whether cpp should use target_compatible_with (was not gated by if (is_fuchsia) in GN).
+idk_cc_source_library(
+    name = "cpp",
+    srcs = ["fake-interconnect.cc"],
+    hdrs = ["fake-interconnect.h"],
+    api_area = "Driver SDK",
+    category = "partner",
+    idk_name = "driver_fake_interconnect_cpp",
+    include_base = "//sdk",
+    stable = False,
+    # fake-interconnect.h includes unguarded Fuchsia-only FIDL and driver
+    # runtime headers.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//:__subpackages__"],
+    deps = [
+        # fake-interconnect.h includes
+        # <fidl/fuchsia.hardware.interconnect/cpp/test_base.h>, which Bazel
+        # places in _cpp_testing (which re-exports _cpp and aliases the same
+        # IDK atom).
+        "//sdk/fidl/fuchsia.hardware.interconnect:fuchsia.hardware.interconnect_cpp_testing",
+        "//sdk/lib/driver/runtime:driver_runtime_cpp",
+        "//sdk/lib/fit",
+    ],
+)

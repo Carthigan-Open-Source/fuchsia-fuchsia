@@ -1,0 +1,31 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/idk:idk_cc_source_library.bzl", "idk_cc_source_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+# TODO(https://fxbug.dev/570694755): Verify whether cpp should use target_compatible_with (was not gated by if (is_fuchsia) in GN).
+idk_cc_source_library(
+    name = "cpp",
+    srcs = ["fake-gpio.cc"],
+    hdrs = ["fake-gpio.h"],
+    api_area = "Driver SDK",
+    category = "partner",
+    idk_name = "driver_fake_gpio_cpp",
+    include_base = "//sdk",
+    stable = False,
+    # fake-gpio.h includes <fidl/fuchsia.hardware.gpio/cpp/fidl.h> and
+    # <lib/zx/interrupt.h>.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//:__subpackages__"],
+    deps = [
+        # fake-gpio.h includes <fidl/fuchsia.hardware.gpio/cpp/wire_test_base.h>,
+        # which Bazel places in _cpp_testing (which re-exports _cpp and aliases the
+        # same IDK atom).
+        "//sdk/fidl/fuchsia.hardware.gpio:fuchsia.hardware.gpio_cpp_testing",
+        "//sdk/lib/driver/logging/cpp",
+        "//sdk/lib/driver/runtime:driver_runtime_cpp",
+    ],
+)
