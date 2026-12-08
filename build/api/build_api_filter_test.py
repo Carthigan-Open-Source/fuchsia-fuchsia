@@ -139,8 +139,8 @@ class BuildApiModulesFilterTest(unittest.TestCase):
                             "os": "fuchsia",
                         },
                         {
-                            "manifest": "bazel_host_tests.debug_symbols.json",
-                            "label": "//:bazel_host_test_suites",
+                            "manifest": "obj/build/bazel/assembly_host_tests/assembly_host_tests.debug_symbols.json",
+                            "label": "//build/bazel/assembly_host_tests:assembly_host_tests",
                         },
                         {
                             "manifest": "obj/build/bazel/host_tests/host_tests.debug_symbols.json",

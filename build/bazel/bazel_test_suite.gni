@@ -64,15 +64,10 @@ template("bazel_test_suite") {
     forward_variables_from(invoker, [ "visibility" ])
     testonly = true
     metadata = {
-      # TODO(https://fxbug.dev/564574581): Support e2e tests as well, not just
-      # host and target tests. Those are three distinct buckets, mirroring GN's
-      # host_test_labels/e2e_test_labels/target test split. e2e tests run on
-      # the host but depend on an assembled platform image, so they cannot be
-      # built by the //build/bazel/host_tests bazel_action(), which uses a
-      # `host` bazel_config that has no assembly dependencies.
-
-      # Used by //:ungrouped_bazel_tests and //:bazel_tests_to_build. Host and
-      # device tests are split by their rule kind during `fx gen`.
+      # Used by //:ungrouped_bazel_tests and //:bazel_tests_to_build. Device
+      # tests, plain host tests (//build/bazel/host_tests), and host tests
+      # tagged "fuchsia:needs_assembly" (//build/bazel/assembly_host_tests) are
+      # split by rule kind and tags during `fx gen`.
       bazel_tests = [
         {
           gn_label = get_label_info(":$target_name", "label_no_toolchain")

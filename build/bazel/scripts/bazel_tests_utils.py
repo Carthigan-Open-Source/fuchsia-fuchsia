@@ -60,14 +60,15 @@ _NEEDS_ASSEMBLY_TAG = "fuchsia:needs_assembly"
 class _RuleKind(enum.StrEnum):
     """The Bazel rule kinds that test discovery looks for.
 
-    `HOST_TEST` provides FuchsiaHostTestInfo, and `DEVICE_TEST` and
-    `BOOTFS_TEST` provide FuchsiaTestInfo.
+    `HOST_TEST` provides FuchsiaHostTestInfo (with build-time
+    assembly-dependent host tests distinguished by `_NEEDS_ASSEMBLY_TAG`), and
+    `DEVICE_TEST` and `BOOTFS_TEST` provide FuchsiaTestInfo.
     """
 
-    # TODO(https://fxbug.dev/585649932): Tell E2E tests apart from other host
-    # tests. Bazel E2E tests (e.g. python_mobly_test()) are host_test()s for
-    # now, but they need an assembled product, so `fx gen` should fail if a
-    # build that doesn't assemble one includes them.
+    # TODO(https://fxbug.dev/585649932): Tell device-driving E2E host tests
+    # (e.g. python_mobly_test(), which set expects_ssh rather than
+    # _NEEDS_ASSEMBLY_TAG) apart from plain host tests so regenerator.py can
+    # route and validate them separately from host-only builds.
     # LINT.IfChange(test_rule_kinds)
     HOST_TEST = "host_test"
     DEVICE_TEST = "fx_test"
