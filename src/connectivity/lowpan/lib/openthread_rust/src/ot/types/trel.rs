@@ -13,6 +13,18 @@ pub struct TrelCounters(pub otTrelCounters);
 
 impl_ot_castable!(TrelCounters, otTrelCounters);
 
+impl PartialEq for TrelCounters {
+    fn eq(&self, other: &Self) -> bool {
+        self.get_tx_packets() == other.get_tx_packets()
+            && self.get_tx_bytes() == other.get_tx_bytes()
+            && self.get_tx_failure() == other.get_tx_failure()
+            && self.get_rx_packets() == other.get_rx_packets()
+            && self.get_rx_bytes() == other.get_rx_bytes()
+    }
+}
+
+impl Eq for TrelCounters {}
+
 impl TrelCounters {
     /// Get TREL tx packet counter
     pub fn get_tx_packets(&self) -> u64 {

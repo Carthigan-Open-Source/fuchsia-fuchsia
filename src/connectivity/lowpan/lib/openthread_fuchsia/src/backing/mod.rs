@@ -41,6 +41,9 @@ pub(super) struct PlatformBacking {
     pub(super) netif_index_thread: Option<ot::NetifIndex>,
     pub(super) netif_index_backbone: Option<ot::NetifIndex>,
     pub(super) trel: RefCell<Option<trel::TrelInstance>>,
+    /// `otPlatTrelGetCounters` returns a pointer to this, so it must stay valid while TREL is
+    /// disabled.
+    pub(super) trel_counters: Cell<ot::TrelCounters>,
     pub(super) infra_if: Option<InfraIfInstance>,
     pub(super) is_platform_reset_requested: AtomicBool,
     pub(super) nat64: Nat64Instance,

@@ -941,8 +941,8 @@ fn with_ot_instance_box(fun: impl FnOnce(OtInstanceBox) -> OtInstanceBox) {
 
 /// Runs `fun` against a real OpenThread instance backed by the fake spinel RCP.
 ///
-/// Unlike `test_harness`, this does not start the driver. It only exercises the
-/// `openthread_rust` send helpers that the driver uses for host-to-Thread traffic.
+/// Unlike `test_harness`, this does not start the driver. Tests use it to call
+/// `ot::Instance` methods directly.
 fn with_ot_instance(fun: impl FnOnce(&ot::Instance)) {
     with_ot_instance_box(|instance| {
         fun(&instance);
@@ -1040,6 +1040,15 @@ async fn test_host_send_rejects_thread_netif_message_without_leaking() {
         msg.set_origin(ot::message::Origin::ThreadNetif);
         assert_matches!(instance.nat64_send(msg), Err(ot::Error::InvalidArgs));
         assert_eq!(instance.get_buffer_info().0.mFreeBuffers, free_buffers_before);
+    });
+}
+
+#[fuchsia::test(threads = 10)]
+async fn test_trel_counters_available_after_trel_disabled() {
+    with_ot_instance(|instance| {
+        instance.trel_set_enabled(true);
+        instance.trel_set_enabled(false);
+        assert_eq!(instance.trel_get_counters(), ot::TrelCounters::default());
     });
 }
 

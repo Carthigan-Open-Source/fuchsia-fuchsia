@@ -1810,7 +1810,7 @@ where
             dnssd_counters: Some(ot.dnssd_get_counters().into_ext()),
             leader_data: Some((&ot.get_leader_data().ok().unwrap_or_default()).into_ext()),
             uptime: Some(ot.get_uptime().into_nanos()),
-            trel_counters: ot.trel_get_counters().map(|x| x.into_ext()),
+            trel_counters: Some((&ot.trel_get_counters()).into_ext()),
             trel_peers_info: Some(fidl_fuchsia_lowpan_experimental::TrelPeersInfo {
                 num_trel_peers: Some(ot.trel_get_number_of_peers()),
                 trel_peers: Some(trel_peers),

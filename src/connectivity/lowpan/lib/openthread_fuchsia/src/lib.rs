@@ -21,7 +21,7 @@ use anyhow::Error;
 use fuchsia_async as fasync;
 use futures::channel::{mpsc as fmpsc, oneshot};
 use lowpan_driver_common::spinel::*;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -208,6 +208,7 @@ impl Platform {
                 netif_index_thread: builder.thread_netif_index,
                 netif_index_backbone: builder.backbone_netif_index,
                 trel: RefCell::new(None),
+                trel_counters: Cell::new(ot::TrelCounters::default()),
                 infra_if: InfraIfInstance::new(builder.backbone_netif_index.unwrap_or(0)),
                 is_platform_reset_requested: AtomicBool::new(false),
                 nat64: Nat64Instance::new(nat64_prefix_req_sender),
@@ -312,9 +313,10 @@ impl Platform {
         // `mut` so that it can be reentrant.
         {
             // SAFETY: Guaranteed to only be called from the OpenThread thread.
-            let trel = unsafe { PlatformBacking::as_ref() }.trel.borrow();
+            let backing = unsafe { PlatformBacking::as_ref() };
+            let trel = backing.trel.borrow();
             if let Some(trel) = trel.as_ref() {
-                trel.poll_io(instance, cx);
+                trel.poll_io(instance, &backing.trel_counters, cx);
             }
         }
     }

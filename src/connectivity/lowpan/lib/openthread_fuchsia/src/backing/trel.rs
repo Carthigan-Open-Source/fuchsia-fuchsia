@@ -25,8 +25,13 @@ pub(crate) struct TrelInstance {
     subscriber: ServiceSubscriber2Proxy,
 
     subscriber_request_stream: ServiceSubscriptionListenerRequestStream,
+}
 
-    counters: RefCell<TrelCounters>,
+/// Applies `update` to `counters`.
+fn update_trel_counters(counters: &Cell<TrelCounters>, update: impl FnOnce(&mut TrelCounters)) {
+    let mut value = counters.take();
+    update(&mut value);
+    counters.set(value);
 }
 
 // Converts an optional vector of strings to a single DNS-compatible string.
@@ -128,7 +133,6 @@ impl TrelInstance {
             peer_instance_sockaddr_map: HashMap::default(),
             subscriber,
             subscriber_request_stream: server.into_stream(),
-            counters: RefCell::new(TrelCounters::default()),
         })
     }
 
@@ -332,29 +336,25 @@ impl TrelInstance {
         Ok(())
     }
 
-    pub fn get_trel_counters(&self) -> *const otPlatTrelCounters {
-        self.counters.borrow().as_ot_ptr()
-    }
-
-    pub fn reset_trel_counters(&self) {
-        self.counters.borrow_mut().reset_counters()
-    }
-
     /// Async entrypoint for I/O.
     ///
     /// This is explicitly not `mut` so that `on_trel_send` can be called reentrantly from here.
-    pub fn poll_io(&self, instance: &ot::Instance, cx: &mut Context<'_>) {
+    pub fn poll_io(
+        &self,
+        instance: &ot::Instance,
+        counters: &Cell<TrelCounters>,
+        cx: &mut Context<'_>,
+    ) {
         let mut buffer = [0u8; crate::UDP_PACKET_MAX_LENGTH];
         loop {
             match self.socket.async_recv_from(&mut buffer, cx) {
                 Poll::Ready(Ok((len, sockaddr))) => {
                     let sockaddr: ot::SockAddr = sockaddr.as_socket_ipv6().unwrap().into();
                     debug!(tag = "trel"; "Incoming {} byte TREL packet from {:?}", len, sockaddr);
-                    {
-                        let mut counters = self.counters.borrow_mut();
+                    update_trel_counters(counters, |counters| {
                         counters.update_rx_bytes(len.try_into().unwrap());
                         counters.update_rx_packets(1);
-                    }
+                    });
                     instance.plat_trel_handle_received(&buffer[..len], &sockaddr)
                 }
                 Poll::Ready(Err(err)) => {
@@ -437,7 +437,6 @@ impl PlatformBacking {
     fn on_trel_send(&self, _instance: &ot::Instance, payload: &[u8], sockaddr: &ot::SockAddr) {
         let trel = self.trel.borrow();
         if let Some(trel) = trel.as_ref() {
-            let mut counters = trel.counters.borrow_mut();
             debug!(tag = "trel"; "otPlatTrelSend: {:?} -> {}", sockaddr, hex::encode(payload));
             let mut addr: SocketAddr = (*sockaddr).into();
             if let SocketAddr::V6(ref mut addr_v6) = addr {
@@ -468,11 +467,15 @@ impl PlatformBacking {
             }
             match trel.socket.send_to(payload, addr).now_or_never() {
                 Some(Ok(_)) => {
-                    counters.update_tx_bytes(payload.len().try_into().unwrap());
-                    counters.update_tx_packets(1);
+                    update_trel_counters(&self.trel_counters, |counters| {
+                        counters.update_tx_bytes(payload.len().try_into().unwrap());
+                        counters.update_tx_packets(1);
+                    });
                 }
                 Some(Err(err)) => {
-                    counters.update_tx_failure(1);
+                    update_trel_counters(&self.trel_counters, |counters| {
+                        counters.update_tx_failure(1);
+                    });
                     warn!(tag = "trel"; "otPlatTrelSend: send_to failed: {:?}", err);
                 }
                 None => {
@@ -555,15 +558,17 @@ unsafe extern "C" fn otPlatTrelSend(
     );
 }
 
+/// Returns a pointer to the counters. Callers must not dereference it after the counters are
+/// updated or reset; call this again instead. As in the posix platform, the counters persist
+/// across TREL being disabled and re-enabled.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn otPlatTrelGetCounters(
     _instance: *mut otInstance,
 ) -> *const otPlatTrelCounters {
-    if let Some(trel) = unsafe { PlatformBacking::as_ref() }.trel.borrow().as_ref() {
-        trel.get_trel_counters()
-    } else {
-        std::ptr::null()
-    }
+    // SAFETY: Must only be called from OpenThread thread.
+    let counters = &unsafe { PlatformBacking::as_ref() }.trel_counters;
+    // `TrelCounters` is a `repr(transparent)` wrapper around `otPlatTrelCounters`.
+    counters.as_ptr().cast()
 }
 
 #[unsafe(no_mangle)]
@@ -577,9 +582,9 @@ unsafe extern "C" fn otPlatTrelNotifyPeerSocketAddressDifference(
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn otPlatTrelResetCounters(_instance: *mut otInstance) {
-    if let Some(trel) = unsafe { PlatformBacking::as_ref() }.trel.borrow().as_ref() {
-        trel.reset_trel_counters()
-    }
+    // SAFETY: Must only be called from OpenThread thread.
+    let counters = &unsafe { PlatformBacking::as_ref() }.trel_counters;
+    counters.set(TrelCounters::default());
 }
 
 #[cfg(test)]
