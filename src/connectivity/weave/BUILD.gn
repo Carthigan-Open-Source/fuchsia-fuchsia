@@ -12,5 +12,6 @@ group("tests") {
     "adaptation/tests",
     "lib/core/tests",
     "weavestack/tests",
+    "//third_party/openweave-core:tests",
   ]
 }
