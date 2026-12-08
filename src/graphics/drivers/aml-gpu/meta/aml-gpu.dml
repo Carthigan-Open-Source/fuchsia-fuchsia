@@ -3,7 +3,6 @@
 // found in the LICENSE file.
 {
     name: "aml-gpu",
-    include: [],
     program: {
         default_dispatcher_opts: [ "allow_sync_calls" ],
         allowed_scheduler_roles: [ "fuchsia.graphics.drivers.aml-gpu" ],
@@ -32,7 +31,6 @@
             availability: "optional",
         },
         { service: "fuchsia.driver.compat.Service" },
-        { protocol: "fuchsia.kernel.MmioResource" },
 
         // Required for integration tests in src/power/testing/system-integration/msd-arm-mali
         { protocol: "fuchsia.power.broker.Topology" },
