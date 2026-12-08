@@ -167,21 +167,6 @@ pub struct IpLayerPacketMetadata<
 
     /// Packet type.
     packet_type: PacketType,
-
-    #[cfg(debug_assertions)]
-    drop_check: IpLayerPacketMetadataDropCheck,
-}
-
-/// A type that asserts, on drop, that it was intentionally being dropped.
-///
-/// NOTE: Unfortunately, debugging this requires backtraces, since track_caller
-/// won't do what we want (https://github.com/rust-lang/rust/issues/116942).
-/// Since this is only enabled in debug, the assumption is that stacktraces are
-/// enabled.
-#[cfg(debug_assertions)]
-#[derive(Default)]
-struct IpLayerPacketMetadataDropCheck {
-    okay_to_drop: bool,
 }
 
 /// Metadata that is produced and consumed by the IP layer for each packet, but
@@ -346,8 +331,6 @@ impl<
             socket_info: None,
             gso_info,
             packet_type,
-            #[cfg(debug_assertions)]
-            drop_check: Default::default(),
         }
     }
 }
@@ -381,8 +364,6 @@ impl<I: IpExt, A, BT: FilterBindingsTypes + TxMetadataBindingsTypes>
             socket_info: self.socket_info.clone(),
             gso_info: self.gso_info,
             packet_type: self.packet_type,
-            #[cfg(debug_assertions)]
-            drop_check: Default::default(),
         };
         SplitMulticastPacketMetadata { primary: self, secondary }
     }
@@ -400,8 +381,6 @@ impl<I: IpExt, A, BT: FilterBindingsTypes + TxMetadataBindingsTypes>
             socket_info,
             gso_info,
             packet_type: PacketType::Outgoing,
-            #[cfg(debug_assertions)]
-            drop_check: Default::default(),
         }
     }
 
@@ -409,45 +388,6 @@ impl<I: IpExt, A, BT: FilterBindingsTypes + TxMetadataBindingsTypes>
     #[cfg(any(test, feature = "testutils"))]
     pub fn new_empty() -> Self {
         Self::new_local_tx(Default::default(), Default::default(), None)
-    }
-
-    pub(crate) fn into_parts(
-        self,
-    ) -> (
-        Option<(ConntrackConnection<I, A, BT>, ConnectionDirection)>,
-        BT::TxMetadata,
-        Marks,
-        Option<SocketInfo>,
-        Option<GsoInfo>,
-        PacketType,
-    ) {
-        let Self {
-            tx_metadata,
-            marks,
-            conntrack_connection_and_direction,
-            socket_info,
-            gso_info,
-            packet_type,
-            #[cfg(debug_assertions)]
-            mut drop_check,
-        } = self;
-        #[cfg(debug_assertions)]
-        {
-            drop_check.okay_to_drop = true;
-        }
-        (conntrack_connection_and_direction, tx_metadata, marks, socket_info, gso_info, packet_type)
-    }
-
-    /// Acknowledge that it's okay to drop this packet metadata.
-    ///
-    /// When compiled with debug assertions, dropping [`IplayerPacketMetadata`]
-    /// will panic if this method has not previously been called.
-    pub(crate) fn acknowledge_drop(self) {
-        #[cfg(debug_assertions)]
-        {
-            let mut this = self;
-            this.drop_check.okay_to_drop = true;
-        }
     }
 
     /// Returns the tx metadata associated with this packet.
@@ -468,17 +408,6 @@ impl<I: IpExt, A, BT: FilterBindingsTypes + TxMetadataBindingsTypes>
     /// Sets the packet type on this metadata.
     pub fn set_packet_type(&mut self, packet_type: PacketType) {
         self.packet_type = packet_type;
-    }
-}
-
-#[cfg(debug_assertions)]
-impl Drop for IpLayerPacketMetadataDropCheck {
-    fn drop(&mut self) {
-        if !self.okay_to_drop {
-            panic!(
-                "IpLayerPacketMetadata dropped without acknowledgement.  https://fxbug.dev/334127474"
-            );
-        }
     }
 }
 
@@ -2788,12 +2717,6 @@ fn dispatch_receive_ipv4_packet<
         device,
         &mut packet_metadata,
     );
-
-    let marks = packet_metadata.marks;
-    let packet_type = packet_metadata.packet_type;
-    let gso_info = packet_metadata.gso_info;
-    packet_metadata.acknowledge_drop();
-
     match filter_verdict {
         filter::Verdict::Stop(filter::DropOrReject::Drop) => {
             return Ok(());
@@ -2802,7 +2725,12 @@ fn dispatch_receive_ipv4_packet<
             return match reject_type_to_icmpv4_error(reject_type) {
                 Some(icmp_error) => {
                     match IcmpErrorSender::new(
-                        core_ctx, icmp_error, &packet, frame_dst, device, marks,
+                        core_ctx,
+                        icmp_error,
+                        &packet,
+                        frame_dst,
+                        device,
+                        packet_metadata.marks,
                     ) {
                         Some(icmp_sender) => Err(icmp_sender),
                         None => Ok(()),
@@ -2847,6 +2775,14 @@ fn dispatch_receive_ipv4_packet<
     let (prefix, options, body) = packet.parts_with_body_mut();
     let buffer = Buf::new(body, ..);
     let header_info = Ipv4HeaderInfo { prefix, options: options.as_ref() };
+    let IpLayerPacketMetadata {
+        conntrack_connection_and_direction: _,
+        tx_metadata: _,
+        marks,
+        socket_info: _,
+        gso_info,
+        packet_type,
+    } = packet_metadata;
     let mut receive_info =
         LocalDeliveryPacketInfo { meta: receive_meta, header_info, marks, packet_type, gso_info };
 
@@ -2923,12 +2859,6 @@ fn dispatch_receive_ipv6_packet<
         device,
         &mut packet_metadata,
     );
-
-    let marks = packet_metadata.marks;
-    let packet_type = packet_metadata.packet_type;
-    let gso_info = packet_metadata.gso_info;
-    packet_metadata.acknowledge_drop();
-
     match filter_verdict {
         filter::Verdict::Stop(filter::DropOrReject::Drop) => {
             return Ok(());
@@ -2937,7 +2867,12 @@ fn dispatch_receive_ipv6_packet<
             return match reject_type_to_icmpv6_error(reject_type) {
                 Some(icmp_error) => {
                     match IcmpErrorSender::new(
-                        core_ctx, icmp_error, &packet, frame_dst, device, marks,
+                        core_ctx,
+                        icmp_error,
+                        &packet,
+                        frame_dst,
+                        device,
+                        packet_metadata.marks,
                     ) {
                         Some(icmp_sender) => Err(icmp_sender),
                         None => Ok(()),
@@ -2983,6 +2918,14 @@ fn dispatch_receive_ipv6_packet<
     let (fixed, extension, body) = packet.parts_with_body_mut();
     let buffer = Buf::new(body, ..);
     let header_info = Ipv6HeaderInfo { fixed, extension };
+    let IpLayerPacketMetadata {
+        conntrack_connection_and_direction: _,
+        tx_metadata: _,
+        marks,
+        socket_info: _,
+        gso_info,
+        packet_type,
+    } = packet_metadata;
     let mut receive_info =
         LocalDeliveryPacketInfo { meta, header_info, marks, packet_type, gso_info };
 
@@ -2998,7 +2941,6 @@ fn dispatch_receive_ipv6_packet<
             early_demux_socket,
         )
         .or_else(|icmp_error| {
-            let marks = receive_info.marks;
             match IcmpErrorSender::new(core_ctx, icmp_error, &packet, frame_dst, device, marks) {
                 Some(icmp_sender) => Err(icmp_sender),
                 None => Ok(()),
@@ -3116,7 +3058,6 @@ where
         if I::VERSION == IpVersion::V6
             && max_fragment_len.is_some_and(|max_fragment_len| max_fragment_len > outbound_mtu)
         {
-            packet_meta.acknowledge_drop();
             send_icmp_packet_too_big(core_ctx, bindings_ctx, buffer);
             return;
         }
@@ -3253,14 +3194,10 @@ where
         // Don't send a Time Exceeded Message in cases where the netstack is
         // enforcing a higher minimum TTL (e.g. as part of a multicast route).
         if ttl > 1 {
-            packet_meta.acknowledge_drop();
             return ForwardingAction::SilentlyDrop;
         }
 
         core_ctx.increment_both(inbound_device, |c| &c.ttl_expired);
-
-        let marks = packet_meta.marks;
-        packet_meta.acknowledge_drop();
 
         // Construct and send the appropriate ICMP error for the IP version.
         match IcmpErrorSender::new(
@@ -3269,7 +3206,7 @@ where
             &packet,
             frame_dst,
             inbound_device,
-            marks,
+            packet_meta.marks,
         ) {
             Some(icmp_sender) => return ForwardingAction::DropWithIcmpError(icmp_sender),
             None => return ForwardingAction::SilentlyDrop,
@@ -3313,7 +3250,6 @@ where
                 "determine_ip_packet_forwarding_action: handled IPv6 extension headers: \
                 discarding packet"
             );
-            packet_meta.acknowledge_drop();
             return ForwardingAction::SilentlyDrop;
         }
         Some(Ipv6PacketAction::Continue) => {
@@ -3337,13 +3273,11 @@ where
         &mut packet_meta,
     ) {
         filter::Verdict::Stop(filter::DropOrReject::Drop) => {
-            packet_meta.acknowledge_drop();
             trace!("determine_ip_packet_forwarding_action: filter verdict: Drop");
             return ForwardingAction::SilentlyDrop;
         }
         filter::Verdict::Stop(filter::DropOrReject::Reject(reject_type)) => {
             // TODO(https://fxbug.dev/466098884): Send reject packet.
-            packet_meta.acknowledge_drop();
             trace!(
                 "determine_ip_packet_forwarding_action: filter verdict: Reject({:?})",
                 reject_type
@@ -3392,24 +3326,21 @@ where
         &mut packet_metadata,
     );
     match verdict {
-        filter::Verdict::Stop(filter::DropPacket) => {
-            packet_metadata.acknowledge_drop();
-            return Ok(());
-        }
+        filter::Verdict::Stop(filter::DropPacket) => return Ok(()),
         filter::Verdict::Proceed(filter::Accept) => {}
     }
 
     // If the packet is leaving through the loopback device, attempt to extract a
     // weak reference to the packet's conntrack entry to plumb that through the
     // device layer so it can be reused on ingress to the IP layer.
-    let (
+    let IpLayerPacketMetadata {
         conntrack_connection_and_direction,
         tx_metadata,
         marks,
-        _socket_cookie,
+        socket_info: _,
         gso_info,
         packet_type,
-    ) = packet_metadata.into_parts();
+    } = packet_metadata;
     let conntrack_entry = if device.is_loopback() {
         conntrack_connection_and_direction
             .and_then(|(conn, dir)| WeakConntrackConnection::new(&conn).map(|conn| (conn, dir)))
@@ -4018,10 +3949,7 @@ pub fn receive_ipv4_packet<
     let mut filter = core_ctx.filter_handler();
     match filter.ingress_hook(bindings_ctx, &mut packet, device, &mut packet_metadata) {
         filter::Verdict::Proceed(filter::Accept) => {}
-        filter::Verdict::Stop(filter::IngressStopReason::Drop) => {
-            packet_metadata.acknowledge_drop();
-            return;
-        }
+        filter::Verdict::Stop(filter::IngressStopReason::Drop) => return,
         filter::Verdict::Stop(filter::IngressStopReason::TransparentLocalDelivery {
             addr,
             port,
@@ -4033,7 +3961,6 @@ pub fn receive_ipv4_packet<
             let Some(addr) = SpecifiedAddr::new(addr) else {
                 core_ctx.increment_both(device, |c| &c.unspecified_destination);
                 debug!("cannot perform transparent delivery to unspecified destination; dropping");
-                packet_metadata.acknowledge_drop();
                 return;
             };
 
@@ -4072,7 +3999,6 @@ pub fn receive_ipv4_packet<
             "receive_ipv4_packet: received packet from invalid source {}; dropping",
             packet.src_ip()
         );
-        packet_metadata.acknowledge_drop();
         return;
     };
 
@@ -4136,8 +4062,6 @@ pub fn receive_ipv4_packet<
                     receive_meta,
                 )
                 .unwrap_or_else(|icmp_sender| icmp_sender.send(core_ctx, bindings_ctx, buffer));
-            } else {
-                packet_metadata.acknowledge_drop();
             }
         }
         ReceivePacketAction::Deliver { address_status, internal_forwarding } => {
@@ -4152,13 +4076,9 @@ pub fn receive_ipv4_packet<
                         &outbound_device,
                         &mut packet_metadata,
                     ) {
-                        filter::Verdict::Stop(filter::DropOrReject::Drop) => {
-                            packet_metadata.acknowledge_drop();
-                            return;
-                        }
+                        filter::Verdict::Stop(filter::DropOrReject::Drop) => return,
                         filter::Verdict::Stop(filter::DropOrReject::Reject(_reject_type)) => {
                             // TODO(https://fxbug.dev/466098884): Send reject packet.
-                            packet_metadata.acknowledge_drop();
                             return;
                         }
                         filter::Verdict::Proceed(filter::Accept) => {}
@@ -4209,16 +4129,13 @@ pub fn receive_ipv4_packet<
         ReceivePacketAction::SendNoRouteToDest { dst: dst_ip } => {
             debug!("received IPv4 packet with no known route to destination {}", dst_ip);
 
-            let marks = packet_metadata.marks;
-            packet_metadata.acknowledge_drop();
-
             if let Some(sender) = IcmpErrorSender::new(
                 core_ctx,
                 Icmpv4Error::NetUnreachable,
                 &packet,
                 frame_dst,
                 device,
-                marks,
+                packet_metadata.marks,
             ) {
                 sender.send(core_ctx, bindings_ctx, buffer);
             }
@@ -4226,7 +4143,6 @@ pub fn receive_ipv4_packet<
         ReceivePacketAction::Drop { reason } => {
             let src_ip = packet.src_ip();
             let dst_ip = packet.dst_ip();
-            packet_metadata.acknowledge_drop();
             core_ctx.increment_both(device, |c| &c.dropped);
             debug!(
                 "receive_ipv4_packet: dropping packet from {src_ip} to {dst_ip} received on \
@@ -4541,10 +4457,7 @@ pub fn receive_ipv6_packet<
 
     match filter.ingress_hook(bindings_ctx, &mut packet, device, &mut packet_metadata) {
         filter::Verdict::Proceed(filter::Accept) => {}
-        filter::Verdict::Stop(filter::IngressStopReason::Drop) => {
-            packet_metadata.acknowledge_drop();
-            return;
-        }
+        filter::Verdict::Stop(filter::IngressStopReason::Drop) => return,
         filter::Verdict::Stop(filter::IngressStopReason::TransparentLocalDelivery {
             addr,
             port,
@@ -4556,7 +4469,6 @@ pub fn receive_ipv6_packet<
             let Some(addr) = SpecifiedAddr::new(addr) else {
                 core_ctx.increment_both(device, |c| &c.unspecified_destination);
                 debug!("cannot perform transparent delivery to unspecified destination; dropping");
-                packet_metadata.acknowledge_drop();
                 return;
             };
 
@@ -4592,7 +4504,6 @@ pub fn receive_ipv6_packet<
             packet.src_ip()
         );
         core_ctx.increment_both(device, |c| &c.invalid_source);
-        packet_metadata.acknowledge_drop();
         return;
     };
 
@@ -4656,8 +4567,6 @@ pub fn receive_ipv6_packet<
                     receive_meta,
                 )
                 .unwrap_or_else(|icmp_sender| icmp_sender.send(core_ctx, bindings_ctx, buffer));
-            } else {
-                packet_metadata.acknowledge_drop();
             }
         }
         ReceivePacketAction::Deliver { address_status: _, internal_forwarding } => {
@@ -4674,7 +4583,6 @@ pub fn receive_ipv6_packet<
                     trace!(
                         "receive_ipv6_packet: handled IPv6 extension headers: discarding packet"
                     );
-                    packet_metadata.acknowledge_drop();
                 }
                 Ipv6PacketAction::Continue => {
                     trace!(
@@ -4692,15 +4600,11 @@ pub fn receive_ipv6_packet<
                                 &outbound_device,
                                 &mut packet_metadata,
                             ) {
-                                filter::Verdict::Stop(filter::DropOrReject::Drop) => {
-                                    packet_metadata.acknowledge_drop();
-                                    return;
-                                }
+                                filter::Verdict::Stop(filter::DropOrReject::Drop) => return,
                                 filter::Verdict::Stop(filter::DropOrReject::Reject(
                                     _reject_type,
                                 )) => {
                                     // TODO(https://fxbug.dev/466098884): Send reject packet.
-                                    packet_metadata.acknowledge_drop();
                                     return;
                                 }
                                 filter::Verdict::Proceed(filter::Accept) => {}
@@ -4759,8 +4663,6 @@ pub fn receive_ipv6_packet<
             let (_, _, proto, meta): (Ipv6Addr, Ipv6Addr, _, _) =
                 drop_packet_and_undo_parse!(packet, buffer);
             debug!("received IPv6 packet with no known route to destination {}", dst_ip);
-            let marks = packet_metadata.marks;
-            packet_metadata.acknowledge_drop();
 
             let src_ip = match src_ip {
                 Ipv6SourceAddr::Unspecified => {
@@ -4783,14 +4685,13 @@ pub fn receive_ipv6_packet<
                 Icmpv6Error::NetUnreachable,
                 meta.header_len(),
                 proto,
-                &marks,
+                &packet_metadata.marks,
             );
         }
         ReceivePacketAction::Drop { reason } => {
             core_ctx.increment_both(device, |c| &c.dropped);
             let src_ip = packet.src_ip();
             let dst_ip = packet.dst_ip();
-            packet_metadata.acknowledge_drop();
             debug!(
                 "receive_ipv6_packet: dropping packet from {src_ip} to {dst_ip} received on \
                 {device:?}: {reason:?}",

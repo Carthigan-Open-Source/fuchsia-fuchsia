@@ -943,13 +943,8 @@ where
         &mut packet_metadata,
     );
     match filter_result {
-        filter::Verdict::Stop(filter::DropOrReject::Drop) => {
-            packet_metadata.acknowledge_drop();
-            return Ok(());
-        }
+        filter::Verdict::Stop(filter::DropOrReject::Drop) => return Ok(()),
         filter::Verdict::Stop(filter::DropOrReject::Reject(reject_type)) => {
-            packet_metadata.acknowledge_drop();
-
             let Some(icmp_error): Option<I::IcmpError> = I::map_ip_out(
                 reject_type,
                 |reject_type| reject_type_to_icmpv4_error(reject_type),
@@ -1003,11 +998,9 @@ where
     }
 
     let Some(mut local_ip) = IpDeviceAddr::new(packet.src_addr()) else {
-        packet_metadata.acknowledge_drop();
         return Err(IpSockSendError::Unroutable(ResolveRouteError::NoSrcAddr));
     };
     let Some(remote_ip) = RoutableIpAddr::new(packet.dst_addr()) else {
-        packet_metadata.acknowledge_drop();
         return Err(IpSockSendError::Unroutable(ResolveRouteError::Unreachable));
     };
 
@@ -1021,7 +1014,7 @@ where
             next_hop: new_next_hop,
             local_delivery_device: new_local_delivery_device,
             internal_forwarding: new_internal_forwarding,
-        } = match resolve(
+        } = resolve(
             core_ctx,
             bindings_ctx,
             socket_device,
@@ -1029,13 +1022,7 @@ where
             remote_ip,
             options.transparent(),
             packet_metadata.marks(),
-        ) {
-            Ok(r) => r,
-            Err(err) => {
-                packet_metadata.acknowledge_drop();
-                return Err(err);
-            }
-        };
+        )?;
         local_ip = new_local_ip;
         egress_device = new_device;
         next_hop = new_next_hop;
@@ -1052,13 +1039,9 @@ where
                 &egress_device,
                 &mut packet_metadata,
             ) {
-                filter::Verdict::Stop(filter::DropOrReject::Drop) => {
-                    packet_metadata.acknowledge_drop();
-                    return Ok(());
-                }
+                filter::Verdict::Stop(filter::DropOrReject::Drop) => return Ok(()),
                 filter::Verdict::Stop(filter::DropOrReject::Reject(_reject_type)) => {
                     // TODO(https://fxbug.dev/466098884): Send reject packet.
-                    packet_metadata.acknowledge_drop();
                     return Ok(());
                 }
                 filter::Verdict::Proceed(filter::Accept) => {}
@@ -1081,7 +1064,6 @@ where
             SocketEgressFilterResult::Pass { congestion: _ } => (),
             SocketEgressFilterResult::Drop { congestion: _ } => {
                 core_ctx.counters().socket_egress_filter_dropped.increment();
-                packet_metadata.acknowledge_drop();
                 return Ok(());
             }
         }
@@ -1134,14 +1116,12 @@ where
         mtu: options.mtu(),
         dscp_and_ecn: options.dscp_and_ecn(),
     };
-    let result =
-        IpSocketContext::send_ip_packet(core_ctx, bindings_ctx, meta, body, packet_metadata)
-            .or_else(|IpSendFrameError { serializer: _, error }| {
-                IpSockSendError::from_ip_send_frame(error)
-            });
+    IpSocketContext::send_ip_packet(core_ctx, bindings_ctx, meta, body, packet_metadata).or_else(
+        |IpSendFrameError { serializer: _, error }| IpSockSendError::from_ip_send_frame(error),
+    )?;
 
-    match (result, loopback_packet_and_meta, core_ctx.get_loopback_device()) {
-        (Ok(()), Some((loopback_packet, packet_metadata)), Some(loopback_device)) => {
+    match (loopback_packet_and_meta, core_ctx.get_loopback_device()) {
+        (Some((loopback_packet, packet_metadata)), Some(loopback_device)) => {
             let meta = SendIpPacketMeta {
                 device: &loopback_device,
                 src_ip: local_ip.into(),
@@ -1167,18 +1147,13 @@ where
                 error!("failed to send loopback packet: {error:?}")
             });
         }
-        (Ok(()), Some((_loopback_packet, packet_metadata)), None) => {
+        (Some((_loopback_packet, _packet_metadata)), None) => {
             error!("can't send a loopback packet without the loopback device");
-            packet_metadata.acknowledge_drop();
         }
-        (Err(_), Some((_loopback_packet, packet_metadata)), _) => {
-            // Don't send the loopback packet in case the original one wasn't sent.
-            packet_metadata.acknowledge_drop();
-        }
-        (_, None, _) => (),
+        (None, _) => (),
     }
 
-    result
+    Ok(())
 }
 
 /// Enables a blanket implementation of [`DeviceIpSocketHandler`].
