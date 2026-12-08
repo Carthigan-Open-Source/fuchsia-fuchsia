@@ -40,6 +40,7 @@ use crate::internal::id::{
     BaseDeviceId, BasePrimaryDeviceId, BaseWeakDeviceId, DeviceId, DeviceProvider,
     for_any_device_id,
 };
+use crate::internal::ipsec::IpsecDevice;
 use crate::internal::loopback::LoopbackDevice;
 use crate::internal::pure_ip::PureIpDevice;
 use crate::internal::queue::DeviceBufferSpec;
@@ -381,7 +382,8 @@ where
     C::CoreContext: DeviceApiCoreContext<EthernetLinkDevice, C::BindingsContext>
         + DeviceApiCoreContext<LoopbackDevice, C::BindingsContext>
         + DeviceApiCoreContext<PureIpDevice, C::BindingsContext>
-        + DeviceApiCoreContext<BlackholeDevice, C::BindingsContext>,
+        + DeviceApiCoreContext<BlackholeDevice, C::BindingsContext>
+        + DeviceApiCoreContext<IpsecDevice, C::BindingsContext>,
     C::BindingsContext: DeviceApiBindingsContext,
 {
     fn device<D>(&mut self) -> &mut DeviceApi<D, C> {

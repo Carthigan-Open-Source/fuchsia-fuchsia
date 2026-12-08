@@ -189,6 +189,7 @@ where
     let remote_mac = match &device {
         DeviceId::Loopback(_device) => None,
         DeviceId::Blackhole(_device) => None,
+        DeviceId::Ipsec(device) => match *device.external_state() {},
         DeviceId::Ethernet(device) => {
             if let Some(addr) = next_hop_addr {
                 Some(resolve_ethernet_link_addr(&mut ctx, device, &addr).await?)

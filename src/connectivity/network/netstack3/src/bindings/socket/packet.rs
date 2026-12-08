@@ -611,6 +611,7 @@ impl<'a> RequestHandler<'a> {
                 // Just drop the packet.
                 Ok(())
             }
+            DeviceId::Ipsec(d) => match *d.external_state() {},
         };
         result.map_err(|e| e.into_errno_error())
     }
@@ -821,6 +822,7 @@ fn iface_type(device: &DeviceId<BindingsCtx>) -> fppacket::HardwareType {
         DeviceId::Loopback(_) => fppacket::HardwareType::Loopback,
         DeviceId::PureIp(_) => fppacket::HardwareType::NetworkOnly,
         DeviceId::Blackhole(_) => fppacket::HardwareType::NetworkOnly,
+        DeviceId::Ipsec(d) => match *d.external_state() {},
     }
 }
 
@@ -849,6 +851,7 @@ impl TryIntoFidlWithContext<fppacket::InterfaceProperties> for WeakDeviceId<Bind
                 // Blackhole devices don't support link-layer addressing.
                 fppacket::HardwareAddress::None(fppacket::Empty)
             }
+            DeviceId::Ipsec(d) => match *d.external_state() {},
         };
         let id = ctx.get_binding_id(device).get();
         Ok(fppacket::InterfaceProperties { addr, id, type_: iface_type })

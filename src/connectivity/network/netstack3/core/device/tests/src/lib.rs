@@ -16,6 +16,7 @@ extern crate alloc;
 mod base;
 mod blackhole;
 mod ethernet;
+mod ipsec;
 mod loopback;
 mod pure_ip;
 mod socket;

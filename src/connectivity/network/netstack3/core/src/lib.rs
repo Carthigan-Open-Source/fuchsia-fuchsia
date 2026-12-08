@@ -39,6 +39,7 @@ pub mod device {
         mod base;
         mod blackhole;
         mod ethernet;
+        mod ipsec;
         mod loopback;
         mod pure_ip;
         mod socket;
@@ -58,6 +59,9 @@ pub mod device {
     pub use netstack3_device::ethernet::{
         EthernetCreationProperties, EthernetDeviceEvent, EthernetDeviceId, EthernetLinkDevice,
         EthernetWeakDeviceId, MaxEthernetFrameSize, RecvEthernetFrameMeta,
+    };
+    pub use netstack3_device::ipsec::{
+        IpsecDevice, IpsecDeviceCreationProperties, IpsecDeviceId, IpsecWeakDeviceId,
     };
     pub use netstack3_device::loopback::{
         LoopbackCreationProperties, LoopbackDevice, LoopbackDeviceId, LoopbackWeakDeviceId,

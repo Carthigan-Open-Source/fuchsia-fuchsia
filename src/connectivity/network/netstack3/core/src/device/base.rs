@@ -29,6 +29,7 @@ use netstack3_device::ethernet::{
     self, EthernetDeviceCounters, EthernetDeviceId, EthernetIpLinkDeviceDynamicStateContext,
     EthernetLinkDevice, EthernetPrimaryDeviceId, EthernetWeakDeviceId,
 };
+use netstack3_device::ipsec::{self, IpsecDeviceCounters, IpsecDeviceId};
 use netstack3_device::loopback::{self, LoopbackDevice, LoopbackDeviceId, LoopbackPrimaryDeviceId};
 use netstack3_device::pure_ip::{self, PureIpDeviceCounters, PureIpDeviceId};
 use netstack3_device::queue::TransmitQueueHandler;
@@ -101,10 +102,12 @@ where
                     )
                 }
             }
-            // NUD is not supported on Loopback, Blackhole, and Pure IP devices.
+            // NUD is not supported on Loopback, Blackhole, Pure IP, and IPsec
+            // devices.
             DeviceId::Loopback(LoopbackDeviceId { .. })
             | DeviceId::Blackhole(BlackholeDeviceId { .. })
-            | DeviceId::PureIp(PureIpDeviceId { .. }) => {}
+            | DeviceId::PureIp(PureIpDeviceId { .. })
+            | DeviceId::Ipsec(IpsecDeviceId { .. }) => {}
         }
     }
 
@@ -138,10 +141,12 @@ where
                     DynamicNeighborUpdateSource::Confirmation { link_address, flags },
                 )
             }
-            // NUD is not supported on Loopback, Blackhole, and Pure IP devices.
+            // NUD is not supported on Loopback, Blackhole, Pure IP, and IPsec
+            // devices.
             DeviceId::Loopback(LoopbackDeviceId { .. })
             | DeviceId::Blackhole(BlackholeDeviceId { .. })
-            | DeviceId::PureIp(PureIpDeviceId { .. }) => {}
+            | DeviceId::PureIp(PureIpDeviceId { .. })
+            | DeviceId::Ipsec(IpsecDeviceId { .. }) => {}
         }
     }
 
@@ -150,10 +155,12 @@ where
             DeviceId::Ethernet(id) => {
                 NudHandler::<I, EthernetLinkDevice, _>::flush(self, bindings_ctx, &id)
             }
-            // NUD is not supported on Loopback, Blackhole, and Pure IP devices.
+            // NUD is not supported on Loopback, Blackhole, Pure IP, and IPsec
+            // devices.
             DeviceId::Loopback(LoopbackDeviceId { .. })
             | DeviceId::Blackhole(BlackholeDeviceId { .. })
-            | DeviceId::PureIp(PureIpDeviceId { .. }) => {}
+            | DeviceId::PureIp(PureIpDeviceId { .. })
+            | DeviceId::Ipsec(IpsecDeviceId { .. }) => {}
         }
     }
 }
@@ -176,7 +183,8 @@ fn update_rx_checksum_offload_counters<BC: BindingsContext, L>(
             DeviceId::PureIp(id) => {
                 core_ctx.increment_both(id, |c: &PureIpDeviceCounters| &c.recv_all_csums_offloaded);
             }
-            DeviceId::Blackhole(_) => {}
+            // Blackhole and IPsec devices never receive frames from bindings.
+            DeviceId::Blackhole(_) | DeviceId::Ipsec(_) => {}
         },
         ChecksumRxOffloading::Offloaded(Some(n)) => {
             let validated = n.get();
@@ -214,7 +222,9 @@ fn update_rx_checksum_offload_counters<BC: BindingsContext, L>(
                         });
                     }
                 }
-                DeviceId::Blackhole(_) => {}
+                // Blackhole and IPsec devices never receive frames from
+                // bindings.
+                DeviceId::Blackhole(_) | DeviceId::Ipsec(_) => {}
             }
         }
         ChecksumRxOffloading::Offloaded(None) => {}
@@ -800,7 +810,8 @@ impl<BC: BindingsContext, L: LockBefore<crate::lock_ordering::IpDeviceAddresses<
             }
             DeviceId::Loopback(LoopbackDeviceId { .. })
             | DeviceId::Blackhole(BlackholeDeviceId { .. })
-            | DeviceId::PureIp(PureIpDeviceId { .. }) => None,
+            | DeviceId::PureIp(PureIpDeviceId { .. })
+            | DeviceId::Ipsec(IpsecDeviceId { .. }) => None,
         }
     }
 
@@ -814,6 +825,7 @@ impl<BC: BindingsContext, L: LockBefore<crate::lock_ordering::IpDeviceAddresses<
             DeviceId::Loopback(LoopbackDeviceId { .. }) => {}
             DeviceId::PureIp(id) => pure_ip::set_mtu(self, &id, mtu),
             DeviceId::Blackhole(BlackholeDeviceId { .. }) => {}
+            DeviceId::Ipsec(id) => ipsec::set_mtu(self, &id, mtu),
         }
     }
 
@@ -945,6 +957,7 @@ pub(crate) fn get_mtu<
         DeviceId::Loopback(id) => device_state(core_ctx, id).cast_with(|s| &s.link.mtu).copied(),
         DeviceId::PureIp(id) => pure_ip::get_mtu(core_ctx, &id),
         DeviceId::Blackhole(_id) => Mtu::no_limit(),
+        DeviceId::Ipsec(id) => ipsec::get_mtu(core_ctx, &id),
     }
 }
 
@@ -967,7 +980,8 @@ fn join_link_multicast_group<
         ),
         DeviceId::Loopback(LoopbackDeviceId { .. })
         | DeviceId::PureIp(PureIpDeviceId { .. })
-        | DeviceId::Blackhole(BlackholeDeviceId { .. }) => {}
+        | DeviceId::Blackhole(BlackholeDeviceId { .. })
+        | DeviceId::Ipsec(IpsecDeviceId { .. }) => {}
     }
 }
 
@@ -990,7 +1004,8 @@ fn leave_link_multicast_group<
         ),
         DeviceId::Loopback(LoopbackDeviceId { .. })
         | DeviceId::PureIp(PureIpDeviceId { .. })
-        | DeviceId::Blackhole(BlackholeDeviceId { .. }) => {}
+        | DeviceId::Blackhole(BlackholeDeviceId { .. })
+        | DeviceId::Ipsec(IpsecDeviceId { .. }) => {}
     }
 }
 
@@ -1043,6 +1058,15 @@ where
             // Just drop the frame.
             debug!("dropping frame in send_ip_frame on blackhole device {id:?}");
             core_ctx.increment_both(id, DeviceCounters::send_frame::<I>);
+            Ok(())
+        }
+        DeviceId::Ipsec(id) => {
+            // TODO(https://fxbug.dev/577474319): Encapsulate the frame and
+            // enqueue it for transmission.
+            debug!("dropping frame in send_ip_frame on IPsec device {id:?}");
+            core_ctx.increment_both(id, |counters: &DeviceCounters| &counters.send_total_frames);
+            core_ctx
+                .increment_both(id, |counters: &DeviceCounters| &counters.send_dropped_no_queue);
             Ok(())
         }
     }
@@ -1271,6 +1295,24 @@ impl<'a, BC: BindingsContext, L>
         _device_id: &'b BlackholeDeviceId<BC>,
     ) -> &'b BlackholeDeviceCounters {
         &BlackholeDeviceCounters
+    }
+}
+
+// IPsec devices have no device-specific counters.
+impl<'a, BC: BindingsContext, L> CounterContext<IpsecDeviceCounters> for CoreCtx<'a, BC, L> {
+    fn counters(&self) -> &IpsecDeviceCounters {
+        &IpsecDeviceCounters
+    }
+}
+
+impl<'a, BC: BindingsContext, L> ResourceCounterContext<IpsecDeviceId<BC>, IpsecDeviceCounters>
+    for CoreCtx<'a, BC, L>
+{
+    fn per_resource_counters<'b>(
+        &'b self,
+        _device_id: &'b IpsecDeviceId<BC>,
+    ) -> &'b IpsecDeviceCounters {
+        &IpsecDeviceCounters
     }
 }
 

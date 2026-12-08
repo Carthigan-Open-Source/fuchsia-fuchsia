@@ -235,6 +235,7 @@ impl StatsSamplerContext for Ctx {
         match d {
             DeviceId::Ethernet(_) | DeviceId::Loopback(_) | DeviceId::PureIp(_) => true,
             DeviceId::Blackhole(_) => false,
+            DeviceId::Ipsec(d) => match *d.external_state() {},
         }
     }
 

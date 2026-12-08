@@ -62,8 +62,9 @@ pub mod ethernet {
 /// IPsec devices.
 pub mod ipsec {
     pub use crate::internal::ipsec::{
-        IpsecDevice, IpsecDeviceCounters, IpsecDeviceCreationProperties, IpsecDeviceId,
-        IpsecDeviceState, IpsecPrimaryDeviceId, IpsecWeakDeviceId,
+        DynamicIpsecDeviceState, IpsecDevice, IpsecDeviceCounters, IpsecDeviceCreationProperties,
+        IpsecDeviceId, IpsecDeviceState, IpsecDeviceStateContext, IpsecPrimaryDeviceId,
+        IpsecWeakDeviceId, get_mtu, set_mtu,
     };
 }
 

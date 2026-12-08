@@ -666,6 +666,7 @@ async fn handle_start_rolling(
             LinkType::Ethernet
         }
         DeviceId::PureIp(_) => LinkType::PureIp,
+        DeviceId::Ipsec(d) => match *d.external_state() {},
     };
 
     const MIN_CHUNK_COUNT: u32 = 8;

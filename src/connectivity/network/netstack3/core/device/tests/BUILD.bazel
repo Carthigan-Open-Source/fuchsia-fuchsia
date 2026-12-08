@@ -14,6 +14,7 @@ rustc_test(
         "src/base.rs",
         "src/blackhole.rs",
         "src/ethernet.rs",
+        "src/ipsec.rs",
         "src/lib.rs",
         "src/loopback.rs",
         "src/pure_ip.rs",

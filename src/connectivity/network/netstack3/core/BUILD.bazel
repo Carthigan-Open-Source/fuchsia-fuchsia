@@ -75,6 +75,7 @@ _COMMON_SRCS = [
     "src/device/base.rs",
     "src/device/blackhole.rs",
     "src/device/ethernet.rs",
+    "src/device/ipsec.rs",
     "src/device/loopback.rs",
     "src/device/pure_ip.rs",
     "src/device/socket.rs",

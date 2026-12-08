@@ -9,13 +9,17 @@
 //! IPsec and sent over an underlying device, and packets decapsulated by IPsec
 //! are received on the IPsec device.
 
+use lock_order::lock::{OrderedLockAccess, OrderedLockRef};
 use net_types::ip::Mtu;
-use netstack3_base::{ChecksumOffloadSpec, Device, Inspectable, Inspector, NeverBuffer};
+use netstack3_base::sync::RwLock;
+use netstack3_base::{
+    ChecksumOffloadSpec, Device, DeviceIdContext, Inspectable, Inspector, NeverBuffer,
+};
 
-use crate::internal::base::DeviceReceiveFrameSpec;
+use crate::internal::base::{DeviceLayerTypes, DeviceReceiveFrameSpec};
 use crate::internal::id::{BaseDeviceId, BasePrimaryDeviceId, BaseWeakDeviceId};
 use crate::internal::queue::DeviceBufferSpec;
-use crate::internal::state::DeviceStateSpec;
+use crate::internal::state::{DeviceStateSpec, IpLinkDeviceState};
 
 /// A weak device ID identifying an IPsec device.
 ///
@@ -53,9 +57,57 @@ pub struct IpsecDeviceCreationProperties {
 }
 
 /// State for an IPsec device.
-pub struct IpsecDeviceState {
-    /// The MTU this device was created with.
-    pub mtu: Mtu,
+pub struct IpsecDeviceState<BT: DeviceLayerTypes> {
+    /// The device's dynamic state.
+    dynamic_state: RwLock<DynamicIpsecDeviceState, BT::RwLock>,
+}
+
+/// Dynamic state for an IPsec device.
+pub struct DynamicIpsecDeviceState {
+    /// The MTU of the device.
+    pub(crate) mtu: Mtu,
+}
+
+/// Provides access to an IPsec device's state.
+pub trait IpsecDeviceStateContext: DeviceIdContext<IpsecDevice> {
+    /// Calls the function with an immutable reference to the IPsec device's
+    /// dynamic state.
+    fn with_ipsec_state<O, F: FnOnce(&DynamicIpsecDeviceState) -> O>(
+        &mut self,
+        device_id: &Self::DeviceId,
+        cb: F,
+    ) -> O;
+
+    /// Calls the function with a mutable reference to the IPsec device's
+    /// dynamic state.
+    fn with_ipsec_state_mut<O, F: FnOnce(&mut DynamicIpsecDeviceState) -> O>(
+        &mut self,
+        device_id: &Self::DeviceId,
+        cb: F,
+    ) -> O;
+}
+
+/// Gets the MTU of the given [`IpsecDevice`].
+pub fn get_mtu<CC: IpsecDeviceStateContext>(core_ctx: &mut CC, device_id: &CC::DeviceId) -> Mtu {
+    core_ctx.with_ipsec_state(device_id, |DynamicIpsecDeviceState { mtu }| *mtu)
+}
+
+/// Updates the MTU of the given [`IpsecDevice`].
+pub fn set_mtu<CC: IpsecDeviceStateContext>(
+    core_ctx: &mut CC,
+    device_id: &CC::DeviceId,
+    new_mtu: Mtu,
+) {
+    core_ctx.with_ipsec_state_mut(device_id, |DynamicIpsecDeviceState { mtu }| *mtu = new_mtu)
+}
+
+impl<BT: DeviceLayerTypes> OrderedLockAccess<DynamicIpsecDeviceState>
+    for IpLinkDeviceState<IpsecDevice, BT>
+{
+    type Lock = RwLock<DynamicIpsecDeviceState, BT::RwLock>;
+    fn ordered_lock_access(&self) -> OrderedLockRef<'_, Self::Lock> {
+        OrderedLockRef::new(&self.link.dynamic_state)
+    }
 }
 
 /// Counters for IPsec devices.
@@ -66,7 +118,7 @@ impl Inspectable for IpsecDeviceCounters {
 }
 
 impl DeviceStateSpec for IpsecDevice {
-    type State<BT: crate::DeviceLayerTypes> = IpsecDeviceState;
+    type State<BT: crate::DeviceLayerTypes> = IpsecDeviceState<BT>;
 
     type External<BT: crate::DeviceLayerTypes> = BT::IpsecDeviceState;
 
@@ -89,7 +141,7 @@ impl DeviceStateSpec for IpsecDevice {
     where
         Self: DeviceBufferSpec<BC>,
     {
-        IpsecDeviceState { mtu }
+        IpsecDeviceState { dynamic_state: RwLock::new(DynamicIpsecDeviceState { mtu }) }
     }
 
     const IS_LOOPBACK: bool = false;

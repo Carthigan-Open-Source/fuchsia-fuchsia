@@ -493,8 +493,12 @@ impl<I: IpExt, BC: BindingsContext, L: LockBefore<crate::lock_ordering::IpDevice
             DeviceId::Ethernet(id) => {
                 nud::confirm_reachable::<I, _, _, _>(self, bindings_ctx, id, neighbor)
             }
-            // NUD is not supported on Loopback, pure IP, or blackhole devices.
-            DeviceId::Loopback(_) | DeviceId::PureIp(_) | DeviceId::Blackhole(_) => {}
+            // NUD is not supported on Loopback, pure IP, blackhole, or IPsec
+            // devices.
+            DeviceId::Loopback(_)
+            | DeviceId::PureIp(_)
+            | DeviceId::Blackhole(_)
+            | DeviceId::Ipsec(_) => {}
         }
     }
 }
@@ -708,7 +712,10 @@ fn into_arp_compatible_device<BT: BindingsTypes>(
     device_id: &DeviceId<BT>,
 ) -> Option<&EthernetDeviceId<BT>> {
     match device_id {
-        DeviceId::Loopback(_) | DeviceId::PureIp(_) | DeviceId::Blackhole(_) => None,
+        DeviceId::Loopback(_)
+        | DeviceId::PureIp(_)
+        | DeviceId::Blackhole(_)
+        | DeviceId::Ipsec(_) => None,
         // At the moment, Ethernet is the only device type that supports ARP.
         // However, in the future that may change as we introduce new device
         // types (e.g. Token Ring devices as specified in IEEE 802.5).
@@ -913,9 +920,10 @@ fn get_retrans_timer<
                 .read_lock::<crate::lock_ordering::NudConfig<Ipv6>>()
                 .retrans_timer
         }
-        DeviceId::Loopback(_) | DeviceId::PureIp(_) | DeviceId::Blackhole(_) => {
-            nud::DEFAULT_RETRANS_TIMER
-        }
+        DeviceId::Loopback(_)
+        | DeviceId::PureIp(_)
+        | DeviceId::Blackhole(_)
+        | DeviceId::Ipsec(_) => nud::DEFAULT_RETRANS_TIMER,
     })
 }
 

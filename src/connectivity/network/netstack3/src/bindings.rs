@@ -322,6 +322,7 @@ impl DeviceIdExt for DeviceId<BindingsCtx> {
             DeviceId::Loopback(d) => DeviceSpecificInfo::Loopback(d.external_state()),
             DeviceId::Blackhole(d) => DeviceSpecificInfo::Blackhole(d.external_state()),
             DeviceId::PureIp(d) => DeviceSpecificInfo::PureIp(d.external_state()),
+            DeviceId::Ipsec(d) => match *d.external_state() {},
         }
     }
 }
@@ -1029,6 +1030,7 @@ impl Ctx {
             DeviceId::PureIp(_) => InterfaceConfigType::PureIp,
             DeviceId::Blackhole(_) => InterfaceConfigType::Blackhole,
             DeviceId::Loopback(_) => InterfaceConfigType::Loopback,
+            DeviceId::Ipsec(d) => match *d.external_state() {},
         };
         let defaults = self.bindings_ctx().settings.interface_defaults.read();
         let ipv6_config = defaults.to_core_ipv6_update(config_type);

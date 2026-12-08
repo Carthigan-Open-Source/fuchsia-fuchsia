@@ -15,7 +15,6 @@ use netstack3_base::testutil::{FakeInstant, TestIpExt};
 use netstack3_core::device::{
     DeviceId, EthernetCreationProperties, EthernetDeviceId, EthernetLinkDevice,
     LoopbackCreationProperties, LoopbackDevice, LoopbackDeviceId, MaxEthernetFrameSize,
-    PureIpDevice,
 };
 use netstack3_core::error::NotFoundError;
 use netstack3_core::ip::{
@@ -178,26 +177,17 @@ fn tx_queue(
 
     if with_tx_queue {
         match &device {
-            DeviceId::Loopback(device) => {
-                ctx.core_api().transmit_queue::<LoopbackDevice>().set_configuration(
-                    device,
-                    netstack3_core::device::TransmitQueueConfiguration::Fifo,
-                );
-            }
-            DeviceId::PureIp(device) => {
-                ctx.core_api().transmit_queue::<PureIpDevice>().set_configuration(
-                    device,
-                    netstack3_core::device::TransmitQueueConfiguration::Fifo,
-                );
-            }
             DeviceId::Ethernet(device) => {
                 ctx.core_api().transmit_queue::<EthernetLinkDevice>().set_configuration(
                     device,
                     netstack3_core::device::TransmitQueueConfiguration::Fifo,
                 );
             }
-            DeviceId::Blackhole(_device) => {
-                // Blackhole devices do not support transmission.
+            DeviceId::Loopback(_)
+            | DeviceId::PureIp(_)
+            | DeviceId::Blackhole(_)
+            | DeviceId::Ipsec(_) => {
+                unreachable!("only ethernet is tested with a transmit queue")
             }
         }
     }

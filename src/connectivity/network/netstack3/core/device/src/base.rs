@@ -28,6 +28,7 @@ use crate::internal::id::{
     BaseDeviceId, BasePrimaryDeviceId, DeviceId, EthernetDeviceId, EthernetPrimaryDeviceId,
     EthernetWeakDeviceId,
 };
+use crate::internal::ipsec::{IpsecDeviceId, IpsecPrimaryDeviceId};
 use crate::internal::loopback::{LoopbackDeviceId, LoopbackPrimaryDeviceId};
 use crate::internal::pure_ip::{PureIpDeviceId, PureIpPrimaryDeviceId};
 use crate::internal::queue::rx::ReceiveQueueBindingsContext;
@@ -50,6 +51,8 @@ pub struct DevicesIter<'s, BT: DeviceLayerTypes> {
         BlackholeDeviceId<BT>,
         BlackholePrimaryDeviceId<BT>,
     >,
+    pub(super) ipsec:
+        netstack3_hashmap::hash_map::Values<'s, IpsecDeviceId<BT>, IpsecPrimaryDeviceId<BT>>,
     pub(super) loopback: core::option::Iter<'s, LoopbackPrimaryDeviceId<BT>>,
 }
 
@@ -57,11 +60,12 @@ impl<'s, BT: DeviceLayerTypes> Iterator for DevicesIter<'s, BT> {
     type Item = DeviceId<BT>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let Self { ethernet, pure_ip, blackhole, loopback } = self;
+        let Self { ethernet, pure_ip, blackhole, ipsec, loopback } = self;
         ethernet
             .map(|primary| primary.clone_strong().into())
             .chain(pure_ip.map(|primary| primary.clone_strong().into()))
             .chain(blackhole.map(|primary| primary.clone_strong().into()))
+            .chain(ipsec.map(|primary| primary.clone_strong().into()))
             .chain(loopback.map(|primary| primary.clone_strong().into()))
             .next()
     }
@@ -143,6 +147,8 @@ pub struct Devices<BT: DeviceLayerTypes> {
     pub pure_ip: HashMap<PureIpDeviceId<BT>, PureIpPrimaryDeviceId<BT>>,
     /// Collection of blackhole devices.
     pub blackhole: HashMap<BlackholeDeviceId<BT>, BlackholePrimaryDeviceId<BT>>,
+    /// Collection of IPsec devices.
+    pub ipsec: HashMap<IpsecDeviceId<BT>, IpsecPrimaryDeviceId<BT>>,
     /// The loopback device, if installed.
     pub loopback: Option<LoopbackPrimaryDeviceId<BT>>,
 }
@@ -150,11 +156,12 @@ pub struct Devices<BT: DeviceLayerTypes> {
 impl<BT: DeviceLayerTypes> Devices<BT> {
     /// Gets an iterator over available devices.
     pub fn iter(&self) -> DevicesIter<'_, BT> {
-        let Self { ethernet, pure_ip, blackhole, loopback } = self;
+        let Self { ethernet, pure_ip, blackhole, ipsec, loopback } = self;
         DevicesIter {
             ethernet: ethernet.values(),
             pure_ip: pure_ip.values(),
             blackhole: blackhole.values(),
+            ipsec: ipsec.values(),
             loopback: loopback.iter(),
         }
     }

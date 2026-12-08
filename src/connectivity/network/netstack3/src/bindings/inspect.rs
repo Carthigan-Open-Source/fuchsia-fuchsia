@@ -213,8 +213,11 @@ pub(crate) fn neighbors(mut ctx: Ctx) -> fuchsia_inspect::Inspector {
         devices
             .filter_map(|d| match d {
                 DeviceId::Ethernet(d) => Some(d.clone()),
-                // NUD is not supported on Loopback or pure IP devices.
-                DeviceId::Loopback(_) | DeviceId::PureIp(_) | DeviceId::Blackhole(_) => None,
+                // NUD is not supported on Loopback, pure IP, blackhole, or IPsec devices.
+                DeviceId::Loopback(_)
+                | DeviceId::PureIp(_)
+                | DeviceId::Blackhole(_)
+                | DeviceId::Ipsec(_) => None,
             })
             .collect::<Vec<_>>()
     });

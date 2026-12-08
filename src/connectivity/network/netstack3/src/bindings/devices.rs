@@ -313,6 +313,12 @@ impl From<BlackholeDeviceInfo> for OwnedDeviceSpecificInfo {
     }
 }
 
+impl From<IpsecDeviceInfo> for OwnedDeviceSpecificInfo {
+    fn from(info: IpsecDeviceInfo) -> Self {
+        match info {}
+    }
+}
+
 /// Borrowed device specific information.
 #[derive(Debug)]
 pub(crate) enum DeviceSpecificInfo<'a> {
@@ -701,6 +707,7 @@ async fn transmit_batch(
                 }
                 DeviceId::PureIp(id) => ctx.api().transmit_queue::<PureIpDevice>().count(id),
                 DeviceId::Loopback(_) | DeviceId::Blackhole(_) => unreachable!(),
+                DeviceId::Ipsec(id) => match *id.external_state() {},
             };
 
             match queue_len {
@@ -753,6 +760,7 @@ async fn transmit_batch(
         DeviceId::Blackhole(_) => {
             unimplemented!("tx task is not supported for blackhole devices")
         }
+        DeviceId::Ipsec(id) => match *id.external_state() {},
         DeviceId::Ethernet(id) => ctx
             .api()
             .transmit_queue::<EthernetLinkDevice>()

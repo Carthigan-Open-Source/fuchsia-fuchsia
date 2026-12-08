@@ -20,6 +20,7 @@ use crate::internal::base::{
     DeviceClassMatcher as _, DeviceIdAndNameMatcher as _, DeviceLayerTypes, OriginTracker,
 };
 use crate::internal::ethernet::EthernetLinkDevice;
+use crate::internal::ipsec::{IpsecDevice, IpsecDeviceId, IpsecWeakDeviceId};
 use crate::internal::loopback::{LoopbackDevice, LoopbackDeviceId, LoopbackWeakDeviceId};
 use crate::internal::pure_ip::{PureIpDevice, PureIpDeviceId, PureIpWeakDeviceId};
 use crate::internal::state::{BaseDeviceState, DeviceStateSpec, IpLinkDeviceState, WeakCookie};
@@ -37,6 +38,7 @@ pub enum WeakDeviceId<BT: DeviceLayerTypes> {
     Loopback(LoopbackWeakDeviceId<BT>),
     PureIp(PureIpWeakDeviceId<BT>),
     Blackhole(BlackholeWeakDeviceId<BT>),
+    Ipsec(IpsecWeakDeviceId<BT>),
 }
 
 impl<BT: DeviceLayerTypes> PartialEq<DeviceId<BT>> for WeakDeviceId<BT> {
@@ -69,6 +71,12 @@ impl<BT: DeviceLayerTypes> From<BlackholeWeakDeviceId<BT>> for WeakDeviceId<BT> 
     }
 }
 
+impl<BT: DeviceLayerTypes> From<IpsecWeakDeviceId<BT>> for WeakDeviceId<BT> {
+    fn from(id: IpsecWeakDeviceId<BT>) -> WeakDeviceId<BT> {
+        WeakDeviceId::Ipsec(id)
+    }
+}
+
 impl<BT: DeviceLayerTypes> WeakDeviceId<BT> {
     /// Attempts to upgrade the ID.
     pub fn upgrade(&self) -> Option<DeviceId<BT>> {
@@ -94,9 +102,10 @@ impl<BT: DeviceLayerTypes> DeviceIdentifier for WeakDeviceId<BT> {
     fn is_loopback(&self) -> bool {
         match self {
             WeakDeviceId::Loopback(_) => true,
-            WeakDeviceId::Ethernet(_) | WeakDeviceId::PureIp(_) | WeakDeviceId::Blackhole(_) => {
-                false
-            }
+            WeakDeviceId::Ethernet(_)
+            | WeakDeviceId::PureIp(_)
+            | WeakDeviceId::Blackhole(_)
+            | WeakDeviceId::Ipsec(_) => false,
         }
     }
 }
@@ -129,6 +138,7 @@ pub enum DeviceId<BT: DeviceLayerTypes> {
     Loopback(LoopbackDeviceId<BT>),
     PureIp(PureIpDeviceId<BT>),
     Blackhole(BlackholeDeviceId<BT>),
+    Ipsec(IpsecDeviceId<BT>),
 }
 
 /// Evaluates the expression for the given device_id, regardless of its variant.
@@ -173,6 +183,7 @@ macro_rules! for_any_device_id {
             $device_id_enum_type::Ethernet($variable) => $expression,
             $device_id_enum_type::PureIp($variable) => $expression,
             $device_id_enum_type::Blackhole($variable) => $expression,
+            $device_id_enum_type::Ipsec($variable) => $expression,
         }
     };
     // Form #2
@@ -198,6 +209,10 @@ macro_rules! for_any_device_id {
                 type $type_param = <() as $provider_trait>::Blackhole;
                 $expression
             }
+            $device_id_enum_type::Ipsec($variable) => {
+                type $type_param = <() as $provider_trait>::Ipsec;
+                $expression
+            }
         }
     };
 }
@@ -213,6 +228,8 @@ pub trait DeviceProvider {
     type PureIp: Device;
     /// The [`Device`] type for Blackhole devices.
     type Blackhole: Device;
+    /// The [`Device`] type for IPsec devices.
+    type Ipsec: Device;
 }
 
 /// This implementation is used in the `for_any_device_id` macro.
@@ -221,6 +238,7 @@ impl DeviceProvider for () {
     type Loopback = LoopbackDevice;
     type PureIp = PureIpDevice;
     type Blackhole = BlackholeDevice;
+    type Ipsec = IpsecDevice;
 }
 
 impl<BT: DeviceLayerTypes> Clone for DeviceId<BT> {
@@ -237,10 +255,12 @@ impl<BT: DeviceLayerTypes> PartialEq<WeakDeviceId<BT>> for DeviceId<BT> {
             (DeviceId::Loopback(strong), WeakDeviceId::Loopback(weak)) => strong == weak,
             (DeviceId::PureIp(strong), WeakDeviceId::PureIp(weak)) => strong == weak,
             (DeviceId::Blackhole(strong), WeakDeviceId::Blackhole(weak)) => strong == weak,
+            (DeviceId::Ipsec(strong), WeakDeviceId::Ipsec(weak)) => strong == weak,
             (DeviceId::Ethernet(_), _)
             | (DeviceId::Loopback(_), _)
             | (DeviceId::PureIp(_), _)
-            | (DeviceId::Blackhole(_), _) => false,
+            | (DeviceId::Blackhole(_), _)
+            | (DeviceId::Ipsec(_), _) => false,
         }
     }
 }
@@ -262,6 +282,7 @@ impl<BT: DeviceLayerTypes> Ord for DeviceId<BT> {
                 DeviceId::Loopback(_) => 1,
                 DeviceId::PureIp(_) => 2,
                 DeviceId::Blackhole(_) => 3,
+                DeviceId::Ipsec(_) => 4,
             }
         }
         match (self, other) {
@@ -269,10 +290,12 @@ impl<BT: DeviceLayerTypes> Ord for DeviceId<BT> {
             (DeviceId::Loopback(me), DeviceId::Loopback(other)) => me.cmp(other),
             (DeviceId::PureIp(me), DeviceId::PureIp(other)) => me.cmp(other),
             (DeviceId::Blackhole(me), DeviceId::Blackhole(other)) => me.cmp(other),
+            (DeviceId::Ipsec(me), DeviceId::Ipsec(other)) => me.cmp(other),
             (me @ DeviceId::Ethernet(_), other)
             | (me @ DeviceId::Loopback(_), other)
             | (me @ DeviceId::PureIp(_), other)
-            | (me @ DeviceId::Blackhole(_), other) => discriminant(me).cmp(&discriminant(other)),
+            | (me @ DeviceId::Blackhole(_), other)
+            | (me @ DeviceId::Ipsec(_), other) => discriminant(me).cmp(&discriminant(other)),
         }
     }
 }
@@ -301,6 +324,12 @@ impl<BT: DeviceLayerTypes> From<BlackholeDeviceId<BT>> for DeviceId<BT> {
     }
 }
 
+impl<BT: DeviceLayerTypes> From<IpsecDeviceId<BT>> for DeviceId<BT> {
+    fn from(id: IpsecDeviceId<BT>) -> DeviceId<BT> {
+        DeviceId::Ipsec(id)
+    }
+}
+
 impl<BT: DeviceLayerTypes> DeviceId<BT> {
     /// Downgrade to a [`WeakDeviceId`].
     pub fn downgrade(&self) -> WeakDeviceId<BT> {
@@ -317,7 +346,10 @@ impl<BT: DeviceLayerTypes> DeviceIdentifier for DeviceId<BT> {
     fn is_loopback(&self) -> bool {
         match self {
             DeviceId::Loopback(_) => true,
-            DeviceId::Ethernet(_) | DeviceId::PureIp(_) | DeviceId::Blackhole(_) => false,
+            DeviceId::Ethernet(_)
+            | DeviceId::PureIp(_)
+            | DeviceId::Blackhole(_)
+            | DeviceId::Ipsec(_) => false,
         }
     }
 }
@@ -583,7 +615,10 @@ mod testutil {
         fn try_from(id: DeviceId<BT>) -> Result<EthernetDeviceId<BT>, DeviceId<BT>> {
             match id {
                 DeviceId::Ethernet(id) => Ok(id),
-                DeviceId::Loopback(_) | DeviceId::PureIp(_) | DeviceId::Blackhole(_) => Err(id),
+                DeviceId::Loopback(_)
+                | DeviceId::PureIp(_)
+                | DeviceId::Blackhole(_)
+                | DeviceId::Ipsec(_) => Err(id),
             }
         }
     }

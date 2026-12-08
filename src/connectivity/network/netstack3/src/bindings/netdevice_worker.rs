@@ -863,6 +863,9 @@ impl DeviceHandler {
                 DeviceId::Blackhole(device) => {
                     unreachable!("blackhole device should not be backed by netdevice: {device:?}")
                 }
+                DeviceId::Ipsec(device) => {
+                    unreachable!("IPsec device should not be backed by netdevice: {device:?}")
+                }
             }
             add_initial_routes(ctx.bindings_ctx(), &core_id).await;
 

@@ -626,10 +626,11 @@ fn get_ethernet_id(
         .ok_or(ControllerError::InterfaceNotFound)?
     {
         DeviceId::Ethernet(e) => Ok(e),
-        // NUD is not supported for Loopback, pure IP, or blackhole devices.
-        DeviceId::Loopback(_) | DeviceId::PureIp(_) | DeviceId::Blackhole(_) => {
-            Err(ControllerError::InterfaceNotSupported)
-        }
+        // NUD is not supported for Loopback, pure IP, blackhole, or IPsec devices.
+        DeviceId::Loopback(_)
+        | DeviceId::PureIp(_)
+        | DeviceId::Blackhole(_)
+        | DeviceId::Ipsec(_) => Err(ControllerError::InterfaceNotSupported),
     }
 }
 

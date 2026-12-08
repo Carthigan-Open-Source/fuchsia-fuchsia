@@ -173,6 +173,7 @@ pub enum DeviceSockets {}
 pub struct EthernetDeviceIpState<I>(PhantomData<I>, !);
 pub enum EthernetDeviceDynamicState {}
 pub enum PureIpDeviceDynamicState {}
+pub enum IpsecDeviceDynamicState {}
 
 pub enum EthernetIpv4Arp {}
 pub enum EthernetIpv6Nud {}
@@ -294,6 +295,7 @@ impl_lock_after!(NudConfig<Ipv6> => EthernetDeviceDynamicState);
 impl_lock_after!(EthernetDeviceDynamicState => EthernetTxQueue);
 impl_lock_after!(EthernetTxQueue => PureIpDeviceDynamicState);
 impl_lock_after!(PureIpDeviceDynamicState => PureIpDeviceTxQueue);
+impl_lock_after!(PureIpDeviceTxQueue => IpsecDeviceDynamicState);
 
 impl_lock_after!(AnyDeviceSockets => DeviceSockets);
 impl_lock_after!(DeviceSockets => DeviceSocketState);
