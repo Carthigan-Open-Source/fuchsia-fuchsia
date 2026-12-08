@@ -1,13 +1,5 @@
 {
     "allowed_licenses": {
-        "GPL-2.0": [
-            {
-                "bug": "TODO: b/missing",
-                "description": "",
-                "paths": [
-                    "prebuilt/third_party/vulkansdk/linux"
-                ]
-            }
-        ]
+        "GPL-2.0": []
     }
 }

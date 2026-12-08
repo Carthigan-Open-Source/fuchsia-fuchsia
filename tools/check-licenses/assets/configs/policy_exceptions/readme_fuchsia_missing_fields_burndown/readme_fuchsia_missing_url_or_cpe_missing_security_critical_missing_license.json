@@ -1,43 +1,5 @@
 {
     "policy_exceptions": {
-        "ReadmeFuchsiaNeedsUpdate": [
-            {
-                "bug": "b/514317894",
-                "description": "Missing required field 'License' | Missing required field 'Security Critical' | Missing required fields. Must specify either ('URL' AND 'Revision') OR ('CPEPrefix' AND 'Version')",
-                "paths": [
-                    "prebuilt/third_party/fonts/material",
-                    "prebuilt/third_party/fonts/noto-cjk",
-                    "prebuilt/third_party/fonts/noto-emoji",
-                    "prebuilt/third_party/fonts/notosans",
-                    "prebuilt/third_party/fonts/notosansui",
-                    "prebuilt/third_party/fonts/robotomono",
-                    "prebuilt/third_party/fonts/robotoslab",
-                    "prebuilt/third_party/zoneinfo",
-                    "third_party/bazel_vendor/bazel_sdk_oot/bazel_tools+remote_coverage_tools_extension+remote_coverage_tools",
-                    "third_party/openthread",
-                    "third_party/perfetto",
-                    "third_party/pylibs/dill",
-                    "third_party/pylibs/mccabe",
-                    "third_party/pylibs/platformdirs",
-                    "third_party/pylibs/pyflakes",
-                    "third_party/rust_crates/forks/rustyline",
-                    "third_party/rust_crates/forks/security-framework",
-                    "tools/check-licenses/assets/readmes/prebuilt/third_party/fonts/material",
-                    "tools/check-licenses/assets/readmes/prebuilt/third_party/fonts/noto-cjk",
-                    "tools/check-licenses/assets/readmes/prebuilt/third_party/fonts/noto-emoji",
-                    "tools/check-licenses/assets/readmes/prebuilt/third_party/fonts/notosans",
-                    "tools/check-licenses/assets/readmes/prebuilt/third_party/fonts/notosansui",
-                    "tools/check-licenses/assets/readmes/prebuilt/third_party/fonts/robotomono",
-                    "tools/check-licenses/assets/readmes/prebuilt/third_party/fonts/robotoslab",
-                    "tools/check-licenses/assets/readmes/prebuilt/third_party/zoneinfo",
-                    "tools/check-licenses/assets/readmes/third_party/openthread",
-                    "tools/check-licenses/assets/readmes/third_party/perfetto",
-                    "tools/check-licenses/assets/readmes/third_party/pylibs/dill",
-                    "tools/check-licenses/assets/readmes/third_party/pylibs/mccabe",
-                    "tools/check-licenses/assets/readmes/third_party/pylibs/platformdirs",
-                    "tools/check-licenses/assets/readmes/third_party/pylibs/pyflakes"
-                ]
-            }
-        ]
+        "ReadmeFuchsiaNeedsUpdate": []
     }
 }

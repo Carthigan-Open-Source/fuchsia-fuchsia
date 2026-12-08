@@ -1,13 +1,5 @@
 {
     "allowed_licenses": {
-        "Unicode-DFS-2016": [
-            {
-                "bug": "TODO: b/missing",
-                "description": "",
-                "paths": [
-                    "prebuilt/third_party/rust/linux-x64"
-                ]
-            }
-        ]
+        "Unicode-DFS-2016": []
     }
 }

@@ -3,7 +3,7 @@
         "CC0-1.0": [
             {
                 "bug": "http://b/523180556",
-                "description": "",
+                "description": "Approved CC0-1.0 license usage for rust_crates projects",
                 "paths": [
                     "third_party/rust_crates/forks/notify"
                 ]

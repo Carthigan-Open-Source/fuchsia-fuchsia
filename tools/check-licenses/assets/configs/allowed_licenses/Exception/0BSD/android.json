@@ -3,7 +3,7 @@
         "0BSD": [
             {
                 "bug": "https://fxbug.dev/479248426",
-                "description": "",
+                "description": "Approved 0BSD license usage for android projects",
                 "paths": [
                     "prebuilt/third_party/android/gbl/mainline"
                 ]

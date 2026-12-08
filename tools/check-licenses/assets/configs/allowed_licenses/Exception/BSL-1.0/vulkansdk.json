@@ -5,7 +5,6 @@
                 "bug": "b/585200385",
                 "description": "Khronos Vulkan SDK and ValidationLayers include Boost Software License 1.0 headers/utilities.",
                 "paths": [
-                    "prebuilt/third_party/vulkansdk/linux",
                     "third_party/Vulkan-ValidationLayers"
                 ]
             }

@@ -3,7 +3,7 @@
         "LGPL-2.1": [
             {
                 "bug": "fxbug.dev/42084613",
-                "description": "",
+                "description": "Approved LGPL-2.1 license usage for pylibs projects",
                 "paths": [
                     "third_party/pylibs/astroid"
                 ]

@@ -2,20 +2,18 @@
     "policy_exceptions": {
         "AllProjectsMustHaveALicense": [
             {
-                "bug": "TODO: b/missing",
+                "bug": "b/585200385",
                 "description": "Migrated from legacy _config.json",
                 "paths": [
                     "build/prebuilt",
                     "prebuilt/camera/camera_e2e_test_assets",
                     "prebuilt/connectivity",
                     "prebuilt/connectivity/wlan/firmware/synaptics/synadhd",
-                    "prebuilt/cts/current_milestone/linux-x64",
                     "prebuilt/infra",
                     "prebuilt/infra/test_durations/fuchsia_internal",
                     "prebuilt/starnix",
                     "prebuilt/starnix/internal/kernel-testing/android-amd64",
                     "prebuilt/starnix/internal/kernel-testing/android-arm64",
-                    "prebuilt/starnix/internal/starfish-amd64",
                     "prebuilt/starnix/internal/starfish-arm64",
                     "prebuilt/starnix/internal/starfish-cuttlefish-wear",
                     "prebuilt/third_party/clang",

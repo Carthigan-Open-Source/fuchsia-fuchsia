@@ -1,13 +1,5 @@
 {
     "allowed_licenses": {
-        "SGI-B-2.0": [
-            {
-                "bug": "TODO: b/missing",
-                "description": "",
-                "paths": [
-                    "third_party/mesa"
-                ]
-            }
-        ]
+        "SGI-B-2.0": []
     }
 }

@@ -2,17 +2,11 @@
     "policy_exceptions": {
         "AllProjectsMustHaveALicense": [
             {
-                "bug": "TODO: b/missing",
+                "bug": "b/585200385",
                 "description": "Migrated from legacy _config.json",
                 "paths": [
-                    "prebuilt/starnix/android-image-amd64",
-                    "prebuilt/starnix/chromiumos-image-amd64",
-                    "prebuilt/starnix/internal/android-image-amd64",
-                    "prebuilt/starnix/internal/android-image-arm64",
-                    "prebuilt/starnix/internal/android-image-riscv64",
                     "prebuilt/starnix/tests/syscalls/linux-amd64",
-                    "prebuilt/starnix/tests/syscalls/linux-arm64",
-                    "prebuilt/starnix/tests/syscalls/linux-riscv64"
+                    "prebuilt/starnix/tests/syscalls/linux-arm64"
                 ]
             }
         ]

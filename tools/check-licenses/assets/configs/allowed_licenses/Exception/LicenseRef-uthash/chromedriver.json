@@ -2,8 +2,8 @@
     "allowed_licenses": {
         "LicenseRef-uthash": [
             {
-                "bug": "TODO: b/missing",
-                "description": "",
+                "bug": "b/585200385",
+                "description": "Approved LicenseRef-uthash license usage for chromedriver projects",
                 "paths": [
                     "prebuilt/third_party/chromedriver_latest/linux-x64"
                 ]

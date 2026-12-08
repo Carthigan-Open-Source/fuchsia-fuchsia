@@ -1,13 +1,5 @@
 {
     "allowed_licenses": {
-        "FTL": [
-            {
-                "bug": "TODO: b/missing",
-                "description": "",
-                "paths": [
-                    "prebuilt/third_party/chrome_latest/arch/x64"
-                ]
-            }
-        ]
+        "FTL": []
     }
 }

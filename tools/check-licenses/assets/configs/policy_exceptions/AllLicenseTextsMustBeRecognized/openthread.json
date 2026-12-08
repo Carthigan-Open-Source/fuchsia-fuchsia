@@ -2,7 +2,7 @@
     "policy_exceptions": {
         "AllLicenseTextsMustBeRecognized": [
             {
-                "bug": "TODO: b/missing",
+                "bug": "b/585200385",
                 "description": "Migrated from legacy _config.json",
                 "paths": [
                     "third_party/openthread/NOTICE"

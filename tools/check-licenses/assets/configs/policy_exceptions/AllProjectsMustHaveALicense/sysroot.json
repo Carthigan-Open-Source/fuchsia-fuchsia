@@ -2,7 +2,7 @@
     "policy_exceptions": {
         "AllProjectsMustHaveALicense": [
             {
-                "bug": "TODO: b/missing",
+                "bug": "b/585200385",
                 "description": "Migrated from legacy _config.json",
                 "paths": [
                     "prebuilt/third_party/sysroot/linux/etc/ld.so.conf.d",
@@ -12,15 +12,7 @@
                     "prebuilt/third_party/sysroot/linux/usr/include",
                     "prebuilt/third_party/sysroot/linux/usr/lib/aarch64-linux-gnu",
                     "prebuilt/third_party/sysroot/linux/usr/lib/arm-linux-gnueabihf",
-                    "prebuilt/third_party/sysroot/linux/usr/lib/gcc/aarch64-linux-gnu/4.9",
-                    "prebuilt/third_party/sysroot/linux/usr/lib/gcc/arm-linux-gnueabihf/4.9",
-                    "prebuilt/third_party/sysroot/linux/usr/lib/gcc/i586-linux-gnu/4.9",
-                    "prebuilt/third_party/sysroot/linux/usr/lib/gcc/x86_64-linux-gnu/4.9",
                     "prebuilt/third_party/sysroot/linux/usr/lib/i386-linux-gnu",
-                    "prebuilt/third_party/sysroot/linux/usr/lib/python3.8/config-3.8-aarch64-linux-gnu",
-                    "prebuilt/third_party/sysroot/linux/usr/lib/python3.8/config-3.8-arm-linux-gnueabihf",
-                    "prebuilt/third_party/sysroot/linux/usr/lib/python3.8/config-3.8-i386-linux-gnu",
-                    "prebuilt/third_party/sysroot/linux/usr/lib/python3.8/config-3.8-x86_64-linux-gnu",
                     "prebuilt/third_party/sysroot/linux/usr/lib/x86_64-linux-gnu",
                     "prebuilt/third_party/sysroot/linux/usr/share/pkgconfig"
                 ]

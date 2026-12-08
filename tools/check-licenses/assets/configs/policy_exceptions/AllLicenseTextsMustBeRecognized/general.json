@@ -8,7 +8,6 @@
                     "build/sdk/generate_prebuild_idk/validation_data/expected_idk/docs/sdk_notice.json",
                     "prebuilt/third_party/ffmpeg/pkg/ffmpeg/docs/LICENSE.md",
                     "third_party/glslang/src/license-checker.cfg",
-                    "third_party/lz4/src/LICENSE",
                     "third_party/shaderc/src/license-checker.cfg",
                     "third_party/ubpf/src/scripts/check-license.sh",
                     "third_party/zstd/src/build/LICENSE",

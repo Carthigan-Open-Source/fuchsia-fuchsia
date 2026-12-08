@@ -3,7 +3,7 @@
         "Unlicense": [
             {
                 "bug": "b/385227733",
-                "description": "",
+                "description": "Approved Unlicense license usage for mesa-migrating projects",
                 "paths": [
                     "third_party/mesa-migrating",
                     "third_party/mesa-migrating/src"

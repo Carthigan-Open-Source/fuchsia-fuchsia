@@ -3,7 +3,7 @@
         "GPL-2.0": [
             {
                 "bug": "fxbug.dev/42084613",
-                "description": "",
+                "description": "Approved GPL-2.0 license usage for pylibs projects",
                 "paths": [
                     "third_party/pylibs/pylint"
                 ]

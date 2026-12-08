@@ -1,13 +1,5 @@
 {
     "allowed_licenses": {
-        "GPL-2.0": [
-            {
-                "bug": "TODO: b/missing",
-                "description": "",
-                "paths": [
-                    "third_party/golibs/vendor/github.com/spdx/tools-golang"
-                ]
-            }
-        ]
+        "GPL-2.0": []
     }
 }

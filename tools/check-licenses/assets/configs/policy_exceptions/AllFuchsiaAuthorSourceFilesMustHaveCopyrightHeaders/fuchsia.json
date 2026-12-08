@@ -2,7 +2,7 @@
     "policy_exceptions": {
         "AllFuchsiaAuthorSourceFilesMustHaveCopyrightHeaders": [
             {
-                "bug": "TODO: b/missing",
+                "bug": "b/585200385",
                 "description": "Fuchsia first-party files with formatting anomalies",
                 "paths": [
                     "sdk/lib/sys/component/cpp/tests/utils.cc",

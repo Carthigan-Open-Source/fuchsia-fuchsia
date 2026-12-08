@@ -5,9 +5,6 @@
         "vendor/"
     ],
     "ignored_files": [
-        "third_party/bazel_vendor/bazel_sdk_oot/apple_support+/README.fuchsia",
-        "third_party/bazel_vendor/bazel_sdk_oot/bazel_tools+remote_coverage_tools_extension+remote_coverage_tools/README.fuchsia",
-        "third_party/bazel_vendor/bazel_sdk_oot/rules_kotlin+/README.fuchsia",
         "third_party/pigweed/README.fuchsia",
         "tools/check-licenses/readme/testdata/readme/README.fuchsia"
     ]

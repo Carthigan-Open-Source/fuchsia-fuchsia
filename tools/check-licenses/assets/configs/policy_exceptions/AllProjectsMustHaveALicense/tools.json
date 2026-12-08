@@ -2,16 +2,14 @@
     "policy_exceptions": {
         "AllProjectsMustHaveALicense": [
             {
-                "bug": "TODO: b/missing",
+                "bug": "b/585200385",
                 "description": "Migrated from legacy _config.json",
                 "paths": [
                     "prebuilt/tools/artifacts",
                     "prebuilt/tools/buildbucket",
-                    "prebuilt/tools/buildidtool/linux-x64",
                     "prebuilt/tools/cas",
                     "prebuilt/tools/casfs-tree",
                     "prebuilt/tools/cgpt/linux-x64",
-                    "prebuilt/tools/futility/linux-x64",
                     "prebuilt/tools/gsutil",
                     "prebuilt/tools/lkg",
                     "prebuilt/tools/logdog",

@@ -1,14 +1,5 @@
 {
     "policy_exceptions": {
-        "ReadmeFuchsiaNeedsUpdate": [
-            {
-                "bug": "b/514317894",
-                "description": "Missing required field 'License' | Missing required field 'Security Critical'",
-                "paths": [
-                    "third_party/bazel_vendor/bazel_sdk_oot/apple_support+",
-                    "third_party/bazel_vendor/bazel_sdk_oot/rules_kotlin+"
-                ]
-            }
-        ]
+        "ReadmeFuchsiaNeedsUpdate": []
     }
 }
