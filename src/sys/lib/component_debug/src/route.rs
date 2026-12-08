@@ -7,6 +7,8 @@ use flex_fuchsia_sys2 as fsys;
 use moniker::{ExtendedMoniker, Moniker};
 use prettytable::format::consts::FORMAT_CLEAN;
 use prettytable::{Table, row};
+use safe_string::TermSafe;
+use std::borrow::Cow;
 use std::fmt;
 
 const SUCCESS_SUMMARY: &'static str = "Success";
@@ -192,24 +194,26 @@ pub fn create_table(reports: Vec<RouteReport>) -> Table {
 }
 
 fn add_report(report: RouteReport, table: &mut Table) {
-    table
-        .add_row(row!(r->"Capability: ", &format!("{} ({})", report.capability, report.decl_type)));
+    table.add_row(row!(
+        r->"Capability: ",
+        &format!("{} ({})", TermSafe::from_str_escaped(&report.capability), report.decl_type)
+    ));
     let (mark, summary) = match report.outcome {
         RouteOutcome::Success => {
             let mark = ansi_term::Color::Green.paint("[✓]");
-            (mark, SUCCESS_SUMMARY)
+            (mark, Cow::Borrowed(SUCCESS_SUMMARY))
         }
         RouteOutcome::Void => {
             let mark = ansi_term::Color::Yellow.paint("[~]");
-            (mark, VOID_SUMMARY)
+            (mark, Cow::Borrowed(VOID_SUMMARY))
         }
         RouteOutcome::Failed => {
             let mark = ansi_term::Color::Red.paint("[✗]");
             let summary = report
                 .error_summary
-                .as_ref()
-                .map(|s| s.as_str())
-                .unwrap_or("Missing error summary. This is a bug.");
+                .as_deref()
+                .map(|s| Cow::from(TermSafe::from_str_escaped(s)))
+                .unwrap_or(Cow::Borrowed("Missing error summary. This is a bug."));
             (mark, summary)
         }
     };
@@ -217,7 +221,10 @@ fn add_report(report: RouteReport, table: &mut Table) {
     if let Some(source_moniker) = report.source_moniker {
         let source_moniker = match ExtendedMoniker::parse_str(&source_moniker) {
             Ok(m) => m.to_string(),
-            Err(e) => format!("<invalid moniker>: {}: {}", e, source_moniker),
+            Err(e) => {
+                TermSafe::from_str_escaped(format!("<invalid moniker>: {}: {}", e, source_moniker))
+                    .into_inner()
+            }
         };
         table.add_row(row!(r->"Source: ", source_moniker));
     }
@@ -233,10 +240,18 @@ fn add_report(report: RouteReport, table: &mut Table) {
             } else {
                 service_table.add_empty_row();
             }
-            service_table.add_row(row!(r->"Name: ", &service_instance.instance_name));
-            service_table.add_row(row!(r->"Source child: ", &service_instance.child_name));
-            service_table.add_row(row!(r->"Name in child: ",
-                &service_instance.child_instance_name));
+            service_table.add_row(row!(
+                r->"Name: ",
+                TermSafe::from_str_escaped(&service_instance.instance_name)
+            ));
+            service_table.add_row(row!(
+                r->"Source child: ",
+                TermSafe::from_str_escaped(&service_instance.child_name)
+            ));
+            service_table.add_row(row!(
+                r->"Name in child: ",
+                TermSafe::from_str_escaped(&service_instance.child_instance_name)
+            ));
         }
         table.add_row(row!(r->"Service instances: ", service_table));
     }
@@ -246,7 +261,7 @@ fn add_report(report: RouteReport, table: &mut Table) {
         format.padding(0, 0);
         dict_table.set_format(format);
         for e in dictionary_entries {
-            dict_table.add_row(row!(&e.name));
+            dict_table.add_row(row!(TermSafe::from_str_escaped(&e.name)));
         }
         table.add_row(row!(r->"Contents: ", dict_table));
     }
@@ -446,5 +461,86 @@ mod test {
 
         let result = route(&validator, Moniker::parse_str("./test").unwrap(), vec![]).await;
         assert_matches!(result, Err(_));
+    }
+
+    #[test]
+    fn test_create_table_escapes_control_characters() {
+        let reports = vec![
+            RouteReport {
+                decl_type: DeclType::Use,
+                capability: "cap\x1b[31m\nspoof".into(),
+                error_summary: Some("err\x1b]2;TITLE\x07\x7f".into()),
+                source_moniker: Some("bad\x1b[2Jmoniker".into()),
+                service_instances: Some(vec![ServiceInstance {
+                    instance_name: "inst\x1b[32m".into(),
+                    child_name: "child\r\n".into(),
+                    child_instance_name: "cinst\t\x08".into(),
+                }]),
+                dictionary_entries: Some(vec![DictionaryEntry { name: "dict\u{009b}31m".into() }]),
+                outcome: RouteOutcome::Failed,
+            },
+            RouteReport {
+                decl_type: DeclType::Expose,
+                capability: "fuchsia.clean".into(),
+                error_summary: None,
+                source_moniker: Some("<component_manager>".into()),
+                service_instances: None,
+                dictionary_entries: None,
+                outcome: RouteOutcome::Success,
+            },
+            RouteReport {
+                decl_type: DeclType::Use,
+                capability: "fuchsia.void".into(),
+                error_summary: None,
+                source_moniker: Some("./child".into()),
+                service_instances: None,
+                dictionary_entries: None,
+                outcome: RouteOutcome::Void,
+            },
+            RouteReport {
+                decl_type: DeclType::Use,
+                capability: "fuchsia.missing_err".into(),
+                error_summary: None,
+                source_moniker: None,
+                service_instances: None,
+                dictionary_entries: None,
+                outcome: RouteOutcome::Failed,
+            },
+        ];
+
+        let output = create_table(reports).to_string();
+
+        assert!(output.contains("cap\\u{1b}[31m\\nspoof (use)"), "unexpected output:\n{output}");
+        assert!(output.contains("err\\u{1b}]2;TITLE\\u{7}\\u{7f}"), "unexpected output:\n{output}");
+        assert!(
+            output.contains(
+                "<invalid moniker>: invalid moniker part: invalid value: bad\\u{1b}[2Jmoniker"
+            ),
+            "unexpected output:\n{output}"
+        );
+        assert!(output.contains("inst\\u{1b}[32m"), "unexpected output:\n{output}");
+        assert!(output.contains("Source child: child\\r\\n"), "unexpected output:\n{output}");
+        assert!(output.contains("Name in child: cinst\\t\\u{8}"), "unexpected output:\n{output}");
+        assert!(output.contains("dict\\u{9b}31m"), "unexpected output:\n{output}");
+
+        assert!(output.contains("fuchsia.clean (expose)"), "unexpected output:\n{output}");
+        assert!(output.contains("<component_manager>"), "unexpected output:\n{output}");
+        assert!(output.contains(SUCCESS_SUMMARY), "unexpected output:\n{output}");
+        assert!(output.contains("fuchsia.void (use)"), "unexpected output:\n{output}");
+        assert!(output.contains(VOID_SUMMARY), "unexpected output:\n{output}");
+        assert!(output.contains("Source:   child"), "unexpected output:\n{output}");
+        assert!(
+            output.contains("Missing error summary. This is a bug."),
+            "unexpected output:\n{output}"
+        );
+
+        let stripped = output
+            .replace(&ansi_term::Color::Red.paint("[✗]").to_string(), "")
+            .replace(&ansi_term::Color::Green.paint("[✓]").to_string(), "")
+            .replace(&ansi_term::Color::Yellow.paint("[~]").to_string(), "");
+        assert!(
+            !stripped.chars().any(|c| c != '\n' && c.is_control()),
+            "unescaped control char remained in:\n{stripped}"
+        );
     }
 }
