@@ -436,7 +436,7 @@ assembly_input_bundle(
         },
         {
             "set": "bootfs",
-            "package_target": "//bundles/assembly/bazel_inputs/src/connectivity/network/drivers/network-device:package",
+            "package_target": "//src/connectivity/network/drivers/network-device:package",
             "driver_components": ["meta/network-device.cm"],
         },
     ],
@@ -453,7 +453,7 @@ assembly_input_bundle(
         },
         {
             "set": "base",
-            "package_target": "//bundles/assembly/bazel_inputs/src/connectivity/network/drivers/network-device:package",
+            "package_target": "//src/connectivity/network/drivers/network-device:package",
             "driver_components": ["meta/network-device.cm"],
         },
     ],
