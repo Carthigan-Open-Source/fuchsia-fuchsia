@@ -4,6 +4,7 @@
 use crate::config::SshConfig;
 use ffx_config::EnvironmentContext;
 use netext::ScopedSocketAddr;
+use safe_string::TermSafe;
 use std::collections::hash_map::DefaultHasher;
 use std::fs::{OpenOptions, TryLockError};
 use std::hash::{Hash, Hasher};
@@ -42,7 +43,10 @@ pub enum SshCommandError {
 
 #[derive(Error, Debug, Hash, Clone, PartialEq, Eq)]
 pub enum SshError {
-    #[error("unknown ssh error: {0}")]
+    /// An unclassified SSH error. The inner `String` retains the raw unescaped value for
+    /// equality/hashing; [`std::fmt::Display`] escapes terminal control characters via
+    /// [`TermSafe::from_str_escaped`].
+    #[error("unknown ssh error: {}", TermSafe::from_str_escaped(.0))]
     Unknown(String),
     #[error("permission denied")]
     PermissionDenied,
@@ -848,6 +852,17 @@ mod test {
 
         let unknown_str = "OIHWOFIHOIWHFW";
         assert_eq!(SshError::from(unknown_str), SshError::Unknown(String::from(unknown_str)));
+    }
+
+    #[fuchsia::test]
+    fn test_ssh_error_unknown_display_escapes_control_chars() {
+        let raw = "banner\x1b[31m\nforged\r\u{009b}2J\x7f-日本語";
+        let err = SshError::from(raw);
+        assert_eq!(err, SshError::Unknown(raw.to_string()));
+        assert_eq!(
+            err.to_string(),
+            "unknown ssh error: banner\\u{1b}[31m\\nforged\\r\\u{9b}2J\\u{7f}-日本語"
+        );
     }
 
     #[test]

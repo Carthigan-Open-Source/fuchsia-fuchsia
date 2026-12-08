@@ -7,6 +7,7 @@ use ffx_config::EnvironmentContext;
 use ffx_config::logging::LogDirHandling;
 use fuchsia_async::TimeoutExt;
 use fuchsia_sync::Mutex;
+use safe_string::TermSafe;
 use std::fmt;
 use std::fs::File;
 use std::io::{self, Write};
@@ -131,48 +132,29 @@ fn parse_ssh_connection_legacy(
 ) -> std::result::Result<(String, Option<u64>), ParseSshConnectionError> {
     let mut parts = line.split(" ");
     // The first part should be our anchor.
+    let parse_err = |msg: &str| {
+        log::error!("{msg}: {}", TermSafe::from_str_escaped(line));
+        ParseSshConnectionError::Parse(line.into())
+    };
     match parts.next() {
         Some("++") => {}
-        Some(_) | None => {
-            log::error!("Failed to read first anchor: {line}");
-            return Err(ParseSshConnectionError::Parse(line.into()));
-        }
+        Some(_) | None => return Err(parse_err("Failed to read first anchor")),
     }
 
     // SSH_CONNECTION identifies the client and server ends of the connection.
     // The variable contains four space-separated values: client IP address,
     // client port number, server IP address, and server port number.
     // This is left as a string since std::net::IpAddr does not support string scope_ids.
-    let client_address = if let Some(part) = parts.next() {
-        part
-    } else {
-        log::error!("Failed to read client_address: {line}");
-        return Err(ParseSshConnectionError::Parse(line.into()));
-    };
+    let client_address = parts.next().ok_or_else(|| parse_err("Failed to read client_address"))?;
 
     // Followed by the client port.
-    let _client_port = if let Some(part) = parts.next() {
-        part
-    } else {
-        log::error!("Failed to read port: {line}");
-        return Err(ParseSshConnectionError::Parse(line.into()));
-    };
+    let _client_port = parts.next().ok_or_else(|| parse_err("Failed to read client_port"))?;
 
     // Followed by the server address.
-    let _server_address = if let Some(part) = parts.next() {
-        part
-    } else {
-        log::error!("Failed to read port: {line}");
-        return Err(ParseSshConnectionError::Parse(line.into()));
-    };
+    let _server_address = parts.next().ok_or_else(|| parse_err("Failed to read server_address"))?;
 
     // Followed by the server port.
-    let _server_port = if let Some(part) = parts.next() {
-        part
-    } else {
-        log::error!("Failed to read server_port: {line}");
-        return Err(ParseSshConnectionError::Parse(line.into()));
-    };
+    let _server_port = parts.next().ok_or_else(|| parse_err("Failed to read server_port"))?;
 
     // The last part should be our anchor.
     match parts.next() {
@@ -183,9 +165,8 @@ fn parse_ssh_connection_legacy(
     };
 
     // Finally, there should be nothing left.
-    if let Some(_) = parts.next() {
-        log::error!("Extra data: {line}");
-        return Err(ParseSshConnectionError::Parse(line.into()));
+    if parts.next().is_some() {
+        return Err(parse_err("Extra data"));
     }
 
     Ok((client_address.to_string(), None))
@@ -237,19 +218,23 @@ pub enum PipeError {
     NoCompatibilityCheck,
     #[error("log-id option not supported")]
     NoLogIdSupport,
-    #[error("could not establish connection: {0}")]
+    #[error("could not establish connection: {}", TermSafe::from_str_escaped(.0))]
     ConnectionFailed(String),
     #[error("io error: {0}")]
     IoError(#[from] io::Error),
-    #[error("error {0}")]
+    #[error("error {}", TermSafe::from_str_escaped(.0))]
     Error(String),
     #[error("target referenced has gone")]
     TargetGone,
-    #[error("creating pipe to {1} failed: {0}")]
+    #[error(
+        "creating pipe to {} failed: {}",
+        TermSafe::from_str_escaped(.1),
+        TermSafe::from_str_escaped(.0)
+    )]
     PipeCreationFailed(String, String),
-    #[error("no ssh address to {0}")]
+    #[error("no ssh address to {}", TermSafe::from_str_escaped(.0))]
     NoAddress(String),
-    #[error("running target overnet pipe: {0}")]
+    #[error("running target overnet pipe: {}", TermSafe::from_str_escaped(.0))]
     SpawnError(String),
     #[error("error with address")]
     AddressError(#[from] netext::InvalidInterfaceIdError),
@@ -341,7 +326,7 @@ pub fn ssh_stderr_to_pipe_error(line: &String) -> Option<PipeError> {
     }
     // At this point, we just want to look at one line to see if it is the compatibility
     // failure.
-    log::debug!("Reading stderr:  {line}");
+    log::debug!("Reading stderr:  {}", TermSafe::from_str_escaped(line));
     if line.contains("Unrecognized argument: --abi-revision") {
         // It is an older image, so use the legacy command.
         log::info!("Target does not support abi compatibility check");
@@ -424,16 +409,20 @@ pub fn ssh_log_file(ctx: &EnvironmentContext) -> Option<&'static Mutex<File>> {
         .as_ref()
 }
 
-pub fn write_ssh_log(prefix: &str, line: &String, file: &Mutex<File>) {
+/// Appends a single timestamped line to `ssh.log`, escaping terminal control characters in both
+/// `prefix` and `line` via [`TermSafe::from_str_escaped`] so log entries remain single-line.
+pub fn write_ssh_log(prefix: &str, line: &str, file: &Mutex<File>) {
     // Skip keepalives, which will show up in the steady-state
     if line.contains("keepalive") {
         return;
     }
-    let mut f = file.lock();
     const TIME_FORMAT: &str = "%b %d %H:%M:%S%.3f";
     let timestamp = chrono::Local::now().format(TIME_FORMAT);
     let log_id: u64 = *ffx_config::logging::LOGGING_ID;
-    writeln!(&mut f, "{timestamp}[{log_id:0>20?}]: {prefix} {line}")
+    let safe_prefix = TermSafe::from_str_escaped(prefix);
+    let safe_line = TermSafe::from_str_escaped(line);
+    let mut f = file.lock();
+    writeln!(&mut f, "{timestamp}[{log_id:0>20?}]: {safe_prefix} {safe_line}")
         .unwrap_or_else(|e| log::warn!("Couldn't write ssh log: {e:?}"));
 }
 
@@ -570,5 +559,30 @@ mod test {
     fn test_empty_linebuffer() {
         let lb = LineBuffer::new();
         assert_eq!(lb.to_string(), "".to_owned());
+    }
+
+    #[fuchsia::test]
+    fn test_write_ssh_log_escapes_control_chars() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("ssh.log");
+        let file = Mutex::new(File::create(&path).expect("create log file"));
+        write_ssh_log("E\nX", "err\x1b[2J\nforged\r\u{009b}31m\x7f-日本語", &file);
+        drop(file);
+        let contents = std::fs::read_to_string(&path).expect("read log file");
+        assert_eq!(contents.lines().count(), 1, "unexpected ssh.log contents: {contents:?}");
+        assert!(
+            contents.ends_with(": E\\nX err\\u{1b}[2J\\nforged\\r\\u{9b}31m\\u{7f}-日本語\n"),
+            "unexpected ssh.log contents: {contents:?}"
+        );
+    }
+
+    #[fuchsia::test]
+    fn test_pipe_error_display_escapes_control_chars() {
+        let err = PipeError::PipeCreationFailed("err\x1b[2J".into(), "host\nfake".into());
+        assert_eq!(err.to_string(), "creating pipe to host\\nfake failed: err\\u{1b}[2J");
+        assert_eq!(
+            PipeError::ConnectionFailed("bad\r\u{009b}H".into()).to_string(),
+            "could not establish connection: bad\\r\\u{9b}H"
+        );
     }
 }
