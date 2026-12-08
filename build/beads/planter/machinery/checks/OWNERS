@@ -1,0 +1,3 @@
+# Require //build/bazel/BAZEL_OWNERS approval for modifying Planter scope allowlists.
+per-file scope_allowlists.py = set noparent
+per-file scope_allowlists.py = file:/build/bazel/BAZEL_OWNERS
