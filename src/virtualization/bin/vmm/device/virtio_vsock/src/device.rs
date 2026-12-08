@@ -141,7 +141,7 @@ impl VsockDevice {
             match OpType::try_from(header.op.get())? {
                 OpType::Request => match chain.return_complete() {
                     Ok(()) => match self.guest_initiated_connect(key, &header) {
-                        Ok(connection) => {
+                        Ok(Some(connection)) => {
                             let device = self.clone();
                             fasync::Task::local(async move {
                                 device.poll_connection_for_actions(connection).await
@@ -149,6 +149,7 @@ impl VsockDevice {
                             .detach();
                             Ok(())
                         }
+                        Ok(None) => Ok(()),
                         Err(err) => Err(anyhow!("Failed guest initiated connect: {}", err)),
                     },
                     Err(err) => Err(anyhow!("Failed to complete chain: {}", err)),
@@ -400,18 +401,21 @@ impl VsockDevice {
     }
 
     // Creates a guest initiated connection, which is done via the guest TX queue. This requires
-    // that a client is already listening on the specified host port.
+    // that a client is already listening on the specified host port; if none is listening, replies
+    // with a Reset packet and returns Ok(None).
     fn guest_initiated_connect(
         &self,
         key: VsockConnectionKey,
         header: &VirtioVsockHeader,
-    ) -> Result<Rc<VsockConnection>, Error> {
+    ) -> Result<Option<Rc<VsockConnection>>, Error> {
         let listeners = self.listeners.borrow();
-        let acceptor = match listeners.get(&key.host_port) {
-            Some(acceptor) => acceptor,
-            None => {
-                return Err(anyhow!("No client listening on host port: {}", key.host_port));
+        let Some(acceptor) = listeners.get(&key.host_port) else {
+            if self.connections.borrow().contains_key(&key) {
+                return Err(anyhow!("Connection already exists: {:?}", key));
             }
+            log::debug!("No client listening on host port: {}", key.host_port);
+            self.send_reset_packet(key);
+            return Ok(None);
         };
 
         if self.register_connection_ports(key).is_err() {
@@ -432,7 +436,7 @@ impl VsockDevice {
             .unbounded_send(connection.clone())
             .expect("New connection tx end should never be closed");
 
-        Ok(connection)
+        Ok(Some(connection))
     }
 
     async fn poll_connection_for_actions(&self, connection: Rc<VsockConnection>) {
@@ -983,18 +987,24 @@ mod tests {
             .expect("listen unexpectedly failed");
 
         // Attempt and fail to connect on a port without a listener.
-        let result = device.guest_initiated_connect(
-            VsockConnectionKey::new(HOST_CID, invalid_host_port, DEFAULT_GUEST_CID, guest_port),
-            &VirtioVsockHeader::default(),
-        );
-        assert!(result.is_err());
+        let result = device
+            .guest_initiated_connect(
+                VsockConnectionKey::new(HOST_CID, invalid_host_port, DEFAULT_GUEST_CID, guest_port),
+                &VirtioVsockHeader::default(),
+            )
+            .expect("refused connection should not error");
+        assert!(result.is_none());
 
         let mut control_packets =
             device.control_packet_rx.take().expect("No control packet rx channel");
         let mut new_connections =
             device.new_connection_rx.take().expect("No new connection rx channel");
 
-        // Device didn't report this invalid connection.
+        // Device sent a Reset packet and didn't report a new connection.
+        let reset_header = control_packets.try_recv().expect("expected reset packet");
+        assert_eq!(OpType::try_from(reset_header.op.get()).unwrap(), OpType::Reset);
+        assert_eq!(reset_header.src_port.get(), invalid_host_port);
+        assert_eq!(reset_header.dst_port.get(), guest_port);
         assert!(new_connections.try_recv().is_err());
         assert!(device.connections.borrow().is_empty());
 
@@ -1004,6 +1014,7 @@ mod tests {
                 VsockConnectionKey::new(HOST_CID, host_port, DEFAULT_GUEST_CID, guest_port),
                 &VirtioVsockHeader::default(),
             )
+            .expect("expected Ok")
             .expect("expected connection");
 
         let device_clone = device.clone();

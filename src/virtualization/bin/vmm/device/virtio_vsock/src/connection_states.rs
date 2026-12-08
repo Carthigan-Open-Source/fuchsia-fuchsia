@@ -226,6 +226,13 @@ impl ClientInitiated {
             OpType::Shutdown => VsockConnectionState::GuestInitiatedShutdown(
                 GuestInitiatedShutdown::new(self.key, self.control_packets.clone()),
             ),
+            OpType::Reset if self.sent_request_to_guest.get() => {
+                log::debug!("Guest refused connection with Reset: {:?}", self.key);
+                VsockConnectionState::ShutdownClean(ShutdownClean::new(
+                    self.key,
+                    self.control_packets.clone(),
+                ))
+            }
             op => {
                 log::error!("Unsupported ClientInitiated operation: {:?}", op);
                 VsockConnectionState::ShutdownForced(ShutdownForced::new(
@@ -1237,6 +1244,11 @@ mod tests {
                         flags: VirtioVsockFlags::default(),
                         generator: Box::new(move || Box::pin(read_write_generator())),
                     },
+                    ValidOp {
+                        op: OpType::Reset,
+                        flags: VirtioVsockFlags::default(),
+                        generator: Box::new(move || Box::pin(shutdown_clean_generator())),
+                    },
                 ],
             },
             TestCase {
@@ -1451,6 +1463,43 @@ mod tests {
         // two are out of sync.
         let state = ClientInitiated::new(responder, control_tx, key);
         match state.next(OpType::Response, &VirtioVsockHeader::default()) {
+            VsockConnectionState::ShutdownForced(_state) => (),
+            _ => panic!("Expected transition to ShutdownForced state"),
+        };
+
+        // Device forwarded the guest rejection to the client.
+        if let Poll::Ready(result) = executor.run_until_stalled(&mut fut) {
+            assert_eq!(
+                zx::Status::ok(result.expect("failed to get any response").unwrap_err()),
+                Err(zx::Status::CONNECTION_REFUSED)
+            );
+        } else {
+            panic!("Expected future to be ready");
+        };
+    }
+
+    #[fuchsia::test]
+    fn client_initiated_guest_reset_before_request() {
+        let key = VsockConnectionKey::new(HOST_CID, 5, DEFAULT_GUEST_CID, 10);
+        let (control_tx, _control_rx) = mpsc::unbounded::<VirtioVsockHeader>();
+        let mut executor = fasync::TestExecutor::new();
+        let (proxy, mut stream) = create_proxy_and_stream::<HostVsockEndpointMarker>();
+
+        let mut fut = proxy.connect(key.guest_port);
+        assert!(executor.run_until_stalled(&mut fut).is_pending());
+
+        let (_guest_port, responder) = if let Poll::Ready(val) =
+            executor.run_until_stalled(&mut stream.try_next())
+        {
+            val.unwrap().unwrap().into_connect().expect("received unexpected response on stream")
+        } else {
+            panic!("Expected future to be ready")
+        };
+
+        // Guest sent a Reset before the device sent a request. This implies that the two are out
+        // of sync and must still trigger a forced shutdown.
+        let state = ClientInitiated::new(responder, control_tx, key);
+        match state.next(OpType::Reset, &VirtioVsockHeader::default()) {
             VsockConnectionState::ShutdownForced(_state) => (),
             _ => panic!("Expected transition to ShutdownForced state"),
         };
@@ -2316,8 +2365,8 @@ mod tests {
         let key = VsockConnectionKey::new(HOST_CID, 5, DEFAULT_GUEST_CID, 10);
         let (control_tx, _control_rx) = mpsc::unbounded::<VirtioVsockHeader>();
 
-        // A client initiated shutdown is the only time a Reset packet doesn't send the state
-        // into a forced shutdown.
+        // A Reset packet transitions ClientInitiatedShutdown cleanly (as does a guest refusal
+        // in ClientInitiated after a request is sent) instead of triggering a forced shutdown.
         let state = ClientInitiatedShutdown::new(key, control_tx);
         let new_state = state.next(OpType::Reset);
 
