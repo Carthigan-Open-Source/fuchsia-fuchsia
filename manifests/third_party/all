@@ -320,7 +320,7 @@
     <project name="third_party/mesa"
              path="third_party/mesa-migrating/src"
              remote="https://fuchsia.googlesource.com/third_party/mesa"
-             revision="3594ac59818f235606d571592d611bf4fdf7f6f6"
+             revision="3a169cb41d87276b5b2d2be9dac65ef19f1e45b0"
              gerrithost="https://fuchsia-review.googlesource.com"/>
     <project name="third_party/github.com/jd/tenacity"
              path="third_party/github.com/jd/tenacity/src"
