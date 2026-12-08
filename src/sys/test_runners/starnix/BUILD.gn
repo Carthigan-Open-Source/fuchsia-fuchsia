@@ -2,12 +2,8 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/components.gni")
-
-fuchsia_component("test_runners") {
-  manifest = "meta/starnix_test_runners.cml"
-  component_name = "starnix_test_runners"
-}
+import("//build/bazel/bazel_fuchsia_package.gni")
+import("//build/dist/resource.gni")
 
 # LINT.IfChange
 resource("mount_syscall_deps") {
@@ -17,36 +13,14 @@ resource("mount_syscall_deps") {
 
 # LINT.ThenChange(BUILD.bazel)
 
-fuchsia_component("starnix_test_runner") {
-  manifest = "meta/starnix_test_runner.cml"
-  component_name = "starnix_test_runner"
-  deps = [
-    ":bin",
-    ":mount_syscall_deps",
-  ]
-}
-
-fuchsia_component("starnix_unit_test_runner") {
-  manifest = "meta/starnix_unit_test_runner.cml"
-  component_name = "starnix_unit_test_runner"
-  deps = [ "//src/sys/test_runners/rust:bin" ]
-}
-
-# Kept in BUILD.gn because it has non-assembly GN callers
-# (`//src/sys/test_manager:pkg` and `//sdk/ctf/*`) and its packaged binaries
-# depend on dual-built `rustc_dylib` `//src/storage/lib/vfs/rust:vfs_dylib`.
-fuchsia_package("starnix-test-runners") {
+# Bridged from BUILD.bazel for GN callers (//src/sys/test_manager:pkg).
+bazel_fuchsia_package("starnix-test-runners") {
   visibility = [
     ":*",
-    "//bundles/assembly/*",
     "//sdk/ctf/*",
     "//src/sys/test_manager:*",
   ]
-  deps = [
-    ":starnix_test_runner",
-    ":starnix_unit_test_runner",
-    ":test_runners",
-  ]
+  bazel_config = "fuchsia_platform"
 }
 
 group("tests") {
@@ -189,6 +163,28 @@ if (is_fuchsia) {
     source_root = "src/main.rs"
     output_name = "starnix_test_runner_bin_test"
   }
+}
+
+fuchsia_component_manifest("test_runners_manifest") {
+  component_name = "starnix_test_runners"
+  manifest = "meta/starnix_test_runners.cml"
+}
+
+fuchsia_component("test_runners") {
+  cm_label = ":test_runners_manifest"
+}
+
+fuchsia_component_manifest("starnix_test_runner_manifest") {
+  component_name = "starnix_test_runner"
+  manifest = "meta/starnix_test_runner.cml"
+}
+
+fuchsia_component("starnix_test_runner") {
+  cm_label = ":starnix_test_runner_manifest"
+  deps = [
+    ":bin",
+    ":mount_syscall_deps",
+  ]
 }
 
 fuchsia_component_manifest("starnix-test-runner-tests_manifest") {

@@ -5,6 +5,7 @@
 load("@fuchsia_rules_common//packages:resources.bzl", "resource")
 load(
     "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
     "fx_component_manifest",
     "fx_test_component",
 )
@@ -99,6 +100,83 @@ resource(
     dest = "data/mount_syscall_deps.sh",
 )
 # LINT.ThenChange(BUILD.gn)
+
+fx_packaged_binary(
+    name = "bin_packaged_bin",
+    binary = ":bin",
+    binary_name = "starnix_test_runner",
+)
+
+fx_component_manifest(
+    name = "test_runners_manifest",
+    component_name = "starnix_test_runners",
+    manifest = "meta/starnix_test_runners.cml",
+)
+
+fx_component(
+    name = "test_runners",
+    compiled_manifest = ":test_runners_manifest",
+)
+
+fx_component_manifest(
+    name = "starnix_test_runner_manifest",
+    component_name = "starnix_test_runner",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+        "//sdk/lib/trace:client.shard",
+    ],
+    manifest = "meta/starnix_test_runner.cml",
+)
+
+fx_component(
+    name = "starnix_test_runner",
+    compiled_manifest = ":starnix_test_runner_manifest",
+    deps = [
+        ":bin_packaged_bin",
+        ":mount_syscall_deps",
+    ],
+)
+
+fx_packaged_binary(
+    name = "rust_test_runner_packaged_bin",
+    binary = "//src/sys/test_runners/rust:bin",
+    binary_name = "rust_test_runner",
+)
+
+# Uses fx_packaged_binary wrapping cross-package //src/sys/test_runners/rust:bin;
+# bazel2gn does not support cross-package binary targets in fx_packaged_binary.
+# @bazel2gn:skip
+fx_component_manifest(
+    name = "starnix_unit_test_runner_manifest",
+    component_name = "starnix_unit_test_runner",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners:lib.shard.cml",
+    ],
+    manifest = "meta/starnix_unit_test_runner.cml",
+)
+
+# Uses fx_packaged_binary wrapping cross-package //src/sys/test_runners/rust:bin;
+# bazel2gn does not support cross-package binary targets in fx_packaged_binary.
+# @bazel2gn:skip
+fx_component(
+    name = "starnix_unit_test_runner",
+    compiled_manifest = ":starnix_unit_test_runner_manifest",
+    deps = [":rust_test_runner_packaged_bin"],
+)
+
+# Shipped in //bundles/assembly:testing_support (non-testonly) and bridged in
+# BUILD.gn for GN callers (//src/sys/test_manager).
+fx_package(
+    name = "starnix-test-runners",
+    components = [
+        ":starnix_test_runner",
+        ":starnix_unit_test_runner",
+        ":test_runners",
+    ],
+    package_repository_name = "fuchsia.com",
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
 
 fx_packaged_binary(
     name = "bin_test_packaged_bin",

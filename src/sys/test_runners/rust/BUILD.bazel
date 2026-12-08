@@ -41,8 +41,8 @@ rustc_binary(
         "src/main.rs",
         "src/test_server.rs",
     ],
-    binary_name = "rust_test_runner",
     build_flags = ["//build/config/rust:bootfs"],
+    crate_name = "rust_test_runner",
     edition = "2024",
     proc_macro_deps = ["//third_party/rust_crates/vendor:async-trait"],
     tags = ["manual"],
@@ -137,6 +137,29 @@ fx_component(
     name = "rust_test_next_vdso_runner",
     compiled_manifest = ":rust_test_next_vdso_runner_manifest",
     deps = [":bin_packaged_bin"],
+)
+
+# Shipped in //bundles/assembly:testing_support (non-testonly) and bridged in
+# BUILD.gn for GN callers (//sdk/ctf, //src/sys/test_manager).
+fx_package(
+    name = "rust-test-runner",
+    components = [":rust_test_runner"],
+    package_repository_name = "fuchsia.com",
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
+fx_package(
+    name = "rust-test-create-raw-processes-runner",
+    components = [":rust_test_create_raw_processes_runner"],
+    package_repository_name = "fuchsia.com",
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
+fx_package(
+    name = "rust-test-next-vdso-runner",
+    components = [":rust_test_next_vdso_runner"],
+    package_repository_name = "fuchsia.com",
+    visibility = ["//bundles/assembly:__subpackages__"],
 )
 
 fx_packaged_binary(

@@ -75,6 +75,7 @@ cml_shard(
         "//src/sys/test_runners/gtest:__pkg__",
         "//src/sys/test_runners/gunit:__pkg__",
         "//src/sys/test_runners/rust:__pkg__",
+        "//src/sys/test_runners/starnix:__pkg__",
         "//src/sys/testing:__pkg__",
         "//src/sys/time/testing:__pkg__",
         "//src/sys/time/testing/utc-handle-vendor:__pkg__",

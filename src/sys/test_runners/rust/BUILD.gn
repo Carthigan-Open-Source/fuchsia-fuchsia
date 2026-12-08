@@ -2,39 +2,34 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/components.gni")
+import("//build/bazel/bazel_fuchsia_package.gni")
 
-# Retained for GN callers (//sdk/ctf, //src/sys/test_manager) and the
-# //bundles/assembly/bazel_inputs bridge (//bundles/assembly:testing_support is
-# non-testonly).
-fuchsia_package("rust-test-runner") {
+# Bridged from BUILD.bazel for GN callers (//sdk/ctf, //src/sys/test_manager).
+bazel_fuchsia_package("rust-test-runner") {
   visibility = [
     ":*",
-    "//bundles/assembly/*",
     "//sdk/ctf/*",
     "//src/sys/test_manager:*",
   ]
-  deps = [ ":rust_test_runner" ]
+  bazel_config = "fuchsia_platform"
 }
 
-fuchsia_package("rust-test-create-raw-processes-runner") {
+bazel_fuchsia_package("rust-test-create-raw-processes-runner") {
   visibility = [
     ":*",
-    "//bundles/assembly/*",
     "//sdk/ctf/*",
     "//src/sys/test_manager:*",
   ]
-  deps = [ ":rust_test_create_raw_processes_runner" ]
+  bazel_config = "fuchsia_platform"
 }
 
-fuchsia_package("rust-test-next-vdso-runner") {
+bazel_fuchsia_package("rust-test-next-vdso-runner") {
   visibility = [
     ":*",
-    "//bundles/assembly/*",
     "//sdk/ctf/*",
     "//src/sys/test_manager:*",
   ]
-  deps = [ ":rust_test_next_vdso_runner" ]
+  bazel_config = "fuchsia_platform"
 }
 
 group("tests") {
@@ -75,8 +70,8 @@ rustc_binary("bin") {
     "src/main.rs",
     "src/test_server.rs",
   ]
-  output_name = "rust_test_runner"
   configs += [ "//build/config/rust:bootfs" ]
+  output_name = "rust_test_runner"
   edition = "2024"
   proc_macro_deps = [ "//third_party/rust_crates:async-trait" ]
   visibility = [
