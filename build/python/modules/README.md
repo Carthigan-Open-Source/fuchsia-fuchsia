@@ -11,5 +11,8 @@ various formats and conventions.
 
 - [`depfile`](depfile/) - A module for writing depfiles that ninja can read.
 
+- [`file_utils`](file_utils/) - File-handling utilities for build-time scripts
+  (e.g. writing files only when content changes to preserve mtimes).
+
 - [`serialization`](serialization/) - A module for serializing/deserializing
   @dataclass objects to/from JSON.

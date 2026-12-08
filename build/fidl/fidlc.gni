@@ -60,6 +60,11 @@ template("fidlc") {
 
     script = "//build/fidl/gen_response_file.py"
 
+    inputs = [
+      "//build/python/modules/file_utils/__init__.py",
+      "//build/python/modules/file_utils/file_utils.py",
+    ]
+
     outputs = [
       response_file,
       libraries_file,
@@ -80,7 +85,7 @@ template("fidlc") {
            ] + rebase_path(invoker.sources, root_build_dir)
 
     if (defined(invoker.public_deps)) {
-      inputs = []
+      _dep_libraries = []
       foreach(dep, invoker.public_deps) {
         # Note: We are using the .libraries file from the dependency's
         # target_gen_dir, even though this template invocation may have received
@@ -89,9 +94,11 @@ template("fidlc") {
         # are not versioned, i.e. @available is not allowed on `using`).
         _dep_gen_dir = get_label_info(dep, "target_gen_dir")
         _dep_name = get_label_info(dep, "name")
-        inputs += [ "$_dep_gen_dir/$_dep_name.libraries" ]
+        _dep_libraries += [ "$_dep_gen_dir/$_dep_name.libraries" ]
       }
-      args += [ "--dep-libraries" ] + rebase_path(inputs, root_build_dir)
+      inputs += _dep_libraries
+      args +=
+          [ "--dep-libraries" ] + rebase_path(_dep_libraries, root_build_dir)
     }
 
     if (defined(invoker.versioned)) {

@@ -16,3 +16,14 @@ host_py_test(
     imports = [".."],
     target_compatible_with = HOST_OS_CONSTRAINTS,
 )
+
+host_py_test(
+    name = "gen_response_file_test",
+    srcs = [
+        "gen_response_file_test.py",
+        "//build/fidl:gen_response_file.py",
+    ],
+    imports = [".."],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = ["//build/python/modules/file_utils"],
+)
