@@ -1,0 +1,355 @@
+# Lake package for the untrusted verification engine (`ProofLib.lean` + `ProofLib/**`),
+# split into standalone precompiled plugin libraries (`Iris`, `ProofLibSolvers`, `ProofLibBV`,
+# `ProofLib`, `VDec`) plus non-precompiled regression tests (`Testing`).
+name = "prooflib"
+version = "0.1.0"
+srcDir = ".."
+packagesDir = "../.lake/packages"
+defaultTargets = ["Iris", "ProofLibSolvers", "ProofLibBV", "ProofLib"]
+weakLeanArgs = ["-M", "12288", "-j4"]
+moreGlobalServerArgs = ["-M", "12288", "-j4"]
+
+[leanOptions]
+warningAsError = true
+autoImplicit = false
+relaxedAutoImplicit = false
+weak.linter.unreachableTactic = false
+weak.linter.unnecessarySeqFocus = false
+
+[[require]]
+name = "arm64"
+path = "../Arm64"
+
+# Precompiled libraries set `precompileModules = true`, a single root matching `libName` (so Lake
+# loads each `.so` via `--plugin` rather than `--load-dynlib`), and explicit topological `globs`
+# before any trailing wildcard (enforced by `ci-tools lib-globs` so `.so` link order is
+# deterministic across filesystems).
+#
+# IMPORTANT: `Lake.Package.findModule?` scans `leanLibs` in REVERSE declaration order
+# (`findSomeRev?`), so the broader `ProofLib` root (`roots = ["ProofLib"]`) MUST be declared
+# BEFORE the narrower `ProofLib.*` sub-libraries (`ProofLibSolvers`, `ProofLibBV`, `VDec`,
+# `Testing`) so Lake attributes their modules to the dedicated sub-library instead of `ProofLib`.
+
+[[lean_lib]]
+name = "Iris"
+srcDir = "third_party/iris-lean-391b22c6"
+roots = ["Iris"]
+globs = [
+  "Iris.Std.RocqPorting",
+  "Iris.Init",
+  "Iris.Algebra.Porting",
+  "Iris.Std.BigOp",
+  "Iris.Std.Classes",
+  "Iris.Algebra.StepIndex",
+  "Iris.Std.DelabRule",
+  "Iris.BI.Notation",
+  "Iris.Std.Equivalence",
+  "Iris.Std.FromMathlib",
+  "Iris.Std.Nat",
+  "Iris.Std.Notation",
+  "Iris.BI.BIBase",
+  "Iris.Std.Option",
+  "Iris.Algebra.OFE",
+  "Iris.Algebra.COFESolver",
+  "Iris.Algebra.Chain",
+  "Iris.Algebra.Monoid",
+  "Iris.Algebra.CMRA",
+  "Iris.Algebra.Excl",
+  "Iris.Algebra.IsOp",
+  "Iris.Algebra.Agree",
+  "Iris.Algebra.LocalUpdates",
+  "Iris.Algebra.Numbers",
+  "Iris.Algebra.UPred",
+  "Iris.Algebra.Updates",
+  "Iris.Algebra.Csum",
+  "Iris.Algebra.Functions",
+  "Iris.Algebra.GenMap",
+  "Iris.Algebra.IProp",
+  "Iris.BI.BI",
+  "Iris.BI.Classes",
+  "Iris.BI.Extensions",
+  "Iris.Std.List",
+  "Iris.Std.Infinite",
+  "Iris.Std.GenSets",
+  "Iris.Std.GenMultiSets",
+  "Iris.Std.PartialMap",
+  "Iris.Std.Positives",
+  "Iris.Algebra.BigOp",
+  "Iris.Algebra.CMRABigOp",
+  "Iris.Algebra.Frac",
+  "Iris.Algebra.DFrac",
+  "Iris.Algebra.Lib.DFracAgree",
+  "Iris.Algebra.View",
+  "Iris.Algebra.Auth",
+  "Iris.Algebra",
+  "Iris.Algebra.Lib.ExclAuth",
+  "Iris.Algebra.Lib.FracAuth",
+  "Iris.Algebra.Lib.MonoNat",
+  "Iris.Std.CoPset",
+  "Iris.BI.WeakestPre",
+  "Iris.Std.TC",
+  "Iris.BI.DerivedLaws",
+  "Iris.BI.BigOp.BigOp",
+  "Iris.BI.DerivedLawsLater",
+  "Iris.BI.BigOp.BigAndList",
+  "Iris.BI.BigOp.BigAndMap",
+  "Iris.BI.BigOp.BigOrList",
+  "Iris.BI.Instances",
+  "Iris.BI.BigOp.BigSepList",
+  "Iris.BI.BigOp.BigSepSet",
+  "Iris.BI.BigOp.BigSepMap",
+  "Iris.BI.BigOp.BigSepMSet",
+  "Iris.BI.BigOp.BigSepMap2",
+  "Iris.BI.BigOp",
+  "Iris.BI.SIProp",
+  "Iris.BI.Sbi",
+  "Iris.BI.InternalEq",
+  "Iris.BI.Plainly",
+  "Iris.BI.Cmra",
+  "Iris.BI.Updates",
+  "Iris.Std.Telescopes",
+  "Iris.BI.Telescopes",
+  "Iris.BI",
+  "Iris.Instances.UPred.Instance",
+  "Iris",
+  "Iris.+",
+]
+libName = "prooflib_Iris"
+precompileModules = true
+leanOptions = { autoImplicit = true, relaxedAutoImplicit = true }
+
+[[lean_lib]]
+name = "ProofLib"
+roots = ["ProofLib"]
+globs = [
+  "ProofLib.ABI.StructPack",
+  "ProofLib.Core.GroundDefs",
+  "ProofLib.Core.SyscallDefs",
+  "ProofLib.Core.SyscallFsDefs",
+  "ProofLib.Core.MachineSemantics",
+  "ProofLib.Core.World",
+  "ProofLib.Core.GroundBridge",
+  "ProofLib.Core.VaSlots",
+  "ProofLib.Core.Model",
+  "ProofLib.Core.GenericModel",
+  "ProofLib.Core.ModelSyscalls",
+  "ProofLib.Core.ModelSyscallsPpoll",
+  "ProofLib.Core.ModelAtomics",
+  "ProofLib.Core.ModelFsHelpers",
+  "ProofLib.Core.ModelFileSyscalls",
+  "ProofLib.Core.ModelOracleSyscalls",
+  "ProofLib.Core.ModelVmSyscalls",
+  "ProofLib.Core.ModelVmProtect",
+  "ProofLib.Core.ModelVmRemap",
+  "ProofLib.Core.ModelVmBrkMadvise",
+  "ProofLib.Fulminate.IR",
+  "ProofLib.Fulminate.Pure",
+  "ProofLib.Fulminate.Sep",
+  "ProofLib.Fulminate.Contract",
+  "ProofLib.Fulminate",
+  "ProofLib.Logic.Core",
+  "ProofLib.Logic.Generic",
+  "ProofLib.Logic.SepProp",
+  "ProofLib.Logic.World",
+  "ProofLib.Logic.Hoare",
+  "ProofLib.BV.MemEval",
+  "ProofLib.Logic.Syscalls",
+  "ProofLib.BV.Atomics",
+  "ProofLib.Logic.SyscallsFs",
+  "ProofLib.Meta.Compat",
+  "ProofLib.Object.Types",
+  "ProofLib.BV.Decode",
+  "ProofLib.BV.RelocWords",
+  "ProofLib.Logic.ABI",
+  "ProofLib.ABI.Sret",
+  "ProofLib.Logic",
+  "ProofLib.Object.ElfSlice",
+  "ProofLib.Core.ObjUnit",
+  "ProofLib.ABI.RodataReloc",
+  "ProofLib.Object.StaticTypes",
+  "ProofLib.Process.ElfInit",
+  "ProofLib.Logic.DslBridge",
+  "ProofLib.Process.FastElf",
+  "ProofLib.Logic.DslSymbolLookup",
+  "ProofLib.Process.MmapFixed",
+  "ProofLib.Process.StaticCarve",
+  "ProofLib.Process.Brk",
+  "ProofLib.Process",
+  "ProofLib.Sep.Tree",
+  "ProofLib.Sep.SpatialPlanner",
+  "ProofLib.Sep.Tactics",
+  "ProofLib.Sep.Array",
+  "ProofLib.Sep.Focus",
+  "ProofLib.Sep.StackFrame",
+  "ProofLib.Specs.Allocator",
+  "ProofLib.SymExec.FnRegistry",
+  "ProofLib.SymExec.Stepper",
+  "ProofLib.ABI.DeriveFnSpecs",
+  "ProofLib.ABI.RustRepr",
+  "ProofLib.Codec.Prost",
+  "ProofLib.Codec",
+  "ProofLib.SymExec.InvFrame",
+  "ProofLib.SymExec.BlockChunk",
+  "ProofLib",
+  "ProofLib.TrustedClosure",
+  "ProofLib.Meta.+",
+  "ProofLib.Logic.+",
+  "ProofLib.Sep.+",
+  "ProofLib.Core.+",
+  "ProofLib.Object.+",
+  "ProofLib.Process.+",
+  "ProofLib.Specs.+",
+  "ProofLib.ABI.+",
+  "ProofLib.Codec.+",
+  "ProofLib.SymExec.+",
+  "ProofLib.Fulminate.+",
+]
+libName = "prooflib_ProofLib"
+precompileModules = true
+
+# Standalone ISA-free, Iris-free, OS-free pure helpers and deterministic solvers
+# (`ProofLib.Pure.*` + `ProofLib.Solvers.*`).
+[[lean_lib]]
+name = "ProofLibSolvers"
+roots = ["ProofLib.Solvers"]
+globs = [
+  "ProofLib.Pure.Align",
+  "ProofLib.Pure.Ascii",
+  "ProofLib.Pure.Bytes",
+  "ProofLib.Pure.SimdLanes",
+  "ProofLib.Pure.Slice",
+  "ProofLib.Pure.Protobuf",
+  "ProofLib.Pure",
+  "ProofLib.Solvers.CondNormLemmas",
+  "ProofLib.Solvers.CondNorm",
+  "ProofLib.Solvers.EncCursorLemmas",
+  "ProofLib.Solvers.ListSliceLemmas",
+  "ProofLib.Solvers.ListSlice",
+  "ProofLib.Solvers.EncCursor",
+  "ProofLib.Solvers.ListSumLemmas",
+  "ProofLib.Solvers.NatAlgebraLemmas",
+  "ProofLib.Solvers.NatAlgebra",
+  "ProofLib.Solvers.ListSum",
+  "ProofLib.Solvers",
+  "ProofLib.Pure.+",
+  "ProofLib.Solvers.+",
+]
+libName = "prooflib_ProofLib_Solvers"
+precompileModules = true
+
+# Standalone Iris-free, OS-free bit-vector solvers (`bv_solve`, `bv_kernel`, `bv_smt`,
+# `slice_smt`, `limb_smt`) and pure ISA register/SIMD evaluators (excludes `MemEval`, `Atomics`,
+# `Decode`, and `RelocWords`, which belong to `ProofLib`).
+[[lean_lib]]
+name = "ProofLibBV"
+roots = ["ProofLib.BVCore"]
+globs = [
+  "ProofLib.BV.Flags",
+  "ProofLib.BV.KernelSat",
+  "ProofLib.BV.LimbCert",
+  "ProofLib.BV.Norm",
+  "ProofLib.BV.BitExt",
+  "ProofLib.BV.CertCheck",
+  "ProofLib.BV.BitSliceCert",
+  "ProofLib.BV.BvSmtLemmas",
+  "ProofLib.BV.BvSmtEncode",
+  "ProofLib.BV.BvSmtLeaves",
+  "ProofLib.BV.BvSmt",
+  "ProofLib.BV.LimbSmt",
+  "ProofLib.BV.Regs",
+  "ProofLib.BV.EvalPureFp",
+  "ProofLib.BV.EvalPureSimdExt",
+  "ProofLib.BV.EvalPure",
+  "ProofLib.BV.SimdEval",
+  "ProofLib.BV.SliceSmt",
+  "ProofLib.BV.SmtOracle",
+  "ProofLib.BV.Solve",
+  "ProofLib.BVCore",
+]
+libName = "prooflib_ProofLib_BVCore"
+precompileModules = true
+
+[[lean_lib]]
+name = "VDec"
+roots = ["ProofLib.VDec"]
+globs = [
+  "ProofLib.VDec.High.Control",
+  "ProofLib.VDec.High.LoopCtx",
+  "ProofLib.VDec.IR.BV",
+  "ProofLib.VDec.High.Fuse",
+  "ProofLib.VDec.High.Norm",
+  "ProofLib.VDec.IR.SimdPure",
+  "ProofLib.VDec.IR.Syntax",
+  "ProofLib.VDec.Extract.Pure",
+  "ProofLib.VDec.Extract.State",
+  "ProofLib.VDec.Extract.Monadic",
+  "ProofLib.VDec.IR.SimdLib",
+  "ProofLib.VDec.IR.WP",
+  "ProofLib.VDec.Extract.Sound",
+  "ProofLib.VDec.Extract.StateSound",
+  "ProofLib.VDec.Extract.MonadicSound",
+  "ProofLib.VDec.Extract.RWArray",
+  "ProofLib.VDec.Extract.MonadicRefines",
+  "ProofLib.VDec.High.Lens",
+  "ProofLib.VDec.High.EnumLens",
+  "ProofLib.VDec.High.LangRust",
+  "ProofLib.VDec.High.StoreCoalesce",
+  "ProofLib.VDec.IR.Focus",
+  "ProofLib.VDec.IR.Loop",
+  "ProofLib.VDec.IR.Tactics",
+  "ProofLib.VDec.Lift.FnCFG",
+  "ProofLib.VDec.Lift.MachCFG",
+  "ProofLib.VDec.Lift.LeafLift",
+  "ProofLib.VDec.Lift.FnLiftState",
+  "ProofLib.VDec.Lift.FnLift",
+  "ProofLib.VDec.Lift.FnCert",
+  "ProofLib.VDec.Lift.LeafCore",
+  "ProofLib.VDec.Lift.FnCore",
+  "ProofLib.VDec.Lift.FnRun",
+  "ProofLib.VDec.Lift.LeafAluSound",
+  "ProofLib.VDec.Lift.FnAluArithSound",
+  "ProofLib.VDec.Lift.FnAluBitSound",
+  "ProofLib.VDec.Lift.FnAluSound",
+  "ProofLib.VDec.Lift.FnAtomicSound",
+  "ProofLib.VDec.Lift.FnBlockInitSound",
+  "ProofLib.VDec.Lift.FnEdgeSound",
+  "ProofLib.VDec.Lift.FnInstDelta",
+  "ProofLib.VDec.Lift.FnSimdMemSound",
+  "ProofLib.VDec.Lift.FnSimdSound",
+  "ProofLib.VDec.Lift.FnGenMemSound",
+  "ProofLib.VDec.Lift.FnFrameMemSound",
+  "ProofLib.VDec.Lift.FnStackProbeSound",
+  "ProofLib.VDec.Lift.FnInstSound",
+  "ProofLib.VDec.Lift.FnTermSound",
+  "ProofLib.VDec.Lift.FnSound",
+  "ProofLib.VDec.Lift.AbiBridge",
+  "ProofLib.VDec.Extract.Bridge",
+  "ProofLib.VDec.Extract.StateBridge",
+  "ProofLib.VDec.Extract.MonadicBridge",
+  "ProofLib.VDec.Extract.LiftMacro",
+  "ProofLib.VDec.Extract.GotBridge",
+  "ProofLib.VDec.Extract.Oracle",
+  "ProofLib.VDec.High.Functional",
+  "ProofLib.VDec.High.LangCxx",
+  "ProofLib.VDec.High.Rodata",
+  "ProofLib.VDec.Lift.LeafInstSound",
+  "ProofLib.VDec.Lift.LeafSound",
+  "ProofLib.VDec.Transfer.Imperative",
+  "ProofLib.VDec.High.NatLoops",
+  "ProofLib.VDec.Transfer.CallLoop",
+  "ProofLib.VDec.Transfer.MonoReuse",
+  "ProofLib.VDec.Transfer.MemIntrinsics",
+  "ProofLib.VDec.Transfer.Sim",
+  "ProofLib.VDec.Transfer.AutoEquiv",
+  "ProofLib.VDec.Transfer.CrossOpt",
+  "ProofLib.VDec.Transfer.Functionalize",
+  "ProofLib.VDec",
+  "ProofLib.VDec.+",
+]
+libName = "prooflib_ProofLib_VDec"
+precompileModules = true
+
+[[lean_lib]]
+name = "Testing"
+roots = ["ProofLib.Testing"]
+globs = ["ProofLib.Testing", "ProofLib.Testing.+"]
