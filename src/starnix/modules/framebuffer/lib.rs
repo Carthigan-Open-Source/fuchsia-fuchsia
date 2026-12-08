@@ -26,7 +26,7 @@ use starnix_core::vfs::{
     CloseFreeSafe, DEFAULT_BYTES_PER_BLOCK, FileObject, FileOps, NamespaceNode,
     fileops_impl_memory, fileops_impl_noop_sync,
 };
-use starnix_logging::{bug_ref, log_info, log_warn, track_stub};
+use starnix_logging::{bug_ref, log_error, log_info, log_warn, track_stub};
 use starnix_sync::{
     FramebufferInfoLock, FramebufferMemoryLock, FramebufferViewBoundProtocolsLock,
     FramebufferViewIdentityLock, LockDepMutex, LockDepRwLock,
@@ -96,7 +96,7 @@ pub fn validate_args(args: &[&str]) -> Result<(), anyhow::Error> {
 }
 
 pub struct Framebuffer {
-    server: Option<Arc<FramebufferServer>>,
+    server: Result<Arc<FramebufferServer>, String>,
     memory: LockDepMutex<Option<Arc<MemoryObject>>, FramebufferMemoryLock>,
     pub info: LockDepRwLock<fb_var_screeninfo, FramebufferInfoLock>,
     pub view_identity:
@@ -173,40 +173,42 @@ impl Framebuffer {
         info.blue = fb_bitfield { offset: 16, length: 8, msb_right: 0 };
         info.transp = fb_bitfield { offset: 24, length: 8, msb_right: 0 };
 
-        if let Ok((server, memory)) = FramebufferServer::new(width, height) {
-            let server = Arc::new(server);
-            let memory_len = memory.info()?.size_bytes as u32;
+        let (server, memory) = match FramebufferServer::new(width, height) {
+            Ok((server, memory)) => {
+                let server = Arc::new(server);
+                let memory_len = memory.info()?.size_bytes as u32;
 
-            // Fill the buffer with black pixels as a placeholder, if visual debug is off.
-            // Fill the buffer with purple, if visual debug is on.
-            let background = if enable_visual_debugging {
-                [0xff, 0x00, 0xff, 0xff].repeat((memory_len / 4) as usize)
-            } else {
-                vec![0x00; memory_len as usize]
-            };
+                // Fill the buffer with black pixels as a placeholder, if visual debug is off.
+                // Fill the buffer with purple, if visual debug is on.
+                let background = if enable_visual_debugging {
+                    [0xff, 0x00, 0xff, 0xff].repeat((memory_len / 4) as usize)
+                } else {
+                    vec![0x00; memory_len as usize]
+                };
 
-            if let Err(err) = memory.write(&background, 0) {
-                log_warn!("could not write initial framebuffer: {:?}", err);
+                if let Err(err) = memory.write(&background, 0) {
+                    log_warn!("could not write initial framebuffer: {:?}", err);
+                }
+
+                (Ok(server), Some(memory))
             }
+            Err(err) => {
+                let init_error = format!("{err:#}");
+                log_warn!(
+                    "Failed to initialize FramebufferServer ({width}x{height}): {init_error}; creating viewless framebuffer"
+                );
+                (Err(init_error), None)
+            }
+        };
 
-            Ok(Self {
-                server: Some(server),
-                memory: Some(memory).into(),
-                info: info.into(),
-                view_identity: Default::default(),
-                view_bound_protocols: Default::default(),
-                initial_view_id_annotation,
-            })
-        } else {
-            Ok(Self {
-                server: None,
-                memory: Default::default(),
-                info: info.into(),
-                view_identity: Default::default(),
-                view_bound_protocols: Default::default(),
-                initial_view_id_annotation,
-            })
-        }
+        Ok(Self {
+            server,
+            memory: memory.into(),
+            info: info.into(),
+            view_identity: Default::default(),
+            view_bound_protocols: Default::default(),
+            initial_view_id_annotation,
+        })
     }
 
     /// Starts presenting a view based on this framebuffer.
@@ -215,18 +217,25 @@ impl Framebuffer {
     /// * `incoming_dir`: the incoming service directory under which the
     ///   `fuchsia.element.GraphicalPresenter` protocol can be retrieved.
     pub fn start_server(&self, kernel: &Kernel, incoming_dir: Option<fio::DirectoryProxy>) {
-        if let Some(server) = &self.server {
-            let view_bound_protocols = self.view_bound_protocols.lock().take().unwrap();
-            let view_identity = self.view_identity.lock().take().unwrap();
-            log_info!("Presenting view using GraphicalPresenter");
-            start_presentation_loop(
-                kernel,
-                server.clone(),
-                view_bound_protocols,
-                view_identity,
-                incoming_dir,
-                self.initial_view_id_annotation.clone(),
-            );
+        match &self.server {
+            Ok(server) => {
+                let view_bound_protocols = self.view_bound_protocols.lock().take().unwrap();
+                let view_identity = self.view_identity.lock().take().unwrap();
+                log_info!("Presenting view using GraphicalPresenter");
+                start_presentation_loop(
+                    kernel,
+                    server.clone(),
+                    view_bound_protocols,
+                    view_identity,
+                    incoming_dir,
+                    self.initial_view_id_annotation.clone(),
+                );
+            }
+            Err(init_error) => {
+                log_warn!(
+                    "Cannot start framebuffer presentation loop: no framebuffer server is active (init failed: {init_error})"
+                );
+            }
         }
     }
 
@@ -235,16 +244,23 @@ impl Framebuffer {
     /// # Parameters
     /// * `viewport_token`: handles to the child view
     pub fn present_view(&self, viewport_token: fuiviews::ViewportCreationToken) {
-        if let Some(server) = &self.server {
-            init_viewport_scene(server.clone(), viewport_token);
+        match &self.server {
+            Ok(server) => {
+                init_viewport_scene(server.clone(), viewport_token);
 
-            // Release the memory associated with the framebuffer.
-            let mut memory = self.memory.lock();
-            if let Some(memory_ref) = memory.as_ref() {
-                let bytes = memory_ref.get_size();
-                let refs = Arc::strong_count(memory_ref);
-                *memory = None;
-                log_info!("Released framebuffer memory ({} bytes, {} refs)", bytes, refs);
+                // Release the memory associated with the framebuffer.
+                let mut memory = self.memory.lock();
+                if let Some(memory_ref) = memory.as_ref() {
+                    let bytes = memory_ref.get_size();
+                    let refs = Arc::strong_count(memory_ref);
+                    *memory = None;
+                    log_info!("Released framebuffer memory ({} bytes, {} refs)", bytes, refs);
+                }
+            }
+            Err(init_error) => {
+                log_error!(
+                    "Cannot present view: no framebuffer server is active (init failed: {init_error}); dropping viewport creation token"
+                );
             }
         }
     }

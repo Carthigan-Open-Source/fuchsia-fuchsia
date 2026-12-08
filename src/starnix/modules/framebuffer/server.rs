@@ -10,7 +10,7 @@
 //! To display the `Framebuffer` as its view, a component must add the `framebuffer` feature to its
 //! `.cml`.
 
-use anyhow::anyhow;
+use anyhow::{Context, anyhow};
 use fidl::endpoints::{create_proxy, create_request_stream};
 use fidl_fuchsia_element as felement;
 use fidl_fuchsia_images2 as fimages2;
@@ -35,10 +35,9 @@ use starnix_core::mm::memory::MemoryObject;
 use starnix_core::task::dynamic_thread_spawner::SpawnRequestBuilder;
 use starnix_core::task::{CurrentTask, Kernel};
 use starnix_lifecycle::AtomicCounter;
-use starnix_logging::log_error;
+use starnix_logging::{log_error, log_warn};
 use starnix_sync::{FramebufferPresentationReceiverLock, FramebufferSceneStateLock, LockDepMutex};
 use starnix_uapi::errno;
-use starnix_uapi::errors::Errno;
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 use std::thread;
@@ -97,15 +96,18 @@ pub struct FramebufferServer {
 impl FramebufferServer {
     /// Returns a `FramebufferServer` that has created a scene and registered a buffer with
     /// Flatland.
-    pub fn new(width: u32, height: u32) -> Result<(Self, Arc<MemoryObject>), Errno> {
+    pub fn new(width: u32, height: u32) -> Result<(Self, Arc<MemoryObject>), anyhow::Error> {
         let allocator = connect_to_protocol_sync::<fuicomposition::AllocatorMarker>()
-            .map_err(|_| errno!(ENOENT))?;
-        let flatland =
-            connect_to_protocol::<fuicomposition::FlatlandMarker>().map_err(|_| errno!(ENOENT))?;
-        flatland.set_debug_name("StarnixFrameBufferServer").map_err(|_| errno!(EINVAL))?;
+            .context("Failed to connect to Flatland Allocator")?;
+        let flatland = connect_to_protocol::<fuicomposition::FlatlandMarker>()
+            .context("Failed to connect to Flatland")?;
+        flatland
+            .set_debug_name("StarnixFrameBufferServer")
+            .context("Failed to set Flatland debug name")?;
 
-        let memory =
-            init_fb_scene(&flatland, &allocator, width, height).map_err(|_| errno!(EINVAL))?;
+        let memory = init_fb_scene(&flatland, &allocator, width, height).with_context(|| {
+            format!("Failed to initialize framebuffer scene ({width}x{height})")
+        })?;
 
         let (presentation_sender, presentation_receiver) = unbounded();
         Ok((
@@ -126,7 +128,9 @@ impl FramebufferServer {
     pub fn present(&self) {
         let scene_state = self.scene_state.lock();
         let scene_state = scene_state.deref();
-        self.presentation_sender.unbounded_send(*scene_state).expect("send failed");
+        if let Err(err) = self.presentation_sender.unbounded_send(*scene_state) {
+            log_warn!("Failed to send presentation request: {err:?}");
+        }
     }
 }
 
@@ -141,12 +145,8 @@ fn init_fb_scene(
     width: u32,
     height: u32,
 ) -> Result<MemoryObject, anyhow::Error> {
-    flatland
-        .create_transform(&ROOT_TRANSFORM_ID)
-        .map_err(|_| anyhow!("error creating transform"))?;
-    flatland
-        .set_root_transform(&ROOT_TRANSFORM_ID)
-        .map_err(|_| anyhow!("error setting root transform"))?;
+    flatland.create_transform(&ROOT_TRANSFORM_ID).context("error creating transform")?;
+    flatland.set_root_transform(&ROOT_TRANSFORM_ID).context("error setting root transform")?;
 
     let buffer_tokens = BufferCollectionTokenPair::new();
     // This thread is spawned to deal with the mix of asynchronous and synchronous proxies.
@@ -174,8 +174,8 @@ fn init_fb_scene(
                     };
                     allocator
                         .register_buffer_collection(args, zx::MonotonicInstant::INFINITE)
-                        .map_err(|_| anyhow!("FIDL error registering buffer collection"))?
-                        .map_err(|_| anyhow!("Error registering buffer collection"))?;
+                        .context("FIDL error registering buffer collection")?
+                        .map_err(|err| anyhow!("Error registering buffer collection: {err:?}"))?;
 
                     buffer_allocator.allocate_buffers(true).await
                 })
@@ -191,16 +191,14 @@ fn init_fb_scene(
     };
     flatland
         .create_image(&FB_IMAGE_ID, buffer_tokens.import_token, 0, &image_props)
-        .map_err(|_| anyhow!("FIDL error creating image"))?;
+        .context("FIDL error creating image")?;
     flatland
         .set_image_destination_size(&FB_IMAGE_ID, &fmath::SizeU { width, height })
         .expect("FIDL error resizing image");
-    flatland
-        .set_content(&ROOT_TRANSFORM_ID, &FB_IMAGE_ID)
-        .map_err(|_| anyhow!("error setting content"))?;
+    flatland.set_content(&ROOT_TRANSFORM_ID, &FB_IMAGE_ID).context("error setting content")?;
     flatland
         .set_translation(&ROOT_TRANSFORM_ID, &fmath::Vec_ { x: TRANSLATION_X, y: 0 })
-        .map_err(|_| anyhow!("error setting translation"))?;
+        .context("error setting translation")?;
 
     allocation.buffers.as_ref().unwrap()[0]
         .vmo
@@ -208,7 +206,7 @@ fn init_fb_scene(
         .ok_or_else(|| anyhow!("Failed to get VMO from allocation"))?
         .duplicate_handle(zx::Rights::SAME_RIGHTS)
         .map(MemoryObject::from)
-        .map_err(|_| anyhow!("Failed to create MemoryObject from allocation"))
+        .context("Failed to create MemoryObject from allocation")
 }
 
 /// Initializes a flatland scene where only the child view is presented through
@@ -305,17 +303,17 @@ pub fn start_presentation_loop(
             scene_state = message;
             scheduler.request_present();
             let present_parameters = scheduler.wait_to_update().await;
-            flatland
-                .present(fuicomposition::PresentArgs {
-                    requested_presentation_time: Some(
-                        present_parameters.requested_presentation_time.into_nanos(),
-                    ),
-                    acquire_fences: None,
-                    release_fences: None,
-                    unsquashable: Some(present_parameters.unsquashable),
-                    ..Default::default()
-                })
-                .unwrap_or(());
+            if let Err(err) = flatland.present(fuicomposition::PresentArgs {
+                requested_presentation_time: Some(
+                    present_parameters.requested_presentation_time.into_nanos(),
+                ),
+                acquire_fences: None,
+                release_fences: None,
+                unsquashable: Some(present_parameters.unsquashable),
+                ..Default::default()
+            }) {
+                log_warn!("Failed to present initial Flatland frame: {err:?}");
+            }
         };
 
         let graphical_presenter = if let Some(incoming_dir) = incoming_dir {
@@ -359,7 +357,7 @@ pub fn start_presentation_loop(
             )
             .await
             .expect("failed to present view")
-            .unwrap_or_else(|e| println!("{:?}", e));
+            .unwrap_or_else(|err| log_error!("GraphicalPresenter::PresentView failed: {err:?}"));
 
         // Start presentation loop to prepare for display updates.
         loop {
@@ -413,12 +411,29 @@ pub fn start_presentation_loop(
                             );
                             return;
                         }
-                        _ => {}
+                        Some(Ok(fuicomposition::FlatlandEvent::_UnknownEvent { ordinal, .. })) => {
+                            log_warn!("Ignoring unknown Flatland event with ordinal {ordinal}");
+                        }
+                        Some(Err(err)) => {
+                            if err.is_closed() {
+                                log_warn!(
+                                    "Flatland event stream closed: {err:?}; exiting listener loop"
+                                );
+                            } else {
+                                log_error!(
+                                    "Flatland event stream error: {err:?}; exiting listener loop"
+                                );
+                            }
+                            return;
+                        }
+                        None => {
+                            log_warn!("Flatland event stream closed; exiting listener loop");
+                            return;
+                        }
                     }
                 }
                 present_parameters = scheduler.wait_to_update().fuse() => {
-                    flatland
-                    .present(fuicomposition::PresentArgs {
+                    if let Err(err) = flatland.present(fuicomposition::PresentArgs {
                         requested_presentation_time: Some(
                             present_parameters.requested_presentation_time.into_nanos(),
                         ),
@@ -426,8 +441,9 @@ pub fn start_presentation_loop(
                         release_fences: None,
                         unsquashable: Some(present_parameters.unsquashable),
                         ..Default::default()
-                    })
-                    .unwrap_or(());
+                    }) {
+                        log_warn!("Failed to present Flatland frame: {err:?}");
+                    }
                 }
             }
         }
