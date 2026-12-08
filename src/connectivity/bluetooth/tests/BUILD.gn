@@ -7,7 +7,6 @@ import("//build/components.gni")
 group("tests") {
   testonly = true
   deps = [
-    "bt-access-integration-tests",
     "bt-bonding-integration:bt-bonding-integration-tests",
     "bt-host-integration:tests",
     "bt-inspect-integration:bt-inspect-integration-tests",

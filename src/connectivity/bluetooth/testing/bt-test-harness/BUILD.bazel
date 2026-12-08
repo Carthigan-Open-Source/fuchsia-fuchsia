@@ -39,6 +39,7 @@ fx_component(
     name = "test-bt-init",
     compiled_manifest = ":test_bt_init_manifest",
     target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/connectivity/bluetooth:__subpackages__"],
     # bazel2gn only unwraps fx_packaged_binary targets defined for a binary in the same package.
     deps = [
         ":test_bt_init_packaged_bin",  # @bazel2gn:path_overwrite://src/connectivity/bluetooth/core/bt-init:bin

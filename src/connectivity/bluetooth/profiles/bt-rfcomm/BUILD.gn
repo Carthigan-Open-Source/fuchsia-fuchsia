@@ -107,6 +107,7 @@ if (is_fuchsia) {
       "//src/connectivity/bluetooth/profiles/tests/bt-hfp-audio-gateway-integration-tests:*",
       "//src/connectivity/bluetooth/profiles/tests/bt-rfcomm-integration-tests:*",
       "//src/connectivity/bluetooth/testing/bt-test-harness:*",
+      "//src/connectivity/bluetooth/tests/bt-access-integration-tests:*",
       "//src/connectivity/bluetooth/tests/bt-manifest-integration-tests:*",
     ]
     deps = [ ":bin" ]

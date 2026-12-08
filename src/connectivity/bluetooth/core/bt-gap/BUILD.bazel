@@ -123,6 +123,7 @@ fx_component(
     visibility = [
         "//src/connectivity/bluetooth/core/bt-init:__pkg__",
         "//src/connectivity/bluetooth/testing/bt-test-harness:__pkg__",
+        "//src/connectivity/bluetooth/tests/bt-access-integration-tests:__pkg__",
         "//src/connectivity/bluetooth/tests/bt-manifest-integration-tests:__pkg__",
     ],
     deps = [":bin_packaged_bin"],
@@ -206,6 +207,9 @@ fx_component(
     testonly = True,
     compiled_manifest = ":test-stash-secure-manifest",
     target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//src/connectivity/bluetooth/tests/bt-access-integration-tests:__pkg__",
+    ],
     deps = [":stash_packaged_bin"],
 )
 
