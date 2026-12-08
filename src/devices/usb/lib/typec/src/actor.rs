@@ -110,6 +110,9 @@ impl<'a, T: Typec> PortActor<'a, T> {
             if let Some(driver) = guard_weak.upgrade() {
                 let mut state = driver.typec().state.lock();
                 if kind.slot_mut(&mut state.runner).take_if_id(id).is_some() {
+                    if matches!(kind, TimerKind::EnableHold) {
+                        state.cancel_enable_hold_on_abort();
+                    }
                     state.wake_if_idle();
                 }
             }
@@ -144,10 +147,6 @@ pub(crate) enum Action {
 }
 
 /// Pending work item in [`RunnerState::queue`], executed in FIFO order on `port.scope`.
-///
-/// An inline [`Action::SetEnabled`]`(true)` `tErrorRecovery` hold runs on the sequential actor and
-/// therefore delays any queued commands behind it (including [`Command::TimerExpired`] for
-/// `DischargeTimeout` or `Vsafe0v`) until `ROLE_CONTROL` is restored.
 pub(crate) enum Command {
     Action { action: Action, wake_lease: Option<zx::EventPair>, reply: oneshot::Sender<Result<()>> },
     TimerExpired { kind: TimerKind, id: u64 },
@@ -160,6 +159,8 @@ pub(crate) enum TimerKind {
     /// `tRpValueChange`); `allow_recovery` permits one `CC_STATUS` resample recovery if
     /// `tCCDebounce` expires on a bus read error.
     Debounce { allow_recovery: bool },
+    /// Remaining `tErrorRecovery` hold before [`PortActor::finish_enable_port`] re-enables CC.
+    EnableHold,
     /// Post-`vSafe0V` noise filter (`vsafe0v_debounce`), keeping an active countdown across
     /// duplicate alerts.
     Vsafe0v,
@@ -167,30 +168,41 @@ pub(crate) enum TimerKind {
     /// across bounces back to `Unattached` and omitting [`PortState::is_busy`]; `allow_retry`
     /// permits re-arming once if disarming fails.
     DischargeTimeout { allow_retry: bool },
+    /// Bounded exponential backoff retrying failed `Unattached` `ROLE_CONTROL` or
+    /// `Look4Connection` writes without holding a wake lease across the backoff window.
+    DetectionRetry { attempt: u8 },
 }
 
 impl TimerKind {
     fn slot(self, runner: &RunnerState) -> &TimerSlot {
         match self {
             Self::Debounce { .. } => &runner.timer,
+            Self::EnableHold => &runner.enable_hold_timer,
             Self::Vsafe0v => &runner.vsafe0v_timer,
             Self::DischargeTimeout { .. } => &runner.discharge_timer,
+            Self::DetectionRetry { .. } => &runner.detection_retry_timer,
         }
     }
 
     fn slot_mut(self, runner: &mut RunnerState) -> &mut TimerSlot {
         match self {
             Self::Debounce { .. } => &mut runner.timer,
+            Self::EnableHold => &mut runner.enable_hold_timer,
             Self::Vsafe0v => &mut runner.vsafe0v_timer,
             Self::DischargeTimeout { .. } => &mut runner.discharge_timer,
+            Self::DetectionRetry { .. } => &mut runner.detection_retry_timer,
         }
     }
 
     fn can_fire(self, state: &PortState) -> bool {
         match self {
             Self::Debounce { .. } => !state.machine.is_disabled(),
+            Self::EnableHold => {
+                state.machine.is_disabled() && state.runner.pending_enable_until.is_some()
+            }
             Self::Vsafe0v => state.can_disarm_vsafe0v(),
             Self::DischargeTimeout { .. } => state.runner.hw.vbus_discharge.is_enabled(),
+            Self::DetectionRetry { .. } => state.can_retry_detection(),
         }
     }
 
@@ -202,20 +214,33 @@ impl TimerKind {
             Self::Debounce { .. } => state.machine.debounce_timer().map(|kind| match kind {
                 DebounceTimer::CcAttach => config.cc_debounce,
                 DebounceTimer::SnkExit => config.pd_debounce,
-                DebounceTimer::SrcDisconnect => config.src_disconnect,
+                DebounceTimer::SrcDisconnect => {
+                    if state.machine.cc_status.looking4connection {
+                        config.src_disconnect.max(crate::port::APPLY_RC_SETTLE_FLOOR)
+                    } else {
+                        config.src_disconnect
+                    }
+                }
                 DebounceTimer::RpValueChange => config.rp_value_change,
+            }),
+            Self::EnableHold => state.runner.pending_enable_until.map(|until| {
+                let now = fasync::BootInstant::now().into_zx();
+                zx::BootDuration::from_nanos(
+                    until.into_zx().into_nanos().saturating_sub(now.into_nanos()).max(0),
+                )
             }),
             Self::Vsafe0v => Some(config.vsafe0v_debounce),
             Self::DischargeTimeout { .. } => (config.discharge_timeout
                 != zx::BootDuration::INFINITE)
                 .then_some(config.discharge_timeout),
+            Self::DetectionRetry { attempt } => config.detection_retry.delay_for_attempt(attempt),
         }
     }
 
     /// Whether arming `self` replaces an already-running timer (`true`) or preserves its
     /// countdown (`false`).
     const fn replaces_existing(self) -> bool {
-        matches!(self, Self::Debounce { .. })
+        matches!(self, Self::Debounce { .. } | Self::EnableHold | Self::DetectionRetry { .. })
     }
 }
 
@@ -309,39 +334,42 @@ pub(crate) async fn run_command<T: Typec>(
     res
 }
 
+pub(crate) type CommandReplies = Vec<(oneshot::Sender<Result<()>>, Result<()>)>;
+
 /// Executes a single queued [`Command`] on this actor turn under its wake lease, returning the
-/// caller's reply channel and result when `cmd` came from [`run_command`].
-async fn execute_command<T: Typec>(
-    driver: &Arc<T>,
-    cmd: Command,
-) -> Option<(oneshot::Sender<Result<()>>, Result<()>)> {
+/// caller reply channels and results ready to send once the actor settles.
+async fn execute_command<T: Typec>(driver: &Arc<T>, cmd: Command) -> CommandReplies {
     match cmd {
         Command::Action { action, wake_lease, reply } => {
             let actor = PortActor { driver, wake_lease: wake_lease.as_ref() };
-            let res = match action {
-                Action::CcStatus(mode) => actor.handle_cc_status(mode).await,
-                Action::VbusChange => actor.handle_vbus_change().await,
-                Action::RefreshRoleControl => actor.handle_refresh_role_control().await,
-                Action::SetEnabled(true) => actor.enable_port().await,
-                Action::SetEnabled(false) => actor.disable_port().await,
-                Action::RecoverFromReset => actor.recover_from_reset().await,
+            let replies = match action {
+                Action::CcStatus(mode) => vec![(reply, actor.handle_cc_status(mode).await)],
+                Action::VbusChange => vec![(reply, actor.handle_vbus_change().await)],
+                Action::RefreshRoleControl => {
+                    return vec![(reply, actor.handle_refresh_role_control().await)];
+                }
+                Action::SetEnabled(true) => actor.enable_port(reply).await,
+                Action::SetEnabled(false) => actor.disable_port(reply).await,
+                Action::RecoverFromReset => vec![(reply, actor.recover_from_reset().await)],
             };
-            Some((reply, res))
+            actor.maybe_arm_detection_retry();
+            replies
         }
         Command::TimerExpired { kind, id } => {
             let (wake_lease, debounce_timer) = {
                 let mut state = driver.typec().state.lock();
                 let Some(wake_lease) = kind.slot_mut(&mut state.runner).take_if_id(id) else {
-                    return None;
+                    return Vec::new();
                 };
                 if !kind.can_fire(&state) {
-                    return None;
+                    return Vec::new();
                 }
                 (wake_lease, state.machine.debounce_timer())
             };
             let actor = PortActor { driver, wake_lease: wake_lease.as_ref() };
-            actor.handle_timer_expired(kind, debounce_timer).await;
-            None
+            let replies = actor.handle_timer_expired(kind, debounce_timer).await;
+            actor.maybe_arm_detection_retry();
+            replies
         }
     }
 }
@@ -360,12 +388,12 @@ async fn run_actor<T: Typec>(weak: Weak<T>, scope_guard: Defer<impl FnOnce()>) {
             scope_guard.defuse();
             return;
         };
-        let reply = execute_command(&driver, cmd).await;
+        let replies = execute_command(&driver, cmd).await;
         // Pop the next queued command, or retire `actor_running` and wake idle waiters before
         // replying so `wait_for_debounce()` observes an idle port as soon as a caller resolves.
         next_cmd = driver.typec().state.lock().pop_or_retire_actor();
         drop(driver);
-        if let Some((reply, res)) = reply {
+        for (reply, res) in replies {
             // Receiver dropped if the caller cancelled its `run_command` future.
             let _ = reply.send(res);
         }
@@ -447,9 +475,14 @@ fn capture_debounce_gate(
     port: &TypecPort,
     kind: TimerKind,
 ) -> Option<Arc<futures::lock::Mutex<()>>> {
-    (!matches!(kind, TimerKind::DischargeTimeout { .. }))
-        .then(|| port.debounce_gate.get().cloned())
-        .flatten()
+    (!matches!(
+        kind,
+        TimerKind::DischargeTimeout { .. }
+            | TimerKind::EnableHold
+            | TimerKind::DetectionRetry { .. }
+    ))
+    .then(|| port.debounce_gate.get().cloned())
+    .flatten()
 }
 
 #[cfg(test)]

@@ -113,6 +113,40 @@ impl RoleControl {
         cc1: CcTermination::Rp,
         cc2: CcTermination::Rp,
     };
+
+    /// Returns the static terminations for a connection resolved as `role` (`DRP = 0`:
+    /// single-pin `Rd/Open` or `Open/Rd` when `sink_pin` is `Some` for standard Sink attachment,
+    /// `Rd/Rd` when `sink_pin` is `None` for `DebugAccessory.SNK` or dual-pin probing, and `Rp/Rp`
+    /// for Source at the same `rp_value`). Committed after `tCCDebounce` on attach (TCPCI Rev 2.0
+    /// Ver 1.3 Figure 4-24).
+    pub(crate) const fn resolved(self, role: PowerRole, sink_pin: Option<Orientation>) -> Self {
+        match (role, sink_pin) {
+            (PowerRole::Sink, Some(Orientation::Normal)) => Self {
+                drp: false,
+                rp_value: self.rp_value,
+                cc1: CcTermination::Rd,
+                cc2: CcTermination::Open,
+            },
+            (PowerRole::Sink, Some(Orientation::Reverse)) => Self {
+                drp: false,
+                rp_value: self.rp_value,
+                cc1: CcTermination::Open,
+                cc2: CcTermination::Rd,
+            },
+            (PowerRole::Sink, _) => Self {
+                drp: false,
+                rp_value: self.rp_value,
+                cc1: CcTermination::Rd,
+                cc2: CcTermination::Rd,
+            },
+            (PowerRole::Source, _) => Self {
+                drp: false,
+                rp_value: self.rp_value,
+                cc1: CcTermination::Rp,
+                cc2: CcTermination::Rp,
+            },
+        }
+    }
 }
 
 impl fmt::Display for RoleControl {
@@ -296,6 +330,15 @@ impl CcStatus {
     pub(crate) const fn is_ra_ra(self) -> bool {
         !self.looking4connection
             && matches!((self.cc1, self.cc2), (CcPinState::SrcRa, CcPinState::SrcRa))
+    }
+
+    /// Returns `true` when `SNK.Rp` is present on exactly one CC pin (a standard Source partner).
+    pub(crate) const fn rp_on_one_pin(self) -> bool {
+        !self.looking4connection
+            && matches!(
+                (self.cc1.is_sink_rp(), self.cc2.is_sink_rp()),
+                (true, false) | (false, true)
+            )
     }
 
     /// Returns `true` if `self` and `other` resolve to the same [`PowerRole`] and the exact same

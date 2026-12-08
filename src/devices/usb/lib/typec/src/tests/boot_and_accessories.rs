@@ -37,16 +37,17 @@ async fn test_boot_sync_initial_state() {
     assert_eq!(tcpc.typec_state(), TypecState::UnattachedSnk);
 
     // If the partner unplugs (`Open`, `Looking4Connection == 0`) before `sync_initial_state`
-    // runs, `on_unattached()` re-arms DRP toggling.
+    // runs, `sync_initial_state` re-arms DRP toggling.
     tcpc.set_cc(snk_dbg);
+    tcpc.toggling.store(false, Ordering::SeqCst);
     assert_eq!(tcpc.sample_attachable_role().await.unwrap(), Some(PowerRole::Sink));
-    assert!(!tcpc.drp_toggling.load(Ordering::SeqCst));
+    assert!(!tcpc.toggling.load(Ordering::SeqCst));
     tcpc.set_cc(open);
     let before_unplug_boot = tcpc.unattached_count.load(Ordering::SeqCst);
     tcpc.sync_initial_state(None).await.unwrap();
     assert_eq!(tcpc.typec_state(), TypecState::UnattachedSnk);
     assert_eq!(tcpc.unattached_count.load(Ordering::SeqCst), before_unplug_boot + 1);
-    assert!(tcpc.drp_toggling.load(Ordering::SeqCst));
+    assert!(tcpc.toggling.load(Ordering::SeqCst));
 
     // Calling `sync_initial_state` in `AttachWait.SNK` when CC has gone `Open` debounces
     // `tPDDebounce` exit to `Unattached` and invokes `on_unattached()`.
@@ -316,6 +317,7 @@ async fn test_opt_in_sink_debug_and_unsupported_accessories() {
     let open = CcStatus::default();
     let snk_cc1 = CcStatus::new(CcPinState::SnkDefault, CcPinState::Open);
     let snk_dbg = CcStatus::new(CcPinState::SnkPower3_0, CcPinState::SnkDefault);
+    let src_cc1 = CcStatus::new(CcPinState::SrcRd, CcPinState::Open);
     let src_dbg = CcStatus::new(CcPinState::SrcRd, CcPinState::SrcRd);
     let audio_ra_ra = CcStatus::new(CcPinState::SrcRa, CcPinState::SrcRa);
 
@@ -341,19 +343,21 @@ async fn test_opt_in_sink_debug_and_unsupported_accessories() {
     assert_eq!(default_tcpc.orientation(), None);
     assert!(default_tcpc.events.lock().is_empty());
 
-    // Role change during `tCCDebounce` from `snk_cc1` to `audio_ra_ra` switches to and holds
-    // `AttachWait.SRC`.
+    // Transition during `tCCDebounce` in `AttachWait.SRC` from `src_cc1` to `audio_ra_ra` cancels
+    // the attach debounce and holds `AttachWait.SRC` without going through `Unattached`.
     default_tcpc.set_cc(open);
     default_tcpc.handle_cc_status(None).await.unwrap();
     default_tcpc.wait_for_debounce().await;
     default_tcpc.events.lock().clear();
+    let before_unattached = default_tcpc.unattached_count.load(Ordering::SeqCst);
     let gate = default_tcpc.port.debounce_gate().lock().await;
-    default_tcpc.set_cc(snk_cc1);
+    default_tcpc.set_cc(src_cc1);
     default_tcpc.handle_cc_status(None).await.unwrap();
     default_tcpc.set_cc(audio_ra_ra);
     drop(gate);
     default_tcpc.wait_for_debounce().await;
     assert_eq!(default_tcpc.typec_state(), TypecState::AttachWaitSrc);
+    assert_eq!(default_tcpc.unattached_count.load(Ordering::SeqCst), before_unattached);
     assert!(default_tcpc.events.lock().is_empty());
     default_tcpc.reset_to_disconnected();
     default_tcpc.events.lock().clear();
@@ -374,8 +378,6 @@ async fn test_opt_in_sink_debug_and_unsupported_accessories() {
     assert_eq!(*default_tcpc.events.lock(), vec!["attached:Sink:lease=false"]);
     default_tcpc.reset_to_disconnected();
     default_tcpc.events.lock().clear();
-    default_tcpc.set_cc(snk_dbg);
-    default_tcpc.handle_cc_status(None).await.unwrap();
 
     // `src_dbg` (`Rd/Rd`) and `audio_ra_ra` (`Ra/Ra`) hold `AttachWait.SRC` without sourcing VBUS.
     default_tcpc.set_cc(src_dbg);

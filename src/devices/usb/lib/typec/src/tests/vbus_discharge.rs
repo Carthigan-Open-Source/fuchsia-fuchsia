@@ -481,6 +481,10 @@ async fn test_source_attach_requires_closed_sink_path() {
     tcpc.set_cc(SRC_CC1);
     tcpc.handle_cc_status(None).await.unwrap();
     tcpc.wait_for_debounce().await;
+    // Leaving `AttachWait.SNK` (`STATIC_RD`) enters `Unattached.SRC` and starts DRP toggling so
+    // the TCPC then reports `SRC_CC1` on the next alert.
+    tcpc.handle_cc_status(None).await.unwrap();
+    tcpc.wait_for_debounce().await;
     assert_eq!(tcpc.typec_state(), TypecState::AttachWaitSrc);
     assert!(tcpc.port.state.lock().machine.is_partner_held());
     assert!(tcpc.sink_writes.lock().is_empty());
@@ -1945,6 +1949,8 @@ async fn test_write_vbus_sink_unsupported_and_stuck_open() {
     tcpc.set_vsafe0v(true);
     tcpc.set_cc(SRC_CC1);
     tcpc.handle_vbus_change(None).await.unwrap();
+    // Exiting `Attached.SNK` (`STATIC_RD`) starts DRP toggling so the TCPC then reports `SRC_CC1`.
+    tcpc.handle_cc_status(None).await.unwrap();
     tcpc.wait_for_debounce().await;
     assert_eq!(tcpc.typec_state(), TypecState::AttachedSrc);
     assert!(tcpc.sink_writes.lock().is_empty());
@@ -1964,6 +1970,7 @@ async fn test_write_vbus_sink_unsupported_and_stuck_open() {
     tcpc.set_vsafe0v(true);
     tcpc.set_cc(SRC_CC1);
     tcpc.handle_vbus_change(None).await.unwrap();
+    tcpc.handle_cc_status(None).await.unwrap();
     tcpc.wait_for_debounce().await;
     assert_eq!(tcpc.typec_state(), TypecState::AttachWaitSrc);
     assert!(tcpc.port.state.lock().machine.is_partner_held());

@@ -2,6 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+//! Inspect diagnostic, port configuration, and `ROLE_CONTROL` refresh tests.
+
 use super::*;
 
 /// Verifies that Inspect records the `Rp` level the attached Source advertises only while attached
@@ -42,6 +44,7 @@ async fn test_inspect_sink_rp_level() {
     tcpc.set_cc(src_cc1);
     tcpc.set_vbus_present(false);
     tcpc.handle_vbus_change(None).await.unwrap();
+    tcpc.handle_cc_status(None).await.unwrap();
     tcpc.wait_for_debounce().await;
     assert_eq!(tcpc.sink_rp_level(), None);
     let inspector = fuchsia_inspect::Inspector::default();
@@ -60,10 +63,12 @@ async fn test_inspect_sink_rp_level() {
         vbus_discharge_armed: false,
         vbus_sink_enabled: false,
         role_control_synced: true,
-        role_control: "unknown",
+        role_control: "Rp/Rp",
         pending_timer: "none",
+        detection_pending: false,
         rp_change_count: 0u64,
         sink_attach_failure_count: 0u64,
+        sink_role_commit_failure_count: 0u64,
         source_attach_failure_count: 0u64,
         disable_failure_count: 0u64,
         enable_failure_count: 0u64,
@@ -109,6 +114,61 @@ async fn test_inspect_sink_session() {
     });
 }
 
+/// Verifies that Inspect exports `port_type: "sink"`, `pending_timer` `"cc_attach"` and
+/// `"disconnect"`, and `role_control: "open"`, and that a non-duplicable wake lease does not abort
+/// command execution.
+#[fuchsia::test(logging = false)]
+async fn test_inspect_pending_timers_port_types_and_non_duplicable_lease() {
+    let scope = fasync::Scope::new();
+
+    let sink_tcpc = unattached_tcpc(&scope, PortType::Sink).await;
+    assert_data_tree!(inspect_snapshot(sink_tcpc.as_ref()), root: contains {
+        port_type: "sink",
+        role_control: "Rd/Rd",
+    });
+
+    let tcpc = unattached_tcpc(&scope, PortType::Drp).await;
+    let gate = tcpc.port.debounce_gate().lock().await;
+    let (lease, _peer) = zx::EventPair::create();
+    let no_dup = lease.replace_handle(zx::Rights::TRANSFER).unwrap();
+    tcpc.set_cc(SNK_CC1);
+    tcpc.handle_cc_status(Some(no_dup)).await.unwrap();
+    assert_data_tree!(inspect_snapshot(tcpc.as_ref()), root: contains {
+        typec_state: "AttachWait.SNK",
+        active_debounce_direction: "attach",
+        pending_timer: "cc_attach",
+    });
+    drop(gate);
+    tcpc.wait_for_debounce().await;
+
+    tcpc.set_cc(OPEN);
+    tcpc.handle_vbus_change(None).await.unwrap();
+    tcpc.wait_for_debounce().await;
+    settle_cc(&tcpc, SRC_CC1).await;
+
+    let gate = tcpc.port.debounce_gate().lock().await;
+    tcpc.set_cc(OPEN);
+    tcpc.handle_cc_status(None).await.unwrap();
+    assert_data_tree!(inspect_snapshot(tcpc.as_ref()), root: contains {
+        typec_state: "Attached.SRC",
+        active_debounce_direction: "disconnect",
+        pending_timer: "disconnect",
+    });
+    drop(gate);
+    tcpc.wait_for_debounce().await;
+
+    settle_cc(&tcpc, CcStatus::new(CcPinState::SrcRa, CcPinState::SrcRa)).await;
+    assert_data_tree!(inspect_snapshot(tcpc.as_ref()), root: contains {
+        typec_state: "AttachWait.SRC",
+    });
+
+    tcpc.set_enabled(false, None).await.unwrap();
+    assert_data_tree!(inspect_snapshot(tcpc.as_ref()), root: contains {
+        typec_state: "Disabled",
+        role_control: "open",
+    });
+}
+
 /// Verifies that `TypecPort` configures default debounce durations, read-only status queries, and
 /// default `Typec` trait hooks.
 #[fuchsia::test]
@@ -122,8 +182,8 @@ async fn test_port_config_and_minimal_trait_impl() {
     assert_eq!(default_port.config.error_recovery, DEFAULT_T_ERROR_RECOVERY);
     assert_eq!(default_port.config.discharge_timeout, DEFAULT_DISCHARGE_TIMEOUT);
     assert_eq!(default_port.config.rp_value_change, DEFAULT_T_RP_VALUE_CHANGE);
+    assert_eq!(default_port.config.detection_retry, DEFAULT_DETECTION_RETRY);
     assert!(!default_port.state.lock().machine.sink_debug_accessory_mode);
-    assert_eq!(default_port.state.lock().machine.port_type, PortType::Sink);
 
     const CUSTOM_SRC_DISCONNECT_DEBOUNCE: zx::BootDuration = zx::BootDuration::from_millis(5);
     const CUSTOM_VSAFE0V_DEBOUNCE: zx::BootDuration = zx::BootDuration::from_millis(15);
@@ -134,6 +194,7 @@ async fn test_port_config_and_minimal_trait_impl() {
         .with_src_disconnect(CUSTOM_SRC_DISCONNECT_DEBOUNCE)
         .with_vsafe0v_debounce(CUSTOM_VSAFE0V_DEBOUNCE)
         .with_discharge_timeout(CUSTOM_DISCHARGE_TIMEOUT)
+        .with_detection_retry(RecoveryConfig::DISABLED)
         .with_error_recovery(zx::BootDuration::ZERO)
         .with_rp_value_change(zx::BootDuration::ZERO)
         .with_sink_debug_accessory_mode(true);
@@ -142,11 +203,14 @@ async fn test_port_config_and_minimal_trait_impl() {
     assert_eq!(custom_port.config.src_disconnect, CUSTOM_SRC_DISCONNECT_DEBOUNCE);
     assert_eq!(custom_port.config.vsafe0v_debounce, CUSTOM_VSAFE0V_DEBOUNCE);
     assert_eq!(custom_port.config.discharge_timeout, CUSTOM_DISCHARGE_TIMEOUT);
+    assert_eq!(custom_port.config.detection_retry, RecoveryConfig::DISABLED);
     assert_eq!(custom_port.config.error_recovery, zx::BootDuration::ZERO);
     assert_eq!(custom_port.config.rp_value_change, zx::BootDuration::ZERO);
     assert!(custom_port.state.lock().machine.sink_debug_accessory_mode);
     assert!(format!("{default_port:?}").contains("TypecPort"));
-    assert!(format!("{default_port:?}").contains("port_type"));
+    assert!(format!("{default_port:?}").contains("role_control_synced"));
+    assert!(format!("{default_port:?}").contains("detection_pending: false"));
+    assert!(format!("{default_port:?}").contains("detection_retry"));
     {
         // Format from another thread: a same-thread `try_lock` while holding the lock is reported
         // as a lock cycle when `fuchsia_sync` lock-cycle detection is enabled (debug builds).
@@ -175,10 +239,12 @@ async fn test_port_config_and_minimal_trait_impl() {
         vbus_discharge_armed: false,
         vbus_sink_enabled: false,
         role_control_synced: true,
-        role_control: "unknown",
         pending_timer: "none",
+        role_control: "unknown",
+        detection_pending: false,
         rp_change_count: 0u64,
         sink_attach_failure_count: 0u64,
+        sink_role_commit_failure_count: 0u64,
         source_attach_failure_count: 0u64,
         disable_failure_count: 0u64,
         enable_failure_count: 0u64,
@@ -187,6 +253,7 @@ async fn test_port_config_and_minimal_trait_impl() {
     });
 
     assert_eq!(tcpc.cc_status(), CcStatus::default());
+    assert_eq!(tcpc.role_control(), None);
     assert!(!tcpc.is_connected());
     assert!(!tcpc.typec_state().is_sourcing_vbus());
     assert_eq!(tcpc.attached_power_role(), None);
@@ -196,6 +263,7 @@ async fn test_port_config_and_minimal_trait_impl() {
     assert!(!tcpc.is_vbus_safe0v().await.unwrap());
     assert!(tcpc.is_vbus_present().await.unwrap());
     assert!(!tcpc.is_busy());
+    assert!(!tcpc.is_detection_pending());
     assert_eq!(tcpc.active_debounce_direction(), None);
     assert_eq!(tcpc.port.state.lock().machine.telemetry.last_updated_time, zx::BootInstant::ZERO);
     assert_eq!(tcpc.sample_attachable_role().await.unwrap(), Some(PowerRole::Sink));
@@ -218,7 +286,9 @@ async fn test_port_config_and_minimal_trait_impl() {
     assert!(minimal.write_role_control(RoleControl::FORCE_OPEN).await.is_err());
     minimal.refresh_role_control().await.unwrap();
     assert_eq!(minimal.role_control(), None);
+    minimal.look_for_connection().await.unwrap();
     assert_eq!(minimal.port_type(), PortType::Sink);
+    assert_eq!(PortType::Drp.role_control(), RoleControl::DRP_RD);
     let minimal_inspector = fuchsia_inspect::Inspector::default();
     minimal.record_typec_inspect(minimal_inspector.root());
     assert_data_tree!(minimal_inspector, root: contains { port_type: "sink" });
@@ -312,8 +382,8 @@ async fn test_role_control_tracks_enable_and_reset_recovery() {
 
     tcpc.fail_role_write.store(false, Ordering::SeqCst);
     tcpc.set_enabled(true, None).await.unwrap();
-    assert_eq!(tcpc.role_control(), Some(RoleControl::STATIC_RD));
-    assert_data_tree!(inspect_snapshot(tcpc.as_ref()), root: contains { role_control: "Rd/Rd" });
+    assert_eq!(tcpc.role_control(), Some(RoleControl::DRP_RD));
+    assert_data_tree!(inspect_snapshot(tcpc.as_ref()), root: contains { role_control: "DRP Rd" });
 
     // A read-only refresh after a failed reset recovery adopts hardware ROLE_CONTROL without
     // clearing `!is_role_control_synced()`.
@@ -337,7 +407,8 @@ async fn test_role_control_tracks_enable_and_reset_recovery() {
 }
 
 /// Verifies that `sync_initial_state` automatically reads `ROLE_CONTROL` once when still `None`,
-/// propagates read errors before attaching, and skips re-reading once populated.
+/// propagates read errors before attaching, commits `DRP = 0` when adopting a DRP bootloader role
+/// on boot attach, and skips re-reading once populated.
 #[fuchsia::test(logging = false)]
 async fn test_sync_initial_state_auto_refreshes_role_control() {
     const BOOTLOADER_ROLE: RoleControl = RoleControl::DRP_RP;
@@ -352,12 +423,12 @@ async fn test_sync_initial_state_auto_refreshes_role_control() {
 
     tcpc.sync_initial_state(None).await.unwrap();
     assert_eq!(tcpc.typec_state(), TypecState::AttachedSnk);
-    assert_eq!(tcpc.role_control(), Some(BOOTLOADER_ROLE));
-    assert!(tcpc.role_writes.lock().is_empty());
-    assert_data_tree!(inspect_snapshot(tcpc.as_ref()), root: contains { role_control: "DRP Rp" });
+    assert_eq!(tcpc.role_control(), Some(SINK_CC1_RD));
+    assert_eq!(*tcpc.role_writes.lock(), vec![SINK_CC1_RD]);
+    assert_data_tree!(inspect_snapshot(tcpc.as_ref()), root: contains { role_control: "Rd/Open" });
 
     *tcpc.hw_role.lock() = Some(RoleControl::FORCE_OPEN);
     tcpc.fail_role_read_once.store(true, Ordering::SeqCst);
     tcpc.sync_initial_state(None).await.unwrap();
-    assert_eq!(tcpc.role_control(), Some(BOOTLOADER_ROLE));
+    assert_eq!(tcpc.role_control(), Some(SINK_CC1_RD));
 }

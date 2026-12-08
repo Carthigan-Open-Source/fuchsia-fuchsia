@@ -10,14 +10,15 @@ mod disconnect;
 mod enable;
 mod fixture;
 mod inspect;
+mod source;
 mod spec;
 mod vbus;
 mod vbus_discharge;
 
 pub(in crate::tests) use crate::port::{
-    DEFAULT_DISCHARGE_TIMEOUT, DEFAULT_T_CC_DEBOUNCE, DEFAULT_T_ERROR_RECOVERY,
-    DEFAULT_T_PD_DEBOUNCE, DEFAULT_T_RP_VALUE_CHANGE, DEFAULT_T_SRC_DISCONNECT,
-    DEFAULT_VSAFE0V_DEBOUNCE,
+    DEFAULT_DETECTION_RETRY, DEFAULT_DISCHARGE_TIMEOUT, DEFAULT_T_CC_DEBOUNCE,
+    DEFAULT_T_ERROR_RECOVERY, DEFAULT_T_PD_DEBOUNCE, DEFAULT_T_RP_VALUE_CHANGE,
+    DEFAULT_T_SRC_DISCONNECT, DEFAULT_VSAFE0V_DEBOUNCE,
 };
 pub(in crate::tests) use crate::power::PowerPathState;
 pub(in crate::tests) use crate::*;

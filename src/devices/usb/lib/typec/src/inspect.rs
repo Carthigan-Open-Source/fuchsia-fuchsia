@@ -22,8 +22,10 @@ const INSPECTOR_PROP_VBUS_SINK_ENABLED: &str = "vbus_sink_enabled";
 const INSPECTOR_PROP_ROLE_CONTROL_SYNCED: &str = "role_control_synced";
 const INSPECTOR_PROP_ROLE_CONTROL: &str = "role_control";
 const INSPECTOR_PROP_PENDING_TIMER: &str = "pending_timer";
+const INSPECTOR_PROP_DETECTION_PENDING: &str = "detection_pending";
 const INSPECTOR_PROP_RP_CHANGE_COUNT: &str = "rp_change_count";
 const INSPECTOR_PROP_SINK_ATTACH_FAILURE_COUNT: &str = "sink_attach_failure_count";
+const INSPECTOR_PROP_SINK_ROLE_COMMIT_FAILURE_COUNT: &str = "sink_role_commit_failure_count";
 const INSPECTOR_PROP_SOURCE_ATTACH_FAILURE_COUNT: &str = "source_attach_failure_count";
 const INSPECTOR_PROP_DISABLE_FAILURE_COUNT: &str = "disable_failure_count";
 const INSPECTOR_PROP_ENABLE_FAILURE_COUNT: &str = "enable_failure_count";
@@ -55,12 +57,16 @@ pub(crate) fn record(port: &TypecPort, node: &fuchsia_inspect::Node) {
         state.runner.hw.vbus_discharge.is_enabled(),
     );
     node.record_bool(INSPECTOR_PROP_VBUS_SINK_ENABLED, state.runner.hw.vbus_sink.is_enabled());
-    node.record_bool(INSPECTOR_PROP_ROLE_CONTROL_SYNCED, state.runner.hw.role_control_synced);
+    node.record_bool(
+        INSPECTOR_PROP_ROLE_CONTROL_SYNCED,
+        state.runner.hw.role_sync.is_role_synced(),
+    );
     match state.runner.hw.role_control {
         Some(rc) => node.record_string(INSPECTOR_PROP_ROLE_CONTROL, rc.to_string()),
         None => node.record_string(INSPECTOR_PROP_ROLE_CONTROL, "unknown"),
     }
     node.record_string(INSPECTOR_PROP_PENDING_TIMER, state.pending_timer());
+    node.record_bool(INSPECTOR_PROP_DETECTION_PENDING, state.is_detection_pending());
     let telemetry = &machine.telemetry;
     for (name, count) in [
         (INSPECTOR_PROP_ATTACH_COUNT, telemetry.attach_count),
@@ -68,6 +74,7 @@ pub(crate) fn record(port: &TypecPort, node: &fuchsia_inspect::Node) {
         (INSPECTOR_PROP_DEBOUNCE_CANCELLED_COUNT, telemetry.debounce_cancelled_count),
         (INSPECTOR_PROP_RP_CHANGE_COUNT, telemetry.rp_change_count),
         (INSPECTOR_PROP_SINK_ATTACH_FAILURE_COUNT, telemetry.sink_attach_failure_count),
+        (INSPECTOR_PROP_SINK_ROLE_COMMIT_FAILURE_COUNT, telemetry.sink_role_commit_failure_count),
         (INSPECTOR_PROP_SOURCE_ATTACH_FAILURE_COUNT, telemetry.source_attach_failure_count),
         (INSPECTOR_PROP_DISABLE_FAILURE_COUNT, telemetry.disable_failure_count),
         (INSPECTOR_PROP_ENABLE_FAILURE_COUNT, telemetry.enable_failure_count),

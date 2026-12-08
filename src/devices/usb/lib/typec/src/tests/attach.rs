@@ -13,6 +13,7 @@ async fn test_attach_debounce_cancellation_and_pin_swap() {
     let open = CcStatus::default();
     let snk_cc1 = CcStatus::new(CcPinState::SnkDefault, CcPinState::Open);
     let snk_cc2 = CcStatus::new(CcPinState::Open, CcPinState::SnkDefault);
+    let src_cc1 = CcStatus::new(CcPinState::SrcRd, CcPinState::Open);
     let src = CcStatus::new(CcPinState::SrcRa, CcPinState::SrcRd);
 
     let tcpc = FakeTcpc::new(&scope, open_looking);
@@ -27,12 +28,12 @@ async fn test_attach_debounce_cancellation_and_pin_swap() {
     assert_eq!(tcpc.port.state.lock().machine.telemetry.last_updated_time, before_ts);
     assert!(!tcpc.is_busy());
 
-    tcpc.drp_toggling.store(false, Ordering::SeqCst);
+    tcpc.toggling.store(false, Ordering::SeqCst);
     tcpc.set_cc(open);
     tcpc.handle_cc_status(None).await.unwrap();
     assert_eq!(tcpc.typec_state(), TypecState::UnattachedSnk);
     assert_eq!(tcpc.unattached_count.load(Ordering::SeqCst), before_unattached + 1);
-    assert!(tcpc.drp_toggling.load(Ordering::SeqCst));
+    assert!(tcpc.toggling.load(Ordering::SeqCst));
     assert_eq!(tcpc.port.state.lock().machine.telemetry.last_updated_time, before_ts);
     assert!(!tcpc.is_busy());
 
@@ -63,17 +64,21 @@ async fn test_attach_debounce_cancellation_and_pin_swap() {
     assert!(!tcpc.is_connected());
     assert!(tcpc.typec_state().is_unattached());
 
-    // 3. Role change (`Snk -> Src`) during `tCCDebounce` without an IRQ restarts `AttachWait`
-    // in-place for the new role.
+    // 3. Active CC pin change (`CC1 -> CC2`) during `tCCDebounce` without an IRQ restarts
+    // `AttachWait.SRC` in-place without going through `Unattached`.
+    tcpc.events.lock().clear();
+    let before_unattached = tcpc.unattached_count.load(Ordering::SeqCst);
     let gate = tcpc.port.debounce_gate().lock().await;
-    tcpc.set_cc(snk_cc1);
+    tcpc.set_cc(src_cc1);
     tcpc.handle_cc_status(None).await.unwrap();
     tcpc.set_cc(src);
     drop(gate);
     tcpc.wait_for_debounce().await;
+    assert_eq!(tcpc.unattached_count.load(Ordering::SeqCst), before_unattached);
     assert!(tcpc.is_connected());
     assert!(tcpc.typec_state().is_sourcing_vbus());
     assert_eq!(tcpc.typec_state(), TypecState::AttachedSrc);
+    assert_eq!(*tcpc.events.lock(), vec!["attached:Source:lease=false"]);
     let inspector = fuchsia_inspect::Inspector::default();
     tcpc.record_typec_inspect(inspector.root());
     assert_data_tree!(inspector, root: contains {

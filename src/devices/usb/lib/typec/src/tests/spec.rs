@@ -745,7 +745,7 @@ fn test_disabled_state_spec_obligations_per_4_5_2_2_1() {
     h.advance(zx::BootDuration::ZERO);
     assert!(!h.tcpc.is_disabled());
     assert_eq!(h.tcpc.typec_state(), TypecState::UnattachedSnk);
-    assert_eq!(*h.tcpc.hw_role.lock(), Some(RoleControl::STATIC_RD));
+    assert_eq!(*h.tcpc.hw_role.lock(), Some(RoleControl::DRP_RD));
 
     h.cc_alert(SRC_CC1, None).unwrap();
     assert_eq!(h.tcpc.typec_state(), TypecState::AttachedSrc);
@@ -770,28 +770,32 @@ fn test_disabled_state_spec_obligations_per_4_5_2_2_1() {
     assert_matches!(h.exec.run_until_stalled(&mut enable), Poll::Ready(Ok(())));
     h.advance(zx::BootDuration::ZERO);
     assert!(!h.tcpc.is_disabled());
-    assert_eq!(*h.tcpc.hw_role.lock(), Some(RoleControl::STATIC_RD));
+    assert_eq!(*h.tcpc.hw_role.lock(), Some(RESOLVED_SRC));
     assert_eq!(h.tcpc.typec_state(), TypecState::AttachedSrc);
     h.cancel_scope();
 }
 
-/// Verifies that a DRP leaving `AttachWait.SNK` on `SNK.Open` enters `Unattached.SRC` (R2.5
-/// §4.5.2.2.4.2), while a Sink-only port returns to `Unattached.SNK`.
+/// Verifies that a DRP leaving `AttachWait.SNK` on `SNK.Open` enters `Unattached.SRC`, seeding
+/// its toggle with `Rp` (R2.5 §4.5.2.2.4.2), while a Sink-only port returns to `Unattached.SNK`.
 #[fuchsia::test]
 async fn test_attach_wait_snk_exit_enters_unattached_src_for_drp() {
     let scope = fasync::Scope::new();
-    for (port_type, state) in
-        [(PortType::Drp, TypecState::UnattachedSrc), (PortType::Sink, TypecState::UnattachedSnk)]
-    {
+    for (port_type, state, seed) in [
+        (PortType::Drp, TypecState::UnattachedSrc, RoleControl::DRP_RP),
+        (PortType::Sink, TypecState::UnattachedSnk, RoleControl::STATIC_RD),
+    ] {
         let tcpc = unattached_tcpc(&scope, port_type).await;
         let gate = tcpc.port.debounce_gate().lock().await;
         tcpc.set_cc(SNK_CC1);
         tcpc.handle_cc_status(None).await.unwrap();
         tcpc.set_cc(OPEN);
         tcpc.handle_cc_status(None).await.unwrap();
+        let toggles = tcpc.toggle_count.load(Ordering::SeqCst);
         drop(gate);
         tcpc.wait_for_debounce().await;
         assert_eq!(tcpc.typec_state(), state);
+        assert_eq!(tcpc.role_control(), Some(seed));
+        assert_eq!(tcpc.toggle_count.load(Ordering::SeqCst), toggles + 1);
     }
 }
 
@@ -808,4 +812,43 @@ async fn test_sink_port_ignores_sink_partners() {
     settle(&sink, SRC_CC1).await;
     assert_eq!(sink.typec_state(), TypecState::UnattachedSnk);
     assert!(sink.events.lock().is_empty());
+}
+
+/// Verifies that a DRP leaves `DRP_RD` untouched in `AttachWait` and commits the resolved
+/// terminations (`Rp/Rp` on Source, single-pin `Rd/Open` on standard Sink) with toggling off on
+/// attach (TCPCI Figure 4-24), and that a Sink attach opens and a detach closes the sink path
+/// (TCPCI `SinkVbus` / `DisableSinkVbus`).
+#[fuchsia::test]
+async fn test_drp_commits_resolved_role_control_and_sink_path() {
+    let scope = fasync::Scope::new();
+    let tcpc = unattached_tcpc(&scope, PortType::Drp).await;
+
+    {
+        let gate = tcpc.port.debounce_gate().lock().await;
+        tcpc.set_cc(SRC_CC1);
+        tcpc.handle_cc_status(None).await.unwrap();
+        assert_eq!(tcpc.typec_state(), TypecState::AttachWaitSrc);
+        assert_eq!(tcpc.role_control(), Some(RoleControl::DRP_RD));
+        drop(gate);
+    }
+    tcpc.wait_for_debounce().await;
+    assert_eq!(tcpc.role_control(), Some(RESOLVED_SRC));
+    settle(&tcpc, OPEN).await;
+    assert_eq!(tcpc.role_control(), Some(RoleControl::DRP_RD));
+
+    {
+        let gate = tcpc.port.debounce_gate().lock().await;
+        tcpc.set_cc(SNK_CC1);
+        tcpc.handle_cc_status(None).await.unwrap();
+        assert_eq!(tcpc.typec_state(), TypecState::AttachWaitSnk);
+        assert_eq!(tcpc.role_control(), Some(RoleControl::DRP_RD));
+        drop(gate);
+    }
+    tcpc.wait_for_debounce().await;
+    assert_eq!(tcpc.role_control(), Some(SINK_CC1_RD));
+    assert_eq!(*tcpc.sink_writes.lock(), vec![false, true]);
+    tcpc.set_vbus_present(false);
+    tcpc.handle_vbus_change(None).await.unwrap();
+    tcpc.wait_for_debounce().await;
+    assert_eq!(*tcpc.sink_writes.lock(), vec![false, true, false]);
 }

@@ -7,7 +7,7 @@
 mod sink;
 
 use self::sink::{SinkAttachSample, SinkStage};
-use crate::cc::{Accessory, CcPinState, CcStatus, PowerRole, RpValue};
+use crate::cc::{Accessory, CcPinState, CcStatus, PowerRole, RoleControl, RpValue};
 use crate::port::{DebounceDirection, PortType, TypecState};
 use fidl_next_fuchsia_hardware_usb_connector as fconnector;
 
@@ -123,8 +123,39 @@ impl Machine {
             && matches!(cc.accessory(), Some(Accessory::DebugAccessorySnk))
     }
 
+    /// Returns the `ROLE_CONTROL` presented in the current `Unattached` sub-state: the
+    /// [`PortType`]'s value for `Unattached.SNK`, or the `Rp` toggle seed for `Unattached.SRC`.
+    pub(crate) const fn unattached_role_control(&self) -> RoleControl {
+        match (self.port_type, self.phase) {
+            (PortType::Drp, Phase::Unattached(PowerRole::Source)) => RoleControl::DRP_RP,
+            (port_type, _) => port_type.role_control(),
+        }
+    }
+
+    /// Returns the [`PowerRole`] of an active or debouncing session (`AttachWait.*` or
+    /// `Attached.*`), or `None` in `Unattached`.
+    pub(crate) const fn session_role(&self) -> Option<PowerRole> {
+        match self.phase {
+            Phase::Unattached(_) => None,
+            Phase::AttachWait { role, .. } => Some(role),
+            Phase::AttachedSnk { .. } => Some(PowerRole::Sink),
+            Phase::AttachedSrc { .. } => Some(PowerRole::Source),
+        }
+    }
+
     pub(crate) const fn is_disabled(&self) -> bool {
         self.disabled
+    }
+
+    /// Plug orientation when attached to a standard single-pin Source partner (`SNK.Rp` on one CC
+    /// pin), or `None` for `DebugAccessory.SNK`, non-Sink phases, or Source sessions.
+    pub(crate) fn standard_sink_orientation(&self) -> Option<fconnector::Orientation> {
+        match self.phase {
+            Phase::AttachedSnk { cc_status, .. } if cc_status.rp_on_one_pin() => {
+                cc_status.orientation()
+            }
+            _ => None,
+        }
     }
 
     /// Returns `true` when `phase` is an attached state (`Attached.SNK`, `DebugAccessory.SNK`, or
@@ -356,10 +387,15 @@ impl Machine {
                 (self.vbus_action(), vbus_ready),
                 (VbusAction::QualifyAttach(_), true) | (VbusAction::CheckSinkDisconnect, false)
             ),
-            // Ignore intermediate hardware DRP toggle samples (`Looking4Connection == 1`) while
-            // `Unattached`.
+            // Ignore transient `Looking4Connection == 1` samples in phases that cannot stall on a
+            // persistent sample: autonomous DRP toggling (`Unattached`) and `Attached.SNK` (which
+            // detaches on VBUS loss rather than CC). `AttachWait` leaves `DRP = 1` untouched until
+            // attach, so `Looking4Connection` is not pulsed during `tCCDebounce` and triggers
+            // `AttachWait` exit right away; `Attached.SRC` debounces `tSRCDisconnect` floored above
+            // TCPCI's settle window (`APPLY_RC_SETTLE_FLOOR`).
             Event::CcChanged(cc) => {
-                matches!(self.phase, Phase::Unattached(_)) && cc.looking4connection
+                cc.looking4connection
+                    && matches!(self.phase, Phase::Unattached(_) | Phase::AttachedSnk { .. })
             }
         }
     }
@@ -621,11 +657,17 @@ impl Machine {
     /// driver startup), debounces `tCCDebounce` when VBUS is absent, qualifies an existing
     /// `WaitingForVbus` stage once VBUS is ready, and still enters `Unattached` when DRP toggling
     /// (`Looking4Connection`) left the port unattached so `on_unattached` runs.
-    pub(crate) fn transition_initial(&mut self, cc: CcStatus, vbus_ready: bool) -> Step {
+    pub(crate) fn transition_initial(
+        &mut self,
+        cc: CcStatus,
+        vbus_ready: bool,
+        allow_immediate_sink_attach: bool,
+    ) -> Step {
         if self.disabled {
             return Step::Absorbed;
         }
-        if vbus_ready
+        if allow_immediate_sink_attach
+            && vbus_ready
             && matches!(self.phase, Phase::Unattached(_))
             && !cc.looking4connection
             && self.attachable_role(cc) == Some(PowerRole::Sink)
@@ -842,12 +884,15 @@ pub(crate) struct Telemetry {
     pub(crate) rp_change_count: u64,
     /// Sink attaches whose sink path or `on_partner_attached` failed, holding the partner.
     pub(crate) sink_attach_failure_count: u64,
-    /// Source attaches whose discharge disarm, sink path close, or `on_partner_attached` failed,
-    /// holding the partner.
+    /// DRP Sink attaches whose `ROLE_CONTROL` commit (`DRP = 0`) failed after retry.
+    pub(crate) sink_role_commit_failure_count: u64,
+    /// Source attaches whose `ROLE_CONTROL` commit, discharge disarm, sink path close, or
+    /// `on_partner_attached` failed, holding the partner.
     pub(crate) source_attach_failure_count: u64,
     /// Failed `ROLE_CONTROL` `FORCE_OPEN` writes while disabling or recovering from reset.
     pub(crate) disable_failure_count: u64,
-    /// Failed active `ROLE_CONTROL` writes while enabling or recovering from reset.
+    /// Failed active `ROLE_CONTROL` or `Look4Connection` writes triggered by lifecycle calls or
+    /// transitions (excluding alert- and timer-driven background retries).
     pub(crate) enable_failure_count: u64,
     /// Controller register resets recovered through `recover_from_reset`.
     pub(crate) reset_recovery_count: u64,
@@ -864,6 +909,7 @@ impl Telemetry {
             debounce_cancelled_count: 0,
             rp_change_count: 0,
             sink_attach_failure_count: 0,
+            sink_role_commit_failure_count: 0,
             source_attach_failure_count: 0,
             disable_failure_count: 0,
             enable_failure_count: 0,

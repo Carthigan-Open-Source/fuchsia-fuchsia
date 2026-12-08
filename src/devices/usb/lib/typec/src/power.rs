@@ -2,13 +2,16 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! VBUS sink-path and discharge tracking and cached controller writes.
+//! VBUS sink/discharge tracking, `ROLE_CONTROL` presentation, and cached controller writes.
 
 use crate::actor::{PortActor, TimerKind};
-use crate::cc::{PowerRole, RoleControl};
+use crate::cc::{CcTermination, PowerRole, RoleControl};
+use crate::port::PortType;
 use crate::runner::retry_once;
 use crate::typec::{Typec, TypecExt};
 use anyhow::Result;
+use fidl_next_fuchsia_hardware_usb_connector::Orientation;
+use fuchsia_async as fasync;
 
 /// Cached hardware switch state for [`crate::PortController::write_vbus_discharge`] and
 /// [`crate::PortController::write_vbus_sink`].
@@ -45,11 +48,59 @@ impl PowerPathState {
     }
 }
 
+/// Sync status of hardware `ROLE_CONTROL` and `Unattached` connection detection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RoleSync {
+    /// `ROLE_CONTROL` and connection detection match the port's state.
+    Synced,
+    /// `ROLE_CONTROL` was not wiped by a reset, while an enabled `Unattached` `ROLE_CONTROL`
+    /// write or `Look4Connection` failed and is pending retry.
+    DetectionPending,
+    /// A controller register reset or failed `set_enabled(true)` `ROLE_CONTROL` write left
+    /// `ROLE_CONTROL` unsynchronized; `CC_STATUS` must not be decoded and `Disabled` must rewrite
+    /// `FORCE_OPEN`.
+    ResetUnsynced,
+}
+
+impl RoleSync {
+    /// Whether `ROLE_CONTROL` has been confirmed since startup or the last register reset.
+    pub(crate) const fn is_role_synced(self) -> bool {
+        !matches!(self, Self::ResetUnsynced)
+    }
+
+    /// Records a successful `write_role_control`: clears `ResetUnsynced` to `Synced` when
+    /// `disabled`, or to `DetectionPending` when enabled until `Unattached` detection
+    /// (`Look4Connection` or leaving `Unattached`) completes.
+    pub(crate) fn on_role_written(&mut self, disabled: bool) {
+        if *self == Self::ResetUnsynced {
+            *self = if disabled { Self::Synced } else { Self::DetectionPending };
+        }
+    }
+
+    /// Marks `Unattached` detection as needing retry without downgrading `ResetUnsynced`.
+    pub(crate) fn mark_detection_pending(&mut self) {
+        if *self == Self::Synced {
+            *self = Self::DetectionPending;
+        }
+    }
+
+    /// Clears `DetectionPending` once `Unattached` detection completes or the port leaves
+    /// `Unattached`, preserving `ResetUnsynced`.
+    pub(crate) fn clear_detection_pending(&mut self) {
+        if *self == Self::DetectionPending {
+            *self = Self::Synced;
+        }
+    }
+}
+
 /// Cached power-path and `ROLE_CONTROL` sync state controlled by [`crate::TypecPort`].
 pub(crate) struct HardwareState {
     /// Last `ROLE_CONTROL` confirmed written to or read from hardware, or `None` before the first
     /// write or read or after a controller register reset (for Inspect and actor-owned checks).
     pub(crate) role_control: Option<RoleControl>,
+    /// When hardware `ROLE_CONTROL` last changed via [`PortActor::set_role_control`], for settling
+    /// static (`DRP = 0`) CC terminations before re-sampling `CC_STATUS`.
+    pub(crate) last_role_write_at: Option<fasync::BootInstant>,
     /// Cached state of [`crate::PortController::write_vbus_discharge`].
     pub(crate) vbus_discharge: PowerPathState,
     /// Cached state of [`crate::PortController::write_vbus_sink`].
@@ -58,20 +109,19 @@ pub(crate) struct HardwareState {
     /// armed, distinguishing external partner VBUS arrival in `Unattached` from our own decaying
     /// 5 V Source rail.
     pub(crate) vbus_seen_below_present: bool,
-    /// Whether `ROLE_CONTROL` has been confirmed synchronized since startup or the last
-    /// [`crate::TypecExt::recover_from_reset`]; `false` refuses `CC_STATUS` decoding and retries
-    /// rewriting `ROLE_CONTROL` on subsequent alerts or lifecycle calls.
-    pub(crate) role_control_synced: bool,
+    /// Sync status of `ROLE_CONTROL` and `Unattached` connection detection.
+    pub(crate) role_sync: RoleSync,
 }
 
 impl HardwareState {
     pub(crate) const fn new() -> Self {
         Self {
             role_control: None,
+            last_role_write_at: None,
             vbus_discharge: PowerPathState::Unknown,
             vbus_sink: PowerPathState::Unknown,
             vbus_seen_below_present: false,
-            role_control_synced: true,
+            role_sync: RoleSync::Synced,
         }
     }
 
@@ -79,11 +129,99 @@ impl HardwareState {
     /// register reset.
     pub(crate) fn invalidate_after_controller_reset(&mut self) {
         self.role_control = None;
+        self.last_role_write_at = None;
         self.vbus_discharge = PowerPathState::Unknown;
         self.vbus_sink = PowerPathState::Unknown;
         self.vbus_seen_below_present = false;
-        self.role_control_synced = false;
+        self.role_sync = RoleSync::ResetUnsynced;
     }
+
+    /// Returns the static `ROLE_CONTROL` target to commit for `role` when attached.
+    ///
+    /// [`PortType::Sink`] ports without `DRP = 1` keep [`RoleControl::STATIC_RD`] (so non-TCPCI
+    /// fixed-`Rd` controllers whose `write_role_control` only accepts `STATIC_RD` succeed) unless
+    /// single-pin `Rd/Open` matching `sink_pin` was already presented at boot; otherwise standard
+    /// single-pin Sink attaches lock to `Rd/Open` or `Open/Rd` while `DebugAccessory.SNK` keeps
+    /// `Rd/Rd`, and Sources use `Rp/Rp`.
+    pub(crate) fn desired_attach_role(
+        &self,
+        port_type: PortType,
+        role: PowerRole,
+        sink_pin: Option<Orientation>,
+    ) -> RoleControl {
+        let base = self.role_control.unwrap_or_else(|| port_type.role_control());
+        match role {
+            PowerRole::Sink => {
+                if port_type == PortType::Sink && !self.role_control.is_some_and(|rc| rc.drp) {
+                    if let Some(rc) = self.role_control
+                        && rc_matches_sink_pin(rc, sink_pin)
+                    {
+                        rc
+                    } else {
+                        RoleControl::STATIC_RD
+                    }
+                } else {
+                    base.resolved(PowerRole::Sink, sink_pin)
+                }
+            }
+            PowerRole::Source => base.resolved(PowerRole::Source, None),
+        }
+    }
+
+    /// Returns `true` when hardware `ROLE_CONTROL` has not yet committed the expected static
+    /// terminations for an attached session in `role`.
+    pub(crate) fn needs_role_commit(
+        &self,
+        port_type: PortType,
+        role: PowerRole,
+        sink_pin: Option<Orientation>,
+    ) -> bool {
+        if !self.role_sync.is_role_synced() {
+            return true;
+        }
+        let expected = self.desired_attach_role(port_type, role, sink_pin);
+        self.role_control
+            .is_none_or(|rc| rc.drp || rc.cc1 != expected.cc1 || rc.cc2 != expected.cc2)
+    }
+
+    /// Returns a replacement static `ROLE_CONTROL` only when entering `AttachWait(role)` with a
+    /// known non-DRP `FORCE_OPEN` or opposite-role termination (e.g. left by a bootloader). Normal
+    /// `DRP = 1` and matching static roles stay untouched across `AttachWait` and commit `DRP = 0`
+    /// on `Attached` (TCPCI Rev 2.0 Ver 1.3 Figure 4-24).
+    pub(crate) const fn attach_wait_role_fix(&self, role: PowerRole) -> Option<RoleControl> {
+        let Some(rc) = self.role_control else {
+            return None;
+        };
+        if rc.drp {
+            return None;
+        }
+        match role {
+            PowerRole::Sink
+                if !matches!(rc.cc1, CcTermination::Rd) && !matches!(rc.cc2, CcTermination::Rd) =>
+            {
+                Some(RoleControl::STATIC_RD)
+            }
+            PowerRole::Source
+                if !matches!(rc.cc1, CcTermination::Rp) || !matches!(rc.cc2, CcTermination::Rp) =>
+            {
+                Some(rc.resolved(PowerRole::Source, None))
+            }
+            _ => None,
+        }
+    }
+}
+
+const fn rc_matches_sink_pin(rc: RoleControl, sink_pin: Option<Orientation>) -> bool {
+    !rc.drp
+        && match sink_pin {
+            Some(Orientation::Normal) => {
+                matches!((rc.cc1, rc.cc2), (CcTermination::Rd, CcTermination::Open))
+            }
+            Some(Orientation::Reverse) => {
+                matches!((rc.cc1, rc.cc2), (CcTermination::Open, CcTermination::Rd))
+            }
+            _ => matches!((rc.cc1, rc.cc2), (CcTermination::Rd, CcTermination::Rd)),
+        }
 }
 
 /// VBUS state observed on entering `Unattached`, used by [`UnattachedPowerPlan::decide`].
@@ -99,7 +237,7 @@ pub(crate) enum UnattachedVbus {
     PartnerLive,
 }
 
-/// Power-path actions [`PortActor::prepare_unattached`] takes when entering `Unattached`.
+/// Power-path actions [`PortActor::apply_unattached_power_plan`] takes when entering `Unattached`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct UnattachedPowerPlan {
     /// Whether to close any open or unknown VBUS sink path (`write_vbus_sink(false)`).
@@ -131,13 +269,9 @@ impl UnattachedPowerPlan {
 }
 
 impl<T: Typec> PortActor<'_, T> {
-    /// Prepares `Unattached`: applies [`UnattachedPowerPlan::decide`] to the sink path and VBUS
-    /// discharge, bounds armed discharge with `discharge_timeout`, and invokes
-    /// [`Typec::on_unattached`].
-    pub(crate) async fn prepare_unattached(self, detached_from: Option<PowerRole>) {
-        if self.is_disabled() {
-            return;
-        }
+    /// Applies [`UnattachedPowerPlan::decide`] to the sink path and VBUS discharge, bounding any
+    /// armed discharge with `discharge_timeout`.
+    pub(crate) async fn apply_unattached_power_plan(self, detached_from: Option<PowerRole>) {
         let detached = detached_from.is_some();
         let already_discharging = self.state().runner.hw.vbus_discharge.matches_confirmed(true);
         let safe0v = self.is_vbus_safe0v().await.unwrap_or_else(|e| {
@@ -183,7 +317,98 @@ impl<T: Typec> PortActor<'_, T> {
         if self.is_vbus_discharge_armed() {
             self.arm_timer(TimerKind::DischargeTimeout { allow_retry: true });
         }
-        self.on_unattached().await;
+    }
+
+    /// Presents the `Unattached` sub-state's `ROLE_CONTROL` (retrying once on a transient bus
+    /// error) and invokes [`Typec::on_unattached`] when `ROLE_CONTROL` is synchronized.
+    pub(crate) async fn present_unattached(self) -> Result<()> {
+        let target = self.state().machine.unattached_role_control();
+        let res = retry_once("present Unattached ROLE_CONTROL", || {
+            self.write_role_control_if_changed(target)
+        })
+        .await;
+        if let Err(ref e) = res {
+            log::warn!("Failed to present Unattached ROLE_CONTROL {target:?}: {e:?}");
+            self.state().runner.hw.role_sync.mark_detection_pending();
+        }
+        if self.state().runner.hw.role_sync.is_role_synced() {
+            self.on_unattached().await;
+        }
+        res
+    }
+
+    /// Writes `target` through [`Self::set_role_control`] unless it is already presented and
+    /// synchronized.
+    pub(crate) async fn write_role_control_if_changed(self, target: RoleControl) -> Result<()> {
+        let needs_write = {
+            let state = self.state();
+            !state.runner.hw.role_sync.is_role_synced()
+                || state.runner.hw.role_control != Some(target)
+        };
+        if needs_write {
+            self.set_role_control(target).await?;
+        }
+        Ok(())
+    }
+
+    /// Commits the `ROLE_CONTROL` of a connection decided as `role`: `DRP = 0` with single-pin
+    /// `Rd/Open` or `Open/Rd` on standard Sink attach, `Rd/Rd` on `DebugAccessory.SNK` or fixed
+    /// `PortType::Sink`, or `Rp/Rp` on Source attach (TCPCI Rev 2.0 Ver 1.3 Figure 4-24).
+    ///
+    /// [`crate::runner::PortActor::attach_partner`] commits this after `tCCDebounce` (retrying on
+    /// Source so VBUS is never sourced while toggling).
+    pub(crate) async fn commit_role_control(self, role: PowerRole) -> Result<()> {
+        let target = {
+            let state = self.state();
+            let sink_pin = state.machine.standard_sink_orientation();
+            if !state.runner.hw.needs_role_commit(state.machine.port_type, role, sink_pin) {
+                return Ok(());
+            }
+            state.runner.hw.desired_attach_role(state.machine.port_type, role, sink_pin)
+        };
+        self.write_role_control_if_changed(target).await
+    }
+
+    /// Replaces a stale `FORCE_OPEN` or mismatched static `ROLE_CONTROL` (e.g. left by a
+    /// bootloader) when entering `AttachWait(role)`, leaving normal `DRP = 1` roles untouched
+    /// until attach (TCPCI Figure 4-24).
+    pub(crate) async fn fix_attach_wait_role_if_incompatible(self, role: PowerRole) -> Result<()> {
+        let target = self.state().runner.hw.attach_wait_role_fix(role);
+        if let Some(target) = target {
+            self.write_role_control_if_changed(target).await?;
+        }
+        Ok(())
+    }
+
+    /// Restarts connection detection with `COMMAND.Look4Connection` once the port is enabled and
+    /// unattached, first presenting the `Unattached` sub-state's `ROLE_CONTROL`.
+    ///
+    /// TCPCI requires this both to start DRP toggling and to restart detection for a fixed role
+    /// (TCPCI Rev 2.0 Ver 1.3 §4.4.8 Table 4-27).
+    pub(crate) async fn start_look_for_connection(self) -> Result<()> {
+        if self.is_disabled() || !self.typec_state().is_unattached() {
+            return Ok(());
+        }
+        let target = self.state().machine.unattached_role_control();
+        let res = match self.write_role_control_if_changed(target).await {
+            Ok(()) => retry_once("issue Look4Connection", || self.look_for_connection())
+                .await
+                .inspect_err(|e| {
+                    log::warn!("Failed to issue Look4Connection: {e:?}");
+                }),
+            Err(e) => {
+                log::warn!(
+                    "Failed to present Unattached ROLE_CONTROL {target:?} before Look4Connection: {e:?}"
+                );
+                Err(e)
+            }
+        };
+        if res.is_err() {
+            self.state().runner.hw.role_sync.mark_detection_pending();
+        } else {
+            self.state().clear_detection_pending();
+        }
+        res
     }
 
     /// Spawns the `vSafe0V` debounce timer when VBUS discharge is armed in an eligible state and
@@ -410,17 +635,29 @@ impl<T: Typec> PortActor<'_, T> {
     }
 
     /// Writes `role_control` through [`crate::PortController::write_role_control`] and records it
-    /// once confirmed, leaving any prior cached value intact on error.
+    /// once confirmed, leaving any prior cached value intact on error. When resynchronizing an
+    /// unsynchronized `Disabled` port with [`RoleControl::FORCE_OPEN`], refreshes `disabled_at`
+    /// so `tErrorRecovery` runs from when open terminations were restored.
     pub(crate) async fn set_role_control(self, role_control: RoleControl) -> Result<()> {
         self.write_role_control(role_control).await?;
         let mut state = self.state();
+        let now = fasync::BootInstant::now();
+        let disabled = state.machine.is_disabled();
+        let was_unsynced = !state.runner.hw.role_sync.is_role_synced();
+        let changed = state.runner.hw.role_control != Some(role_control);
         state.runner.hw.role_control = Some(role_control);
-        state.runner.hw.role_control_synced = true;
+        if changed {
+            state.runner.hw.last_role_write_at = Some(now);
+        }
+        state.runner.hw.role_sync.on_role_written(disabled);
+        if disabled && was_unsynced && role_control == RoleControl::FORCE_OPEN {
+            state.runner.disabled_at = Some(now);
+        }
         Ok(())
     }
 
     /// Refreshes [`HardwareState::role_control`] from hardware without modifying
-    /// [`HardwareState::role_control_synced`].
+    /// [`HardwareState::role_sync`].
     pub(crate) async fn handle_refresh_role_control(self) -> Result<()> {
         if let Some(role_control) = self.read_role_control().await? {
             self.state().runner.hw.role_control = Some(role_control);

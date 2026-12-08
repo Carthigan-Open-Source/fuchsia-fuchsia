@@ -487,6 +487,7 @@ async fn test_randomized_state_machine_invariants() {
             .with_pd_debounce(zx::BootDuration::ZERO)
             .with_rp_value_change(zx::BootDuration::ZERO)
             .with_error_recovery(zx::BootDuration::ZERO)
+            .with_role_control_settle(zx::BootDuration::ZERO)
             .with_discharge_timeout(zx::BootDuration::INFINITE)
             .with_sink_debug_accessory_mode(cfg_idx & 1 != 0);
         let tcpc = FakeTcpc::new_drp_with_port(port, CcStatus::LOOKING4CONNECTION);

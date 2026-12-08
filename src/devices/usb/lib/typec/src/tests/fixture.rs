@@ -51,9 +51,11 @@ impl FakeTimeHarness {
                 .with_cc_debounce(zx::BootDuration::ZERO)
                 .with_pd_debounce(zx::BootDuration::ZERO)
                 .with_error_recovery(zx::BootDuration::ZERO)
+                .with_role_control_settle(zx::BootDuration::ZERO)
                 .with_rp_value_change(zx::BootDuration::ZERO)
                 .with_vsafe0v_debounce(zx::BootDuration::ZERO)
                 .with_discharge_timeout(zx::BootDuration::INFINITE)
+                .with_detection_retry(RecoveryConfig::DISABLED)
                 .with_sink_debug_accessory_mode(true),
         );
         let tcpc = FakeTcpc::new_with_port_type(port, initial_cc);
@@ -218,8 +220,31 @@ impl FakeVbus {
 
 pub(in crate::tests) const SNK_CC1: CcStatus =
     CcStatus::new(CcPinState::SnkDefault, CcPinState::Open);
+pub(in crate::tests) const SNK_CC2: CcStatus =
+    CcStatus::new(CcPinState::Open, CcPinState::SnkDefault);
 pub(in crate::tests) const SRC_CC1: CcStatus = CcStatus::new(CcPinState::SrcRd, CcPinState::Open);
 pub(in crate::tests) const OPEN: CcStatus = CcStatus::new(CcPinState::Open, CcPinState::Open);
+/// `ROLE_CONTROL` once a standard CC1 Sink attach locks to `Rd/Open` (TCPCI Figure 4-24).
+pub(in crate::tests) const SINK_CC1_RD: RoleControl = RoleControl {
+    drp: false,
+    rp_value: RpValue::Default,
+    cc1: CcTermination::Rd,
+    cc2: CcTermination::Open,
+};
+/// `ROLE_CONTROL` once a standard CC2 Sink attach locks to `Open/Rd` (TCPCI Figure 4-24).
+pub(in crate::tests) const SINK_CC2_RD: RoleControl = RoleControl {
+    drp: false,
+    rp_value: RpValue::Default,
+    cc1: CcTermination::Open,
+    cc2: CcTermination::Rd,
+};
+/// `ROLE_CONTROL` once a DRP connection resolves as Source (TCPCI Figure 4-24).
+pub(in crate::tests) const RESOLVED_SRC: RoleControl = RoleControl {
+    drp: false,
+    rp_value: RpValue::Default,
+    cc1: CcTermination::Rp,
+    cc2: CcTermination::Rp,
+};
 
 /// Creates a zero-debounce [`FakeTcpc`] with `port_type`, entered into `Unattached`.
 pub(in crate::tests) async fn unattached_tcpc(
@@ -231,9 +256,11 @@ pub(in crate::tests) async fn unattached_tcpc(
             .with_cc_debounce(zx::BootDuration::ZERO)
             .with_pd_debounce(zx::BootDuration::ZERO)
             .with_error_recovery(zx::BootDuration::ZERO)
+            .with_role_control_settle(zx::BootDuration::ZERO)
             .with_rp_value_change(zx::BootDuration::ZERO)
             .with_vsafe0v_debounce(zx::BootDuration::ZERO)
             .with_discharge_timeout(zx::BootDuration::INFINITE)
+            .with_detection_retry(RecoveryConfig::DISABLED)
             .with_sink_debug_accessory_mode(true)
             .with_port_type(port_type),
         OPEN,
@@ -253,14 +280,38 @@ pub(in crate::tests) const fn has_partner_rp(cc: CcStatus) -> bool {
     cc.cc1.is_sink_rp() || cc.cc2.is_sink_rp()
 }
 
+/// Masks raw partner terminations by the port's presented `ROLE_CONTROL` (TCPCI Rev 2.0 Ver 1.3
+/// §4.4.6.1 Table 4-22).
+const fn mask_pin(term: CcTermination, pin: CcPinState) -> CcPinState {
+    match (term, pin) {
+        (
+            CcTermination::Rd,
+            CcPinState::SnkDefault | CcPinState::SnkPower1_5 | CcPinState::SnkPower3_0,
+        ) => pin,
+        (CcTermination::Rp, CcPinState::SrcRd | CcPinState::SrcRa) => pin,
+        _ => CcPinState::Open,
+    }
+}
+
+/// Masks raw `cc` against the port's presented `ROLE_CONTROL`, passing raw samples unmasked while
+/// autonomous DRP toggling or `Looking4Connection` is active.
+const fn mask_cc_by_role(cc: CcStatus, role: RoleControl, toggling: bool) -> CcStatus {
+    if cc.looking4connection || (role.drp && toggling) {
+        cc
+    } else {
+        CcStatus::new(mask_pin(role.cc1, cc.cc1), mask_pin(role.cc2, cc.cc2))
+    }
+}
+
 /// A port controller fake.
 pub(in crate::tests) struct FakeTcpc {
     pub(in crate::tests) port: TypecPort,
     pub(in crate::tests) raw_cc: Mutex<CcStatus>,
     pub(in crate::tests) cc_err: Mutex<Option<&'static str>>,
     pub(in crate::tests) cc_err_once: Mutex<Option<&'static str>>,
+    pub(in crate::tests) presented_role: Mutex<RoleControl>,
+    pub(in crate::tests) toggling: AtomicBool,
     pub(in crate::tests) vbus: Mutex<FakeVbus>,
-    pub(in crate::tests) drp_toggling: AtomicBool,
     pub(in crate::tests) vbus_sourced: AtomicBool,
     pub(in crate::tests) cc_read_count: AtomicUsize,
     pub(in crate::tests) unattached_count: AtomicUsize,
@@ -284,10 +335,14 @@ pub(in crate::tests) struct FakeTcpc {
     pub(in crate::tests) discharge_writes: Mutex<Vec<bool>>,
     pub(in crate::tests) sink_writes: Mutex<Vec<bool>>,
     pub(in crate::tests) role_writes: Mutex<Vec<RoleControl>>,
-    pub(in crate::tests) reapply_drp_in_unattached: AtomicBool,
     pub(in crate::tests) fail_role_write: AtomicBool,
     pub(in crate::tests) fail_role_write_once: AtomicBool,
     pub(in crate::tests) fail_role_read_once: AtomicBool,
+    pub(in crate::tests) fail_look_for_connection: AtomicBool,
+    pub(in crate::tests) fail_look_for_connection_once: AtomicBool,
+    pub(in crate::tests) apply_rc_looking_reads: AtomicUsize,
+    pending_apply_rc_looking: AtomicUsize,
+    pub(in crate::tests) toggle_count: AtomicUsize,
     pub(in crate::tests) cc_read: Gate,
     pub(in crate::tests) attach: Gate,
     pub(in crate::tests) detach: Gate,
@@ -298,14 +353,17 @@ pub(in crate::tests) struct FakeTcpc {
 
 impl FakeTcpc {
     pub(in crate::tests) fn reset_to_disconnected(&self) {
-        {
+        let role = {
             let mut state = self.port.state.lock();
             assert!(
                 !state.runner.actor_running,
                 "reset_to_disconnected must not be called while the actor is running"
             );
             state.reset_to_disconnected();
-        }
+            state.machine.port_type.role_control()
+        };
+        *self.presented_role.lock() = role;
+        self.toggling.store(role.drp, Ordering::SeqCst);
         self.vbus.lock().override_level = None;
         self.supports_vbus_discharge.store(true, Ordering::SeqCst);
         self.discharge_stuck_on.store(false, Ordering::SeqCst);
@@ -315,6 +373,7 @@ impl FakeTcpc {
         self.hw_discharge_bleeding.store(false, Ordering::SeqCst);
         *self.hw_sink.lock() = None;
         *self.hw_role.lock() = None;
+        self.pending_apply_rc_looking.store(0, Ordering::SeqCst);
         self.fail_role_read_once.store(false, Ordering::SeqCst);
     }
 
@@ -324,9 +383,11 @@ impl FakeTcpc {
                 .with_cc_debounce(zx::BootDuration::ZERO)
                 .with_pd_debounce(zx::BootDuration::ZERO)
                 .with_error_recovery(zx::BootDuration::ZERO)
+                .with_role_control_settle(zx::BootDuration::ZERO)
                 .with_rp_value_change(zx::BootDuration::ZERO)
                 .with_vsafe0v_debounce(zx::BootDuration::ZERO)
                 .with_discharge_timeout(zx::BootDuration::INFINITE)
+                .with_detection_retry(RecoveryConfig::DISABLED)
                 .with_sink_debug_accessory_mode(true),
             initial_cc,
         )
@@ -340,13 +401,15 @@ impl FakeTcpc {
 
     /// Creates a [`FakeTcpc`] on `port`, keeping its configured [`PortType`].
     pub(in crate::tests) fn new_with_port_type(port: TypecPort, initial_cc: CcStatus) -> Arc<Self> {
+        let initial_role = port.state.lock().machine.port_type.role_control();
         Arc::new(Self {
             port,
             raw_cc: Mutex::new(initial_cc),
             cc_err: Mutex::new(None),
             cc_err_once: Mutex::new(None),
+            presented_role: Mutex::new(initial_role),
+            toggling: AtomicBool::new(initial_role.drp),
             vbus: Mutex::new(FakeVbus::new()),
-            drp_toggling: AtomicBool::new(initial_cc.looking4connection),
             vbus_sourced: AtomicBool::new(false),
             cc_read_count: AtomicUsize::new(0),
             unattached_count: AtomicUsize::new(0),
@@ -370,10 +433,14 @@ impl FakeTcpc {
             discharge_writes: Mutex::new(Vec::new()),
             sink_writes: Mutex::new(Vec::new()),
             role_writes: Mutex::new(Vec::new()),
-            reapply_drp_in_unattached: AtomicBool::new(false),
             fail_role_write: AtomicBool::new(false),
             fail_role_write_once: AtomicBool::new(false),
             fail_role_read_once: AtomicBool::new(false),
+            fail_look_for_connection: AtomicBool::new(false),
+            fail_look_for_connection_once: AtomicBool::new(false),
+            apply_rc_looking_reads: AtomicUsize::new(0),
+            pending_apply_rc_looking: AtomicUsize::new(0),
+            toggle_count: AtomicUsize::new(0),
             cc_read: Gate::new(),
             attach: Gate::new(),
             detach: Gate::new(),
@@ -468,6 +535,7 @@ impl FakeTcpc {
         }
         match state {
             TypecState::AttachedSrc => {
+                assert!(!self.presented_role.lock().drp);
                 assert_eq!(hw_sink, expected_sink(false));
                 assert_ne!(hw_discharge, Some(true));
                 assert!(!self.is_vbus_discharge_armed());
@@ -514,7 +582,19 @@ impl PortController for FakeTcpc {
         self.cc_read_count.fetch_add(1, Ordering::SeqCst);
         let sample = match self.cc_err_once.lock().take().or_else(|| *self.cc_err.lock()) {
             Some(msg) => Err(msg),
-            None => Ok(*self.raw_cc.lock()),
+            None => {
+                if self
+                    .pending_apply_rc_looking
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                    .is_ok()
+                {
+                    Ok(CcStatus::LOOKING4CONNECTION)
+                } else {
+                    let raw = *self.raw_cc.lock();
+                    let role = *self.presented_role.lock();
+                    Ok(mask_cc_by_role(raw, role, self.toggling.load(Ordering::SeqCst)))
+                }
+            }
         };
         self.cc_read.pass().await;
         sample.map_err(|msg| anyhow::anyhow!("{msg}"))
@@ -574,6 +654,17 @@ impl PortController for FakeTcpc {
             return Err(anyhow::anyhow!("simulated ROLE_CONTROL write failure"));
         }
         *self.hw_role.lock() = Some(role);
+        *self.presented_role.lock() = role;
+        self.toggling.store(false, Ordering::SeqCst);
+        let apply_rc_reads = if !role.drp
+            && role.cc1 == role.cc2
+            && matches!(role.cc1, CcTermination::Rp | CcTermination::Rd)
+        {
+            self.apply_rc_looking_reads.load(Ordering::SeqCst)
+        } else {
+            0
+        };
+        self.pending_apply_rc_looking.store(apply_rc_reads, Ordering::SeqCst);
         self.role_writes.lock().push(role);
         Ok(())
     }
@@ -583,6 +674,23 @@ impl PortController for FakeTcpc {
             return Err(anyhow::anyhow!("simulated ROLE_CONTROL read failure"));
         }
         Ok(*self.hw_role.lock())
+    }
+
+    async fn look_for_connection(&self) -> Result<()> {
+        if self.fail_look_for_connection_once.swap(false, Ordering::SeqCst)
+            || self.fail_look_for_connection.load(Ordering::SeqCst)
+        {
+            return Err(anyhow::anyhow!("simulated COMMAND.Look4Connection write failure"));
+        }
+        let role = *self.presented_role.lock();
+        if role.drp
+            && role.cc1 == role.cc2
+            && matches!(role.cc1, CcTermination::Rp | CcTermination::Rd)
+        {
+            self.toggling.store(true, Ordering::SeqCst);
+        }
+        self.toggle_count.fetch_add(1, Ordering::SeqCst);
+        Ok(())
     }
 
     async fn write_vbus_sink(&self, enable: bool) -> Result<bool> {
@@ -617,11 +725,7 @@ impl Typec for FakeTcpc {
     async fn on_unattached(&self) {
         let _guard = ActiveCallbackGuard::enter(&self.active_callbacks);
         self.vbus_sourced.store(false, Ordering::SeqCst);
-        self.drp_toggling.store(true, Ordering::SeqCst);
         self.unattached_count.fetch_add(1, Ordering::SeqCst);
-        if self.reapply_drp_in_unattached.load(Ordering::SeqCst) {
-            let _ = self.write_role_control(RoleControl::DRP_RD).await;
-        }
         if self.yield_in_callbacks.load(Ordering::SeqCst) {
             fasync::yield_now().await;
         }
@@ -636,6 +740,7 @@ impl Typec for FakeTcpc {
         let expected_sink = |open| self.supports_vbus_sink.load(Ordering::SeqCst).then_some(open);
         match role {
             PowerRole::Source => {
+                assert!(!self.presented_role.lock().drp);
                 assert_eq!(*self.hw_sink.lock(), expected_sink(false));
                 assert_ne!(*self.hw_discharge.lock(), Some(true));
             }
@@ -696,10 +801,13 @@ impl Typec for FakeTcpc {
     async fn on_port_reset(&self, wake_lease: Option<&zx::EventPair>) {
         let _guard = ActiveCallbackGuard::enter(&self.active_callbacks);
         self.fail_discharge_until_port_reset.store(false, Ordering::SeqCst);
+        self.toggling.store(false, Ordering::SeqCst);
         *self.hw_discharge.lock() = None;
         self.hw_discharge_bleeding.store(false, Ordering::SeqCst);
         *self.hw_sink.lock() = None;
+        self.pending_apply_rc_looking.store(0, Ordering::SeqCst);
         *self.hw_role.lock() = None;
+        *self.presented_role.lock() = self.port.state.lock().machine.port_type.role_control();
         let role_writes = self.role_writes.lock().len();
         self.events
             .lock()

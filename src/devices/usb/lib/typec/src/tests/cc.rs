@@ -32,6 +32,49 @@ fn test_defaults() {
         cc2: CcTermination::Open,
     };
     assert_eq!(ra_open.to_string(), "Ra/Open");
+
+    let drp_15a = RoleControl {
+        drp: true,
+        rp_value: RpValue::Rp1_5A,
+        cc1: CcTermination::Rd,
+        cc2: CcTermination::Rd,
+    };
+    assert_eq!(
+        drp_15a.resolved(PowerRole::Sink, Some(Orientation::Normal)),
+        RoleControl {
+            drp: false,
+            rp_value: RpValue::Rp1_5A,
+            cc1: CcTermination::Rd,
+            cc2: CcTermination::Open,
+        }
+    );
+    assert_eq!(
+        drp_15a.resolved(PowerRole::Sink, Some(Orientation::Reverse)),
+        RoleControl {
+            drp: false,
+            rp_value: RpValue::Rp1_5A,
+            cc1: CcTermination::Open,
+            cc2: CcTermination::Rd,
+        }
+    );
+    assert_eq!(
+        drp_15a.resolved(PowerRole::Sink, None),
+        RoleControl {
+            drp: false,
+            rp_value: RpValue::Rp1_5A,
+            cc1: CcTermination::Rd,
+            cc2: CcTermination::Rd,
+        }
+    );
+    assert_eq!(
+        drp_15a.resolved(PowerRole::Source, Some(Orientation::Normal)),
+        RoleControl {
+            drp: false,
+            rp_value: RpValue::Rp1_5A,
+            cc1: CcTermination::Rp,
+            cc2: CcTermination::Rp,
+        }
+    );
 }
 
 /// Verifies that `CcPinState` defaults to `Open` and formats matching its static string labels.
@@ -88,14 +131,23 @@ fn test_cc_status_clamping_and_role_resolution() {
     }
 
     let snk_cc1 = CcStatus::new(CcPinState::SnkPower3_0, CcPinState::Open);
+    assert!(snk_cc1.rp_on_one_pin());
     assert_eq!(snk_cc1.power_role(), Some(PowerRole::Sink));
     assert_eq!(snk_cc1.orientation(), Some(Orientation::Normal));
     assert_eq!(snk_cc1.sink_rp_level(), Some(RpValue::Rp3_0A));
 
     let snk_cc2 = CcStatus::new(CcPinState::Open, CcPinState::SnkDefault);
+    assert!(snk_cc2.rp_on_one_pin());
     assert_eq!(snk_cc2.power_role(), Some(PowerRole::Sink));
     assert_eq!(snk_cc2.orientation(), Some(Orientation::Reverse));
     assert_eq!(snk_cc2.sink_rp_level(), Some(RpValue::Default));
+
+    let snk_dbg_chk = CcStatus::new(CcPinState::SnkPower3_0, CcPinState::SnkDefault);
+    assert!(!snk_dbg_chk.rp_on_one_pin());
+    assert!(
+        !CcStatus { cc1: CcPinState::SnkPower3_0, cc2: CcPinState::Open, looking4connection: true }
+            .rp_on_one_pin()
+    );
 
     // A cable's `Ra` on the other pin does not change the Source role or orientation.
     let src_cc2_with_ra = CcStatus::new(CcPinState::SrcRa, CcPinState::SrcRd);

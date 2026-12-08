@@ -471,13 +471,13 @@ async fn test_committed_callback_serialization() {
     drop(gate);
     detach_started_rx.await.unwrap();
     tcpc.port.state.lock().set_disabled(true);
-    tcpc.drp_toggling.store(false, Ordering::SeqCst);
+    tcpc.toggling.store(false, Ordering::SeqCst);
     assert_eq!(tcpc.typec_state(), TypecState::Disabled);
     drop(detach_hold);
     tcpc.wait_for_debounce().await;
     assert!(!tcpc.is_connected());
     assert_eq!(tcpc.typec_state(), TypecState::Disabled);
-    assert!(!tcpc.drp_toggling.load(Ordering::SeqCst));
+    assert!(!tcpc.toggling.load(Ordering::SeqCst));
     assert_eq!(tcpc.unattached_count.load(Ordering::SeqCst), before);
     assert_eq!(*tcpc.events.lock(), vec!["detached:lease=false"]);
 
