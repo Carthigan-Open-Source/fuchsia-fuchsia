@@ -17,6 +17,7 @@ vx_rust_library(
         "//examples/components/routing/vx:__subpackages__",
         "//sdk/vx:__subpackages__",
         "//tools/fidl/fidlgen_curry:__subpackages__",
+        "//zircon/tools/zither:__pkg__",
     ],
 )
 
@@ -29,5 +30,6 @@ vx_rust_proc_macro(
         "//examples/components/routing/vx:__subpackages__",
         "//sdk/vx:__subpackages__",
         "//tools/fidl/fidlgen_curry:__subpackages__",
+        "//zircon/tools/zither:__pkg__",
     ],
 )
