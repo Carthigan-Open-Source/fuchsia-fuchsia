@@ -14,12 +14,17 @@ import tempfile
 import unittest
 from unittest import mock
 
+import builder
 import fx_builtins
 import metadata
 
 
 class BuiltinsTest(unittest.TestCase):
     def setUp(self) -> None:
+        env_patcher = mock.patch.dict(os.environ, {}, clear=False)
+        env_patcher.start()
+        self.addCleanup(env_patcher.stop)
+
         self._tmp = tempfile.TemporaryDirectory()
         self.fuchsia_dir = pathlib.Path(self._tmp.name)
         (self.fuchsia_dir / ".fx-root").write_text("", encoding="utf-8")
@@ -42,6 +47,30 @@ class BuiltinsTest(unittest.TestCase):
             ),
             encoding="utf-8",
         )
+
+        agent_vars = frozenset(
+            fx_builtins.load_agent_env_vars(self.fuchsia_dir)
+        )
+        for key in tuple(os.environ):
+            if (
+                key.startswith(
+                    (
+                        "FUCHSIA_",
+                        "FX_NO_BUILD",
+                        "FX_FORCE_BUILD",
+                        "_FX_LOADED_DEP_",
+                    )
+                )
+                or key
+                in (
+                    "_FX_BUILD_DIR",
+                    "FX_ON_DEMAND_PREBUILTS_LOG_FETCHES",
+                    "FX_OUTPUT_REGISTRY_ACTIONS",
+                    "_FX_TEST_STDERR_IS_TTY",
+                )
+                or key in agent_vars
+            ):
+                os.environ.pop(key, None)
 
     def tearDown(self) -> None:
         self._tmp.cleanup()
@@ -138,28 +167,28 @@ class BuiltinsTest(unittest.TestCase):
     def test_normalize_and_resolve_build_dir(self) -> None:
         self.assertFalse(hasattr(fx_builtins, "normalize_build_dir"))
         self.assertEqual(
-            metadata._normalize_build_dir(self.fuchsia_dir, "///out/custom///"),
+            metadata.normalize_build_dir(self.fuchsia_dir, "///out/custom///"),
             self.fuchsia_dir / "out" / "custom",
         )
         self.assertEqual(
-            metadata._normalize_build_dir(
+            metadata.normalize_build_dir(
                 self.fuchsia_dir, "  //out/foo//bar/  "
             ),
             self.fuchsia_dir / "out" / "foo" / "bar",
         )
         self.assertEqual(
-            metadata._normalize_build_dir(
+            metadata.normalize_build_dir(
                 self.fuchsia_dir, "out//nested///dir/"
             ),
             self.fuchsia_dir / "out" / "nested" / "dir",
         )
         self.assertEqual(
-            metadata._normalize_build_dir(self.fuchsia_dir, "/abs//path///"),
+            metadata.normalize_build_dir(self.fuchsia_dir, "/abs//path///"),
             pathlib.Path("/abs/path"),
         )
         for empty_raw in ("", "   ", "/", "//", "///", "  //  "):
             self.assertIsNone(
-                metadata._normalize_build_dir(self.fuchsia_dir, empty_raw),
+                metadata.normalize_build_dir(self.fuchsia_dir, empty_raw),
                 msg=f"expected None for {empty_raw!r}",
             )
 
@@ -828,8 +857,18 @@ class BuiltinsTest(unittest.TestCase):
     def test_builtins_registry(self) -> None:
         self.assertEqual(
             set(fx_builtins.BUILTINS.keys()),
-            {"get-src-dir", "get-build-dir", "registry", "help"},
+            {
+                "get-src-dir",
+                "get-build-dir",
+                "registry",
+                "help",
+                "use",
+                "list-boards",
+                "list-products",
+                "host-tool",
+            },
         )
+        self.assertIsNone(fx_builtins.BUILTINS["help"].can_handle)
         for name, entry in fx_builtins.BUILTINS.items():
             self.assertIsInstance(entry, fx_builtins.BuiltinCommand)
             self.assertEqual(entry.name, name)
@@ -871,6 +910,1446 @@ class BuiltinsTest(unittest.TestCase):
             platform_vars["PREBUILT_PYTHON3"].endswith("/bin/python3")
         )
         self.assertTrue(platform_vars["PREBUILT_TOOL_PATHS"])
+
+    @mock.patch.object(fx_builtins, "subprocess", autospec=True, spec_set=True)
+    def test_help_full_core_vendor_legacy_builtins_and_host_tools(
+        self, mock_subprocess: mock.MagicMock
+    ) -> None:
+        reg_path = (
+            self.fuchsia_dir / "tools" / "devshell" / "fx_host_tools.json"
+        )
+        reg_path.write_text(
+            json.dumps(
+                {
+                    "get-src-dir": {
+                        "category": "Build",
+                        "script": "//tools/devshell/host_tools/get_src_dir/get_src_dir.sh",
+                        "summary": "registered get-src-dir summary",
+                    },
+                    "reg-contrib": {
+                        "category": "Testing",
+                        "contrib": True,
+                        "summary": "registered contrib tool",
+                        "target": "//tools/foo:reg_contrib",
+                    },
+                    "reg-deprecated": {
+                        "category": "Other",
+                        "contrib": True,
+                        "deprecated": True,
+                        "summary": "registered deprecated contrib tool",
+                        "target": "//tools/foo:reg_deprecated",
+                    },
+                    "registry": {
+                        "category": "Source tree",
+                        "script": "//tools/devshell/fx_cli/registry.py",
+                        "summary": "query the fx host tools registry",
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        # Vendor registry + legacy vendor scripts (including shadowed entry).
+        vendor_devshell = (
+            self.fuchsia_dir / "vendor" / "acme" / "scripts" / "devshell"
+        )
+        vendor_contrib = vendor_devshell / "contrib"
+        vendor_contrib.mkdir(parents=True, exist_ok=True)
+        (vendor_devshell / "fx_host_tools.json").write_text(
+            json.dumps(
+                {
+                    "acme-reg": {
+                        "category": "Build",
+                        "summary": "acme registered tool",
+                        "target": "//vendor/acme/tools:acme_reg",
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        shadowed_vendor = vendor_devshell / "acme-reg"
+        shadowed_vendor.write_text(
+            "#!/bin/bash\n#### CATEGORY=Build\n### legacy shadowed summary\n",
+            encoding="utf-8",
+        )
+        shadowed_vendor.chmod(0o755)
+
+        vendor_legacy = vendor_devshell / "acme-legacy"
+        vendor_legacy.write_text(
+            "#!/bin/bash\n#### CATEGORY=Category UpperCASE 1\n### vendor legacy summary\n",
+            encoding="utf-8",
+        )
+        vendor_legacy.chmod(0o755)
+
+        vendor_contrib_cmd = vendor_contrib / "acme-contrib"
+        vendor_contrib_cmd.write_text(
+            "#!/bin/bash\n#### CATEGORY=Build\n### vendor contrib summary\n",
+            encoding="utf-8",
+        )
+        vendor_contrib_cmd.chmod(0o755)
+
+        # Core legacy + contrib + deprecated + .fx dedup + unannotated host-tools.
+        core_devshell = self.fuchsia_dir / "tools" / "devshell"
+        core_contrib = core_devshell / "contrib"
+        core_contrib.mkdir(parents=True, exist_ok=True)
+
+        legacy_dep = core_devshell / "old-cmd"
+        legacy_dep.write_text(
+            "#!/bin/bash\n#### CATEGORY=Build\n#### DEPRECATED\n### old build cmd\n",
+            encoding="utf-8",
+        )
+        legacy_dep.chmod(0o755)
+
+        legacy_nocat = core_devshell / "nocat-cmd"
+        legacy_nocat.write_text(
+            "#!/bin/bash\n### no category cmd\n", encoding="utf-8"
+        )
+        legacy_nocat.chmod(0o755)
+
+        # Executable + sibling .fx should appear only once using .fx metadata.
+        paired_exec = core_contrib / "paired-cmd"
+        paired_exec.write_text(
+            "#!/bin/bash\n#### CATEGORY=Other\n### wrong exec summary\n",
+            encoding="utf-8",
+        )
+        paired_exec.chmod(0o755)
+        (core_contrib / "paired-cmd.fx").write_text(
+            "#### CATEGORY=Documentation\n### paired fx metadata summary\n",
+            encoding="utf-8",
+        )
+
+        # Build dir with unannotated and annotated host-tools binaries.
+        build_dir = self.fuchsia_dir / "out" / "default"
+        host_tools_dir = build_dir / "host-tools"
+        host_tools_dir.mkdir(parents=True, exist_ok=True)
+        for ht_name in ("unannotated-bin", "get-src-dir", "use", "old-cmd"):
+            ht_bin = host_tools_dir / ht_name
+            ht_bin.write_text("#!/bin/bash\n", encoding="utf-8")
+            ht_bin.chmod(0o755)
+
+        out_default = io.StringIO()
+        err_default = io.StringIO()
+        rc_default = fx_builtins.run_help(
+            self.fuchsia_dir,
+            ("--full",),
+            build_dir_override="out/default",
+            stdout=out_default,
+            stderr=err_default,
+        )
+        self.assertEqual(rc_default, 0)
+        self.assertEqual(err_default.getvalue(), "")
+        mock_subprocess.run.assert_not_called()
+        full_text = out_default.getvalue()
+
+        # Header starts without `usage: fx ...` (required by tools/devshell/helpdoc).
+        self.assertTrue(
+            full_text.startswith("Run Fuchsia development commands.")
+        )
+        # Known categories ordered before custom categories, and normalized.
+        self.assertLess(
+            full_text.index("Source tree:\n"),
+            full_text.index("Documentation:\n"),
+        )
+        self.assertLess(
+            full_text.index("Documentation:\n"),
+            full_text.index("Build:\n"),
+        )
+        self.assertLess(
+            full_text.index("Build:\n"),
+            full_text.index("Category uppercase 1:\n"),
+        )
+        self.assertIn(
+            "Category uppercase 1:\n  vendor acme acme-legacy", full_text
+        )
+        self.assertIn("unknown category:\n  nocat-cmd", full_text)
+
+        # Deduplication: registered shadows legacy; .fx shadows exec; builtins appear once.
+        self.assertEqual(full_text.count("vendor acme acme-reg"), 1)
+        self.assertIn("acme registered tool", full_text)
+        self.assertNotIn("legacy shadowed summary", full_text)
+        self.assertEqual(full_text.count("paired-cmd"), 1)
+        self.assertIn("(contrib) paired fx metadata summary", full_text)
+        self.assertNotIn("wrong exec summary", full_text)
+        self.assertEqual(full_text.count("  get-src-dir "), 1)
+        self.assertIn("  use ", full_text)
+        self.assertIn("  list-boards ", full_text)
+        self.assertIn("  list-products ", full_text)
+        self.assertIn("  host-tool ", full_text)
+        self.assertNotIn("  help ", full_text)
+
+        # Default hides deprecated, shows contrib.
+        self.assertIn("(contrib) registered contrib tool", full_text)
+        self.assertIn("(contrib) vendor contrib summary", full_text)
+        self.assertNotIn("old-cmd", full_text)
+        self.assertNotIn("reg-deprecated", full_text)
+
+        # Unannotated host-tools binary appears, while known commands are excluded.
+        self.assertIn(
+            "Host binaries produced by the build with no metadata", full_text
+        )
+        host_section = full_text.split(
+            "Host binaries produced by the build with no metadata"
+        )[1].split("fx help flags:")[0]
+        self.assertIn("  unannotated-bin", host_section)
+        self.assertNotIn("  get-src-dir", host_section)
+        self.assertNotIn("  use", host_section)
+        self.assertNotIn("  old-cmd", host_section)
+        self.assertIn("fx help flags: fx help [OPTION]", full_text)
+        self.assertIn("Global fx options: fx [OPTION]  ...", full_text)
+
+        # --no-contrib hides all contrib commands (core, vendor, registered).
+        out_no_contrib = io.StringIO()
+        rc_no_contrib = fx_builtins.run_help(
+            self.fuchsia_dir,
+            ("--full", "--no-contrib"),
+            build_dir_override="out/default",
+            stdout=out_no_contrib,
+        )
+        self.assertEqual(rc_no_contrib, 0)
+        no_contrib_text = out_no_contrib.getvalue()
+        self.assertNotIn("reg-contrib", no_contrib_text)
+        self.assertNotIn("paired-cmd", no_contrib_text)
+        self.assertNotIn("acme-contrib", no_contrib_text)
+        self.assertIn("vendor acme acme-reg", no_contrib_text)
+
+        # --deprecated includes deprecated commands with (DEPRECATED) prefix.
+        out_dep = io.StringIO()
+        rc_dep = fx_builtins.run_help(
+            self.fuchsia_dir,
+            ("--full", "--deprecated"),
+            build_dir_override="out/default",
+            stdout=out_dep,
+        )
+        self.assertEqual(rc_dep, 0)
+        dep_text = out_dep.getvalue()
+        self.assertIn("(DEPRECATED) old build cmd", dep_text)
+        self.assertIn(
+            "(DEPRECATED) (contrib) registered deprecated contrib tool",
+            dep_text,
+        )
+
+    def test_help_vendor_subcommand_and_builtin_fallback(self) -> None:
+        vendor_devshell = (
+            self.fuchsia_dir / "vendor" / "acme" / "scripts" / "devshell"
+        )
+        vendor_devshell.mkdir(parents=True, exist_ok=True)
+        vendor_cmd = vendor_devshell / "acme-tool"
+        vendor_cmd.write_text(
+            "#!/bin/bash\n"
+            "## usage: fx vendor acme acme-tool [--check]\n"
+            "## Runs acme-tool.\n",
+            encoding="utf-8",
+        )
+        vendor_cmd.chmod(0o755)
+
+        out_vendor = io.StringIO()
+        rc_vendor = fx_builtins.run_help(
+            self.fuchsia_dir,
+            ("vendor", "acme", "acme-tool"),
+            stdout=out_vendor,
+        )
+        self.assertEqual(rc_vendor, 0)
+        self.assertIn(
+            "usage: fx vendor acme acme-tool [--check]", out_vendor.getvalue()
+        )
+        self.assertIn(
+            "Global fx options: fx [OPTION] vendor acme acme-tool ...",
+            out_vendor.getvalue(),
+        )
+
+        # Built-in fallback works when legacy scripts are absent on disk.
+        for cmd_name, expected_snippet in (
+            ("use", "usage: fx use DIR"),
+            ("list-boards", "usage: fx list-boards"),
+            ("list-products", "usage: fx list-products"),
+            ("host-tool", "usage: fx host-tool [--no-build] [--print]"),
+            ("get-build-dir", "FUCHSIA_BUILD_DIR"),
+        ):
+            out_b = io.StringIO()
+            rc_b = fx_builtins.run_help(
+                self.fuchsia_dir, (cmd_name,), stdout=out_b
+            )
+            self.assertEqual(rc_b, 0)
+            self.assertIn(expected_snippet, out_b.getvalue())
+            self.assertIn(
+                f"Global fx options: fx [OPTION] {cmd_name} ...",
+                out_b.getvalue(),
+            )
+
+        # Unknown multi-word help prints not found cleanly.
+        out_multi = io.StringIO()
+        rc_multi = fx_builtins.run_help(
+            self.fuchsia_dir, ("unknown", "extra"), stdout=out_multi
+        )
+        self.assertEqual(rc_multi, 0)
+        self.assertIn(
+            "Command unknown extra not found. Try `fx help`",
+            out_multi.getvalue(),
+        )
+
+    def test_ensure_prebuilts_valid_dedup_logging_and_errors(self) -> None:
+        log_file = self.fuchsia_dir / "out" / ".on-demand-fetch-log"
+        base_env = {
+            k: v
+            for k, v in os.environ.items()
+            if not k.startswith("_FX_LOADED_DEP_")
+            and k != "FX_ON_DEMAND_PREBUILTS_LOG_FETCHES"
+        }
+        shac_rel = str(
+            pathlib.PurePosixPath("prebuilt", "tools", "shac", "shac")
+        )
+        jq_rel = str(
+            pathlib.PurePosixPath(
+                "prebuilt", "third_party", "jq", "linux-x64", "bin", "jq"
+            )
+        )
+        gn_rel = str(
+            pathlib.PurePosixPath(
+                "prebuilt", "third_party", "gn", "linux-x64", "gn"
+            )
+        )
+        with mock.patch.dict(os.environ, base_env, clear=True):
+            fx_builtins.ensure_prebuilts(
+                self.fuchsia_dir,
+                (
+                    str(self.fuchsia_dir / shac_rel),
+                    f"//{jq_rel}",
+                    shac_rel,
+                ),
+            )
+            self.assertEqual(
+                os.environ.get("_FX_LOADED_DEP_prebuilt_tools_shac_shac"), "1"
+            )
+            self.assertEqual(
+                os.environ.get(
+                    "_FX_LOADED_DEP_prebuilt_third_party_jq_linux_x64_bin_jq"
+                ),
+                "1",
+            )
+            self.assertFalse(log_file.exists())
+
+        with mock.patch.dict(
+            os.environ,
+            base_env | {"FX_ON_DEMAND_PREBUILTS_LOG_FETCHES": "1"},
+            clear=True,
+        ):
+            fx_builtins.ensure_prebuilts(
+                self.fuchsia_dir,
+                (
+                    f"//{shac_rel}",
+                    gn_rel,
+                ),
+            )
+            # Second call is deduplicated via _FX_LOADED_DEP_*.
+            fx_builtins.ensure_prebuilts(self.fuchsia_dir, (f"//{shac_rel}",))
+        self.assertSequenceEqual(
+            log_file.read_text(encoding="utf-8").splitlines(),
+            (f"jiri fetch-package {shac_rel} {gn_rel}",),
+        )
+
+        with self.assertRaises(ValueError):
+            fx_builtins.ensure_prebuilts(self.fuchsia_dir, ())
+        with self.assertRaises(ValueError):
+            fx_builtins.ensure_prebuilts(self.fuchsia_dir, ("",))
+        with self.assertRaises(ValueError):
+            fx_builtins.ensure_prebuilts(
+                self.fuchsia_dir, (str(self.fuchsia_dir / "out/not-prebuilt"),)
+            )
+
+    def _make_stub_regenerator(self) -> tuple[pathlib.Path, pathlib.Path]:
+        regen_log = self.fuchsia_dir / "regen.log"
+        regen_script = self.fuchsia_dir / "build" / "regenerator"
+        regen_script.parent.mkdir(parents=True, exist_ok=True)
+        regen_script.write_text(
+            "#!/bin/bash\n"
+            f'echo "$*" >> "{regen_log}"\n'
+            'for arg in "$@"; do\n'
+            '  if [[ "$arg" == --fuchsia-build-dir=* ]]; then\n'
+            '    bdir="${arg#--fuchsia-build-dir=}"\n'
+            '    if [[ ! -f "${bdir}/fx.config" ]]; then\n'
+            '      echo "FUCHSIA_ARCH=\'x64\'" > "${bdir}/fx.config"\n'
+            "    fi\n"
+            "  fi\n"
+            "done\n",
+            encoding="utf-8",
+        )
+        regen_script.chmod(0o755)
+        return regen_script, regen_log
+
+    def test_use_help_and_invalid_build_dir(self) -> None:
+        out_help = io.StringIO()
+        err_help = io.StringIO()
+        rc_help = fx_builtins.run_use(
+            self.fuchsia_dir, ("--help",), stdout=out_help, stderr=err_help
+        )
+        self.assertEqual(rc_help, 0)
+        self.assertIn("usage: fx use DIR", out_help.getvalue())
+        self.assertEqual(err_help.getvalue(), "")
+
+        (self.fuchsia_dir / ".fx-build-dir").write_text(
+            "out/default\n", encoding="utf-8"
+        )
+        out_bad = io.StringIO()
+        err_bad = io.StringIO()
+        rc_bad = fx_builtins.run_use(
+            self.fuchsia_dir,
+            ("out/nonexistent",),
+            stdout=out_bad,
+            stderr=err_bad,
+        )
+        self.assertEqual(rc_bad, 1)
+        self.assertIn(
+            '"out/nonexistent" is not a valid build dir.', err_bad.getvalue()
+        )
+        self.assertIn("usage: fx use DIR", out_bad.getvalue())
+        self.assertEqual(
+            (self.fuchsia_dir / ".fx-build-dir")
+            .read_text(encoding="utf-8")
+            .strip(),
+            "out/default",
+        )
+
+    def test_use_switches_build_dir_regenerator_and_device_warnings(
+        self,
+    ) -> None:
+        _, regen_log = self._make_stub_regenerator()
+        secondary = self.fuchsia_dir / "out" / "secondary"
+        secondary.mkdir(parents=True, exist_ok=True)
+        (secondary / "args.gn").write_text("", encoding="utf-8")
+        # Deliberately omit fx.config on first switch to verify full regen + symlinks-only.
+        with mock.patch.dict(
+            os.environ,
+            {
+                "PATH": os.environ.get("PATH", ""),
+                "FUCHSIA_NODENAME": "",
+                "FUCHSIA_DEVICE_ADDR": "",
+            },
+            clear=False,
+        ):
+            out = io.StringIO()
+            err = io.StringIO()
+            rc = fx_builtins.run_use(
+                self.fuchsia_dir,
+                (f"{secondary}/",),
+                stdout=out,
+                stderr=err,
+            )
+            self.assertEqual(rc, 0, msg=err.getvalue())
+            self.assertEqual(
+                (self.fuchsia_dir / ".fx-build-dir").read_text(
+                    encoding="utf-8"
+                ),
+                "out/secondary\n",
+            )
+            self.assertEqual(
+                os.environ.get("FUCHSIA_BUILD_DIR"), str(secondary)
+            )
+            self.assertEqual(os.environ.get("FUCHSIA_ARCH"), "x64")
+            self.assertEqual(err.getvalue(), "")
+
+        regen_lines = regen_log.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(regen_lines), 2)
+        self.assertNotIn("--symlinks-only", regen_lines[0])
+        self.assertIn("--symlinks-only", regen_lines[1])
+
+        # With .device set and both FUCHSIA_NODENAME and FUCHSIA_DEVICE_ADDR overriding it.
+        (self.fuchsia_dir / "out" / "secondary.device").write_text(
+            "foo\n", encoding="utf-8"
+        )
+        regen_log.unlink()
+        with mock.patch.dict(
+            os.environ,
+            {
+                "FUCHSIA_NODENAME": "bar",
+                "FUCHSIA_DEVICE_ADDR": "baz",
+                "_FX_TEST_STDERR_IS_TTY": "0",
+            },
+            clear=False,
+        ):
+            out_warn = io.StringIO()
+            err_warn = io.StringIO()
+            rc_warn = fx_builtins.run_use(
+                self.fuchsia_dir,
+                (),
+                build_dir_override="out/secondary",
+                stdout=out_warn,
+                stderr=err_warn,
+            )
+        self.assertEqual(rc_warn, 0)
+        # fx.config already exists, so regenerator runs only once with --symlinks-only.
+        self.assertEqual(
+            len(regen_log.read_text(encoding="utf-8").splitlines()), 1
+        )
+        self.assertSequenceEqual(
+            err_warn.getvalue().splitlines(),
+            (
+                'INFO: The default device for out/secondary is "foo".',
+                'WARNING: However, you\'ve overridden this by setting $FUCHSIA_NODENAME="bar" and $FUCHSIA_DEVICE_ADDR="baz".',
+                'WARNING: If you want to use "foo", please unset the $FUCHSIA_NODENAME and $FUCHSIA_DEVICE_ADDR environment variable.',
+            ),
+        )
+
+        # Without .device set, env override prints unset-target status & warning.
+        (self.fuchsia_dir / "out" / "secondary.device").unlink()
+        with mock.patch.dict(
+            os.environ,
+            {
+                "FUCHSIA_NODENAME": "bar",
+                "FUCHSIA_DEVICE_ADDR": "",
+                "_FX_TEST_STDERR_IS_TTY": "0",
+            },
+            clear=False,
+        ):
+            err_unset = io.StringIO()
+            rc_unset = fx_builtins.run_use(
+                self.fuchsia_dir,
+                ("out/secondary",),
+                stdout=io.StringIO(),
+                stderr=err_unset,
+            )
+        self.assertEqual(rc_unset, 0)
+        self.assertSequenceEqual(
+            err_unset.getvalue().splitlines(),
+            (
+                "INFO: The default device for out/secondary is not set.",
+                'WARNING: However, you\'ve overridden this by setting $FUCHSIA_NODENAME="bar".',
+                "WARNING: If you want to use leave it unset, please unset the $FUCHSIA_NODENAME environment variable.",
+            ),
+        )
+
+    def test_use_lists_build_dirs_non_tui_and_tui(self) -> None:
+        self._make_stub_regenerator()
+        out_root = self.fuchsia_dir / "out"
+        for name in ("default", "secondary", "_build_caches", "rust-analyzer"):
+            (out_root / name).mkdir(parents=True, exist_ok=True)
+        for valid_dir in ("default", "secondary"):
+            (out_root / valid_dir / "args.gn").write_text("", encoding="utf-8")
+            (out_root / valid_dir / "fx.config").write_text(
+                "FUCHSIA_ARCH='x64'\n", encoding="utf-8"
+            )
+        for ignored_file in (
+            "default.zircon",
+            "default.device",
+            "app.crash.log",
+            "metrics.json",
+            "repro_123.instructions",
+            "default.build_lock",
+            ".hidden",
+        ):
+            (out_root / ignored_file).write_text("", encoding="utf-8")
+        (self.fuchsia_dir / ".fx-build-dir").write_text(
+            "out/default\n", encoding="utf-8"
+        )
+
+        # Non-TUI default listing (ffx missing -> defaults to text, exits 1).
+        out_list = io.StringIO()
+        err_list = io.StringIO()
+        with mock.patch.dict(
+            os.environ,
+            {
+                "_FX_BUILD_DIR": "",
+                "FUCHSIA_BUILD_DIR": "",
+                "_FX_TEST_STDERR_IS_TTY": "0",
+            },
+            clear=False,
+        ):
+            rc_list = fx_builtins.run_use(
+                self.fuchsia_dir, (), stdout=out_list, stderr=err_list
+            )
+        self.assertEqual(rc_list, 1)
+        self.assertSequenceEqual(
+            out_list.getvalue().splitlines(),
+            ("out/default (current)", "out/secondary"),
+        )
+        self.assertIn("INFO: listing build directories:", err_list.getvalue())
+
+        # TUI mode via mock ffx + mock gum chooses out/secondary and switches.
+        ffx_bin = out_root / "default" / "host-tools" / "ffx"
+        ffx_bin.parent.mkdir(parents=True, exist_ok=True)
+        ffx_bin.write_text(
+            "#!/bin/bash\n"
+            'if [[ "$3" == "ffx.ui.mode" ]]; then echo \'"text"\'; exit 0; fi\n'
+            'if [[ "$3" == "ffx.ui.overrides" ]]; then echo \'{"fx-use": "tui"}\'; exit 0; fi\n',
+            encoding="utf-8",
+        )
+        ffx_bin.chmod(0o755)
+
+        platform_vars = fx_builtins.compute_platform_vars(self.fuchsia_dir)
+        gum_bin = (
+            pathlib.Path(platform_vars["PREBUILT_3P_DIR"])
+            / "gum"
+            / platform_vars["HOST_PLATFORM"]
+            / "gum"
+        )
+        gum_bin.parent.mkdir(parents=True, exist_ok=True)
+        gum_bin.write_text(
+            '#!/bin/bash\necho "out/secondary"\n', encoding="utf-8"
+        )
+        gum_bin.chmod(0o755)
+
+        out_tui = io.StringIO()
+        err_tui = io.StringIO()
+        with mock.patch.dict(
+            os.environ,
+            {
+                "_FX_BUILD_DIR": "",
+                "FUCHSIA_BUILD_DIR": "",
+                "FUCHSIA_NODENAME": "",
+                "FUCHSIA_DEVICE_ADDR": "",
+                "_FX_TEST_STDERR_IS_TTY": "0",
+            },
+            clear=False,
+        ):
+            rc_tui = fx_builtins.run_use(
+                self.fuchsia_dir, (), stdout=out_tui, stderr=err_tui
+            )
+        self.assertEqual(rc_tui, 0, msg=err_tui.getvalue())
+        self.assertEqual(
+            (self.fuchsia_dir / ".fx-build-dir")
+            .read_text(encoding="utf-8")
+            .strip(),
+            "out/secondary",
+        )
+
+        # TUI picker canceled (empty selection) exits 1 with helpful error.
+        gum_bin.write_text("#!/bin/bash\nexit 130\n", encoding="utf-8")
+        err_cancel = io.StringIO()
+        with mock.patch.dict(
+            os.environ,
+            {
+                "_FX_BUILD_DIR": "",
+                "FUCHSIA_BUILD_DIR": "",
+                "_FX_TEST_STDERR_IS_TTY": "0",
+            },
+            clear=False,
+        ):
+            (self.fuchsia_dir / ".fx-build-dir").write_text(
+                "out/default\n", encoding="utf-8"
+            )
+            rc_cancel = fx_builtins.run_use(
+                self.fuchsia_dir, (), stdout=io.StringIO(), stderr=err_cancel
+            )
+        self.assertEqual(rc_cancel, 1)
+        self.assertIn("No build directory picked.", err_cancel.getvalue())
+
+    def test_list_boards_and_list_products(self) -> None:
+        (self.fuchsia_dir / "boards").mkdir(parents=True, exist_ok=True)
+        (self.fuchsia_dir / "vendor" / "acme" / "boards").mkdir(
+            parents=True, exist_ok=True
+        )
+        for p in (
+            self.fuchsia_dir / "boards" / "x64.gni",
+            self.fuchsia_dir / "boards" / "x64-reduced-perf-variation.gni",
+            self.fuchsia_dir / "boards" / ".hidden.gni",
+            self.fuchsia_dir / "boards" / "README.md",
+            self.fuchsia_dir / "vendor" / "acme" / "boards" / "x64.gni",
+            self.fuchsia_dir / "vendor" / "acme" / "boards" / "alder.gni",
+        ):
+            p.write_text("", encoding="utf-8")
+
+        out_boards = io.StringIO()
+        rc_boards = fx_builtins.run_list_boards(
+            self.fuchsia_dir, (), stdout=out_boards
+        )
+        self.assertEqual(rc_boards, 0)
+        # Matches bash `sort -u` on `*.gni` basenames (`-` < `.`, deduplicated).
+        self.assertSequenceEqual(
+            out_boards.getvalue().splitlines(),
+            ("alder", "x64-reduced-perf-variation", "x64"),
+        )
+
+        (self.fuchsia_dir / "products").mkdir(parents=True, exist_ok=True)
+        (self.fuchsia_dir / "vendor" / "acme" / "products").mkdir(
+            parents=True, exist_ok=True
+        )
+        for p in (
+            self.fuchsia_dir / "products" / "core.gni",
+            self.fuchsia_dir / "products" / "bringup.gni",
+            self.fuchsia_dir / "products" / ".hidden.gni",
+            self.fuchsia_dir / "vendor" / "acme" / "products" / "builder.gni",
+        ):
+            p.write_text("", encoding="utf-8")
+
+        out_products = io.StringIO()
+        rc_products = fx_builtins.run_list_products(
+            self.fuchsia_dir, (), stdout=out_products
+        )
+        self.assertEqual(rc_products, 0)
+        self.assertSequenceEqual(
+            out_products.getvalue().splitlines(),
+            ("bringup", "builder", "core"),
+        )
+
+    def test_host_tool_help_and_invalid_syntax(self) -> None:
+        for flag in ("-h", "--help"):
+            out_h = io.StringIO()
+            err_h = io.StringIO()
+            rc_h = fx_builtins.run_host_tool(
+                self.fuchsia_dir, (flag,), stdout=out_h, stderr=err_h
+            )
+            self.assertEqual(rc_h, 0)
+            self.assertIn("usage: fx host-tool", out_h.getvalue())
+            self.assertEqual(err_h.getvalue(), "")
+
+        out_bad = io.StringIO()
+        err_bad = io.StringIO()
+        rc_bad = fx_builtins.run_host_tool(
+            self.fuchsia_dir, ("--bogus", "gn"), stdout=out_bad, stderr=err_bad
+        )
+        self.assertEqual(rc_bad, 1)
+        self.assertIn("Unrecognized option: --bogus", err_bad.getvalue())
+        self.assertIn("usage: fx host-tool", out_bad.getvalue())
+
+        err_empty = io.StringIO()
+        rc_empty = fx_builtins.run_host_tool(
+            self.fuchsia_dir, (), stdout=io.StringIO(), stderr=err_empty
+        )
+        self.assertEqual(rc_empty, 1)
+        self.assertIn("Invalid syntax", err_empty.getvalue())
+
+    def test_host_tool_registered_script_target_print_env_and_collision(
+        self,
+    ) -> None:
+        probe_sh = self.fuchsia_dir / "tools" / "probe.sh"
+        probe_sh.parent.mkdir(parents=True, exist_ok=True)
+        probe_sh.write_text(
+            "#!/bin/bash\n"
+            'echo "INJECT=${FX_INJECT_PREBUILT_PATHS}|ASAN=${ASAN_SYMBOLIZER_PATH}|LLVM=${LLVM_SYMBOLIZER_OPTS}|ARGS=$*"\n',
+            encoding="utf-8",
+        )
+        probe_sh.chmod(0o755)
+
+        reg_path = (
+            self.fuchsia_dir / "tools" / "devshell" / "fx_host_tools.json"
+        )
+        reg_path.write_text(
+            json.dumps(
+                {
+                    "probe-isolated": {
+                        "category": "Build",
+                        "script": "//tools/probe.sh",
+                        "summary": "isolated probe",
+                    },
+                    "probe-injected": {
+                        "category": "Build",
+                        "inject_prebuilt_paths": True,
+                        "script": "//tools/probe.sh",
+                        "summary": "injected probe",
+                    },
+                    "unbuilt-target": {
+                        "category": "Build",
+                        "summary": "unbuilt target",
+                        "target": "//tools/foo:bar",
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        build_dir = self.fuchsia_dir / "out" / "default"
+        build_dir.mkdir(parents=True, exist_ok=True)
+
+        # --print returns script path without running.
+        out_print = io.StringIO()
+        rc_print = fx_builtins.run_host_tool(
+            self.fuchsia_dir,
+            ("--print", "probe-isolated", "ignored-arg"),
+            build_dir_override="out/default",
+            stdout=out_print,
+            stderr=io.StringIO(),
+        )
+        self.assertEqual(rc_print, 0)
+        self.assertEqual(out_print.getvalue().strip(), str(probe_sh))
+
+        # Execution sets host_symbolizer.sh vars and honors inject_prebuilt_paths.
+        out_iso = io.StringIO()
+        with mock.patch.dict(
+            os.environ, {"_FX_TEST_STDERR_IS_TTY": "0"}, clear=False
+        ):
+            rc_iso = fx_builtins.run_host_tool(
+                self.fuchsia_dir,
+                ("probe-isolated", "a1", "a2"),
+                build_dir_override="out/default",
+                stdout=out_iso,
+                stderr=io.StringIO(),
+            )
+        self.assertEqual(rc_iso, 0)
+        self.assertIn("INJECT=0|", out_iso.getvalue())
+        self.assertIn("/bin/llvm-symbolizer|", out_iso.getvalue())
+        self.assertIn(
+            f"LLVM=--debug-file-directory={build_dir}|", out_iso.getvalue()
+        )
+        self.assertIn("ARGS=a1 a2", out_iso.getvalue())
+
+        out_inj = io.StringIO()
+        rc_inj = fx_builtins.run_host_tool(
+            self.fuchsia_dir,
+            ("probe-injected",),
+            build_dir_override="out/default",
+            stdout=out_inj,
+            stderr=io.StringIO(),
+        )
+        self.assertEqual(rc_inj, 0)
+        self.assertIn("INJECT=1|", out_inj.getvalue())
+
+        # Unbuilt registered target in non-TTY non-agent mode fails with exit 2.
+        err_nontty = io.StringIO()
+        clean_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in fx_builtins.load_agent_env_vars(self.fuchsia_dir)
+            and k
+            not in (
+                "FX_FORCE_BUILD_HOST_TOOL",
+                "FX_NO_BUILD_HOST_TOOL",
+                "FX_FORCE_BUILD",
+                "FX_NO_BUILD",
+            )
+        }
+        with mock.patch.dict(
+            os.environ,
+            clean_env
+            | {
+                "_FX_TEST_STDERR_IS_TTY": "0",
+                "FUCHSIA_OUT_DIR": str(self.fuchsia_dir / "out"),
+            },
+            clear=True,
+        ):
+            rc_nontty = fx_builtins.run_host_tool(
+                self.fuchsia_dir,
+                ("unbuilt-target",),
+                build_dir_override="out/default",
+                stdout=io.StringIO(),
+                stderr=err_nontty,
+            )
+        self.assertEqual(rc_nontty, 2)
+        self.assertIn(
+            'Tool "unbuilt-target" is required by this command and has not been built.',
+            err_nontty.getvalue(),
+        )
+        self.assertIn(
+            "Please build it first: fx build --host @//tools/foo:bar",
+            err_nontty.getvalue(),
+        )
+
+        # Multi-vendor collision returns exit 2.
+        for vendor_name in ("acme", "beta"):
+            vdir = (
+                self.fuchsia_dir
+                / "vendor"
+                / vendor_name
+                / "scripts"
+                / "devshell"
+            )
+            vdir.mkdir(parents=True, exist_ok=True)
+            (vdir / "fx_host_tools.json").write_text(
+                json.dumps(
+                    {
+                        "shared-cmd": {
+                            "category": "Build",
+                            "summary": f"{vendor_name} shared",
+                            "target": f"//vendor/{vendor_name}/tools:shared",
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+        err_coll = io.StringIO()
+        rc_coll = fx_builtins.run_host_tool(
+            self.fuchsia_dir,
+            ("shared-cmd",),
+            stdout=io.StringIO(),
+            stderr=err_coll,
+        )
+        self.assertEqual(rc_coll, 2)
+        self.assertIn("multiple vendor repositories", err_coll.getvalue())
+
+    def test_host_tool_gn_tool_paths_fallback(self) -> None:
+        platform_vars = fx_builtins.compute_platform_vars(self.fuchsia_dir)
+        host_os = platform_vars["HOST_OS"]
+        host_cpu = platform_vars["HOST_CPU"]
+
+        build_dir = self.fuchsia_dir / "out" / "default"
+        host_tools_dir = build_dir / "host-tools"
+        host_tools_dir.mkdir(parents=True, exist_ok=True)
+        (build_dir / "args.gn").write_text("", encoding="utf-8")
+        (build_dir / "fx.config").write_text(
+            "FUCHSIA_ARCH='x64'\n", encoding="utf-8"
+        )
+
+        my_tool = host_tools_dir / "my-gn-tool"
+        my_tool.write_text(
+            '#!/bin/bash\necho "GN_TOOL_RAN|INJECT=${FX_INJECT_PREBUILT_PATHS}|ARGS=$*"\n',
+            encoding="utf-8",
+        )
+        my_tool.chmod(0o755)
+
+        prebuilt_tool = (
+            self.fuchsia_dir / "prebuilt" / "third_party" / "fake" / "fakebin"
+        )
+        prebuilt_tool.parent.mkdir(parents=True, exist_ok=True)
+        prebuilt_tool.write_text(
+            '#!/bin/bash\necho "PREBUILT_RAN|$*"\n', encoding="utf-8"
+        )
+        prebuilt_tool.chmod(0o755)
+
+        (build_dir / "tool_paths.json").write_text(
+            json.dumps(
+                [
+                    {
+                        "cpu": host_cpu,
+                        "label": f"//tools/my_gn_tool(//build/toolchain:host_{host_cpu})",
+                        "name": "my-gn-tool",
+                        "os": host_os,
+                        "path": "host-tools/my-gn-tool",
+                    },
+                    {
+                        "cpu": host_cpu,
+                        "label": "//tools/fake_prebuilt",
+                        "name": "fake-prebuilt",
+                        "os": host_os,
+                        "path": os.path.relpath(prebuilt_tool, build_dir),
+                    },
+                    {
+                        "cpu": host_cpu,
+                        "label": "//tools/missing_tool",
+                        "name": "missing-gn-tool",
+                        "os": host_os,
+                        "path": "host-tools/missing-gn-tool",
+                    },
+                ]
+            ),
+            encoding="utf-8",
+        )
+
+        # --print returns build_dir/path without executing.
+        out_print = io.StringIO()
+        rc_print = fx_builtins.run_host_tool(
+            self.fuchsia_dir,
+            ("--print", "my-gn-tool", "--ignored"),
+            build_dir_override="out/default",
+            stdout=out_print,
+            stderr=io.StringIO(),
+        )
+        self.assertEqual(rc_print, 0)
+        self.assertEqual(out_print.getvalue().strip(), str(my_tool))
+
+        # Running existing GN tool sets FX_INJECT_PREBUILT_PATHS=1 and passes args.
+        out_run = io.StringIO()
+        rc_run = fx_builtins.run_host_tool(
+            self.fuchsia_dir,
+            ("my-gn-tool", "--flag", "val"),
+            build_dir_override="out/default",
+            stdout=out_run,
+            stderr=io.StringIO(),
+        )
+        self.assertEqual(rc_run, 0)
+        self.assertEqual(
+            out_run.getvalue().strip(), "GN_TOOL_RAN|INJECT=1|ARGS=--flag val"
+        )
+
+        # Prebuilt GN tool triggers ensure_prebuilts on realpath under prebuilt/.
+        log_file = self.fuchsia_dir / "out" / ".on-demand-fetch-log"
+        env_no_loaded = {
+            k: v
+            for k, v in os.environ.items()
+            if not k.startswith("_FX_LOADED_DEP_")
+        }
+        out_pre = io.StringIO()
+        with mock.patch.dict(
+            os.environ,
+            env_no_loaded | {"FX_ON_DEMAND_PREBUILTS_LOG_FETCHES": "1"},
+            clear=True,
+        ):
+            rc_pre = fx_builtins.run_host_tool(
+                self.fuchsia_dir,
+                ("fake-prebuilt", "ok"),
+                build_dir_override="out/default",
+                stdout=out_pre,
+                stderr=io.StringIO(),
+            )
+        self.assertEqual(rc_pre, 0)
+        self.assertEqual(out_pre.getvalue().strip(), "PREBUILT_RAN|ok")
+        self.assertIn(
+            str(prebuilt_tool.relative_to(self.fuchsia_dir)),
+            log_file.read_text(encoding="utf-8"),
+        )
+
+        # Missing GN tool with --no-build exits 2 and prints fx build <label>.
+        err_missing = io.StringIO()
+        rc_missing = fx_builtins.run_host_tool(
+            self.fuchsia_dir,
+            ("--no-build", "missing-gn-tool"),
+            build_dir_override="out/default",
+            stdout=io.StringIO(),
+            stderr=err_missing,
+        )
+        self.assertEqual(rc_missing, 2)
+        self.assertIn(
+            "Please build it first: fx build //tools/missing_tool",
+            err_missing.getvalue(),
+        )
+
+        # Missing GN tool builds via tools/devshell/build when stderr is a TTY.
+        mock_build = self.fuchsia_dir / "tools" / "devshell" / "build"
+        missing_bin = host_tools_dir / "missing-gn-tool"
+        mock_build.write_text(
+            "#!/bin/bash\n"
+            'echo "BUILD_STDOUT_MUST_GO_TO_STDERR:$*"\n'
+            f"cat > \"{missing_bin}\" <<'TOOL'\n"
+            "#!/bin/bash\n"
+            'echo "BUILT_AND_RAN:$*"\n'
+            "TOOL\n"
+            f'chmod +x "{missing_bin}"\n',
+            encoding="utf-8",
+        )
+        mock_build.chmod(0o755)
+        out_built = io.StringIO()
+        err_built = io.StringIO()
+        with mock.patch.dict(
+            os.environ, {"_FX_TEST_STDERR_IS_TTY": "1"}, clear=False
+        ):
+            rc_built = fx_builtins.run_host_tool(
+                self.fuchsia_dir,
+                ("missing-gn-tool", "hello"),
+                build_dir_override="out/default",
+                stdout=out_built,
+                stderr=err_built,
+            )
+        self.assertEqual(rc_built, 0, msg=err_built.getvalue())
+        self.assertEqual(out_built.getvalue().strip(), "BUILT_AND_RAN:hello")
+        self.assertIn(
+            "BUILD_STDOUT_MUST_GO_TO_STDERR://tools/missing_tool",
+            err_built.getvalue(),
+        )
+
+        # Unknown GN tool exits 1 with matching list-build-artifacts message.
+        err_unk = io.StringIO()
+        rc_unk = fx_builtins.run_host_tool(
+            self.fuchsia_dir,
+            ("does-not-exist",),
+            build_dir_override="out/default",
+            stdout=io.StringIO(),
+            stderr=err_unk,
+        )
+        self.assertEqual(rc_unk, 1)
+        self.assertIn("found no artifacts", err_unk.getvalue())
+
+    def test_host_tool_nonexistent_explicit_build_dir_does_not_fallback(
+        self,
+    ) -> None:
+        platform_vars = fx_builtins.compute_platform_vars(self.fuchsia_dir)
+        host_os = platform_vars["HOST_OS"]
+        host_cpu = platform_vars["HOST_CPU"]
+
+        # Valid .fx-build-dir that must NOT be used when explicit --dir or
+        # FUCHSIA_BUILD_DIR points to a nonexistent directory.
+        fallback_dir = self.fuchsia_dir / "out" / "from_file"
+        (fallback_dir / "host-tools").mkdir(parents=True, exist_ok=True)
+        (fallback_dir / "args.gn").write_text("", encoding="utf-8")
+        (fallback_dir / "fx.config").write_text(
+            "FUCHSIA_ARCH='x64'\n", encoding="utf-8"
+        )
+        gn_tool = fallback_dir / "host-tools" / "only-in-fallback"
+        gn_tool.write_text("#!/bin/bash\necho FALLBACK\n", encoding="utf-8")
+        gn_tool.chmod(0o755)
+        (fallback_dir / "tool_paths.json").write_text(
+            json.dumps(
+                [
+                    {
+                        "cpu": host_cpu,
+                        "label": "//tools/fallback_tool",
+                        "name": "only-in-fallback",
+                        "os": host_os,
+                        "path": "host-tools/only-in-fallback",
+                    }
+                ]
+            ),
+            encoding="utf-8",
+        )
+        (self.fuchsia_dir / ".fx-build-dir").write_text(
+            "out/from_file\n", encoding="utf-8"
+        )
+
+        # Register a target-mode host tool whose staged binary prints env vars.
+        staged_probe = self.fuchsia_dir / "tools" / "staged_probe.sh"
+        staged_probe.parent.mkdir(parents=True, exist_ok=True)
+        staged_probe.write_text(
+            "#!/bin/bash\n"
+            'echo "BDIR=${FUCHSIA_BUILD_DIR}|LLVM=${LLVM_SYMBOLIZER_OPTS}"\n',
+            encoding="utf-8",
+        )
+        staged_probe.chmod(0o755)
+        (
+            self.fuchsia_dir / "tools" / "devshell" / "fx_host_tools.json"
+        ).write_text(
+            json.dumps(
+                {
+                    "reg-target": {
+                        "category": "Build",
+                        "summary": "registered target",
+                        "target": "//tools/foo:bar",
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        nonexistent_dir = self.fuchsia_dir / "out" / "missing_explicit"
+        seen_contexts: list[builder.BuildContext] = []
+
+        def _fake_ensure(
+            context: builder.BuildContext,
+            cmd_name: str,
+            *,
+            target: str = "",
+            script_rel: str = "",
+            vendor: str | None = None,
+            no_build: bool | None = None,
+            force_build: bool | None = None,
+        ) -> pathlib.Path:
+            del cmd_name, target, script_rel, vendor, no_build, force_build
+            seen_contexts.append(context)
+            return staged_probe
+
+        # 1a. Registered target with explicit nonexistent --dir.
+        with mock.patch.object(
+            builder, "ensure_registered_host_tool", side_effect=_fake_ensure
+        ):
+            out_dir_flag = io.StringIO()
+            rc_dir_flag = fx_builtins.run_host_tool(
+                self.fuchsia_dir,
+                ("reg-target",),
+                build_dir_override="out/missing_explicit",
+                stdout=out_dir_flag,
+                stderr=io.StringIO(),
+            )
+        self.assertEqual(rc_dir_flag, 0)
+        self.assertEqual(len(seen_contexts), 1)
+        self.assertEqual(seen_contexts[0].build_dir, nonexistent_dir.resolve())
+        self.assertEqual(
+            seen_contexts[0].resolve_build_dir(), nonexistent_dir.resolve()
+        )
+        self.assertEqual(
+            out_dir_flag.getvalue().strip(),
+            f"BDIR={nonexistent_dir}|LLVM=--debug-file-directory={nonexistent_dir}",
+        )
+
+        # 1b. Registered target with explicit nonexistent FUCHSIA_BUILD_DIR.
+        seen_contexts.clear()
+        with mock.patch.dict(
+            os.environ,
+            {"FUCHSIA_BUILD_DIR": str(nonexistent_dir)},
+            clear=False,
+        ):
+            with mock.patch.object(
+                builder,
+                "ensure_registered_host_tool",
+                side_effect=_fake_ensure,
+            ):
+                out_env = io.StringIO()
+                rc_env = fx_builtins.run_host_tool(
+                    self.fuchsia_dir,
+                    ("reg-target",),
+                    stdout=out_env,
+                    stderr=io.StringIO(),
+                )
+        self.assertEqual(rc_env, 0)
+        self.assertEqual(len(seen_contexts), 1)
+        self.assertEqual(seen_contexts[0].build_dir, nonexistent_dir.resolve())
+        self.assertEqual(
+            seen_contexts[0].resolve_build_dir(), nonexistent_dir.resolve()
+        )
+        self.assertEqual(
+            out_env.getvalue().strip(),
+            f"BDIR={nonexistent_dir}|LLVM=--debug-file-directory={nonexistent_dir}",
+        )
+
+        # 2. GN fallback with nonexistent --dir or FUCHSIA_BUILD_DIR fails
+        # instead of falling back to .fx-build-dir.
+        err_gn_flag = io.StringIO()
+        rc_gn_flag = fx_builtins.run_host_tool(
+            self.fuchsia_dir,
+            ("only-in-fallback",),
+            build_dir_override="out/missing_explicit",
+            stdout=io.StringIO(),
+            stderr=err_gn_flag,
+        )
+        self.assertEqual(rc_gn_flag, 1)
+        self.assertIn(
+            f"Build directory missing or removed. ({nonexistent_dir})",
+            err_gn_flag.getvalue(),
+        )
+
+        with mock.patch.dict(
+            os.environ,
+            {"FUCHSIA_BUILD_DIR": str(nonexistent_dir)},
+            clear=False,
+        ):
+            err_gn_env = io.StringIO()
+            rc_gn_env = fx_builtins.run_host_tool(
+                self.fuchsia_dir,
+                ("only-in-fallback",),
+                stdout=io.StringIO(),
+                stderr=err_gn_env,
+            )
+        self.assertEqual(rc_gn_env, 1)
+        self.assertIn(
+            f"Build directory missing or removed. ({nonexistent_dir})",
+            err_gn_env.getvalue(),
+        )
+
+    def test_host_tool_gn_build_resolves_legacy_prebuilts_and_executable(
+        self,
+    ) -> None:
+        platform_vars = fx_builtins.compute_platform_vars(self.fuchsia_dir)
+        host_os = platform_vars["HOST_OS"]
+        host_cpu = platform_vars["HOST_CPU"]
+
+        build_dir = self.fuchsia_dir / "out" / "default"
+        host_tools_dir = build_dir / "host-tools"
+        host_tools_dir.mkdir(parents=True, exist_ok=True)
+        (build_dir / "args.gn").write_text("", encoding="utf-8")
+        (build_dir / "fx.config").write_text(
+            "FUCHSIA_ARCH='x64'\n", encoding="utf-8"
+        )
+        missing_bin = host_tools_dir / "missing-gn-tool"
+        (build_dir / "tool_paths.json").write_text(
+            json.dumps(
+                [
+                    {
+                        "cpu": host_cpu,
+                        "label": "//tools/missing_tool",
+                        "name": "missing-gn-tool",
+                        "os": host_os,
+                        "path": "host-tools/missing-gn-tool",
+                    }
+                ]
+            ),
+            encoding="utf-8",
+        )
+
+        # Case A: legacy tools/devshell/build with #### PREBUILTS= header.
+        gn_prebuilt_rel = str(
+            pathlib.PurePosixPath("prebuilt", "tools", "gn", "gn")
+        )
+        mock_build = self.fuchsia_dir / "tools" / "devshell" / "build"
+        mock_build.write_text(
+            "#!/bin/bash\n"
+            f"#### PREBUILTS=//{gn_prebuilt_rel}\n"
+            'echo "DEP=${_FX_LOADED_DEP_prebuilt_tools_gn_gn:-unset}|ARGS=$*"\n'
+            f"cat > \"{missing_bin}\" <<'TOOL'\n"
+            "#!/bin/bash\n"
+            'echo "BUILT_A:$*"\n'
+            "TOOL\n"
+            f'chmod +x "{missing_bin}"\n',
+            encoding="utf-8",
+        )
+        mock_build.chmod(0o755)
+
+        log_file = self.fuchsia_dir / "out" / ".on-demand-fetch-log"
+        out_a = io.StringIO()
+        err_a = io.StringIO()
+        with mock.patch.dict(
+            os.environ,
+            {
+                "_FX_TEST_STDERR_IS_TTY": "1",
+                "FX_ON_DEMAND_PREBUILTS_LOG_FETCHES": "1",
+            },
+            clear=False,
+        ):
+            rc_a = fx_builtins.run_host_tool(
+                self.fuchsia_dir,
+                ("missing-gn-tool", "arg-a"),
+                build_dir_override="out/default",
+                stdout=out_a,
+                stderr=err_a,
+            )
+        self.assertEqual(rc_a, 0, msg=err_a.getvalue())
+        self.assertEqual(out_a.getvalue().strip(), "BUILT_A:arg-a")
+        self.assertIn("DEP=1|ARGS=//tools/missing_tool", err_a.getvalue())
+        self.assertIn(
+            f"jiri fetch-package {gn_prebuilt_rel}",
+            log_file.read_text(encoding="utf-8"),
+        )
+
+        # Case B: legacy tools/devshell/build.fx with #### EXECUTABLE= and #### PREBUILTS=.
+        mock_build.unlink()
+        missing_bin.unlink()
+        ninja_prebuilt_rel = str(
+            pathlib.PurePosixPath("prebuilt", "tools", "ninja", "ninja")
+        )
+        custom_runner = self.fuchsia_dir / "tools" / "custom_build_runner.sh"
+        custom_runner.parent.mkdir(parents=True, exist_ok=True)
+        custom_runner.write_text(
+            "#!/bin/bash\n"
+            'echo "RUNNER_DEP=${_FX_LOADED_DEP_prebuilt_tools_ninja_ninja:-unset}|ARGS=$*"\n'
+            f"cat > \"{missing_bin}\" <<'TOOL'\n"
+            "#!/bin/bash\n"
+            'echo "BUILT_B:$*"\n'
+            "TOOL\n"
+            f'chmod +x "{missing_bin}"\n',
+            encoding="utf-8",
+        )
+        custom_runner.chmod(0o755)
+        (self.fuchsia_dir / "tools" / "devshell" / "build.fx").write_text(
+            f"#### PREBUILTS=//{ninja_prebuilt_rel}\n"
+            "#### EXECUTABLE=${FUCHSIA_DIR}/tools/custom_build_runner.sh --extra\n",
+            encoding="utf-8",
+        )
+
+        out_b = io.StringIO()
+        err_b = io.StringIO()
+        with mock.patch.dict(
+            os.environ,
+            {
+                "_FX_TEST_STDERR_IS_TTY": "1",
+                "FX_ON_DEMAND_PREBUILTS_LOG_FETCHES": "1",
+            },
+            clear=False,
+        ):
+            rc_b = fx_builtins.run_host_tool(
+                self.fuchsia_dir,
+                ("missing-gn-tool", "arg-b"),
+                build_dir_override="out/default",
+                stdout=out_b,
+                stderr=err_b,
+            )
+        self.assertEqual(rc_b, 0, msg=err_b.getvalue())
+        self.assertEqual(out_b.getvalue().strip(), "BUILT_B:arg-b")
+        self.assertIn(
+            "RUNNER_DEP=1|ARGS=--extra //tools/missing_tool", err_b.getvalue()
+        )
+        self.assertIn(
+            f"jiri fetch-package {ninja_prebuilt_rel}",
+            log_file.read_text(encoding="utf-8"),
+        )
+
+    def test_lookup_gn_tool_path_and_choose_tui_exceptions(self) -> None:
+        build_dir = self.fuchsia_dir / "out" / "default"
+        build_dir.mkdir(parents=True, exist_ok=True)
+        (build_dir / "args.gn").write_text("", encoding="utf-8")
+        (build_dir / "fx.config").write_text(
+            "FUCHSIA_ARCH='x64'\n", encoding="utf-8"
+        )
+
+        # Missing tool_paths.json raises _GnToolLookupError.
+        with self.assertRaises(fx_builtins._GnToolLookupError):
+            fx_builtins._lookup_gn_tool_path(
+                build_dir, "any-tool", "linux", "x64", stderr=io.StringIO()
+            )
+
+        # Invalid JSON raises _GnToolLookupError and run_host_tool catches it.
+        (build_dir / "tool_paths.json").write_text(
+            "{not-json", encoding="utf-8"
+        )
+        with self.assertRaises(fx_builtins._GnToolLookupError):
+            fx_builtins._lookup_gn_tool_path(
+                build_dir, "any-tool", "linux", "x64", stderr=io.StringIO()
+            )
+        err_bad_json = io.StringIO()
+        rc_bad_json = fx_builtins.run_host_tool(
+            self.fuchsia_dir,
+            ("any-tool",),
+            build_dir_override="out/default",
+            stdout=io.StringIO(),
+            stderr=err_bad_json,
+        )
+        self.assertEqual(rc_bad_json, 1)
+        self.assertIn("Failed to read", err_bad_json.getvalue())
+
+        # Non-list JSON raises _GnToolLookupError.
+        (build_dir / "tool_paths.json").write_text("{}", encoding="utf-8")
+        with self.assertRaises(fx_builtins._GnToolLookupError):
+            fx_builtins._lookup_gn_tool_path(
+                build_dir, "any-tool", "linux", "x64", stderr=io.StringIO()
+            )
+
+        # Missing or duplicate tool matches return None cleanly without raising.
+        (build_dir / "tool_paths.json").write_text(
+            json.dumps(
+                [
+                    {
+                        "cpu": "x64",
+                        "label": "//a",
+                        "name": "dup-tool",
+                        "os": "linux",
+                        "path": "host-tools/a",
+                    },
+                    {
+                        "cpu": "x64",
+                        "label": "//b",
+                        "name": "dup-tool",
+                        "os": "linux",
+                        "path": "host-tools/b",
+                    },
+                ]
+            ),
+            encoding="utf-8",
+        )
+        err_none = io.StringIO()
+        self.assertIsNone(
+            fx_builtins._lookup_gn_tool_path(
+                build_dir, "absent", "linux", "x64", stderr=err_none
+            )
+        )
+        self.assertIn("found no artifacts", err_none.getvalue())
+        err_dup = io.StringIO()
+        self.assertIsNone(
+            fx_builtins._lookup_gn_tool_path(
+                build_dir, "dup-tool", "linux", "x64", stderr=err_dup
+            )
+        )
+        self.assertIn("found multiple", err_dup.getvalue())
+
+        # _choose_tui returns None on empty selection and raises _TuiChooserError on OSError.
+        with mock.patch.object(
+            subprocess,
+            "run",
+            return_value=subprocess.CompletedProcess(
+                args=(), returncode=130, stdout="", stderr=""
+            ),
+        ):
+            self.assertIsNone(
+                fx_builtins._choose_tui(
+                    self.fuchsia_dir, ("out/default",), header="Pick:"
+                )
+            )
+        with mock.patch.object(
+            subprocess, "run", side_effect=OSError("exec failed")
+        ):
+            with self.assertRaises(fx_builtins._TuiChooserError):
+                fx_builtins._choose_tui(
+                    self.fuchsia_dir, ("out/default",), header="Pick:"
+                )
+
+        # run_use catches _TuiChooserError and returns 1 with an error message.
+        (self.fuchsia_dir / ".fx-build-dir").write_text(
+            "out/default\n", encoding="utf-8"
+        )
+        ffx_bin = build_dir / "host-tools" / "ffx"
+        ffx_bin.parent.mkdir(parents=True, exist_ok=True)
+        ffx_bin.write_text(
+            "#!/bin/bash\n"
+            'if [[ "$3" == "ffx.ui.mode" ]]; then echo \'"tui"\'; exit 0; fi\n'
+            "exit 2\n",
+            encoding="utf-8",
+        )
+        ffx_bin.chmod(0o755)
+        err_tui_fail = io.StringIO()
+        with mock.patch.object(
+            fx_builtins,
+            "_choose_tui",
+            side_effect=fx_builtins._TuiChooserError("boom"),
+        ):
+            rc_tui_fail = fx_builtins.run_use(
+                self.fuchsia_dir,
+                (),
+                stdout=io.StringIO(),
+                stderr=err_tui_fail,
+            )
+        self.assertEqual(rc_tui_fail, 1)
+        self.assertIn("ERROR: boom", err_tui_fail.getvalue())
 
 
 if __name__ == "__main__":

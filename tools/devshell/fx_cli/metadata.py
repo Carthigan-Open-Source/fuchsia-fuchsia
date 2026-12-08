@@ -23,7 +23,7 @@ except ImportError:
 _FEATURE_SPEC_LINE_RE = re.compile(r'^"([^"|]+)\|(enabled|disabled)\|(.*)"$')
 
 
-def _normalize_build_dir(
+def normalize_build_dir(
     fuchsia_dir: pathlib.Path, raw: str
 ) -> pathlib.Path | None:
     """Normalize a build directory path matching vars.sh:_fx-normalize-build-dir."""
@@ -154,7 +154,7 @@ def resolve_build_dir(
     ):
         if (
             raw is not None
-            and (normalized := _normalize_build_dir(fuchsia_dir, raw))
+            and (normalized := normalize_build_dir(fuchsia_dir, raw))
             is not None
         ):
             return normalized
@@ -165,5 +165,5 @@ def resolve_build_dir(
         except (OSError, UnicodeDecodeError):
             return None
         if lines:
-            return _normalize_build_dir(fuchsia_dir, lines[0])
+            return normalize_build_dir(fuchsia_dir, lines[0])
     return None

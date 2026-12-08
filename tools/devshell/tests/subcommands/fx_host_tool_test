@@ -208,6 +208,7 @@ EOF
     return 0
   }
 EOF
+  export _FX_TEST_STDERR_IS_TTY=1
   BT_EXPECT ${fx} host-tool "ffx" "--flag2" "arg2"
 
   BT_ASSERT_FILE_EXISTS "${BT_TEMP_DIR}/tools/devshell/build.mock_state"
@@ -401,6 +402,7 @@ function fx-is-stderr-tty {
   return 0
 }
 EOF
+  export _FX_TEST_STDERR_IS_TTY=1
   local out
   out="$("${fx}" host-tool reg-tool first 2>/dev/null)"
   BT_EXPECT_EQ $? 0
@@ -430,6 +432,7 @@ function fx-is-stderr-tty {
   return 1
 }
 EOF
+  export _FX_TEST_STDERR_IS_TTY=0
   out="$("${fx}" host-tool reg-tool nontty-arg 2>/dev/null)"
   BT_EXPECT_EQ $? 0
   BT_EXPECT_EQ "${out}" "REG_V1|no_build_env=<unset>|inject=0|args=nontty-arg"

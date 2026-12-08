@@ -4,6 +4,7 @@
 
 """Unit tests for fx_cli.main."""
 
+import contextlib
 import io
 import json
 import os
@@ -17,7 +18,7 @@ import tempfile
 import time
 import unittest
 import zipfile
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import Any, TextIO
 from unittest import mock
 
@@ -86,6 +87,32 @@ def _python_launcher(executable: str = sys.executable) -> str:
     if py_path.name.endswith("-real") and launcher.is_file():
         return str(launcher)
     return executable
+
+
+@contextlib.contextmanager
+def _patch_declining_builtin(
+    cmd_name: str = "_declining-builtin",
+) -> Iterator[None]:
+    """Register a temporary built-in whose can_handle declines direct execution."""
+
+    def _noop_handler(*_args: object, **_kwargs: object) -> int:
+        return 0
+
+    def _decline_all(_args: Sequence[str]) -> bool:
+        return False
+
+    with mock.patch.dict(
+        fx_main.fx_builtins.BUILTINS,
+        {
+            cmd_name: fx_main.fx_builtins.BuiltinCommand(
+                name=cmd_name,
+                handler=_noop_handler,
+                can_handle=_decline_all,
+            )
+        },
+        clear=False,
+    ):
+        yield
 
 
 class MainTest(unittest.TestCase):
@@ -211,10 +238,13 @@ class MainTest(unittest.TestCase):
         self.assertEqual(rc2, 0)
         self.assertEqual(rc3, 0)
         self.assertIn("usage: fx [--dir BUILD_DIR]", stdout_buf1.getvalue())
-        self.assertEqual(stdout_buf2.getvalue(), "")
+        self.assertIn(
+            "Run Fuchsia development commands.", stdout_buf2.getvalue()
+        )
+        self.assertIn("fx help flags: fx help [OPTION]", stdout_buf2.getvalue())
         self.assertEqual(stdout_buf1.getvalue(), stdout_buf3.getvalue())
         self.assertEqual(stderr_buf.getvalue(), "")
-        mock_legacy.assert_called_once_with(self.fuchsia_dir, ("-h", "--full"))
+        self.assertEqual(mock_legacy.call_count, 0)
 
     def test_is_valid_device_supports_all_vars_sh_formats(self) -> None:
         valid_devices = (
@@ -395,26 +425,29 @@ class MainTest(unittest.TestCase):
             stdout_builtin.getvalue().strip(), str(self.fuchsia_dir)
         )
 
-        # Legacy fallback (`help --full`) forwards -t "" and --target= verbatim to scripts/fx.
-        for legacy_argv in (
-            ("-t", "", "help", "--full"),
-            ("--target=", "help", "--full"),
-        ):
-            with mock.patch.object(
-                fx_main,
-                "exec_legacy_fx",
-                autospec=True,
-                spec_set=True,
-                return_value=0,
-            ) as mock_legacy:
-                rc_legacy = fx_main.main(
-                    legacy_argv,
-                    fuchsia_dir=self.fuchsia_dir,
-                    stdout=io.StringIO(),
-                    stderr=io.StringIO(),
+        # Legacy fallback forwards -t "" and --target= verbatim to scripts/fx.
+        with _patch_declining_builtin():
+            for legacy_argv in (
+                ("-t", "", "_declining-builtin"),
+                ("--target=", "_declining-builtin"),
+            ):
+                with mock.patch.object(
+                    fx_main,
+                    "exec_legacy_fx",
+                    autospec=True,
+                    spec_set=True,
+                    return_value=0,
+                ) as mock_legacy:
+                    rc_legacy = fx_main.main(
+                        legacy_argv,
+                        fuchsia_dir=self.fuchsia_dir,
+                        stdout=io.StringIO(),
+                        stderr=io.StringIO(),
+                    )
+                self.assertEqual(rc_legacy, 0)
+                mock_legacy.assert_called_once_with(
+                    self.fuchsia_dir, legacy_argv
                 )
-            self.assertEqual(rc_legacy, 0)
-            mock_legacy.assert_called_once_with(self.fuchsia_dir, legacy_argv)
 
     def test_parse_global_args_rejects_deprecated_d_config_and_invalid_dir(
         self,
@@ -594,34 +627,35 @@ class MainTest(unittest.TestCase):
         self.assertEqual(mock_vendor_legacy.call_count, 0)
         self.assertEqual(out_vendor.getvalue().strip(), "CLEAN_VENDOR|varg")
 
-        # `fx help --full` fallback must not forward inherited _FX_PRE_RESOLVED_*.
-        help_captured: dict[str, str] = {}
+        # Legacy fallback must not forward inherited _FX_PRE_RESOLVED_*.
+        fallback_captured: dict[str, str] = {}
 
-        def _capture_help(fdir: pathlib.Path, argv: Sequence[str]) -> int:
+        def _capture_fallback(fdir: pathlib.Path, argv: Sequence[str]) -> int:
             del fdir, argv
             for k in pre_keys:
                 if k in os.environ:
-                    help_captured[k] = os.environ[k]
+                    fallback_captured[k] = os.environ[k]
             return 0
 
         with mock.patch.dict(os.environ, stale_env, clear=False):
-            with mock.patch.object(
-                fx_main,
-                "exec_legacy_fx",
-                autospec=True,
-                side_effect=_capture_help,
-            ) as mock_help_legacy:
-                rc_help = fx_main.main(
-                    ["help", "--full"],
-                    fuchsia_dir=self.fuchsia_dir,
-                    stdout=io.StringIO(),
-                    stderr=io.StringIO(),
-                )
-        self.assertEqual(rc_help, 0)
-        mock_help_legacy.assert_called_once_with(
-            self.fuchsia_dir, ("help", "--full")
+            with _patch_declining_builtin():
+                with mock.patch.object(
+                    fx_main,
+                    "exec_legacy_fx",
+                    autospec=True,
+                    side_effect=_capture_fallback,
+                ) as mock_fallback_legacy:
+                    rc_fallback = fx_main.main(
+                        ["_declining-builtin"],
+                        fuchsia_dir=self.fuchsia_dir,
+                        stdout=io.StringIO(),
+                        stderr=io.StringIO(),
+                    )
+        self.assertEqual(rc_fallback, 0)
+        mock_fallback_legacy.assert_called_once_with(
+            self.fuchsia_dir, ("_declining-builtin",)
         )
-        self.assertEqual(help_captured, {})
+        self.assertEqual(fallback_captured, {})
 
         # `run_fx_reentry` on a legacy command executes it directly and strips _FX_PRE_RESOLVED_*.
         legacy_script = self.fuchsia_dir / "tools" / "devshell" / "legacy-re"
@@ -1125,14 +1159,15 @@ class MainTest(unittest.TestCase):
             stderr=io.StringIO(),
         )
         self.assertEqual(rc_direct_not_found, 1)
-        rc_direct_none = fx_main._dispatch_direct_command(
-            self.fuchsia_dir,
-            "help",
-            ("--full",),
-            before_execute=_record_before,
-            stdout=io.StringIO(),
-            stderr=io.StringIO(),
-        )
+        with _patch_declining_builtin():
+            rc_direct_none = fx_main._dispatch_direct_command(
+                self.fuchsia_dir,
+                "_declining-builtin",
+                (),
+                before_execute=_record_before,
+                stdout=io.StringIO(),
+                stderr=io.StringIO(),
+            )
         self.assertIsNone(rc_direct_none)
         self.assertSequenceEqual(callback_calls, ())
 
@@ -1800,15 +1835,16 @@ class MainTest(unittest.TestCase):
             self.assertEqual(rc_xx, 0)
             self.assertEqual(mock_legacy.call_count, 0)
 
-            # When falling back to fx-legacy (`help --full`), -x must not pre-set FUCHSIA_DEVSHELL_VERBOSITY=1
+            # When falling back to fx-legacy, -x must not pre-set FUCHSIA_DEVSHELL_VERBOSITY=1
             os.environ.pop("FUCHSIA_DEVSHELL_VERBOSITY", None)
             mock_legacy.return_value = 0
-            fx_main.main(
-                ["-x", "help", "--full"],
-                fuchsia_dir=self.fuchsia_dir,
-                stdout=stdout_buf,
-                stderr=stderr_buf,
-            )
+            with _patch_declining_builtin():
+                fx_main.main(
+                    ["-x", "_declining-builtin"],
+                    fuchsia_dir=self.fuchsia_dir,
+                    stdout=stdout_buf,
+                    stderr=stderr_buf,
+                )
             self.assertNotIn("FUCHSIA_DEVSHELL_VERBOSITY", os.environ)
 
     @mock.patch.object(fx_main, "shutil", autospec=True, spec_set=True)
@@ -2292,12 +2328,20 @@ class MainTest(unittest.TestCase):
                 return 0
 
             mock_legacy.side_effect = _capture_env
-            rc_legacy = fx_main.main(
-                ["-t", "my-node", "-xx", "--dir", "out/x", "help", "--full"],
-                fuchsia_dir=self.fuchsia_dir,
-                stdout=io.StringIO(),
-                stderr=io.StringIO(),
-            )
+            with _patch_declining_builtin():
+                rc_legacy = fx_main.main(
+                    [
+                        "-t",
+                        "my-node",
+                        "-xx",
+                        "--dir",
+                        "out/x",
+                        "_declining-builtin",
+                    ],
+                    fuchsia_dir=self.fuchsia_dir,
+                    stdout=io.StringIO(),
+                    stderr=io.StringIO(),
+                )
             self.assertEqual(rc_legacy, 0)
             self.assertNotIn("FUCHSIA_NODENAME", captured_env)
             self.assertNotIn("_FX_NODENAME", captured_env)
@@ -2366,19 +2410,20 @@ class MainTest(unittest.TestCase):
             base_env | {"PYTHONPYCACHEPREFIX": expected_pycache},
             clear=True,
         ):
-            with mock.patch.object(
-                fx_main,
-                "exec_legacy_fx",
-                autospec=True,
-                spec_set=True,
-                side_effect=_capture_legacy,
-            ):
-                rc = fx_main.main(
-                    ["--dir", "out/other", "help", "--full"],
-                    fuchsia_dir=self.fuchsia_dir,
-                    stdout=io.StringIO(),
-                    stderr=io.StringIO(),
-                )
+            with _patch_declining_builtin():
+                with mock.patch.object(
+                    fx_main,
+                    "exec_legacy_fx",
+                    autospec=True,
+                    spec_set=True,
+                    side_effect=_capture_legacy,
+                ):
+                    rc = fx_main.main(
+                        ["--dir", "out/other", "_declining-builtin"],
+                        fuchsia_dir=self.fuchsia_dir,
+                        stdout=io.StringIO(),
+                        stderr=io.StringIO(),
+                    )
             self.assertEqual(rc, 0)
             self.assertEqual(
                 captured_env.get("PYTHONPYCACHEPREFIX"), expected_pycache
@@ -2407,19 +2452,20 @@ class MainTest(unittest.TestCase):
             base_env | {"PYTHONPYCACHEPREFIX": "/caller/custom/pycache"},
             clear=True,
         ):
-            with mock.patch.object(
-                fx_main,
-                "exec_legacy_fx",
-                autospec=True,
-                spec_set=True,
-                side_effect=_capture_legacy,
-            ):
-                rc_legacy = fx_main.main(
-                    ["--dir", "out/other", "help", "--full"],
-                    fuchsia_dir=self.fuchsia_dir,
-                    stdout=io.StringIO(),
-                    stderr=io.StringIO(),
-                )
+            with _patch_declining_builtin():
+                with mock.patch.object(
+                    fx_main,
+                    "exec_legacy_fx",
+                    autospec=True,
+                    spec_set=True,
+                    side_effect=_capture_legacy,
+                ):
+                    rc_legacy = fx_main.main(
+                        ["--dir", "out/other", "_declining-builtin"],
+                        fuchsia_dir=self.fuchsia_dir,
+                        stdout=io.StringIO(),
+                        stderr=io.StringIO(),
+                    )
             self.assertEqual(rc_legacy, 0)
             self.assertEqual(
                 captured_env.get("PYTHONPYCACHEPREFIX"),
@@ -2484,19 +2530,20 @@ class MainTest(unittest.TestCase):
             base_env | {"_FX_START_TIME_MICROS": "1700000000123456"},
             clear=True,
         ):
-            with mock.patch.object(
-                fx_main,
-                "exec_legacy_fx",
-                autospec=True,
-                spec_set=True,
-                side_effect=_capture_legacy,
-            ):
-                rc = fx_main.main(
-                    ["help", "--full"],
-                    fuchsia_dir=self.fuchsia_dir,
-                    stdout=io.StringIO(),
-                    stderr=io.StringIO(),
-                )
+            with _patch_declining_builtin():
+                with mock.patch.object(
+                    fx_main,
+                    "exec_legacy_fx",
+                    autospec=True,
+                    spec_set=True,
+                    side_effect=_capture_legacy,
+                ):
+                    rc = fx_main.main(
+                        ["_declining-builtin"],
+                        fuchsia_dir=self.fuchsia_dir,
+                        stdout=io.StringIO(),
+                        stderr=io.StringIO(),
+                    )
             self.assertEqual(rc, 0)
             self.assertEqual(
                 captured_env.get("_FX_START_TIME_MICROS"),
@@ -2517,19 +2564,20 @@ class MainTest(unittest.TestCase):
             {"PATH": os.environ.get("PATH", "")},
             clear=True,
         ):
-            with mock.patch.object(
-                fx_main,
-                "exec_legacy_fx",
-                autospec=True,
-                spec_set=True,
-                side_effect=_capture_legacy,
-            ):
-                rc = fx_main.main(
-                    ["help", "--full"],
-                    fuchsia_dir=self.fuchsia_dir,
-                    stdout=io.StringIO(),
-                    stderr=io.StringIO(),
-                )
+            with _patch_declining_builtin():
+                with mock.patch.object(
+                    fx_main,
+                    "exec_legacy_fx",
+                    autospec=True,
+                    spec_set=True,
+                    side_effect=_capture_legacy,
+                ):
+                    rc = fx_main.main(
+                        ["_declining-builtin"],
+                        fuchsia_dir=self.fuchsia_dir,
+                        stdout=io.StringIO(),
+                        stderr=io.StringIO(),
+                    )
         self.assertEqual(rc, 0)
         self.assertNotIn("PYTHONPATH", captured_env)
 
@@ -2834,19 +2882,20 @@ class MainTest(unittest.TestCase):
             return 0
 
         with mock.patch.dict(os.environ, base_env | shell_handoff, clear=True):
-            with mock.patch.object(
-                fx_main,
-                "exec_legacy_fx",
-                autospec=True,
-                spec_set=True,
-                side_effect=_capture_legacy,
-            ):
-                rc_legacy = fx_main.main(
-                    ["help", "--full"],
-                    fuchsia_dir=self.fuchsia_dir,
-                    stdout=io.StringIO(),
-                    stderr=io.StringIO(),
-                )
+            with _patch_declining_builtin():
+                with mock.patch.object(
+                    fx_main,
+                    "exec_legacy_fx",
+                    autospec=True,
+                    spec_set=True,
+                    side_effect=_capture_legacy,
+                ):
+                    rc_legacy = fx_main.main(
+                        ["_declining-builtin"],
+                        fuchsia_dir=self.fuchsia_dir,
+                        stdout=io.StringIO(),
+                        stderr=io.StringIO(),
+                    )
         self.assertEqual(rc_legacy, 0)
         self.assertNotIn("_FX_BASH_VERSION", legacy_env)
         self.assertNotIn("_FX_ZSH_VERSION", legacy_env)
@@ -3551,20 +3600,97 @@ class MainTest(unittest.TestCase):
     @mock.patch.object(
         fx_main, "exec_legacy_fx", autospec=True, spec_set=True, return_value=0
     )
-    def test_help_full_delegates_to_legacy_fx(
-        self, mock_help_full: mock.MagicMock
+    def test_help_full_and_new_builtins_dispatch_directly_without_legacy_fallback(
+        self, mock_legacy: mock.MagicMock
     ) -> None:
-        # `fx help --full` still delegates cleanly to exec_legacy_fx until CL 2.
-        rc = fx_main.main(
+        # 1. `fx help --full` runs directly in Python without exec_legacy_fx.
+        out_full = io.StringIO()
+        err_full = io.StringIO()
+        rc_full = fx_main.main(
             ["help", "--full"],
+            fuchsia_dir=self.fuchsia_dir,
+            stdout=out_full,
+            stderr=err_full,
+        )
+        self.assertEqual(rc_full, 0)
+        self.assertEqual(err_full.getvalue(), "")
+        self.assertIn("Run Fuchsia development commands.", out_full.getvalue())
+        self.assertIn("my-reg-cmd", out_full.getvalue())
+        self.assertIn("fx help flags: fx help [OPTION]", out_full.getvalue())
+
+        # 2. `fx list-boards` and `fx list-products` dispatch directly.
+        (self.fuchsia_dir / "boards").mkdir(parents=True, exist_ok=True)
+        (self.fuchsia_dir / "boards" / "x64.gni").write_text(
+            "", encoding="utf-8"
+        )
+        (self.fuchsia_dir / "products").mkdir(parents=True, exist_ok=True)
+        (self.fuchsia_dir / "products" / "core.gni").write_text(
+            "", encoding="utf-8"
+        )
+        out_boards = io.StringIO()
+        out_products = io.StringIO()
+        self.assertEqual(
+            fx_main.main(
+                ["list-boards"],
+                fuchsia_dir=self.fuchsia_dir,
+                stdout=out_boards,
+                stderr=io.StringIO(),
+            ),
+            0,
+        )
+        self.assertSequenceEqual(out_boards.getvalue().splitlines(), ("x64",))
+        self.assertEqual(
+            fx_main.main(
+                ["list-products"],
+                fuchsia_dir=self.fuchsia_dir,
+                stdout=out_products,
+                stderr=io.StringIO(),
+            ),
+            0,
+        )
+        self.assertSequenceEqual(
+            out_products.getvalue().splitlines(), ("core",)
+        )
+
+        # 3. `fx use` switches build dir directly via Python built-in.
+        regen = self.fuchsia_dir / "build" / "regenerator"
+        regen.parent.mkdir(parents=True, exist_ok=True)
+        regen.write_text("#!/bin/bash\n", encoding="utf-8")
+        regen.chmod(0o755)
+        bdir = self.fuchsia_dir / "out" / "switched"
+        bdir.mkdir(parents=True, exist_ok=True)
+        (bdir / "args.gn").write_text("", encoding="utf-8")
+        (bdir / "fx.config").write_text(
+            "FUCHSIA_ARCH='x64'\n", encoding="utf-8"
+        )
+        rc_use = fx_main.main(
+            ["use", "out/switched"],
             fuchsia_dir=self.fuchsia_dir,
             stdout=io.StringIO(),
             stderr=io.StringIO(),
         )
-        self.assertEqual(rc, 0)
-        mock_help_full.assert_called_once_with(
-            self.fuchsia_dir, ("help", "--full")
+        self.assertEqual(rc_use, 0)
+        self.assertEqual(
+            (self.fuchsia_dir / ".fx-build-dir")
+            .read_text(encoding="utf-8")
+            .strip(),
+            "out/switched",
         )
+
+        # 4. `fx host-tool` resolves registered commands directly.
+        out_ht = io.StringIO()
+        rc_ht = fx_main.main(
+            ["host-tool", "--print", "my-reg-cmd"],
+            fuchsia_dir=self.fuchsia_dir,
+            stdout=out_ht,
+            stderr=io.StringIO(),
+        )
+        self.assertEqual(rc_ht, 0)
+        self.assertEqual(
+            out_ht.getvalue().strip(),
+            str(self.fuchsia_dir / "tools" / "my_reg_cmd.sh"),
+        )
+        self.assertEqual(mock_legacy.call_count, 0)
 
     @mock.patch.object(
         fx_main, "exec_legacy_fx", autospec=True, spec_set=True, return_value=0
