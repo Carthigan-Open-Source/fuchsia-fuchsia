@@ -34,10 +34,6 @@ fuchsia_component_manifest("test_bt_init_manifest") {
 if (is_fuchsia) {
   fuchsia_component("test-bt-init") {
     cm_label = ":test_bt_init_manifest"
-    visibility = [
-      ":*",
-      "//src/connectivity/bluetooth/*",
-    ]
     deps = [
       "//src/connectivity/bluetooth/core/bt-gap:component",
       "//src/connectivity/bluetooth/core/bt-init:bin",
