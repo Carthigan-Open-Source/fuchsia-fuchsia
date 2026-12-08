@@ -1,0 +1,69 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_binary(
+    name = "lsm_tree_bench",
+    testonly = True,
+    srcs = ["lsm_tree_bench.rs"],
+    crate_root = "lsm_tree_bench.rs",
+    edition = "2024",
+    deps = [
+        "//src/developer/fuchsia-criterion",
+        "//src/storage/fxfs:benchmark",
+        "//src/storage/lib/units",
+        "//third_party/rust_crates/vendor:futures",
+    ],
+)
+
+fx_packaged_binary(
+    name = "lsm_tree_bench_packaged_bin",
+    testonly = True,
+    binary = ":lsm_tree_bench",
+    binary_name = "lsm_tree_bench",
+)
+
+fx_component_manifest(
+    name = "fxfs-lsm-tree-bench-manifest",
+    testonly = True,
+    component_name = "fxfs-lsm-tree-bench-component",
+    includes = [
+        "//sdk/lib/sys/testing:elf_test_runner.shard.cml",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/lsm_tree_bench.cml",
+)
+
+fx_test_component(
+    name = "fxfs-lsm-tree-bench-component",
+    compiled_manifest = ":fxfs-lsm-tree-bench-manifest",
+    deps = [":lsm_tree_bench_packaged_bin"],
+)
+
+fx_package(
+    name = "fxfs-lsm-tree-bench",
+    test_components = [":fxfs-lsm-tree-bench-component"],
+)
+
+fx_test(
+    name = "fxfs-lsm-tree-bench-test",
+    # FuchsiaCriterion requires a JSON output path argument supplied by the
+    # host-driven fuchsia_component_perf_test wrapper; running without args fails.
+    build_only = True,
+    package = ":fxfs-lsm-tree-bench",
+)
