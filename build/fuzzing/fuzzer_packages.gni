@@ -39,6 +39,7 @@ core_common_fuzzer_base_packages = [
   "//src/lib/rust_url:rust-url-fuzzers_package",
   "//src/lib/utf_conversion:utf-conversion-fuzzers_package",
   "//src/lib/zbitl/tests:zbitl-fuzzers_package",
+  "//src/lib/zxdump:zxdump-fuzzers_package",
   "//src/media/audio:audio_fuzzers_package",
   "//src/media/audio/drivers/intel-hda/controller:intel-hda-controller-fuzzers_package",
   "//src/media/codec/codecs/vaapi/test:vaapi-fuzzers_package",
