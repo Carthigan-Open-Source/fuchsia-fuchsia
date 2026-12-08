@@ -3019,7 +3019,7 @@ assembly_input_bundle(
     drivers = [
         {
             "set": "base",
-            "package_target": "//bundles/assembly/bazel_inputs/src/developer/adb/drivers/usb-adb-function:package",
+            "package_target": "//src/developer/adb/drivers/usb-adb-function:package",
             "driver_components": ["meta/usb-adb-function.cm"],
         },
     ],

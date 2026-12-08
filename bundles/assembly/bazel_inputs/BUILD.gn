@@ -970,7 +970,7 @@ group("erofs_support") {
 }
 
 group("usb_adb_function") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/developer/adb/drivers/usb-adb-function:package" ]
+  deps = []
 }
 
 group("fastbootd_usb_support") {
