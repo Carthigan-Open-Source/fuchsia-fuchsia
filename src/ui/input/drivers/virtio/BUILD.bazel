@@ -1,0 +1,119 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/drivers:deprecated_legacy_dfv1.bzl",
+    "deprecated_do_not_use_legacy_dfv1_cc_driver",
+    "deprecated_do_not_use_legacy_dfv1_driver_component",
+)
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "virtio_input-cpp-dml",
+    component_name = "virtio_input",
+    dml = "meta/virtio_input-cpp.dml",
+    driver_name = "virtio_input-cpp",
+    includes = ["//sdk/lib/driver/dml:pci.constants.dml"],
+)
+
+driver_bind_bytecode(
+    name = "virtio_input_bind",
+    dml = ":virtio_input-cpp-dml",
+    deps = [
+        "//src/devices/bind/fuchsia",
+        "//src/devices/bind/fuchsia.pci",
+    ],
+)
+
+deprecated_do_not_use_legacy_dfv1_cc_driver(
+    name = "driver-cpp",
+    srcs = [
+        "cpp/input.cc",
+        "cpp/input.h",
+        "cpp/input_device.h",
+        "cpp/input_driver.cc",
+        "cpp/input_kbd.cc",
+        "cpp/input_kbd.h",
+        "cpp/input_mouse.cc",
+        "cpp/input_mouse.h",
+        "cpp/input_touch.cc",
+        "cpp/input_touch.h",
+    ],
+    build_flags = [
+        "//build/config:all_source",
+        "//build/config/fuchsia:enable_zircon_asserts",
+    ],
+    output_name = "virtio_input-cpp",
+    deps = [
+        "//sdk/fidl/fuchsia.input.report:fuchsia.input.report_cpp",
+        "//src/devices/bus/lib/virtio:virtio-dfv1",
+        "//src/devices/lib/driver",
+        "//src/devices/lib/driver:driver_runtime",
+        "//src/lib/ddktl",
+        "//src/ui/input/lib/hid",
+        "//src/ui/input/lib/input-report-reader",
+        "//zircon/system/ulib/inspect",
+    ],
+)
+
+deprecated_do_not_use_legacy_dfv1_driver_component(
+    name = "virtio_input",
+    dml = ":virtio_input-cpp-dml",
+    visibility = [
+        "//bundles/drivers/pci:__pkg__",
+        "//src/ui/input/drivers:__pkg__",
+    ],
+    deps = [
+        ":driver-cpp",
+        ":virtio_input_bind",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "virtio-input-test",
+    srcs = [
+        "cpp/input_device.h",
+        "cpp/input_kbd.cc",
+        "cpp/input_kbd.h",
+        "cpp/input_mouse.cc",
+        "cpp/input_mouse.h",
+        "cpp/input_test.cc",
+        "cpp/input_touch.cc",
+        "cpp/input_touch.h",
+    ],
+    # TODO(https://fxbug.dev/42176699): This target uses mutable tables which are deprecated,
+    # rather than builders.
+    build_flags = ["//build/cpp:fidl-wire-deprecated-mutable-tables"],
+    disable_build_flags = select({
+        "@platforms//os:fuchsia": ["//build/config/fuchsia:fdio_config"],
+    }),
+    deps = [
+        "//sdk/fidl/fuchsia.input.report:fuchsia.input.report_cpp",
+        "//sdk/lib/async-default",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/async_patterns/testing/cpp",
+        "//src/devices/bus/lib/virtio:virtio-dfv1",
+        "//src/devices/testing/fake-bti",
+        "//src/devices/testing/no_ddk",
+        "//src/lib/ddktl",
+        "//src/ui/input/lib/hid-input-report",
+        "//src/ui/input/lib/hid-parser",
+        "//src/ui/input/lib/input-report-reader",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/trace",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "virtio-input-test-package",
+    package_name = "virtio-input-test",
+    unit_tests = [":virtio-input-test"],
+)
