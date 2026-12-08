@@ -18,6 +18,8 @@
 #include <algorithm>
 #include <memory>
 #include <optional>
+#include <string>
+#include <unordered_map>
 #include <vector>
 
 #include <fbl/auto_lock.h>
@@ -46,6 +48,8 @@ enum class Command {
   kWipePartitionTables,
   kDataSinkFlush,
   kBootManagerFlush,
+  kPartitionIoWrite,
+  kPartitionIoFlush,
 };
 
 struct AbrSlotData {
@@ -62,26 +66,25 @@ struct AbrData {
 };
 
 constexpr AbrData kInitAbrData = {
-    .slot_a =
-        {
-            .unbootable = false,
-            .active = false,
-            .healthy = false,
-            .boot_attempts = 0,
-        },
-    .slot_b =
-        {
-            .unbootable = false,
-            .active = false,
-            .healthy = false,
-            .boot_attempts = 0,
-        },
+    .slot_a = {
+        .unbootable = false,
+        .active = false,
+        .healthy = false,
+        .boot_attempts = 0,
+    },
+    .slot_b = {
+        .unbootable = false,
+        .active = false,
+        .healthy = false,
+        .boot_attempts = 0,
+    },
     .last_set_active = std::nullopt,
 };
 
 class FakePaver : public fidl::WireServer<fuchsia_paver::Paver>,
                   public fidl::WireServer<fuchsia_paver::BootManager>,
-                  public fidl::WireServer<fuchsia_paver::DynamicDataSink> {
+                  public fidl::WireServer<fuchsia_paver::DynamicDataSink>,
+                  public fidl::WireServer<fuchsia_paver::PartitionIo> {
  public:
   void Connect(async_dispatcher_t* dispatcher, fidl::ServerEnd<fuchsia_paver::Paver> request);
 
@@ -89,9 +92,7 @@ class FakePaver : public fidl::WireServer<fuchsia_paver::Paver>,
                     FindDataSinkCompleter::Sync& _completer) override;
 
   void OpenPartitionIo(OpenPartitionIoRequestView request,
-                       OpenPartitionIoCompleter::Sync& _completer) override {
-    request->partition_io.Close(ZX_ERR_NOT_SUPPORTED);
-  }
+                       OpenPartitionIoCompleter::Sync& completer) override;
 
   void FindPartitionTableManager(FindPartitionTableManagerRequestView request,
                                  FindPartitionTableManagerCompleter::Sync& _completer) override;
@@ -107,7 +108,6 @@ class FakePaver : public fidl::WireServer<fuchsia_paver::Paver>,
   void QueryActiveConfiguration(QueryActiveConfigurationCompleter::Sync& completer) override;
 
   void QueryConfigurationLastSetActive(
-
       QueryConfigurationLastSetActiveCompleter::Sync& completer) override;
 
   void QueryConfigurationStatus(QueryConfigurationStatusRequestView request,
@@ -133,6 +133,18 @@ class FakePaver : public fidl::WireServer<fuchsia_paver::Paver>,
 
   void Flush(
       fidl::WireServer<fuchsia_paver::BootManager>::FlushCompleter::Sync& completer) override;
+
+  void Flush(
+      fidl::WireServer<fuchsia_paver::PartitionIo>::FlushCompleter::Sync& completer) override;
+
+  void GetPartitionSize(GetPartitionSizeRequestView request,
+                        GetPartitionSizeCompleter::Sync& completer) override;
+
+  void ReadPartition(ReadPartitionRequestView request,
+                     ReadPartitionCompleter::Sync& completer) override;
+
+  void WritePartition(WritePartitionRequestView request,
+                      WritePartitionCompleter::Sync& completer) override;
 
   void ReadAsset(ReadAssetRequestView request, ReadAssetCompleter::Sync& completer) override;
 
@@ -167,10 +179,16 @@ class FakePaver : public fidl::WireServer<fuchsia_paver::Paver>,
   void set_expected_payload_size(size_t size) { expected_payload_size_ = size; }
   void set_supported_firmware_type(std::string type);
   void set_abr_supported(bool supported) { abr_supported_ = supported; }
+  void set_partition_io_supported(bool supported);
   void set_wait_for_start_signal(bool wait) { wait_for_start_signal_ = wait; }
   void set_expected_device(std::string expected);
   // Sets the boot attempts for the given configuration. No-op if configuration is R.
   void set_boot_attempts(fuchsia_paver::wire::Configuration configuration, uint8_t boot_attempts);
+
+  void SetPartitionData(std::string partition, std::vector<uint8_t> data);
+  std::vector<uint8_t> GetPartitionData(const std::string& partition) const;
+  std::string last_partition_io_partition() const;
+  fuchsia_paver::wire::TrailingBehavior last_partition_io_trailing() const;
 
   AbrData abr_data();
 
@@ -189,11 +207,16 @@ class FakePaver : public fidl::WireServer<fuchsia_paver::Paver>,
   fuchsia_paver::wire::Configuration last_firmware_config_ TA_GUARDED(lock_);
   fuchsia_paver::wire::Configuration last_asset_config_ TA_GUARDED(lock_);
   std::string data_file_path_ TA_GUARDED(lock_);
+  std::string last_partition_io_partition_ TA_GUARDED(lock_);
+  fuchsia_paver::wire::TrailingBehavior last_partition_io_trailing_ TA_GUARDED(lock_) =
+      fuchsia_paver::wire::TrailingBehavior::kRetain;
+  std::unordered_map<std::string, std::vector<uint8_t>> partition_data_ TA_GUARDED(lock_);
 
   std::atomic<size_t> expected_payload_size_ = 0;
   std::string expected_block_device_ TA_GUARDED(lock_);
   std::string supported_firmware_type_ TA_GUARDED(lock_);
   std::atomic<bool> abr_supported_ = false;
+  bool partition_io_supported_ TA_GUARDED(lock_) = false;
   AbrData abr_data_ TA_GUARDED(lock_) = kInitAbrData;
 
   std::atomic<async_dispatcher_t*> dispatcher_ = nullptr;

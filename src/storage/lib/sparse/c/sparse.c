@@ -91,8 +91,8 @@ bool sparse_is_sparse_image(SparseIoBufferOps* handle_ops, SparseIoBufferHandle 
 }
 
 static bool sparse_write_fill(SparseIoInterface* io, SparseLogFn log, SparseIoBufferHandle src,
-                              uint32_t fill, uint64_t out_offset, uint64_t write_bytes) {
-  static bool fill_cache_valid = false;
+                              uint32_t fill, uint64_t out_offset, uint64_t write_bytes,
+                              bool* fill_cache_valid) {
   uint32_t tmp;
   if (!io->handle_ops.read(io->fill_handle, 0, (uint8_t*)&tmp, sizeof(tmp))) {
     log("Failed to read fill buffer\n");
@@ -100,13 +100,13 @@ static bool sparse_write_fill(SparseIoInterface* io, SparseLogFn log, SparseIoBu
   }
 
   // Setup: populate the fill buffer with the fill data.
-  if (!fill_cache_valid || tmp != fill) {
+  if (!*fill_cache_valid || tmp != fill) {
     // Minor optimization for repeated fill chunks with the same payload.
-    fill_cache_valid = true;
     if (!io->handle_ops.fill(io->fill_handle, fill)) {
       log("Failed to populate fill buffer\n");
       return false;
     }
+    *fill_cache_valid = true;
   }
 
   // Phase 1: write the entire fill buffer, possibly multiple times.
@@ -152,6 +152,7 @@ bool sparse_unpack_image(SparseIoInterface* io, SparseLogFn log, SparseIoBufferH
   uint64_t in_offset = file_header.file_hdr_sz;
   uint64_t out_offset = 0;
   uint64_t total_expected_size = (uint64_t)LE32(file_header.total_blks) * LE32(file_header.blk_sz);
+  bool fill_cache_valid = false;
   for (size_t i = 0; i < LE32(file_header.total_chunks); i++) {
     if (in_offset + sizeof(chunk_header_t) > size) {
       log("Chunk header exceeds handle length\n");
@@ -234,7 +235,7 @@ bool sparse_unpack_image(SparseIoInterface* io, SparseLogFn log, SparseIoBufferH
               out_offset, write_size, total_expected_size);
           return false;
         }
-        if (!sparse_write_fill(io, log, src, fill, out_offset, write_size)) {
+        if (!sparse_write_fill(io, log, src, fill, out_offset, write_size, &fill_cache_valid)) {
           return false;
         }
         out_offset += write_size;

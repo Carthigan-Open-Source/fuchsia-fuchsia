@@ -23,6 +23,18 @@ void FakePaver::FindDataSink(FindDataSinkRequestView request,
       fidl::ServerEnd<fuchsia_paver::DynamicDataSink>(request->data_sink.TakeChannel()), this);
 }
 
+void FakePaver::OpenPartitionIo(OpenPartitionIoRequestView request,
+                                OpenPartitionIoCompleter::Sync& completer) {
+  fbl::AutoLock al(&lock_);
+  if (!partition_io_supported_) {
+    request->partition_io.Close(ZX_ERR_NOT_SUPPORTED);
+    completer.ReplyError(ZX_ERR_NOT_SUPPORTED);
+    return;
+  }
+  fidl::BindServer(dispatcher_, std::move(request->partition_io), this);
+  completer.ReplySuccess();
+}
+
 void FakePaver::FindPartitionTableManager(FindPartitionTableManagerRequestView request,
                                           FindPartitionTableManagerCompleter::Sync& _completer) {
   fidl::BindServer(
@@ -256,6 +268,117 @@ void FakePaver::Flush(
   completer.Reply(ZX_OK);
 }
 
+void FakePaver::Flush(
+    fidl::WireServer<fuchsia_paver::PartitionIo>::FlushCompleter::Sync& completer) {
+  fbl::AutoLock al(&lock_);
+  AppendCommand(Command::kPartitionIoFlush);
+  completer.ReplySuccess();
+}
+
+void FakePaver::GetPartitionSize(GetPartitionSizeRequestView request,
+                                 GetPartitionSizeCompleter::Sync& completer) {
+  fbl::AutoLock al(&lock_);
+  std::string name(request->partition.data(), request->partition.size());
+  auto it = partition_data_.find(name);
+  if (it == partition_data_.end()) {
+    completer.ReplyError(ZX_ERR_NOT_FOUND);
+    return;
+  }
+  completer.ReplySuccess(it->second.size());
+}
+
+void FakePaver::ReadPartition(ReadPartitionRequestView request,
+                              ReadPartitionCompleter::Sync& completer) {
+  fbl::AutoLock al(&lock_);
+  if (request->size == 0) {
+    completer.ReplyError(ZX_ERR_INVALID_ARGS);
+    return;
+  }
+  std::string name(request->partition.data(), request->partition.size());
+  auto it = partition_data_.find(name);
+  if (it == partition_data_.end()) {
+    completer.ReplyError(ZX_ERR_NOT_FOUND);
+    return;
+  }
+  const auto& vec = it->second;
+  if (request->size > vec.size() || request->offset > vec.size() - request->size) {
+    completer.ReplyError(ZX_ERR_OUT_OF_RANGE);
+    return;
+  }
+  zx::vmo vmo;
+  if (zx_status_t status = zx::vmo::create(request->size, 0, &vmo); status != ZX_OK) {
+    completer.ReplyError(status);
+    return;
+  }
+  if (zx_status_t status = vmo.write(vec.data() + request->offset, 0, request->size);
+      status != ZX_OK) {
+    completer.ReplyError(status);
+    return;
+  }
+  if (zx_status_t status = vmo.set_prop_content_size(request->size); status != ZX_OK) {
+    completer.ReplyError(status);
+    return;
+  }
+  completer.ReplySuccess(std::move(vmo));
+}
+
+void FakePaver::WritePartition(WritePartitionRequestView request,
+                               WritePartitionCompleter::Sync& completer) {
+  fbl::AutoLock al(&lock_);
+  AppendCommand(Command::kPartitionIoWrite);
+  std::string name(request->partition.data(), request->partition.size());
+  last_partition_io_partition_ = name;
+  last_partition_io_trailing_ = request->trailing;
+
+  bool discard_trailing = false;
+  switch (request->trailing) {
+    case fuchsia_paver::wire::TrailingBehavior::kRetain:
+      discard_trailing = false;
+      break;
+    case fuchsia_paver::wire::TrailingBehavior::kDiscard:
+      discard_trailing = true;
+      break;
+    default:
+      completer.ReplyError(ZX_ERR_INVALID_ARGS);
+      return;
+  }
+
+  auto it = partition_data_.find(name);
+  if (it == partition_data_.end()) {
+    completer.ReplyError(ZX_ERR_NOT_FOUND);
+    return;
+  }
+  uint64_t vmo_size = 0;
+  if (zx_status_t status = request->payload.get_size(&vmo_size); status != ZX_OK) {
+    completer.ReplyError(status);
+    return;
+  }
+  if (request->payload_size > vmo_size ||
+      request->payload_offset > vmo_size - request->payload_size) {
+    completer.ReplyError(ZX_ERR_OUT_OF_RANGE);
+    return;
+  }
+  auto& vec = it->second;
+  if (request->payload_size > vec.size() ||
+      request->partition_offset > vec.size() - request->payload_size) {
+    completer.ReplyError(ZX_ERR_OUT_OF_RANGE);
+    return;
+  }
+  if (request->payload_size > 0) {
+    if (zx_status_t status = request->payload.read(vec.data() + request->partition_offset,
+                                                   request->payload_offset, request->payload_size);
+        status != ZX_OK) {
+      completer.ReplyError(status);
+      return;
+    }
+  }
+  if (discard_trailing) {
+    const uint64_t end = request->partition_offset + request->payload_size;
+    std::fill_n(vec.data() + end, vec.size() - end, 0);
+  }
+  completer.ReplySuccess();
+}
+
 void FakePaver::ReadAsset(ReadAssetRequestView request, ReadAssetCompleter::Sync& completer) {
   fbl::AutoLock al(&lock_);
   AppendCommand(Command::kReadAsset);
@@ -389,6 +512,35 @@ void FakePaver::set_boot_attempts(fuchsia_paver::wire::Configuration configurati
     case fuchsia_paver::wire::Configuration::kRecovery:
       break;
   }
+}
+
+void FakePaver::set_partition_io_supported(bool supported) {
+  fbl::AutoLock al(&lock_);
+  partition_io_supported_ = supported;
+}
+
+void FakePaver::SetPartitionData(std::string partition, std::vector<uint8_t> data) {
+  fbl::AutoLock al(&lock_);
+  partition_data_[std::move(partition)] = std::move(data);
+}
+
+std::vector<uint8_t> FakePaver::GetPartitionData(const std::string& partition) const {
+  fbl::AutoLock al(&lock_);
+  auto it = partition_data_.find(partition);
+  if (it == partition_data_.end()) {
+    return {};
+  }
+  return it->second;
+}
+
+std::string FakePaver::last_partition_io_partition() const {
+  fbl::AutoLock al(&lock_);
+  return last_partition_io_partition_;
+}
+
+fuchsia_paver::wire::TrailingBehavior FakePaver::last_partition_io_trailing() const {
+  fbl::AutoLock al(&lock_);
+  return last_partition_io_trailing_;
 }
 
 AbrData FakePaver::abr_data() {
