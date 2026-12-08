@@ -5,7 +5,6 @@
 #include <fidl/fuchsia.accessibility.semantics/cpp/fidl.h>
 #include <fidl/fuchsia.ui.composition/cpp/fidl.h>
 #include <fidl/fuchsia.ui.input/cpp/fidl.h>
-#include <fuchsia/web/cpp/fidl.h>
 #include <lib/async/cpp/task.h>
 #include <lib/stdcompat/string_view.h>
 #include <lib/sys/component/cpp/testing/realm_builder.h>
@@ -193,11 +192,11 @@ class WebEngineTest : public ui_testing::PortableUITest,
         realm_builder().root(), dispatcher(), &web_client_,
         fuchsia::web::ContextFeatureFlags::VULKAN | fuchsia::web::ContextFeatureFlags::NETWORK);
     realm_builder().AddRoute(
-        {.capabilities =
-             {Protocol{fidl::DiscoverableProtocolName<
-                  fuchsia_accessibility_semantics::SemanticsManager>},
-              Protocol{fidl::DiscoverableProtocolName<fuchsia_ui_composition::Flatland>},
-              Protocol{fidl::DiscoverableProtocolName<fuchsia_ui_composition::Allocator>}},
+        {.capabilities = {
+             Protocol{
+                 fidl::DiscoverableProtocolName<fuchsia_accessibility_semantics::SemanticsManager>},
+             Protocol{fidl::DiscoverableProtocolName<fuchsia_ui_composition::Flatland>},
+             Protocol{fidl::DiscoverableProtocolName<fuchsia_ui_composition::Allocator>}},
          .source = kTestUIStackRef,
          .targets = {ui_testing::WebViewClient::kChildRef}});
     realm_builder().AddRoute(

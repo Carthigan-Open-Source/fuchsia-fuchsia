@@ -5,7 +5,6 @@
 #include <fidl/fuchsia.accessibility.semantics/cpp/fidl.h>
 #include <fidl/fuchsia.ui.composition/cpp/fidl.h>
 #include <fidl/fuchsia.ui.test.input/cpp/fidl.h>
-#include <fuchsia/web/cpp/fidl.h>
 #include <lib/sys/component/cpp/testing/realm_builder.h>
 #include <lib/sys/component/cpp/testing/realm_builder_types.h>
 #include <lib/syslog/cpp/macros.h>
@@ -253,13 +252,12 @@ class ChromiumInputTest : public ui_testing::PortableUITest {
         realm_builder().root(), dispatcher(), &web_client_,
         fuchsia::web::ContextFeatureFlags::VULKAN | fuchsia::web::ContextFeatureFlags::NETWORK);
     realm_builder().AddRoute(
-        {.capabilities =
-             {
-                 Protocol{fidl::DiscoverableProtocolName<
-                     fuchsia_accessibility_semantics::SemanticsManager>},
-                 Protocol{fidl::DiscoverableProtocolName<fuchsia_ui_composition::Allocator>},
-                 Protocol{fidl::DiscoverableProtocolName<fuchsia_ui_composition::Flatland>},
-             },
+        {.capabilities = {
+             Protocol{
+                 fidl::DiscoverableProtocolName<fuchsia_accessibility_semantics::SemanticsManager>},
+             Protocol{fidl::DiscoverableProtocolName<fuchsia_ui_composition::Allocator>},
+             Protocol{fidl::DiscoverableProtocolName<fuchsia_ui_composition::Flatland>},
+         },
          .source = kTestUIStackRef,
          .targets = {ui_testing::WebViewClient::kChildRef}});
   }
