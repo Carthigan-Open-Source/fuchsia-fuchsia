@@ -1431,4 +1431,157 @@ mod tests {
         root_session_proxy.close().await.unwrap().expect("Close parent session failed");
         child_session_proxy.on_closed().await.unwrap();
     }
+
+    #[fuchsia::test]
+    async fn test_async_interface_mapper_defers_reads_until_on_attach_vmo_completes() {
+        use std::collections::HashSet;
+
+        struct DelayedAttachInterface {
+            attached_vmos: Mutex<HashSet<usize>>,
+            attach_started: Mutex<Option<futures::channel::oneshot::Sender<()>>>,
+            attach_release: Mutex<Option<futures::channel::oneshot::Receiver<()>>>,
+            read_completed: Mutex<Option<futures::channel::oneshot::Sender<()>>>,
+        }
+
+        impl Interface for DelayedAttachInterface {
+            async fn on_attach_vmo(&self, vmo: &zx::Vmo) -> Result<(), zx::Status> {
+                if let Some(tx) = self.attach_started.lock().take() {
+                    let _ = tx.send(());
+                }
+                let rx = self.attach_release.lock().take();
+                if let Some(rx) = rx {
+                    let _ = rx.await;
+                }
+                self.attached_vmos.lock().insert(std::ptr::from_ref(vmo) as usize);
+                Ok(())
+            }
+
+            fn on_detach_vmo(&self, vmo: &zx::Vmo) {
+                self.attached_vmos.lock().remove(&(std::ptr::from_ref(vmo) as usize));
+            }
+
+            fn get_info(&self) -> Cow<'_, DeviceInfo> {
+                Cow::Owned(DeviceInfo::Block(crate::BlockInfo {
+                    block_count: 16,
+                    max_transfer_blocks: None,
+                    device_flags: fblock::DeviceFlag::empty(),
+                }))
+            }
+
+            async fn read(
+                &self,
+                _device_block_offset: u64,
+                _block_count: u32,
+                vmo: &Arc<zx::Vmo>,
+                _vmo_offset: u64,
+                _opts: ReadOptions,
+                _trace_flow_id: TraceFlowId,
+            ) -> Result<(), zx::Status> {
+                assert!(
+                    self.attached_vmos
+                        .lock()
+                        .contains(&(std::ptr::from_ref(vmo.as_ref()) as usize)),
+                    "read called before on_attach_vmo completed"
+                );
+                if let Some(tx) = self.read_completed.lock().take() {
+                    let _ = tx.send(());
+                }
+                Ok(())
+            }
+
+            async fn write(
+                &self,
+                _device_block_offset: u64,
+                _block_count: u32,
+                _vmo: &Arc<zx::Vmo>,
+                _vmo_offset: u64,
+                _opts: WriteOptions,
+                _trace_flow_id: TraceFlowId,
+            ) -> Result<(), zx::Status> {
+                Ok(())
+            }
+
+            async fn flush(&self, _trace_flow_id: TraceFlowId) -> Result<(), zx::Status> {
+                Ok(())
+            }
+
+            async fn trim(
+                &self,
+                _device_block_offset: u64,
+                _block_count: u32,
+                _trace_flow_id: TraceFlowId,
+            ) -> Result<(), zx::Status> {
+                Ok(())
+            }
+        }
+
+        let (attach_started_tx, attach_started_rx) = futures::channel::oneshot::channel();
+        let (attach_release_tx, attach_release_rx) = futures::channel::oneshot::channel();
+        let (read_completed_tx, read_completed_rx) = futures::channel::oneshot::channel();
+        let interface = Arc::new(DelayedAttachInterface {
+            attached_vmos: Mutex::new(HashSet::new()),
+            attach_started: Mutex::new(Some(attach_started_tx)),
+            attach_release: Mutex::new(Some(attach_release_rx)),
+            read_completed: Mutex::new(Some(read_completed_tx)),
+        });
+        let block_server = BlockServer::new(512, interface);
+
+        let (mapper_proxy, mapper_stream) =
+            fidl::endpoints::create_proxy_and_stream::<fblock::MapperMarker>();
+        let scope = fasync::Scope::new();
+        scope.spawn(async move {
+            let _ = block_server.handle_mapper_requests(mapper_stream).await;
+        });
+
+        // Pre-populate a `Mappings` command with a metadata extent so `MapperVmoThread` issues a
+        // `BlockService::read_blocks` call as soon as it starts.
+        let mapping_vmo = zx::Vmo::create(65536).unwrap();
+        let data_extents =
+            mapping::Extents::try_new([mapping::Extent::new(0..4096, Some(0))], 0).unwrap();
+        let meta_extents =
+            mapping::Extents::try_new([mapping::Extent::new(0..4096, Some(4096))], 0).unwrap();
+        let encoded: Vec<u64> = mapping::Extents::encode_extents(&data_extents)
+            .chain(mapping::Extents::encode_extents(&meta_extents))
+            .collect();
+        let mut payload_bytes = Vec::new();
+        for w in &encoded {
+            payload_bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        let mut sender = vmo_fifo::SyncSender::<mapping::RawMappingCommand>::new(
+            mapping_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
+            vmo_fifo::Alignment::SIZE_8B,
+            mapping::PENDING_COMMANDS_CAPACITY,
+        )
+        .unwrap();
+        let mut payload_buf = sender.reserve_payload(payload_bytes.len()).unwrap();
+        payload_buf.data().copy_from_slice(&payload_bytes);
+        let cmd = mapping::RawMappingCommand {
+            opcode: mapping::MAPPINGS_COMMAND,
+            offset: payload_buf.offset(),
+            key: 1,
+            stored_size: 4096,
+            uncompressed_size: 4096,
+            device_offset: 0,
+            metadata_count: 1,
+            extent_count: 1,
+        };
+        payload_buf.commit(cmd).unwrap();
+
+        let (session_proxy, session_server) =
+            fidl::endpoints::create_proxy::<fblock::MapperSessionMarker>();
+        mapper_proxy.open_session(session_server, mapping_vmo, None, None).await.unwrap().unwrap();
+
+        // Wait until `on_attach_vmo` has started and give any prematurely spawned worker thread
+        // time to trigger a read before releasing `on_attach_vmo`.
+        attach_started_rx.await.unwrap();
+        fasync::Timer::new(std::time::Duration::from_millis(50)).await;
+        attach_release_tx.send(()).unwrap();
+
+        // Once `on_attach_vmo` completes, the deferred worker thread should start and perform the
+        // metadata read against the attached VMO.
+        read_completed_rx.await.unwrap();
+        session_proxy.close().await.unwrap().unwrap();
+        drop(mapper_proxy);
+        scope.cancel().await;
+    }
 }

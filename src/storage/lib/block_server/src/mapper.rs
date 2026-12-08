@@ -27,7 +27,7 @@ use storage_device::buffer::OwnedBuffer;
 use storage_device::buffer_allocator::{BufferAllocator, BufferSource};
 use storage_ptr_slice::MutPtrByteSlice;
 use storage_units::{BlockSize, page_size};
-use vmo_fifo::{Receiver, SIG_SHUTDOWN};
+use vmo_fifo::Receiver;
 
 /// Adapter that implements [`BlockService`] over a [`Device`].
 pub struct DeviceBlockService {
@@ -451,41 +451,30 @@ impl Drop for DirectPageRequest {
 }
 
 struct MapperVmoThread {
-    mapping_vmo: zx::Vmo,
+    receiver: Arc<Receiver<RawMappingCommand>>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl MapperVmoThread {
     fn spawn<D: DeliveryHandler>(
-        mapping_vmo: &zx::Vmo,
+        receiver: Arc<Receiver<RawMappingCommand>>,
         files: Arc<Files<dyn BlockService, D>>,
-    ) -> Result<Self, zx::Status> {
-        let mapping_vmo_dup = mapping_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS)?;
-        let thread_vmo = mapping_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS)?;
-        let files_for_vmo = files.clone();
+    ) -> Self {
+        let thread_receiver = receiver.clone();
         let thread = std::thread::spawn(move || {
-            match Receiver::<RawMappingCommand>::new(mapping_vmo_dup, PENDING_COMMANDS_CAPACITY) {
-                Ok(receiver) => {
-                    let receiver = Arc::new(receiver);
-                    while let Ok(msg) = receiver.claim() {
-                        if let Err(error) = process_mapping_command(msg, &receiver, &files_for_vmo)
-                        {
-                            log::error!(error:?; "Failed to process mapping command");
-                        }
-                    }
-                }
-                Err(error) => {
-                    log::error!(error:?; "Failed to create mapping VMO FIFO receiver");
+            while let Ok(msg) = thread_receiver.claim() {
+                if let Err(error) = process_mapping_command(msg, &thread_receiver, &files) {
+                    log::error!(error:?; "Failed to process mapping command");
                 }
             }
         });
-        Ok(Self { mapping_vmo: thread_vmo, thread: Some(thread) })
+        Self { receiver, thread: Some(thread) }
     }
 }
 
 impl Drop for MapperVmoThread {
     fn drop(&mut self) {
-        let _ = self.mapping_vmo.signal(zx::Signals::empty(), SIG_SHUTDOWN);
+        let _ = self.receiver.shutdown();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -541,13 +530,17 @@ impl PreparedMapperSession {
         session_pager: SessionPager,
         pager_thread_name: &'static str,
     ) -> Result<Self, zx::Status> {
-        let mapper_vmo_thread = MapperVmoThread::spawn(&mapping_vmo, files.clone())?;
-        let pager_thread = files.spawn_pager_thread(pager_thread_name);
+        // Map and validate `mapping_vmo` synchronously so `OpenSession` / `OpenChildSession`
+        // reject invalid handles up front, while deferring worker thread startup until the
+        // returned future is polled (for example, after `async_interface::Interface::on_attach_vmo`
+        // has completed).
+        let receiver =
+            Arc::new(Receiver::<RawMappingCommand>::new(mapping_vmo, PENDING_COMMANDS_CAPACITY)?);
         Ok(Self {
             run: Box::new(move |session| {
                 async move {
-                    let _pager_thread = pager_thread;
-                    let _mapper_vmo_thread = mapper_vmo_thread;
+                    let _pager_thread = files.spawn_pager_thread(pager_thread_name);
+                    let _mapper_vmo_thread = MapperVmoThread::spawn(receiver, files.clone());
                     run_mapper_session_loop(handler, service, session, files, session_pager).await
                 }
                 .boxed()
@@ -794,7 +787,7 @@ mod tests {
     use storage_device::buffer_allocator::{BufferAllocator, BufferSource};
     use storage_device::fake_device::FakeDevice;
     use storage_profile::{FileMessage, Message as _};
-    use vmo_fifo::{Alignment, SyncSender};
+    use vmo_fifo::{Alignment, SIG_SHUTDOWN, SyncSender};
 
     struct FakeHandler;
     impl MapperHandler for FakeHandler {
@@ -1886,9 +1879,9 @@ mod tests {
         direct_task.await;
 
         // 2. Verifier root session: test nested `OpenChildSession` (`NOT_SUPPORTED`),
-        // `MapperVmoThread::spawn` failure (`ACCESS_DENIED`) on both multi-parent and single-parent
-        // child sessions, `on_open_mapper_session` failure (`ACCESS_DENIED`), and cancelled
-        // `wait_for_file` (`NOT_FOUND`).
+        // `PreparedMapperSession::new` failure (`ACCESS_DENIED`) on both multi-parent and
+        // single-parent child sessions, `on_open_mapper_session` failure (`ACCESS_DENIED`), and
+        // cancelled `wait_for_file` (`NOT_FOUND`).
         let (root_proxy, root_server) = create_proxy::<fblock::MapperSessionMarker>();
         let root_mapping_vmo = zx::Vmo::create(65536).expect("create root_mapping_vmo");
         let root_port = zx::Port::create();
@@ -1959,14 +1952,14 @@ mod tests {
         expect_epitaph(nested_proxy, zx::Status::NOT_SUPPORTED).await;
         child_proxy.close().await.expect("close child fidl").expect("close child");
 
-        // `MapperVmoThread::spawn` failure (no `DUPLICATE` right on `mapping_vmo`) on both child
-        // session modes sends `ACCESS_DENIED`.
-        let no_dup_rights = zx::Rights::VMO_DEFAULT - zx::Rights::DUPLICATE;
+        // `PreparedMapperSession::new` failure (`Receiver::new` rejects unmappable `mapping_vmo`)
+        // on both child session modes sends `ACCESS_DENIED`.
+        let no_map_rights = zx::Rights::VMO_DEFAULT - zx::Rights::MAP;
         let (bad_multi_proxy, bad_multi_server) = create_proxy::<fblock::MapperSessionMarker>();
         root_proxy
             .open_child_session(
                 bad_multi_server,
-                zx::Vmo::create(65536).unwrap().replace_handle(no_dup_rights).unwrap(),
+                zx::Vmo::create(65536).unwrap().replace_handle(no_map_rights).unwrap(),
                 fblock::ChildSessionOptions {
                     port: Some(zx::Port::create()),
                     ..Default::default()
@@ -1979,7 +1972,7 @@ mod tests {
         root_proxy
             .open_child_session(
                 bad_single_server,
-                zx::Vmo::create(65536).unwrap().replace_handle(no_dup_rights).unwrap(),
+                zx::Vmo::create(65536).unwrap().replace_handle(no_map_rights).unwrap(),
                 fblock::ChildSessionOptions { parent_key: Some(1), ..Default::default() },
             )
             .expect("open bad single child");
@@ -1987,7 +1980,6 @@ mod tests {
 
         // `prepare_mapper_session` failure (`Verifier::new` rejects unmappable `delivery_queue`)
         // sends `ACCESS_DENIED`.
-        let no_map_rights = zx::Rights::VMO_DEFAULT - zx::Rights::MAP;
         let (bad_verifier_proxy, bad_verifier_server) =
             create_proxy::<fblock::MapperSessionMarker>();
         root_proxy
