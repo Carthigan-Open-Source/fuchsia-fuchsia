@@ -11,6 +11,9 @@
 #include <lib/zircon-internal/ktrace.h>
 #include <lib/zx/socket.h>
 
+#include <algorithm>
+#include <set>
+
 #include <gtest/gtest.h>
 #include <trace-reader/reader.h>
 
@@ -277,6 +280,113 @@ TEST(KtraceProviderIntegrationTest, Retain) {
 
   EXPECT_TRUE(found_syscall_record);
   EXPECT_FALSE(found_non_syscall_record);
+  EXPECT_EQ(parse_failures, size_t{0});
+}
+
+// Check that enabling kernel:power and kernel:sched-demand-deadline emits
+// starting Rate and Demand:Constant counters without kernel:sched-demand.
+TEST(KtraceProviderIntegrationTest, StartingCpuCounters) {
+  zx::result client_end = component::Connect<fuchsia_tracing_controller::Provisioner>();
+  ASSERT_TRUE(client_end.is_ok());
+  fidl::SyncClient client{std::move(*client_end)};
+
+  ASSERT_TRUE(WaitForKtrace(client));
+
+  zx::socket in_socket;
+  zx::socket outgoing_socket;
+  ASSERT_EQ(zx::socket::create(0u, &in_socket, &outgoing_socket), ZX_OK);
+
+  auto endpoints = fidl::Endpoints<fuchsia_tracing_controller::Session>::Create();
+
+  fuchsia_tracing_controller::TraceConfig config{{
+      .categories = {{"kernel:power", "kernel:sched-demand-deadline"}},
+      .buffer_size_megabytes_hint = 1,
+      .buffering_mode = fuchsia_tracing::BufferingMode::kOneshot,
+  }};
+  auto init_response =
+      client->InitializeTracing({std::move(endpoints.server), config, std::move(outgoing_socket)});
+  ASSERT_TRUE(init_response.is_ok());
+  fidl::SyncClient controller_client{std::move(endpoints.client)};
+
+  ASSERT_TRUE(controller_client->StartTracing({}).is_ok());
+  sleep(1);
+  std::thread stop_thread{[&]() {
+    controller_client->StopTracing({{.write_results = true}});
+    controller_client.TakeClientEnd().reset();
+  }};
+
+  std::vector<uint8_t> buffer;
+  size_t total_read = 0;
+  zx_status_t read_status = ZX_OK;
+  while (true) {
+    buffer.resize(total_read + 4096);
+    size_t bytes_read;
+    zx_status_t status = in_socket.read(0u, buffer.data() + total_read, 4096, &bytes_read);
+    if (status == ZX_ERR_PEER_CLOSED) {
+      buffer.resize(total_read);
+      break;
+    }
+    if (status == ZX_ERR_SHOULD_WAIT) {
+      zx_status_t result = in_socket.wait_one(ZX_SOCKET_READABLE | ZX_SOCKET_PEER_CLOSED,
+                                              zx::deadline_after(zx::sec(30)), nullptr);
+      if (result != ZX_OK) {
+        read_status = result;
+        break;
+      }
+      continue;
+    }
+    if (status != ZX_OK) {
+      read_status = status;
+      break;
+    }
+    total_read += bytes_read;
+  }
+  stop_thread.join();
+  ASSERT_EQ(ZX_OK, read_status);
+
+  std::set<trace_counter_id_t> rate_cpus;
+  std::set<trace_counter_id_t> demand_cpus;
+  bool found_sched_demand = false;
+  size_t parse_failures = 0;
+  trace::TraceReader reader(
+      [&](trace::Record record) {
+        if (record.type() != trace::RecordType::kEvent) {
+          return;
+        }
+        const trace::Record::Event& event = record.GetEvent();
+        if (event.category == "kernel:sched-demand") {
+          found_sched_demand = true;
+          return;
+        }
+        if (event.type() != trace::EventType::kCounter) {
+          return;
+        }
+        const bool has_cpu_arg =
+            std::any_of(event.arguments.begin(), event.arguments.end(),
+                        [](const trace::Argument& arg) { return arg.name() == "CPU"; });
+        if (!has_cpu_arg) {
+          return;
+        }
+        if (event.category == "kernel:power" && event.name == "Rate") {
+          rate_cpus.insert(event.data.GetCounter().id);
+        } else if (event.category == "kernel:sched-demand-deadline" &&
+                   event.name == "Demand:Constant") {
+          demand_cpus.insert(event.data.GetCounter().id);
+        }
+      },
+      [&parse_failures](std::string_view error) {
+        parse_failures += 1;
+        FX_LOGS(ERROR) << "TraceReader error: " << error;
+      });
+
+  if (total_read > 0) {
+    trace::Chunk chunk(reinterpret_cast<const uint64_t*>(buffer.data()), buffer.size() / 8);
+    reader.ReadRecords(chunk);
+  }
+
+  EXPECT_FALSE(rate_cpus.empty());
+  EXPECT_FALSE(demand_cpus.empty());
+  EXPECT_FALSE(found_sched_demand);
   EXPECT_EQ(parse_failures, size_t{0});
 }
 }  // namespace

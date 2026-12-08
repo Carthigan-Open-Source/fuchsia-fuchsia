@@ -149,6 +149,8 @@ class CpuProcessingRateTimeline:
         n_rates = len(timestamps)
 
         idx = bisect.bisect_right(timestamps, curr_ts)
+        # The kernel reports each CPU's current Rate when tracing starts, so the
+        # default is only a fallback for traces without a starting value.
         current_rate = (
             _DEFAULT_PROCESSING_RATE if idx == 0 else rate_values[idx - 1]
         )
@@ -505,9 +507,7 @@ def _get_cpu_rates(
                 if isinstance(
                     event, trace_model.CounterEvent
                 ) and event.name.startswith(_RATE_EVENT_NAME):
-                    # For "Rate" events, the CPU index is encoded in `event.id`.
-                    # When the CPU index is 0, the `event.id` field is omitted from the trace.
-                    cpu_idx = event.id if event.id is not None else 0
+                    cpu_idx = trace_utils.cpu_counter_index(event)
                     rate = event.args.get("CPU", _DEFAULT_PROCESSING_RATE)
                     rates_by_cpu[cpu_idx].append(
                         ProcessingRateSample(

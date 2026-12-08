@@ -5,6 +5,7 @@
 """Unit tests for scheduler.py."""
 
 import unittest
+from collections.abc import Mapping, Sequence
 
 from reporting import metrics
 from trace_processing import trace_model, trace_time, trace_utils
@@ -15,6 +16,67 @@ def _tp_ms(ms: float) -> trace_time.TimePoint:
     return trace_time.TimePoint.from_epoch_delta(
         trace_time.TimeDelta.from_milliseconds(ms)
     )
+
+
+def _counter(
+    name: str,
+    ms: float,
+    id: int | None,
+    args: Mapping[str, float],
+) -> trace_model.CounterEvent:
+    return trace_model.CounterEvent(
+        id,
+        category="kernel",
+        name=name,
+        start=_tp_ms(ms),
+        pid=0,
+        tid=0,
+        args=args,
+    )
+
+
+def _cpu_counter(
+    name: str, ms: float, cpu: int | None, val: float
+) -> trace_model.CounterEvent:
+    return _counter(name, ms, cpu, {"CPU": val})
+
+
+def _process_counters(
+    events: Sequence[trace_model.Event],
+) -> Sequence[metrics.TestCaseResult]:
+    """Runs SchedulerMetricsProcessor on a model containing only `events`."""
+    model = trace_model.Model(
+        processes=[
+            trace_model.Process(
+                pid=0, threads=[trace_model.Thread(tid=0, events=list(events))]
+            )
+        ],
+        scheduling_records={},
+    )
+    return scheduler.SchedulerMetricsProcessor().process_metrics(model)
+
+
+def _feasibility_results(
+    aggregate: float, per_cpu: Mapping[int, float]
+) -> list[metrics.TestCaseResult]:
+    """Returns the expected aggregate result followed by one result per CPU."""
+    return [
+        metrics.TestCaseResult(
+            label="SchedFeasibilityRate",
+            unit=metrics.Unit.percent,
+            values=[aggregate],
+            doc="Aggregate percentage of measured CPU-time where EDF schedule demand is feasible (Demand:Constant <= Rate)",
+        ),
+        *(
+            metrics.TestCaseResult(
+                label=f"SchedFeasibilityRate_cpu{cpu}",
+                unit=metrics.Unit.percent,
+                values=[percent],
+                doc=f"Percentage of time EDF schedule demand is feasible (Demand:Constant <= Rate) on CPU {cpu}",
+            )
+            for cpu, percent in per_cpu.items()
+        ),
+    ]
 
 
 class SchedulerMetricsTest(unittest.TestCase):
@@ -306,6 +368,78 @@ class SchedulerMetricsTest(unittest.TestCase):
         model = trace_model.Model(processes=[], scheduling_records={0: records})
         processor = scheduler.SchedulerMetricsProcessor(aggregates_only=False)
         self.assertEqual(processor.process_metrics(model), [])
+
+    def test_schedule_feasibility_rate(self) -> None:
+        # Each CPU is measured from the point where both its demand and its rate are known
+        # (the later of its first Demand:Constant and first Rate samples) to its last sample
+        # of either kind. Nothing is assumed before or extrapolated after that span.
+        # CPU 0 (using id=None as produced by JSON trace importer for CPU 0):
+        #   [10ms, 20ms]: Demand:Constant=400, Rate unknown        -> not counted
+        #   [20ms, 30ms]: Demand:Constant=400, Rate=300            -> oversubscribed (10ms)
+        #   [30ms, 50ms]: Demand:Constant=300, Rate=300            -> feasible (20ms)
+        #   CPU 0 feasibility = 20ms / 30ms = 66.67%
+        # CPU 1:
+        #   [5ms, 30ms]:  Rate=500, Demand:Constant unknown        -> not counted
+        #   [30ms, 50ms]: Demand:Constant=200, Rate=500            -> feasible (20ms)
+        #   CPU 1 feasibility = 20ms / 20ms = 100.0%
+        # CPU 2: only a Demand:Constant sample (no Rate), so it reports no metric.
+        # CPU 3: only a Rate sample (no Demand:Constant), so it reports no metric.
+        # CPU 4: both counters, but only at its last sample, so the span where both are
+        #   known covers no time and it reports no metric.
+        # Aggregate across CPUs = (20ms + 20ms) / (30ms + 20ms) = 80.0%
+        results = _process_counters(
+            [
+                _cpu_counter("Rate", 5.0, 1, 500.0),
+                _cpu_counter("Demand:Constant", 10.0, None, 400.0),
+                _cpu_counter("Rate", 15.0, 3, 800.0),
+                # Demand:Total and power-domain Demand:Constant should be ignored.
+                _cpu_counter("Demand:Total", 10.0, None, 2000.0),
+                _counter("Demand:Constant", 10.0, 0, {"Domain": 2000.0}),
+                _cpu_counter("Rate", 20.0, 0, 300.0),
+                _cpu_counter("Demand:Constant", 30.0, 0, 300.0),
+                _cpu_counter("Demand:Constant", 30.0, 1, 200.0),
+                _cpu_counter("Demand:Constant", 40.0, 2, 900.0),
+                _cpu_counter("Rate", 50.0, 0, 300.0),
+                _cpu_counter("Rate", 50.0, 1, 500.0),
+                _cpu_counter("Rate", 50.0, 4, 500.0),
+                _cpu_counter("Demand:Constant", 50.0, 4, 100.0),
+            ]
+        )
+        self.assertEqual(
+            results,
+            _feasibility_results(80.0, {0: (20.0 / 30.0) * 100.0, 1: 100.0}),
+        )
+
+    def test_schedule_feasibility_rate_changes(self) -> None:
+        # Demand:Constant stays at 400 while the rate changes, so the CPU flips between
+        # feasible and infeasible because of the rate alone.
+        #   [0ms, 10ms]:  Rate=500 -> feasible (10ms)
+        #   [10ms, 30ms]: Rate=300 -> oversubscribed (20ms)
+        #   [30ms, 40ms]: Rate=800 -> feasible (10ms)
+        #   CPU 0 feasibility = 20ms / 40ms = 50.0%
+        results = _process_counters(
+            [
+                _cpu_counter("Demand:Constant", 0.0, 0, 400.0),
+                _cpu_counter("Rate", 0.0, 0, 500.0),
+                _cpu_counter("Rate", 10.0, 0, 300.0),
+                _cpu_counter("Rate", 30.0, 0, 800.0),
+                _cpu_counter("Demand:Constant", 40.0, 0, 400.0),
+            ]
+        )
+        self.assertEqual(results, _feasibility_results(50.0, {0: 50.0}))
+
+    def test_schedule_feasibility_simultaneous_updates(self) -> None:
+        # Multiple updates at the same timestamp (10ms) should apply the latest sample at 10ms
+        # for the [10ms, 20ms] interval.
+        results = _process_counters(
+            [
+                _cpu_counter("Rate", 10.0, 0, 500.0),
+                _cpu_counter("Demand:Constant", 10.0, 0, 800.0),
+                _cpu_counter("Demand:Constant", 10.0, 0, 200.0),
+                _cpu_counter("Demand:Constant", 20.0, 0, 200.0),
+            ]
+        )
+        self.assertEqual(results, _feasibility_results(100.0, {0: 100.0}))
 
 
 if __name__ == "__main__":
