@@ -4086,7 +4086,7 @@ assembly_input_bundle(
         },
         {
             "set": "bootfs",
-            "package_target": "//bundles/assembly/bazel_inputs/src/media/audio/drivers/intel-hda/codecs/realtek:package",
+            "package_target": "//src/media/audio/drivers/intel-hda/codecs/realtek:package",
             "driver_components": ["meta/realtek-audio-codec.cm"],
         },
         {
