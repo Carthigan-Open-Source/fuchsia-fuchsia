@@ -37,6 +37,7 @@ use futures::{FutureExt, Stream};
 use fxfs_crypto::{Crypt, UnwrappedKey};
 use fxfs_trace::{TraceFutureExt, trace_future_args};
 use static_assertions::const_assert;
+use std::any::Any;
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
@@ -95,9 +96,12 @@ pub trait PowerManager: Send + Sync {
     fn watch_battery(self: Arc<Self>) -> BoxStream<'static, (bool, Option<WakeLease>)>;
 }
 
-/// Services registration of files with a platform-specific driver pager.
+/// Services registration of layer and fsverity files with a platform-specific block driver pager.
+///
+/// Extends [`Any`] so platform crates (`fxfs-platform`) can downcast to their concrete pager
+/// implementation without exposing platform-specific types in `fxfs`.
 #[async_trait]
-pub trait DriverPager: Send + Sync + 'static {
+pub trait DriverPager: Any + Send + Sync + 'static {
     /// Registers `handle` (and `unwrapped_key`, if encrypted) with the driver pager and returns a
     /// paged `LayerObject`.
     ///
@@ -951,7 +955,7 @@ pub trait Filesystem: TransactionSink + Send + Sync + 'static {
         panic!("not a local filesystem");
     }
 
-    /// Returns the layer pager if one is configured for this filesystem.
+    /// Returns the driver pager if one is configured for this filesystem.
     fn driver_pager(&self) -> Option<&Arc<dyn DriverPager>> {
         None
     }
