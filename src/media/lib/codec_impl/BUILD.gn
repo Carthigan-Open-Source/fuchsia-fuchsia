@@ -17,11 +17,6 @@ config("codec_impl_dynamic_config") {
   defines = [ "CODEC_IMPL_INTERNAL_ENABLE_DYNAMIC_BUFFERS=1" ]
 }
 
-group("tests") {
-  testonly = true
-  deps = [ "unit_tests" ]
-}
-
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
 #
 #  ________  _________  ________  ________
