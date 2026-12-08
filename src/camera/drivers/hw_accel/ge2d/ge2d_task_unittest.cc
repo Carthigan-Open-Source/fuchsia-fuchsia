@@ -19,6 +19,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <utility>
@@ -27,6 +28,7 @@
 #include <zxtest/zxtest.h>
 
 #include "src/camera/drivers/hw_accel/ge2d/ge2d.h"
+#include "src/camera/drivers/hw_accel/ge2d/ge2d_regs.h"
 #include "src/camera/drivers/hw_accel/task/task.h"
 #include "src/camera/drivers/test_utils/fake_buffer_collection.h"
 #include "src/devices/lib/sysmem/sysmem.h"
@@ -198,6 +200,10 @@ class TaskTest : public zxtest::Test {
 
     DuplicateWatermarkInfo(watermark_info_, watermark_vmo_, kImageFormatTableSize,
                            &duplicated_watermark_info_);
+    // Slot 2 has frame dimensions equal to the watermark (kWidth/4 x kHeight/4), so place its
+    // watermark at (0, 0) to stay within frame bounds.
+    duplicated_watermark_info_[2].loc_x = 0;
+    duplicated_watermark_info_[2].loc_y = 0;
 
     status = camera::CreateContiguousBufferCollectionInfo(
         input_buffer_collection_, output_image_format_table_[0], bti_handle_.get(),
@@ -318,7 +324,7 @@ class TaskTest : public zxtest::Test {
   hw_accel_res_change_callback_t res_callback_;
   hw_accel_remove_task_callback_t remove_task_callback_;
   // Array of output Image formats.
-  image_format_2_t output_image_format_table_[kImageFormatTableSize];
+  image_format_2_t output_image_format_table_[kImageFormatTableSize] = {};
   resize_info_t resize_info_;
   water_mark_info_t watermark_info_;
   std::vector<water_mark_info_t> duplicated_watermark_info_;
@@ -998,6 +1004,416 @@ TEST_F(TaskTest, CreateWatermarkContiguousVmoTest) {
   // will not need to create fallback VMOs.
   EXPECT_EQ(fsl::GetKoid(watermark_blended_contiguous_vmo_.get()),
             fsl::GetKoid(watermark_task->watermark_blended_vmo().get()));
+}
+
+TEST_F(TaskTest, InvalidDimensionsAndCropsRejectedTest) {
+  mock_mmio::Region fake_regs(sizeof(uint32_t), kNumberOfMmios);
+
+  uint32_t resize_task_id;
+  uint32_t watermark_task_id;
+  ASSERT_OK(SetupForFrameProcessing(fake_regs, resize_task_id, watermark_task_id));
+
+  uint32_t task_id = 0;
+  // Null resize_info, input_image_format, or format-table pointers.
+  EXPECT_EQ(ZX_ERR_INVALID_ARGS,
+            ge2d_device_->Ge2dInitTaskResize(
+                &input_buffer_collection_, &output_buffer_collection_, nullptr,
+                &output_image_format_table_[0], output_image_format_table_, kImageFormatTableSize,
+                0, &frame_callback_, &res_callback_, &remove_task_callback_, &task_id));
+  EXPECT_EQ(ZX_ERR_INVALID_ARGS,
+            ge2d_device_->Ge2dInitTaskResize(&input_buffer_collection_, &output_buffer_collection_,
+                                             &resize_info_, nullptr, output_image_format_table_,
+                                             kImageFormatTableSize, 0, &frame_callback_,
+                                             &res_callback_, &remove_task_callback_, &task_id));
+  EXPECT_EQ(ZX_ERR_INVALID_ARGS,
+            ge2d_device_->Ge2dInitTaskResize(&input_buffer_collection_, &output_buffer_collection_,
+                                             &resize_info_, &output_image_format_table_[0], nullptr,
+                                             kImageFormatTableSize, 0, &frame_callback_,
+                                             &res_callback_, &remove_task_callback_, &task_id));
+  EXPECT_EQ(
+      ZX_ERR_INVALID_ARGS,
+      ge2d_device_->Ge2dInitTaskWaterMark(
+          &input_buffer_collection_, &output_buffer_collection_, duplicated_watermark_info_.data(),
+          duplicated_watermark_info_.size(), nullptr, kImageFormatTableSize, 0, &frame_callback_,
+          &res_callback_, &remove_task_callback_, &task_id));
+  EXPECT_EQ(ZX_ERR_INVALID_ARGS,
+            ge2d_device_->Ge2dInitTaskInPlaceWaterMark(
+                &input_buffer_collection_, duplicated_watermark_info_.data(),
+                duplicated_watermark_info_.size(), nullptr, kImageFormatTableSize, 0,
+                &frame_callback_, &res_callback_, &remove_task_callback_, &task_id));
+
+  // Zero-width, zero-height, out-of-frame, and overflowing crop rectangles.
+  const rect_t bad_crops[] = {
+      {.x = 0, .y = 0, .width = 0, .height = 50},
+      {.x = 0, .y = 0, .width = 50, .height = 0},
+      {.x = kWidth, .y = 0, .width = 10, .height = 10},
+      {.x = 0, .y = kHeight, .width = 10, .height = 10},
+      {.x = std::numeric_limits<uint32_t>::max(), .y = 0, .width = 2, .height = 10},
+  };
+  for (const auto& bad_crop : bad_crops) {
+    resize_info_t bad_info = resize_info_;
+    bad_info.crop = bad_crop;
+    EXPECT_EQ(ZX_ERR_INVALID_ARGS,
+              ge2d_device_->Ge2dInitTaskResize(
+                  &input_buffer_collection_, &output_buffer_collection_, &bad_info,
+                  &output_image_format_table_[0], output_image_format_table_, kImageFormatTableSize,
+                  0, &frame_callback_, &res_callback_, &remove_task_callback_, &task_id));
+  }
+
+  // Zero, oversized (> kMaxDimension), mismatched display/coded height, and invalid stride formats.
+  image_format_2_t zero_width_fmt = output_image_format_table_[0];
+  zero_width_fmt.coded_width = 0;
+  zero_width_fmt.display_width = 0;
+  EXPECT_EQ(ZX_ERR_INVALID_ARGS,
+            ge2d_device_->Ge2dInitTaskResize(
+                &input_buffer_collection_, &output_buffer_collection_, &resize_info_,
+                &zero_width_fmt, output_image_format_table_, kImageFormatTableSize, 0,
+                &frame_callback_, &res_callback_, &remove_task_callback_, &task_id));
+
+  image_format_2_t oversized_fmt = output_image_format_table_[0];
+  oversized_fmt.coded_width = kMaxDimension + 1;
+  oversized_fmt.display_width = kMaxDimension + 1;
+  oversized_fmt.bytes_per_row = kMaxDimension + 129;
+  EXPECT_EQ(ZX_ERR_INVALID_ARGS,
+            ge2d_device_->Ge2dInitTaskResize(
+                &input_buffer_collection_, &output_buffer_collection_, &resize_info_,
+                &oversized_fmt, output_image_format_table_, kImageFormatTableSize, 0,
+                &frame_callback_, &res_callback_, &remove_task_callback_, &task_id));
+
+  // Height in 8185..8191 (e.g., 8190) rounds up to 8192 (0x2000) in aml-canvas and overflows
+  // its 13-bit dmc_cav_height bitfield.
+  image_format_2_t oversized_height_fmt = output_image_format_table_[0];
+  oversized_height_fmt.coded_height = 8190;
+  oversized_height_fmt.display_height = 8190;
+  EXPECT_EQ(ZX_ERR_INVALID_ARGS,
+            ge2d_device_->Ge2dInitTaskResize(
+                &input_buffer_collection_, &output_buffer_collection_, &resize_info_,
+                &oversized_height_fmt, output_image_format_table_, kImageFormatTableSize, 0,
+                &frame_callback_, &res_callback_, &remove_task_callback_, &task_id));
+
+  // Unpopulated/zeroed format table slot 3 must be rejected on dynamic resolution switch.
+  EXPECT_EQ(ZX_ERR_INVALID_ARGS, ge2d_device_->Ge2dSetOutputResolution(resize_task_id, 3));
+  EXPECT_EQ(ZX_ERR_INVALID_ARGS,
+            ge2d_device_->Ge2dSetInputAndOutputResolution(watermark_task_id, 3));
+
+  // Valid pixel format (kNv12 / kR8G8B8A8) slots with invalid dimensions, mismatched display/coded
+  // height, undersized stride, unaligned stride, or stride exceeding canvas limits must be rejected
+  // both as the initial slot (exercising AllocInputCanvasIds/AllocOutputCanvasIds) and on dynamic
+  // resolution switches (exercising valid_input_formats_/valid_output_formats_).
+  image_format_2_t bad_format_table[kImageFormatTableSize];
+  for (auto& slot : bad_format_table) {
+    slot = output_image_format_table_[0];
+  }
+  bad_format_table[1].coded_width = 0;
+  bad_format_table[1].display_width = 0;
+  bad_format_table[2].coded_width = kMaxDimension + 1;
+  bad_format_table[2].display_width = kMaxDimension + 1;
+  bad_format_table[2].bytes_per_row = kMaxDimension + 129;
+  bad_format_table[3].bytes_per_row = kWidth - 8;  // Undersized for kNv12 (still 8-byte aligned).
+  bad_format_table[4].bytes_per_row = kWidth + 4;  // Not 8-byte aligned for aml-canvas.
+  bad_format_table[5].bytes_per_row = kMaxCanvasStride + 8;  // Exceeds 12-bit dmc_cav_width.
+  bad_format_table[6].display_height = 2;                    // display_height < coded_height.
+  ASSERT_OK(camera::GetImageFormat(
+      bad_format_table[7], static_cast<uint32_t>(fuchsia_sysmem::PixelFormatType::kR8G8B8A8),
+      kWidth, kHeight));
+  bad_format_table[7].bytes_per_row = kWidth * 4 - 8;  // Undersized for kR8G8B8A8.
+
+  for (uint32_t bad_idx = 1; bad_idx < kImageFormatTableSize; bad_idx++) {
+    EXPECT_EQ(ZX_ERR_INVALID_ARGS,
+              ge2d_device_->Ge2dInitTaskResize(
+                  &input_buffer_collection_, &output_buffer_collection_, &resize_info_,
+                  &output_image_format_table_[0], bad_format_table, kImageFormatTableSize, bad_idx,
+                  &frame_callback_, &res_callback_, &remove_task_callback_, &task_id));
+    EXPECT_EQ(ZX_ERR_INVALID_ARGS,
+              ge2d_device_->Ge2dInitTaskInPlaceWaterMark(
+                  &input_buffer_collection_, duplicated_watermark_info_.data(),
+                  duplicated_watermark_info_.size(), bad_format_table, kImageFormatTableSize,
+                  bad_idx, &frame_callback_, &res_callback_, &remove_task_callback_, &task_id));
+  }
+
+  uint32_t custom_resize_id = 0;
+  ASSERT_OK(ge2d_device_->Ge2dInitTaskResize(
+      &input_buffer_collection_, &output_buffer_collection_, &resize_info_,
+      &output_image_format_table_[0], bad_format_table, kImageFormatTableSize, 0, &frame_callback_,
+      &res_callback_, &remove_task_callback_, &custom_resize_id));
+  uint32_t custom_inplace_wm_id = 0;
+  ASSERT_OK(ge2d_device_->Ge2dInitTaskInPlaceWaterMark(
+      &input_buffer_collection_, duplicated_watermark_info_.data(),
+      duplicated_watermark_info_.size(), bad_format_table, kImageFormatTableSize, 0,
+      &frame_callback_, &res_callback_, &remove_task_callback_, &custom_inplace_wm_id));
+  for (uint32_t bad_idx = 1; bad_idx < kImageFormatTableSize; bad_idx++) {
+    EXPECT_EQ(ZX_ERR_INVALID_ARGS,
+              ge2d_device_->Ge2dSetOutputResolution(custom_resize_id, bad_idx));
+    EXPECT_EQ(ZX_ERR_INVALID_ARGS,
+              ge2d_device_->Ge2dSetInputAndOutputResolution(custom_inplace_wm_id, bad_idx));
+  }
+
+  // Non-initial format slot with valid dimensions/stride whose required bytes exceed the
+  // buffer collection VMOs (and a slot with height 8190 > kMaxCanvasHeight) must be rejected
+  // both on initial init and on dynamic resolution switches.
+  image_format_2_t vmo_and_height_table[kImageFormatTableSize];
+  for (auto& slot : vmo_and_height_table) {
+    slot = output_image_format_table_[0];
+  }
+  ASSERT_OK(camera::GetImageFormat(
+      vmo_and_height_table[1], static_cast<uint32_t>(fuchsia_sysmem::PixelFormatType::kNv12),
+      kWidth * 2, kHeight));  // Valid format, but requires ~2x the buffer collection VMO size.
+  vmo_and_height_table[2].coded_height = 8190;
+  vmo_and_height_table[2].display_height = 8190;
+  for (uint32_t bad_idx : {1u, 2u}) {
+    EXPECT_EQ(ZX_ERR_INVALID_ARGS,
+              ge2d_device_->Ge2dInitTaskResize(
+                  &input_buffer_collection_, &output_buffer_collection_, &resize_info_,
+                  &output_image_format_table_[0], vmo_and_height_table, kImageFormatTableSize,
+                  bad_idx, &frame_callback_, &res_callback_, &remove_task_callback_, &task_id));
+    EXPECT_EQ(ZX_ERR_INVALID_ARGS,
+              ge2d_device_->Ge2dInitTaskInPlaceWaterMark(
+                  &input_buffer_collection_, duplicated_watermark_info_.data(),
+                  duplicated_watermark_info_.size(), vmo_and_height_table, kImageFormatTableSize,
+                  bad_idx, &frame_callback_, &res_callback_, &remove_task_callback_, &task_id));
+  }
+  uint32_t vmo_check_resize_id = 0;
+  ASSERT_OK(ge2d_device_->Ge2dInitTaskResize(
+      &input_buffer_collection_, &output_buffer_collection_, &resize_info_,
+      &output_image_format_table_[0], vmo_and_height_table, kImageFormatTableSize, 0,
+      &frame_callback_, &res_callback_, &remove_task_callback_, &vmo_check_resize_id));
+  uint32_t vmo_check_wm_id = 0;
+  ASSERT_OK(ge2d_device_->Ge2dInitTaskInPlaceWaterMark(
+      &input_buffer_collection_, duplicated_watermark_info_.data(),
+      duplicated_watermark_info_.size(), vmo_and_height_table, kImageFormatTableSize, 0,
+      &frame_callback_, &res_callback_, &remove_task_callback_, &vmo_check_wm_id));
+  for (uint32_t bad_idx : {1u, 2u}) {
+    EXPECT_EQ(ZX_ERR_INVALID_ARGS,
+              ge2d_device_->Ge2dSetOutputResolution(vmo_check_resize_id, bad_idx));
+    EXPECT_EQ(ZX_ERR_INVALID_ARGS,
+              ge2d_device_->Ge2dSetInputAndOutputResolution(vmo_check_wm_id, bad_idx));
+  }
+
+  // Invalid watermark parameters for both Ge2dInitTaskWaterMark and Ge2dInitTaskInPlaceWaterMark.
+  EXPECT_EQ(ZX_ERR_INVALID_ARGS, ge2d_device_->Ge2dInitTaskWaterMark(
+                                     &input_buffer_collection_, &output_buffer_collection_, nullptr,
+                                     duplicated_watermark_info_.size(), output_image_format_table_,
+                                     kImageFormatTableSize, 0, &frame_callback_, &res_callback_,
+                                     &remove_task_callback_, &task_id));
+  EXPECT_EQ(ZX_ERR_INVALID_ARGS,
+            ge2d_device_->Ge2dInitTaskInPlaceWaterMark(
+                &input_buffer_collection_, nullptr, duplicated_watermark_info_.size(),
+                output_image_format_table_, kImageFormatTableSize, 0, &frame_callback_,
+                &res_callback_, &remove_task_callback_, &task_id));
+
+  auto expect_bad_wm_rejected = [&](const std::vector<water_mark_info_t>& wm) {
+    EXPECT_EQ(ZX_ERR_INVALID_ARGS,
+              ge2d_device_->Ge2dInitTaskWaterMark(
+                  &input_buffer_collection_, &output_buffer_collection_, wm.data(), wm.size(),
+                  output_image_format_table_, kImageFormatTableSize, 0, &frame_callback_,
+                  &res_callback_, &remove_task_callback_, &task_id));
+    EXPECT_EQ(ZX_ERR_INVALID_ARGS,
+              ge2d_device_->Ge2dInitTaskInPlaceWaterMark(
+                  &input_buffer_collection_, wm.data(), wm.size(), output_image_format_table_,
+                  kImageFormatTableSize, 0, &frame_callback_, &res_callback_,
+                  &remove_task_callback_, &task_id));
+  };
+
+  // Zero height and height > kMaxCanvasHeight (rounds to 0x2000 in aml-canvas).
+  auto bad_wm = duplicated_watermark_info_;
+  bad_wm[0].wm_image_format.coded_height = 0;
+  bad_wm[0].wm_image_format.display_height = 0;
+  expect_bad_wm_rejected(bad_wm);
+
+  bad_wm = duplicated_watermark_info_;
+  bad_wm[0].loc_y = 0;
+  bad_wm[0].wm_image_format.coded_height = kMaxCanvasHeight + 1;
+  bad_wm[0].wm_image_format.display_height = kMaxCanvasHeight + 1;
+  expect_bad_wm_rejected(bad_wm);
+
+  // Mismatched display_height < coded_height.
+  bad_wm = duplicated_watermark_info_;
+  bad_wm[0].wm_image_format.display_height = 2;
+  expect_bad_wm_rejected(bad_wm);
+
+  // Undersized stride (< coded_width * 4).
+  bad_wm = duplicated_watermark_info_;
+  bad_wm[0].wm_image_format.bytes_per_row = 32;
+  expect_bad_wm_rejected(bad_wm);
+
+  // Stride near UINT32_MAX (> 0xFFFFFFE0) would panic in fbl::round_up if unchecked.
+  bad_wm = duplicated_watermark_info_;
+  bad_wm[0].wm_image_format.bytes_per_row = std::numeric_limits<uint32_t>::max();
+  expect_bad_wm_rejected(bad_wm);
+
+  bad_wm = duplicated_watermark_info_;
+  bad_wm[0].wm_image_format.bytes_per_row = 0xFFFFFFE1;
+  expect_bad_wm_rejected(bad_wm);
+
+  // Stride that exceeds aml-canvas 12-bit dmc_cav_width after 32-byte alignment.
+  bad_wm = duplicated_watermark_info_;
+  bad_wm[0].wm_image_format.bytes_per_row = kMaxCanvasStride;
+  expect_bad_wm_rejected(bad_wm);
+
+  // Odd display_width == kMaxDimension (0x1FFF) increments to 0x2000 (> kMaxDimension) and
+  // exceeds canvas stride limits even when loc_x == 0.
+  bad_wm = duplicated_watermark_info_;
+  bad_wm[0].loc_x = 0;
+  bad_wm[0].loc_y = 0;
+  bad_wm[0].wm_image_format.coded_width = kMaxDimension;
+  bad_wm[0].wm_image_format.display_width = kMaxDimension;
+  bad_wm[0].wm_image_format.bytes_per_row = kMaxDimension * 4;
+  expect_bad_wm_rejected(bad_wm);
+
+  // Watermark placed outside frame bounds (both exceeding kMaxDimension and exceeding frame width).
+  bad_wm = duplicated_watermark_info_;
+  bad_wm[0].loc_x = kMaxDimension;
+  expect_bad_wm_rejected(bad_wm);
+
+  bad_wm = duplicated_watermark_info_;
+  bad_wm[0].loc_x = kWidth - 10;
+  expect_bad_wm_rejected(bad_wm);
+
+  // Odd watermark width rounded up to even must still fit inside frame width
+  // (e.g., width 73 -> 74 at loc_x = kWidth - 73 exceeds kWidth by 1, while kWidth - 74 fits).
+  bad_wm = duplicated_watermark_info_;
+  bad_wm[0].loc_x = kWidth - 73;
+  bad_wm[0].loc_y = 0;
+  bad_wm[0].wm_image_format.coded_width = 73;
+  bad_wm[0].wm_image_format.display_width = 73;
+  bad_wm[0].wm_image_format.coded_height = 42;
+  bad_wm[0].wm_image_format.display_height = 42;
+  bad_wm[0].wm_image_format.bytes_per_row = 73 * 4;
+  expect_bad_wm_rejected(bad_wm);
+
+  bad_wm[0].loc_x = kWidth - 74;
+  EXPECT_OK(ge2d_device_->Ge2dInitTaskInPlaceWaterMark(
+      &input_buffer_collection_, bad_wm.data(), bad_wm.size(), output_image_format_table_,
+      kImageFormatTableSize, 0, &frame_callback_, &res_callback_, &remove_task_callback_,
+      &task_id));
+
+  // Non-initial slot whose watermark falls outside that slot's frame bounds must be rejected on
+  // dynamic resolution switch, and must skip mapping/copying the unreachable watermark VMO.
+  auto oob_slot1_wm = duplicated_watermark_info_;
+  oob_slot1_wm[1].loc_x = kWidth / 2 - 10;  // Slot 1 is kWidth/2 wide; loc_x + kWidth/4 > kWidth/2.
+  oob_slot1_wm[1].watermark_vmo = ZX_HANDLE_INVALID;
+  uint32_t oob_slot1_task_id = 0;
+  ASSERT_OK(ge2d_device_->Ge2dInitTaskInPlaceWaterMark(
+      &input_buffer_collection_, oob_slot1_wm.data(), oob_slot1_wm.size(),
+      output_image_format_table_, kImageFormatTableSize, 0, &frame_callback_, &res_callback_,
+      &remove_task_callback_, &oob_slot1_task_id));
+  EXPECT_EQ(ZX_ERR_INVALID_ARGS,
+            ge2d_device_->Ge2dSetInputAndOutputResolution(oob_slot1_task_id, 1));
+
+  ASSERT_OK(ge2d_device_->StopThread());
+}
+
+TEST_F(TaskTest, SetCropRectValidationTest) {
+  mock_mmio::Region fake_regs(sizeof(uint32_t), kNumberOfMmios);
+
+  uint32_t resize_task_id;
+  uint32_t watermark_task_id;
+  ASSERT_OK(SetupForFrameProcessing(fake_regs, resize_task_id, watermark_task_id));
+
+  // Attempt to overwrite the initial valid crop ({100, 100, 50, 50}) with invalid crops.
+  ge2d_device_->Ge2dSetCropRect(resize_task_id, nullptr);
+  const rect_t invalid_crops[] = {
+      {.x = 0, .y = 0, .width = 0, .height = 50},
+      {.x = 0, .y = 0, .width = 50, .height = 0},
+      {.x = kWidth, .y = 0, .width = 10, .height = 10},
+      {.x = std::numeric_limits<uint32_t>::max(), .y = 0, .width = 10, .height = 10},
+  };
+  for (const auto& bad : invalid_crops) {
+    ge2d_device_->Ge2dSetCropRect(resize_task_id, &bad);
+  }
+  // Setting crop on a watermark task should also be ignored.
+  const rect_t valid_crop = {.x = 10, .y = 20, .width = 30, .height = 40};
+  ge2d_device_->Ge2dSetCropRect(watermark_task_id, &valid_crop);
+
+  ASSERT_OK(ge2d_device_->Ge2dProcessFrame(resize_task_id, 0, 0));
+  zx_port_packet packet = {kPortKeyDebugFakeInterrupt, ZX_PKT_TYPE_USER, ZX_OK, {}};
+  ASSERT_OK(port_.queue(&packet));
+  WaitAndReset();
+  EXPECT_EQ(1u, GetCallbackSize());
+
+  // Hardware registers must reflect the preserved initial crop [100..149] x [100..149].
+  auto src1_x = Src1XStartEnd::Get().FromValue(
+      static_cast<uint32_t>(GetMockReg<Src1XStartEnd>(fake_regs).Read()));
+  auto src1_y = Src1YStartEnd::Get().FromValue(
+      static_cast<uint32_t>(GetMockReg<Src1YStartEnd>(fake_regs).Read()));
+  EXPECT_EQ(100u, src1_x.start());
+  EXPECT_EQ(149u, src1_x.end());
+  EXPECT_EQ(100u, src1_y.start());
+  EXPECT_EQ(149u, src1_y.end());
+
+  // Now apply a valid crop update and verify it takes effect.
+  ge2d_device_->Ge2dSetCropRect(resize_task_id, &valid_crop);
+  ASSERT_OK(ge2d_device_->Ge2dProcessFrame(resize_task_id, 1, 0));
+  ASSERT_OK(port_.queue(&packet));
+  WaitAndReset();
+  EXPECT_EQ(2u, GetCallbackSize());
+
+  src1_x = Src1XStartEnd::Get().FromValue(
+      static_cast<uint32_t>(GetMockReg<Src1XStartEnd>(fake_regs).Read()));
+  src1_y = Src1YStartEnd::Get().FromValue(
+      static_cast<uint32_t>(GetMockReg<Src1YStartEnd>(fake_regs).Read()));
+  EXPECT_EQ(10u, src1_x.start());
+  EXPECT_EQ(39u, src1_x.end());
+  EXPECT_EQ(20u, src1_y.start());
+  EXPECT_EQ(59u, src1_y.end());
+
+  ASSERT_OK(ge2d_device_->StopThread());
+}
+
+TEST_F(TaskTest, ExtremeScaleRatioTest) {
+  mock_mmio::Region fake_regs(sizeof(uint32_t), kNumberOfMmios);
+
+  // Populate slot 3 with a valid 2x2 NV12 output format so 1080x768 -> 2x2 exercises >= 256x
+  // downscaling (both float-to-uint32 saturation and 29-bit phase_step clamping).
+  ASSERT_OK(camera::GetImageFormat(output_image_format_table_[3],
+                                   static_cast<uint32_t>(fuchsia_sysmem::PixelFormatType::kNv12), 2,
+                                   2));
+
+  uint32_t resize_task_id;
+  uint32_t watermark_task_id;
+  ASSERT_OK(SetupForFrameProcessing(fake_regs, resize_task_id, watermark_task_id));
+
+  const rect_t full_crop = {.x = 0, .y = 0, .width = kWidth, .height = kHeight};
+  ge2d_device_->Ge2dSetCropRect(resize_task_id, &full_crop);
+  output_image_format_index_ = 3;
+  ASSERT_OK(ge2d_device_->Ge2dSetOutputResolution(resize_task_id, 3));
+  WaitAndReset();
+
+  ASSERT_OK(ge2d_device_->Ge2dProcessFrame(resize_task_id, 0, 0));
+  zx_port_packet packet = {kPortKeyDebugFakeInterrupt, ZX_PKT_TYPE_USER, ZX_OK, {}};
+  ASSERT_OK(port_.queue(&packet));
+  WaitAndReset();
+  EXPECT_EQ(1u, GetCallbackSize());
+  EXPECT_FALSE(frame_status_error_);
+
+  EXPECT_EQ(0x1fffffffu,
+            HscStartPhaseStep::Get()
+                .FromValue(static_cast<uint32_t>(GetMockReg<HscStartPhaseStep>(fake_regs).Read()))
+                .phase_step());
+  EXPECT_EQ(0x1fffffffu,
+            VscStartPhaseStep::Get()
+                .FromValue(static_cast<uint32_t>(GetMockReg<VscStartPhaseStep>(fake_regs).Read()))
+                .phase_step());
+
+  // 1x1 -> 1080x768 upscale exercises 13-bit hsc_dividing_length clamping (kMaxDimension).
+  const rect_t tiny_crop = {.x = 0, .y = 0, .width = 1, .height = 1};
+  ge2d_device_->Ge2dSetCropRect(resize_task_id, &tiny_crop);
+  output_image_format_index_ = 0;
+  ASSERT_OK(ge2d_device_->Ge2dSetOutputResolution(resize_task_id, 0));
+  WaitAndReset();
+
+  ASSERT_OK(ge2d_device_->Ge2dProcessFrame(resize_task_id, 1, 0));
+  ASSERT_OK(port_.queue(&packet));
+  WaitAndReset();
+  EXPECT_EQ(2u, GetCallbackSize());
+  EXPECT_FALSE(frame_status_error_);
+
+  EXPECT_EQ(kMaxDimension,
+            ScMiscCtrl::Get()
+                .FromValue(static_cast<uint32_t>(GetMockReg<ScMiscCtrl>(fake_regs).Read()))
+                .hsc_dividing_length());
+
+  ASSERT_OK(ge2d_device_->StopThread());
 }
 
 }  // namespace

@@ -9,11 +9,73 @@
 #include <stdint.h>
 #include <zircon/types.h>
 
+#include <algorithm>
+#include <limits>
 #include <memory>
 
 #include <fbl/algorithm.h>
 
 namespace ge2d {
+
+namespace {
+
+zx_status_t ValidateFrameFormat(const image_format_2_t& format,
+                                uint64_t* required_bytes_out = nullptr) {
+  const bool is_nv12 =
+      format.pixel_format.type == static_cast<uint32_t>(fuchsia_sysmem::PixelFormatType::kNv12);
+  const bool is_rgba =
+      format.pixel_format.type == static_cast<uint32_t>(fuchsia_sysmem::PixelFormatType::kR8G8B8A8);
+  if (!is_nv12 && !is_rgba) {
+    return ZX_ERR_NOT_SUPPORTED;
+  }
+  if (!Ge2dTask::IsImageFormatDimensionsValid(format) || (format.display_height % 2) != 0) {
+    return ZX_ERR_INVALID_ARGS;
+  }
+  const uint64_t min_bytes_per_row =
+      is_rgba ? static_cast<uint64_t>(format.coded_width) * 4 : format.coded_width;
+  if (format.bytes_per_row < min_bytes_per_row ||
+      (format.bytes_per_row % kCanvasStrideAlignment) != 0 ||
+      format.bytes_per_row > kMaxCanvasStride) {
+    return ZX_ERR_INVALID_ARGS;
+  }
+
+  const uint32_t page_size = zx_system_get_page_size();
+  const uint64_t max_canvas_bytes =
+      static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()) - (page_size - 1);
+  const uint64_t plane0_bytes = static_cast<uint64_t>(format.display_height) * format.bytes_per_row;
+  if (plane0_bytes > max_canvas_bytes) {
+    return ZX_ERR_INVALID_ARGS;
+  }
+  uint64_t required_bytes = plane0_bytes;
+  if (is_nv12) {
+    const uint64_t uv_bytes =
+        static_cast<uint64_t>(format.display_height / 2) * format.bytes_per_row;
+    if (uv_bytes + (plane0_bytes % page_size) > max_canvas_bytes ||
+        plane0_bytes + uv_bytes > std::numeric_limits<uint32_t>::max()) {
+      return ZX_ERR_INVALID_ARGS;
+    }
+    required_bytes = plane0_bytes + uv_bytes;
+  }
+  if (required_bytes_out != nullptr) {
+    *required_bytes_out = required_bytes;
+  }
+  return ZX_OK;
+}
+
+}  // namespace
+
+bool Ge2dTask::IsImageFormatDimensionsValid(const image_format_2_t& format) {
+  return format.coded_width > 0 && format.coded_width <= kMaxDimension && format.coded_height > 0 &&
+         format.coded_height <= kMaxCanvasHeight && format.display_width > 0 &&
+         format.display_width == format.coded_width && format.display_height > 0 &&
+         format.display_height == format.coded_height && format.bytes_per_row > 0;
+}
+
+bool Ge2dTask::IsCropRectValid(const rect_t& crop, const image_format_2_t& input_format) {
+  return crop.width > 0 && crop.height > 0 &&
+         static_cast<uint64_t>(crop.x) + crop.width <= input_format.coded_width &&
+         static_cast<uint64_t>(crop.y) + crop.height <= input_format.coded_height;
+}
 
 ScopedCanvasId::ScopedCanvasId(ScopedCanvasId&& other) {
   canvas_ = other.canvas_;
@@ -107,14 +169,8 @@ zx_status_t Ge2dTask::AllocCanvasId(const image_format_2_t* image_format, zx_han
 zx_status_t Ge2dTask::AllocInputCanvasIds(const buffer_collection_info_2_t* input_buffer_collection,
                                           const image_format_2_t* input_image_format,
                                           bool enable_write) {
-  if (input_image_format->pixel_format.type !=
-          static_cast<uint32_t>(fuchsia_sysmem::PixelFormatType::kNv12) &&
-      input_image_format->pixel_format.type !=
-          static_cast<uint32_t>(fuchsia_sysmem::PixelFormatType::kR8G8B8A8)) {
-    return ZX_ERR_NOT_SUPPORTED;
-  }
-  if (((input_image_format->display_height % 2) != 0) || (input_image_format->bytes_per_row == 0)) {
-    return ZX_ERR_INVALID_ARGS;
+  if (zx_status_t status = ValidateFrameFormat(*input_image_format); status != ZX_OK) {
+    return status;
   }
   num_input_canvas_ids_ = 0;
 
@@ -151,15 +207,8 @@ zx_status_t Ge2dTask::AllocInputCanvasIds(const buffer_collection_info_2_t* inpu
 zx_status_t Ge2dTask::AllocOutputCanvasIds(
     const buffer_collection_info_2_t* output_buffer_collection,
     const image_format_2_t* output_image_format) {
-  if (output_image_format->pixel_format.type !=
-          static_cast<uint32_t>(fuchsia_sysmem::PixelFormatType::kNv12) &&
-      output_image_format->pixel_format.type !=
-          static_cast<uint32_t>(fuchsia_sysmem::PixelFormatType::kR8G8B8A8)) {
-    return ZX_ERR_NOT_SUPPORTED;
-  }
-  if (((output_image_format->display_height % 2) != 0) ||
-      (output_image_format->bytes_per_row == 0)) {
-    return ZX_ERR_INVALID_ARGS;
+  if (zx_status_t status = ValidateFrameFormat(*output_image_format); status != ZX_OK) {
+    return status;
   }
   // Create a map from <vmo handle> -> <canvas id pair> for every output
   // buffer. We do this by allocating each output buffer, allocating a
@@ -286,7 +335,8 @@ zx_status_t Ge2dTask::Init(const buffer_collection_info_2_t* input_buffer_collec
                            const hw_accel_res_change_callback_t* res_callback,
                            const hw_accel_remove_task_callback_t* remove_task_callback,
                            const zx::bti& bti) {
-  if ((output_image_format_table_count < 1) ||
+  if ((input_image_format_table_list == nullptr) || (output_image_format_table_list == nullptr) ||
+      (output_image_format_table_count < 1) ||
       (output_image_format_index >= output_image_format_table_count) ||
       (input_image_format_table_count < 1) ||
       (input_image_format_index >= input_image_format_table_count) || (frame_callback == nullptr) ||
@@ -314,8 +364,55 @@ zx_status_t Ge2dTask::Init(const buffer_collection_info_2_t* input_buffer_collec
   status = AllocCanvasIds(input_buffer_collection, output_buffer_collection,
                           &input_image_format_table_list[input_image_format_index],
                           &output_image_format_table_list[output_image_format_index]);
+  if (status != ZX_OK) {
+    return status;
+  }
 
-  return status;
+  uint64_t min_input_vmo_size =
+      num_input_canvas_ids_ == 0 ? 0 : std::numeric_limits<uint64_t>::max();
+  for (uint32_t i = 0; i < num_input_canvas_ids_; i++) {
+    uint64_t vmo_size = 0;
+    status = input_image_canvas_ids_[i].vmo.get_size(&vmo_size);
+    if (status != ZX_OK) {
+      return status;
+    }
+    min_input_vmo_size = std::min(min_input_vmo_size, vmo_size);
+  }
+
+  uint64_t min_output_vmo_size = min_input_vmo_size;
+  if (output_buffer_collection != nullptr) {
+    min_output_vmo_size = buffer_map_.empty() ? 0 : std::numeric_limits<uint64_t>::max();
+    for (const auto& entry : buffer_map_) {
+      uint64_t vmo_size = 0;
+      status = zx_vmo_get_size(entry.first, &vmo_size);
+      if (status != ZX_OK) {
+        return status;
+      }
+      min_output_vmo_size = std::min(min_output_vmo_size, vmo_size);
+    }
+  }
+
+  valid_input_formats_.assign(input_image_format_table_count, false);
+  for (size_t i = 0; i < input_image_format_table_count; i++) {
+    uint64_t required_bytes = 0;
+    valid_input_formats_[i] =
+        (ValidateFrameFormat(input_image_format_table_list[i], &required_bytes) == ZX_OK) &&
+        required_bytes <= min_input_vmo_size;
+  }
+  valid_output_formats_.assign(output_image_format_table_count, false);
+  for (size_t i = 0; i < output_image_format_table_count; i++) {
+    uint64_t required_bytes = 0;
+    valid_output_formats_[i] =
+        (ValidateFrameFormat(output_image_format_table_list[i], &required_bytes) == ZX_OK) &&
+        required_bytes <= min_output_vmo_size;
+  }
+
+  if (!valid_input_formats_[input_image_format_index] ||
+      (output_buffer_collection != nullptr && !valid_output_formats_[output_image_format_index])) {
+    return ZX_ERR_INVALID_ARGS;
+  }
+
+  return ZX_OK;
 }
 
 zx_status_t Ge2dTask::InitResize(
@@ -327,6 +424,11 @@ zx_status_t Ge2dTask::InitResize(
     const hw_accel_res_change_callback_t* res_callback,
     const hw_accel_remove_task_callback_t* remove_task_callback, const zx::bti& bti,
     fidl::UnownedClientEnd<fuchsia_hardware_amlogiccanvas::Device> canvas) {
+  if (info == nullptr || input_image_format == nullptr ||
+      !IsImageFormatDimensionsValid(*input_image_format) ||
+      !IsCropRectValid(info->crop, *input_image_format)) {
+    return ZX_ERR_INVALID_ARGS;
+  }
   canvas_ = canvas;
 
   zx_status_t status =
@@ -347,18 +449,25 @@ zx_status_t Ge2dTask::InitResize(
 }
 
 zx_status_t Ge2dTask::InitializeWatermarkImages(
-    const water_mark_info_t* wm_info, size_t image_format_table_count, const zx::bti& bti,
+    const water_mark_info_t* wm_info, const image_format_2_t* image_format_table_list,
+    size_t image_format_table_count, uint32_t image_format_index, const zx::bti& bti,
     std::vector<zx::vmo>& watermark_input_contiguous_vmos,
     zx::vmo& watermark_blended_contiguous_vmo,
     fidl::UnownedClientEnd<fuchsia_hardware_amlogiccanvas::Device> canvas) {
+  if (wm_info == nullptr) {
+    return ZX_ERR_INVALID_ARGS;
+  }
   size_t max_size = 0;
   zx_status_t status;
+  const uint32_t page_size = zx_system_get_page_size();
+  const uint64_t max_canvas_bytes =
+      static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()) - (page_size - 1);
 
   if (image_format_table_count > watermark_input_contiguous_vmos.size()) {
     watermark_input_contiguous_vmos.resize(image_format_table_count);
   }
 
-  for (uint32_t i = 0; i < image_format_table_count; i++) {
+  for (size_t i = 0; i < image_format_table_count; i++) {
     wm_.push_back({});
     auto& wm = wm_.back();
     if (wm_info[i].wm_image_format.pixel_format.type !=
@@ -366,30 +475,64 @@ zx_status_t Ge2dTask::InitializeWatermarkImages(
       zxlogf(ERROR, "Image format type not supported");
       return ZX_ERR_NOT_SUPPORTED;
     }
+    constexpr uint32_t kCanvasMinAlignment = 32;
+    constexpr uint32_t kMaxWatermarkInputStride =
+        fbl::round_down(kMaxCanvasStride, kCanvasMinAlignment);
+    static_assert(kMaxWatermarkInputStride <=
+                  std::numeric_limits<uint32_t>::max() - (kCanvasMinAlignment - 1));
+    if (!IsImageFormatDimensionsValid(wm_info[i].wm_image_format) ||
+        static_cast<uint64_t>(wm_info[i].wm_image_format.coded_width) * 4 >
+            wm_info[i].wm_image_format.bytes_per_row ||
+        wm_info[i].wm_image_format.bytes_per_row > kMaxWatermarkInputStride) {
+      return ZX_ERR_INVALID_ARGS;
+    }
 
     // Make copy of watermark info, pin watermark vmo.
     wm.loc_x = wm_info[i].loc_x;
     wm.loc_y = wm_info[i].loc_y;
     wm.image_format = wm_info[i].wm_image_format;
-    constexpr uint32_t kCanvasMinAlignment = 32;
     wm.image_format.bytes_per_row =
         fbl::round_up(wm.image_format.bytes_per_row, kCanvasMinAlignment);
 
-    uint64_t input_vmo_size =
-        wm.image_format.display_height * wm_info[i].wm_image_format.bytes_per_row;
-    uint64_t output_vmo_size = wm.image_format.display_height * wm.image_format.bytes_per_row;
-    uint64_t rounded_input_vmo_size = fbl::round_up(input_vmo_size, zx_system_get_page_size());
-    max_size = std::max(output_vmo_size, max_size);
+    uint64_t input_vmo_size = static_cast<uint64_t>(wm.image_format.display_height) *
+                              wm_info[i].wm_image_format.bytes_per_row;
+    uint64_t output_vmo_size =
+        static_cast<uint64_t>(wm.image_format.display_height) * wm.image_format.bytes_per_row;
+    if (input_vmo_size > max_canvas_bytes || output_vmo_size > max_canvas_bytes) {
+      return ZX_ERR_INVALID_ARGS;
+    }
+    uint64_t rounded_input_vmo_size = fbl::round_up(input_vmo_size, page_size);
 
     // Round the width up to be a multiple of 2, or otherwise the final RGBA to NV12
     // blit hangs.
     if ((wm.image_format.display_width % 2) != 0) {
       wm.image_format.display_width++;
       wm.image_format.coded_width++;
-      // bytes_per_row must be a multiple of 32, so this rounding up should
-      // work.
-      ZX_ASSERT(wm.image_format.coded_width * 4 <= wm.image_format.bytes_per_row);
     }
+    if (wm.image_format.coded_width > kMaxDimension ||
+        static_cast<uint64_t>(wm.image_format.coded_width) * 4 > wm.image_format.bytes_per_row ||
+        static_cast<uint64_t>(wm.loc_x) + wm.image_format.coded_width - 1 > kMaxDimension ||
+        static_cast<uint64_t>(wm.loc_y) + wm.image_format.coded_height - 1 > kMaxDimension) {
+      return ZX_ERR_INVALID_ARGS;
+    }
+    if (!IsInputFormatValid(static_cast<uint32_t>(i))) {
+      continue;
+    }
+    const image_format_2_t& frame_format = image_format_table_list[i];
+    const bool fits_in_frame =
+        static_cast<uint64_t>(wm.loc_x) + wm.image_format.coded_width <= frame_format.coded_width &&
+        static_cast<uint64_t>(wm.loc_y) + wm.image_format.coded_height <= frame_format.coded_height;
+    if (!fits_in_frame) {
+      if (i == image_format_index) {
+        return ZX_ERR_INVALID_ARGS;
+      }
+      valid_input_formats_[i] = false;
+      if (i < valid_output_formats_.size()) {
+        valid_output_formats_[i] = false;
+      }
+      continue;
+    }
+    max_size = std::max(output_vmo_size, max_size);
 
     // The watermark vmo may not necessarily be contig. Attempt to reuse a contiguous VMO passed
     // into this method. If one isn't available or isn't the right size, allocate a new contig vmo.
@@ -418,11 +561,11 @@ zx_status_t Ge2dTask::InitializeWatermarkImages(
 
     // Expand out to ensure bytes_per_row is a multiple of 32, as that's what the canvas requires.
     for (uint32_t y = 0; y < wm.image_format.display_height; ++y) {
-      auto output_row =
-          static_cast<uint8_t*>(mapped_contig_vmo.start()) + wm.image_format.bytes_per_row * y;
+      auto output_row = static_cast<uint8_t*>(mapped_contig_vmo.start()) +
+                        static_cast<size_t>(wm.image_format.bytes_per_row) * y;
       memcpy(output_row,
              static_cast<uint8_t*>(mapped_watermark_input_vmo.start()) +
-                 wm_info[i].wm_image_format.bytes_per_row * y,
+                 static_cast<size_t>(wm_info[i].wm_image_format.bytes_per_row) * y,
              wm_info[i].wm_image_format.bytes_per_row);
       // Implement global alpha on the CPU.
       if (wm_info[i].global_alpha != 1.0f) {
@@ -506,8 +649,8 @@ zx_status_t Ge2dTask::InitWatermark(
   }
   task_type_ = GE2D_WATERMARK;
 
-  return InitializeWatermarkImages(wm_info, image_format_table_count, bti,
-                                   watermark_input_contiguous_vmos,
+  return InitializeWatermarkImages(wm_info, image_format_table_list, image_format_table_count,
+                                   image_format_index, bti, watermark_input_contiguous_vmos,
                                    watermark_blended_contiguous_vmo, canvas);
 }
 
@@ -531,8 +674,8 @@ zx_status_t Ge2dTask::InitInPlaceWatermark(
   }
   task_type_ = GE2D_IN_PLACE_WATERMARK;
 
-  return InitializeWatermarkImages(wm_info, image_format_table_count, bti,
-                                   watermark_input_contiguous_vmos,
+  return InitializeWatermarkImages(wm_info, image_format_table_list, image_format_table_count,
+                                   image_format_index, bti, watermark_input_contiguous_vmos,
                                    watermark_blended_contiguous_vmo, canvas);
 }
 
