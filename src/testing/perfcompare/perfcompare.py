@@ -13,7 +13,7 @@ import math
 import os
 import subprocess
 import sys
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence, Set
 from typing import Any, TextIO
 
 import local_workflow
@@ -249,6 +249,7 @@ def UnitBiggerIsBetter(unit: str) -> bool:
 # Returns a dict mapping test names to Stats objects.
 def StatsFromBootDatasets(
     boot_datasets: Iterable[SingleBootDataset],
+    metrics_filter: Set[str] | None = None,
 ) -> dict[str, Stats]:
     # Mapping from test names to lists of values.
     results_map = {}
@@ -258,8 +259,10 @@ def StatsFromBootDatasets(
         results_for_boot = {}
         for process_dataset in boot_dataset.GetProcessDatasets():
             for test_case in process_dataset:
-                new_value = Mean(test_case["values"])
                 name = FormatTestName(test_case)
+                if metrics_filter is not None and name not in metrics_filter:
+                    continue
+                new_value = Mean(test_case["values"])
                 results_for_boot.setdefault(name, []).append(new_value)
                 units_map.setdefault(name, set()).add(test_case["unit"])
         for label, values in results_for_boot.items():
@@ -272,8 +275,12 @@ def StatsFromBootDatasets(
 
 def StatsFromMultiBootDataset(
     multi_boot_dataset: MultiBootDataset,
+    metrics_filter: Set[str] | None = None,
 ) -> dict[str, Stats]:
-    return StatsFromBootDatasets(multi_boot_dataset.GetBootDatasets())
+    return StatsFromBootDatasets(
+        multi_boot_dataset.GetBootDatasets(),
+        metrics_filter=metrics_filter,
+    )
 
 
 def FormatFactor(val_before: float, val_after: float) -> str:
@@ -376,13 +383,40 @@ def CheckSampleSize(
         )
 
 
+# Reads a newline-delimited list of metric names ("<test_suite>: <label>").
+# This is roughly the same format as used by the expectation files
+# (https://fuchsia.dev/fuchsia-src/development/performance/metric_name_expectations),
+# though for simplicity we're not sharing the code.
+def _LoadMetricsFilter(file_path: str) -> frozenset[str]:
+    with open(file_path) as fh:
+        metrics_filter = frozenset(
+            line.strip()
+            for line in fh
+            if line.strip() and not line.lstrip().startswith("#")
+        )
+    if not metrics_filter:
+        raise AssertionError(
+            "Metrics filter %r contains no metrics" % (file_path,)
+        )
+    return metrics_filter
+
+
 def ComparePerf(
     results_dirs: Sequence[str],
     out_fh: TextIO,
     expected_sample_size: int | None = None,
-):
+    metrics_filter_path: str | None = None,
+) -> None:
+    metrics_filter = (
+        _LoadMetricsFilter(metrics_filter_path)
+        if metrics_filter_path is not None
+        else None
+    )
     results_maps = [
-        StatsFromMultiBootDataset(MultiBootDataset(dir_path))
+        StatsFromMultiBootDataset(
+            MultiBootDataset(dir_path),
+            metrics_filter=metrics_filter,
+        )
         for dir_path in results_dirs
     ]
 
@@ -390,6 +424,22 @@ def ComparePerf(
     labels = set()
     for results_map in results_maps:
         labels.update(results_map.keys())
+
+    if metrics_filter is not None:
+        out_fh.write(
+            "Metrics filter: %s (%d metric(s))\n"
+            % (metrics_filter_path, len(metrics_filter))
+        )
+        unmatched = sorted(metrics_filter - labels)
+        if unmatched:
+            out_fh.write(
+                "Warning: %d metric(s) in --metrics_filter matched no"
+                " results:\n%s\n\n"
+                % (
+                    len(unmatched),
+                    "\n".join("  %s" % name for name in unmatched),
+                )
+            )
 
     if len(results_maps) != 2:
         # Display the dataset(s) without doing any comparison.
@@ -580,6 +630,13 @@ def Main(
         " are not accidentally run more times than intended, such as on a mix"
         " of inconsistent device types.",
     )
+    subparser.add_argument(
+        "--metrics_filter",
+        help="Optional path to a newline-delimited list of metric names"
+        " ('<test_suite>: <label>' per line; blank lines and lines starting"
+        " with '#' are ignored)."
+        " When provided, only metrics in the filter are compared.",
+    )
     subparser.add_argument("results_dir", nargs="+")
     subparser.set_defaults(
         # pyrefly: ignore[implicit-any-lambda]
@@ -587,6 +644,7 @@ def Main(
             args.results_dir,
             out_fh,
             expected_sample_size=args.expected_sample_size,
+            metrics_filter_path=args.metrics_filter,
         )
     )
 

@@ -654,6 +654,103 @@ class PerfCompareTest(TempDirTestCase):
             perfcompare.UnitBiggerIsBetter("count_smallerIsBetter")
         )
 
+    def test_compare_perf_metrics_filter(self):
+        dir1 = self.ExampleDataDir(mean=1000, stddev=10)
+        dir2 = self.ExampleDataDir(mean=1010, stddev=10)
+        filter_path = os.path.join(self.MakeTempDir(), "filter.txt")
+        with open(filter_path, "w") as fh:
+            fh.write(
+                "# Comment line\n"
+                "  # Indented comment\n"
+                "   \n"
+                "  fuchsia.example: SecondExample  \n"
+            )
+
+        stdout = io.StringIO()
+        perfcompare.Main(
+            ["compare_perf", "--metrics_filter", filter_path, dir1, dir2],
+            stdout,
+        )
+        output = stdout.getvalue()
+        self.assertIn(f"Metrics filter: {filter_path} (1 metric(s))", output)
+        self.assertIn("1 test case in total", output)
+        self.assertIn(
+            "1 test case had no significant difference (no_sig_diff)", output
+        )
+        self.assertIn("0 test cases regressed", output)
+        self.assertIn("fuchsia.example: SecondExample", output)
+        self.assertNotIn("fuchsia.example: ClockGetTimeExample", output)
+        self.assertNotIn("Warning:", output)
+
+    def test_compare_perf_metrics_filter_warns_unmatched(self):
+        dir1 = self.ExampleDataDir(single_boot=True)
+        filter_path = os.path.join(self.MakeTempDir(), "unmatched_filter.txt")
+        with open(filter_path, "w") as fh:
+            fh.write(
+                "fuchsia.example: SecondExample\n"
+                "fuchsia.example: ZebraMetric\n"
+                "fuchsia.example: AlphaMetric\n"
+            )
+
+        stdout = io.StringIO()
+        perfcompare.Main(
+            ["compare_perf", "--metrics_filter", filter_path, dir1, dir1],
+            stdout,
+        )
+        output = stdout.getvalue()
+        self.assertIn(
+            "Warning: 2 metric(s) in --metrics_filter matched no results:\n"
+            "  fuchsia.example: AlphaMetric\n"
+            "  fuchsia.example: ZebraMetric\n",
+            output,
+        )
+        self.assertIn("1 test case in total", output)
+
+    def test_compare_perf_metrics_filter_no_matches(self):
+        dir1 = self.ExampleDataDir(single_boot=True)
+        filter_path = os.path.join(self.MakeTempDir(), "no_match_filter.txt")
+        with open(filter_path, "w") as fh:
+            fh.write("fuchsia.example: NonExistentMetric\n")
+
+        stdout = io.StringIO()
+        perfcompare.Main(
+            ["compare_perf", "--metrics_filter", filter_path, dir1, dir1],
+            stdout,
+        )
+        output = stdout.getvalue()
+        self.assertIn(
+            "Warning: 1 metric(s) in --metrics_filter matched no results:\n"
+            "  fuchsia.example: NonExistentMetric\n",
+            output,
+        )
+        self.assertIn("0 test cases in total", output)
+        self.assertNotIn("fuchsia.example: ClockGetTimeExample", output)
+
+    def test_compare_perf_metrics_filter_empty(self):
+        empty_dir = self.MakeTempDir()
+        os.mkdir(os.path.join(empty_dir, "by_boot"))
+        filter_path = os.path.join(self.MakeTempDir(), "empty_filter.txt")
+        with open(filter_path, "w") as fh:
+            fh.write(
+                "# Only comments and blank lines\n"
+                "  # Indented comment\n"
+                "   \n"
+            )
+
+        with self.assertRaisesRegex(
+            AssertionError, "Metrics filter .* contains no metrics"
+        ):
+            perfcompare.Main(
+                [
+                    "compare_perf",
+                    "--metrics_filter",
+                    filter_path,
+                    empty_dir,
+                    empty_dir,
+                ],
+                io.StringIO(),
+            )
+
 
 class RunLocalTest(TempDirTestCase):
     # Test basic operation of the "run_local" subcommand.
