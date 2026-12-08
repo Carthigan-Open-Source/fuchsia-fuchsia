@@ -14,6 +14,9 @@ std::optional<Uleb128> Uleb128::Read(std::span<const std::byte> bytes) {
   while (!bytes.empty() && shift < 64) [[likely]] {
     ++result.size_bytes;
     const uint8_t byte = static_cast<uint8_t>(bytes.front());
+    if (shift == 63 && byte > 1) [[unlikely]] {
+      return std::nullopt;
+    }
     result.value |= static_cast<uint64_t>(byte & 0x7f) << shift;
     if ((byte & 0x80) == 0) {
       return result;
@@ -30,11 +33,19 @@ std::optional<Sleb128> Sleb128::Read(std::span<const std::byte> bytes) {
   while (!bytes.empty() && shift < 64) [[likely]] {
     ++result.size_bytes;
     const uint8_t byte = static_cast<uint8_t>(bytes.front());
+    if (shift == 63 && byte != 0x00 && byte != 0x7f) [[unlikely]] {
+      return std::nullopt;
+    }
     result.value |= std::bit_cast<int64_t>(static_cast<uint64_t>(byte & 0x7f) << shift);
     if ((byte & 0x80) == 0) {
-      // Shift up and then back down to sign-extend.
-      shift = 64 - (shift + 7);
-      result.value = (result.value << shift) >> shift;
+      if (shift + 7 < 64) {
+        const uint64_t sign_bit = uint64_t{1} << (shift + 6);
+        uint64_t value = std::bit_cast<uint64_t>(result.value);
+        if ((value & sign_bit) != 0) {
+          value |= ~(sign_bit - 1);
+        }
+        result.value = std::bit_cast<int64_t>(value);
+      }
       return result;
     }
     bytes = bytes.subspan(1);

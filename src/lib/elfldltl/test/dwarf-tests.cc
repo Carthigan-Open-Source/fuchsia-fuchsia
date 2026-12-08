@@ -11,6 +11,7 @@
 #include <lib/elfldltl/testing/typed-test.h>
 
 #include <concepts>
+#include <limits>
 #include <ranges>
 
 #include <gmock/gmock.h>
@@ -929,6 +930,58 @@ TYPED_TEST(ElfldltlDwarfTests, CfiEntryPersonalityAndPcrelLsda) {
       elfldltl::FileAddress{kPlrFdeVaddr},
   };
   EXPECT_EQ(fde->template DecodeFde<Elf>(trunc_err, kPlrFdeVaddr, unsized_cie), std::nullopt);
+}
+
+TEST(ElfldltlDwarfTests, Leb128TenByteEdgeCases) {
+  using elfldltl::dwarf::Sleb128;
+  using elfldltl::dwarf::Uleb128;
+
+  // Valid 10-byte ULEB128 encodings: 0, 1<<63, UINT64_MAX.
+  struct UlebCase {
+    std::array<uint8_t, 10> bytes;
+    uint64_t expected;
+  };
+  constexpr UlebCase kValidUleb[] = {
+      {{0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00}, 0u},
+      {{0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01}, uint64_t{1} << 63},
+      {{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01},
+       std::numeric_limits<uint64_t>::max()},
+  };
+  for (const auto& [bytes, expected] : kValidUleb) {
+    EXPECT_THAT(Uleb128::Read(AsBytes(bytes)), Optional(FieldsAre(expected, 10u)));
+  }
+  // Overflowing 10th byte in ULEB128 (bits above bit 63 set).
+  for (uint8_t tenth : {uint8_t{0x02}, uint8_t{0x7e}, uint8_t{0x7f}, uint8_t{0x80}}) {
+    const std::array<uint8_t, 10> bytes = {
+        0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, tenth,
+    };
+    EXPECT_EQ(Uleb128::Read(AsBytes(bytes)), std::nullopt);
+  }
+
+  // Valid 10-byte SLEB128 encodings: 0, -1, INT64_MAX, INT64_MIN (must not UB
+  // shift when shift == 63).
+  struct SlebCase {
+    std::array<uint8_t, 10> bytes;
+    int64_t expected;
+  };
+  constexpr SlebCase kValidSleb[] = {
+      {{0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00}, 0},
+      {{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f}, -1},
+      {{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00},
+       std::numeric_limits<int64_t>::max()},
+      {{0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x7f},
+       std::numeric_limits<int64_t>::min()},
+  };
+  for (const auto& [bytes, expected] : kValidSleb) {
+    EXPECT_THAT(Sleb128::Read(AsBytes(bytes)), Optional(FieldsAre(expected, 10u)));
+  }
+  // Overflowing 10th byte in SLEB128.
+  for (uint8_t tenth : {uint8_t{0x01}, uint8_t{0x40}, uint8_t{0x7e}, uint8_t{0x80}}) {
+    const std::array<uint8_t, 10> bytes = {
+        0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, tenth,
+    };
+    EXPECT_EQ(Sleb128::Read(AsBytes(bytes)), std::nullopt);
+  }
 }
 
 }  // namespace
