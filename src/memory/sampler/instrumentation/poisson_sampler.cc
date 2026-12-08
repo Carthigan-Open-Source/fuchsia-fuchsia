@@ -56,45 +56,6 @@ class NonDeterministicSampleIntervalGenerator final
 }  // namespace
 
 namespace memory_sampler {
-PoissonSampler::PoissonSampler(MeanIntervalProvider get_mean_interval)
-    : get_mean_interval_(get_mean_interval),
-      sample_interval_generator_(std::make_unique<NonDeterministicSampleIntervalGenerator>()) {}
-
-// The overall strategy to implement our Poisson process goes like
-// this:
-//
-//   * Compute a sample interval.
-//
-//   * Keep track of the number of allocated bytes so far.
-//
-//   * Once this total has crossed the threshold defined by the
-//   interval (which means that the "sampled byte" was part of this
-//   allocation), compute the new threshold by getting a new interval,
-//   then record this allocation.
-std::optional<uint64_t> PoissonSampler::ShouldSampleAllocation(size_t size) {
-  if (!sampling_interval_initialized_) {
-    sampling_interval_initialized_ = true;
-    interval_used_for_next_sample_ = get_mean_interval_();
-    bytes_before_next_sample_ =
-        sample_interval_generator_->GetNextSampleInterval(interval_used_for_next_sample_);
-  }
-
-  if (bytes_before_next_sample_ > size) {
-    bytes_before_next_sample_ -= size;
-    return std::nullopt;
-  }
-
-  uint64_t triggered_interval = interval_used_for_next_sample_;
-  size_t spillover_bytes = size - bytes_before_next_sample_;
-  size_t new_interval = 0;
-  uint64_t current_mean = get_mean_interval_();
-  interval_used_for_next_sample_ = current_mean;
-  do {
-    new_interval += sample_interval_generator_->GetNextSampleInterval(current_mean);
-  } while (new_interval < spillover_bytes);
-
-  bytes_before_next_sample_ = new_interval - spillover_bytes;
-  return triggered_interval;
-}
-
+PoissonSampler::PoissonSampler()
+    : sample_interval_generator_(std::make_unique<NonDeterministicSampleIntervalGenerator>()) {}
 }  // namespace memory_sampler

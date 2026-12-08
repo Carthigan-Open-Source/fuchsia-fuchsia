@@ -174,17 +174,7 @@ fit::result<fidl::OneWayError> SetModulesInfo(
 // track the allocated bytes and thresholds, which means that each
 // thread implements a different Poisson process.
 memory_sampler::PoissonSampler& GetPoissonSampler() {
-  thread_local memory_sampler::PoissonSampler sampler{
-      []
-      // Return a sampling interval fit for the current level of congestion.
-      {
-        auto* recorder = memory_sampler::Recorder::GetIfReady();
-        if (recorder == nullptr) {
-          return memory_sampler::Recorder::kDefaultSamplingIntervalBytes;
-        }
-        recorder->ApplyBackpressure();
-        return recorder->GetSamplingIntervalBytes();
-      }};
+  thread_local memory_sampler::PoissonSampler sampler;
   return sampler;
 }
 }  // namespace
@@ -263,7 +253,11 @@ void Recorder::MaybeRecordAllocation(void* address, size_t size) {
     return;
   }
 
-  std::optional<uint64_t> sampling_interval = GetPoissonSampler().ShouldSampleAllocation(size);
+  std::optional<uint64_t> sampling_interval =
+      GetPoissonSampler().ShouldSampleAllocation(size, [this] {
+        ApplyBackpressure();
+        return GetSamplingIntervalBytes();
+      });
   if (!sampling_interval.has_value()) {
     return;
   }

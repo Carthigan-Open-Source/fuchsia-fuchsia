@@ -47,33 +47,68 @@ class PoissonSampler {
     virtual ~SampleIntervalGenerator() = default;
   };
 
-  // Provides the mean number of bytes between samples, which may vary over
-  // time.
-  using MeanIntervalProvider = uint64_t (*)();
+  // Constructs a sampler with a custom sample-interval generator.
+  explicit PoissonSampler(std::unique_ptr<SampleIntervalGenerator> sample_interval_generator)
+      : sample_interval_generator_(std::move(sample_interval_generator)) {}
 
-  // Provide custom sample interval generator.
-  explicit PoissonSampler(MeanIntervalProvider get_mean_interval,
-                          std::unique_ptr<SampleIntervalGenerator> sample_interval_generator)
-      : get_mean_interval_(get_mean_interval),
-        sample_interval_generator_(std::move(sample_interval_generator)) {}
-
-  // Use provided default Poisson point process appropriate sample
-  // interval generator.
-  explicit PoissonSampler(MeanIntervalProvider get_mean_interval);
+  // Constructs a sampler with the default exponential sample-interval
+  // generator.
+  PoissonSampler();
 
   // Given the size of an allocation, and the current state of the sampler,
-  // decide whether to capture a sample. Returns the sampling interval if the
-  // allocation should be sampled; returns `std::nullopt` otherwise.
+  // decide whether to capture a sample. `get_mean_interval` provides the
+  // current mean number of bytes between samples. Returns the sampling interval
+  // if the allocation should be sampled; returns `std::nullopt` otherwise.
   //
   // Note: calling this function progresses the Poisson point process,
   // which is effectful.
-  std::optional<uint64_t> ShouldSampleAllocation(size_t size);
+  //
+  // The overall strategy to implement our Poisson process goes like
+  // this:
+  //
+  //   * Compute a sample interval.
+  //
+  //   * Keep track of the number of allocated bytes so far.
+  //
+  //   * Once this total has crossed the threshold defined by the
+  //   interval (which means that the "sampled byte" was part of this
+  //   allocation), compute the new threshold by getting a new interval,
+  //   then record this allocation.
+  //
+  // Marked `noinline` so LTO does not inline slow-path stack buffers (such as
+  // `ApplyBackpressure`) into the Scudo allocation hook.
+  template <typename MeanIntervalProvider>
+  [[gnu::noinline]] std::optional<uint64_t> ShouldSampleAllocation(
+      size_t size, MeanIntervalProvider get_mean_interval) {
+    if (!sampling_interval_initialized_) {
+      sampling_interval_initialized_ = true;
+      interval_used_for_next_sample_ = get_mean_interval();
+      bytes_before_next_sample_ =
+          sample_interval_generator_->GetNextSampleInterval(interval_used_for_next_sample_);
+    }
+
+    if (bytes_before_next_sample_ > size) {
+      bytes_before_next_sample_ -= size;
+      return std::nullopt;
+    }
+
+    uint64_t triggered_interval = interval_used_for_next_sample_;
+    size_t spillover_bytes = size - bytes_before_next_sample_;
+    size_t new_interval = 0;
+    uint64_t current_mean = get_mean_interval();
+    interval_used_for_next_sample_ = current_mean;
+    do {
+      new_interval += sample_interval_generator_->GetNextSampleInterval(current_mean);
+    } while (new_interval < spillover_bytes);
+
+    bytes_before_next_sample_ = new_interval - spillover_bytes;
+    return triggered_interval;
+  }
 
  private:
   size_t bytes_before_next_sample_ = 0;
   bool sampling_interval_initialized_ = false;
   uint64_t interval_used_for_next_sample_ = 0;
-  MeanIntervalProvider get_mean_interval_;
   std::unique_ptr<SampleIntervalGenerator> sample_interval_generator_;
 };
 }  // namespace memory_sampler

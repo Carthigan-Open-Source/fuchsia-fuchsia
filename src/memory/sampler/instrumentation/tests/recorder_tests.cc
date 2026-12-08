@@ -101,8 +101,9 @@ std::vector<uint8_t> ReadDatagram(zx::socket& socket) {
   return buf;
 }
 
-void VerifyAllocationDatagram(const std::vector<uint8_t>& datagram, void* expected_address,
-                              size_t expected_size, uint64_t expected_interval = 1) {
+void VerifyAllocationDatagram(
+    const std::vector<uint8_t>& datagram, void* expected_address, size_t expected_size,
+    uint64_t expected_interval = Recorder::kDefaultSamplingIntervalBytes) {
   auto unpersisted = fidl::InplaceUnpersist<fuchsia_memory_sampler::wire::SamplerDatagram>(
       std::span<uint8_t>(const_cast<uint8_t*>(datagram.data()), datagram.size()));
   ASSERT_TRUE(unpersisted.is_ok());
@@ -134,7 +135,7 @@ PoissonSampler GetSamplerThatAlwaysSamples() {
     size_t GetNextSampleInterval(uint64_t) override { return 1; }
   };
 
-  return PoissonSampler{[] -> uint64_t { return 1; }, std::make_unique<SampleIntervalGenerator>()};
+  return PoissonSampler{std::make_unique<SampleIntervalGenerator>()};
 }
 
 #if FUCHSIA_API_LEVEL_AT_LEAST(NEXT)
@@ -143,46 +144,7 @@ PoissonSampler GetSamplerThatNeverSamples() {
    public:
     size_t GetNextSampleInterval(uint64_t) override { return std::numeric_limits<size_t>::max(); }
   };
-  return PoissonSampler{[] -> uint64_t { return 1; }, std::make_unique<SamplerIntervalGenerator>()};
-}
-
-// Recorder consulted by `GetSamplerThatFollowsBackpressure`. Tests that
-// exercise backpressure install the recorder under test for their duration
-// using `ScopedBackpressureRecorder`.
-thread_local Recorder* g_backpressure_recorder = nullptr;
-
-// Installs a recorder for `GetSamplerThatFollowsBackpressure` to consult, and
-// uninstalls it on scope exit. Scoped rather than a bare assignment because the
-// sampler outlives any single test: a fatal assertion returning early must not
-// leave a dangling pointer behind for the next one.
-class ScopedBackpressureRecorder {
- public:
-  explicit ScopedBackpressureRecorder(Recorder* recorder) { g_backpressure_recorder = recorder; }
-  ~ScopedBackpressureRecorder() { g_backpressure_recorder = nullptr; }
-
-  ScopedBackpressureRecorder(const ScopedBackpressureRecorder&) = delete;
-  ScopedBackpressureRecorder& operator=(const ScopedBackpressureRecorder&) = delete;
-};
-
-// A sampler that samples every allocation, like `GetSamplerThatAlwaysSamples`,
-// but whose mean interval tracks the backpressure of `g_backpressure_recorder`
-// the way the production sampler tracks the singleton. The fixed-interval
-// samplers above cannot express this, so a test using them would never see the
-// adapted interval reach a datagram.
-PoissonSampler GetSamplerThatFollowsBackpressure() {
-  class SampleIntervalGenerator : public PoissonSampler::SampleIntervalGenerator {
-   public:
-    size_t GetNextSampleInterval(uint64_t) override { return 1; }
-  };
-
-  return PoissonSampler{[] {
-                          if (g_backpressure_recorder == nullptr) {
-                            return Recorder::kDefaultSamplingIntervalBytes;
-                          }
-                          g_backpressure_recorder->ApplyBackpressure();
-                          return g_backpressure_recorder->GetSamplingIntervalBytes();
-                        },
-                        std::make_unique<SampleIntervalGenerator>()};
+  return PoissonSampler{std::make_unique<SamplerIntervalGenerator>()};
 }
 
 TEST(RecorderTest, MaybeRecordAllocation) {
@@ -729,8 +691,7 @@ TEST(RecorderTest, DynamicBackpressureAdaptsToSocketOccupancy) {
   SamplerImpl sampler{dispatcher, std::move(endpoints->server)};
 
   auto recorder = memory_sampler::Recorder::CreateRecorderForTesting(
-      fidl::SyncClient{std::move(endpoints->client)}, GetSamplerThatFollowsBackpressure());
-  ScopedBackpressureRecorder scoped_recorder{&recorder};
+      fidl::SyncClient{std::move(endpoints->client)}, GetSamplerThatAlwaysSamples());
 
   loop.RunUntilIdle();
   ASSERT_TRUE(sampler.socket().is_valid());
