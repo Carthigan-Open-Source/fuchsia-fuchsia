@@ -37,7 +37,7 @@ class AdbTest(fuchsia_base_test.FuchsiaBaseTest):
         """Test case for ADB.verify_supported() and check_connection()."""
         self.adb.verify_supported()
         self.adb.check_connection(
-            timeout=adb_transport._DEFAULT_CHECK_CONNECTION_TIMEOUT_SECS
+            timeout=adb_transport.DEFAULT_CHECK_CONNECTION_TIMEOUT_SECS
         )
 
     async def test_adb_server_log_collected(self) -> None:

@@ -415,7 +415,7 @@ class UiNavigationTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(calls, 2)
             mock_ui_dev.services.stop_all.assert_called_once_with()
             self.mock_adb.check_connection.assert_called_once_with(
-                timeout=adb_transport._DEFAULT_CHECK_CONNECTION_TIMEOUT_SECS
+                timeout=adb_transport.DEFAULT_CHECK_CONNECTION_TIMEOUT_SECS
             )
             self.mock_adb.run.assert_any_call(
                 ["install", "-d", "-g", "-r", "/tmp/uiautomator.apk"]

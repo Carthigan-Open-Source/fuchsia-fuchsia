@@ -478,7 +478,7 @@ async def run_uiautomator_task(
             if hasattr(device.adb, "check_connection"):
                 await asyncio.to_thread(
                     device.adb.check_connection,
-                    timeout=adb_transport._DEFAULT_CHECK_CONNECTION_TIMEOUT_SECS,
+                    timeout=adb_transport.DEFAULT_CHECK_CONNECTION_TIMEOUT_SECS,
                 )
             _reset_uiautomator_device(device)
             raise
