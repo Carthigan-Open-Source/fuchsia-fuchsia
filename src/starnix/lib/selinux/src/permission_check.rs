@@ -9,8 +9,6 @@ use crate::policy::{AccessVector, SELINUX_AVD_FLAGS_PERMISSIVE, XpermsKind};
 use crate::security_server::{PolicySeqNo, SecurityServer};
 use crate::{FdPermission, KernelClass, KernelPermission, KernelPermissionSet, SecurityId};
 
-use std::num::NonZeroU32;
-
 /// Result of a permission lookup between two Security Contexts.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PermissionCheckResult {
@@ -28,11 +26,6 @@ pub struct PermissionCheckResult {
     /// True if the access should be granted because either the security server is running in
     /// permissive mode, or the subject domain is marked as permissive.
     pub permissive: bool,
-
-    /// If the [`KernelAccessDecision`] indicates that permission denials should not be enforced then
-    /// [`PermissionCheckResult::permit`] will be true, and this field will hold the Id of the bug to
-    /// reference in audit logging.
-    pub todo_bug: Option<NonZeroU32>,
 }
 
 impl PermissionCheckResult {
@@ -153,15 +146,8 @@ impl<'a> PermissionCheck<'a> {
 
     #[inline]
     fn apply_enforcement(&self, mut result: PermissionCheckResult) -> PermissionCheckResult {
-        if result.granted {
-            result.todo_bug = None;
-            return result;
-        }
-        if !self.security_server.is_enforcing() {
+        if !result.granted && !self.security_server.is_enforcing() {
             result.permissive = true;
-            result.todo_bug = None;
-        } else if result.todo_bug.is_some() {
-            result.granted = true;
         }
         result
     }
@@ -301,7 +287,7 @@ fn access_decision_to_permission_check_result(
     let audited = if granted { requested } else { denied };
     let audit = audited & decision.audit;
 
-    PermissionCheckResult { granted, audit, permissive, todo_bug: decision.todo_bug }
+    PermissionCheckResult { granted, audit, permissive }
 }
 
 /// Internal implementation of the [`PermissionCheck::has_extended_permission`] API, in terms of the [`Query`] trait.
@@ -329,17 +315,7 @@ fn has_extended_permission(
         AccessVector::NONE
     };
     let permissive = xperms_decision.permissive;
-    let mut result = PermissionCheckResult { granted, audit, permissive, todo_bug: None };
-
-    if !result.permit() && xperms_decision.has_todo {
-        // A todo_bug applies to this entry. Look up the base decision for details.
-        // This will re-compute the base decision if it is not cached.
-        let base_decision =
-            query.compute_access_decision(source_sid, target_sid, permission.class());
-        result.todo_bug = base_decision.todo_bug;
-    }
-
-    result
+    PermissionCheckResult { granted, audit, permissive }
 }
 
 #[cfg(test)]
@@ -501,7 +477,6 @@ mod tests {
                     granted: false,
                     audit: permission.as_access_vector(),
                     permissive: false,
-                    todo_bug: None
                 }
             );
             assert!(!result.permit());
@@ -524,7 +499,6 @@ mod tests {
                     granted: true,
                     audit: AccessVector::NONE,
                     permissive: false,
-                    todo_bug: None
                 }
             );
             assert!(result.permit());
@@ -538,7 +512,6 @@ mod tests {
             allow: ProcessPermission::Fork.as_access_vector(),
             audit: AccessVector::ALL,
             flags: 0,
-            todo_bug: None,
         });
         let local_cache = PerThreadCache::default();
 
@@ -560,7 +533,6 @@ mod tests {
                 granted: false,
                 audit: expected_audit.access_vector(),
                 permissive: false,
-                todo_bug: None
             }
         );
         assert_eq!(result.audit_permissions(KernelClass::Process), Some(expected_audit.into()));
@@ -574,7 +546,6 @@ mod tests {
             allow: ProcessPermission::Fork.as_access_vector(),
             audit: AccessVector::ALL,
             flags: SELINUX_AVD_FLAGS_PERMISSIVE,
-            todo_bug: None,
         });
         let local_cache = PerThreadCache::default();
 
@@ -596,7 +567,6 @@ mod tests {
                 granted: false,
                 audit: expected_audit.access_vector(),
                 permissive: true,
-                todo_bug: None
             }
         );
         assert_eq!(result.audit_permissions(KernelClass::Process), Some(expected_audit.into()));
@@ -611,7 +581,6 @@ mod tests {
             allow: AccessVector::ALL,
             audit: expected_audit.access_vector(),
             flags: 0,
-            todo_bug: None,
         });
         let local_cache = PerThreadCache::default();
 
@@ -632,7 +601,6 @@ mod tests {
                 granted: true,
                 audit: expected_audit.access_vector(),
                 permissive: false,
-                todo_bug: None
             }
         );
         assert_eq!(result.audit_permissions(KernelClass::Process), Some(expected_audit.into()));
@@ -655,12 +623,7 @@ mod tests {
         );
         assert_eq!(
             result,
-            PermissionCheckResult {
-                granted: true,
-                audit: AccessVector::NONE,
-                permissive: false,
-                todo_bug: None
-            }
+            PermissionCheckResult { granted: true, audit: AccessVector::NONE, permissive: false }
         );
 
         // `fd { use }` is still denied, since the granted empty set was not cached as an fd use.
@@ -678,7 +641,6 @@ mod tests {
                 granted: false,
                 audit: FdPermission::Use.as_access_vector(),
                 permissive: false,
-                todo_bug: None
             }
         );
     }
@@ -704,7 +666,6 @@ mod tests {
                 granted: false,
                 audit: permission.as_access_vector(),
                 permissive: false,
-                todo_bug: None
             }
         );
         assert!(!result.permit());
@@ -720,12 +681,7 @@ mod tests {
         );
         assert_eq!(
             result,
-            PermissionCheckResult {
-                granted: true,
-                audit: AccessVector::NONE,
-                permissive: false,
-                todo_bug: None
-            }
+            PermissionCheckResult { granted: true, audit: AccessVector::NONE, permissive: false }
         );
         assert!(result.permit());
     }
@@ -766,7 +722,6 @@ mod tests {
                     granted: false,
                     audit: permission.as_access_vector(),
                     permissive: !enforcing,
-                    todo_bug: None
                 }
             );
             assert_eq!(result.permit(), !enforcing);

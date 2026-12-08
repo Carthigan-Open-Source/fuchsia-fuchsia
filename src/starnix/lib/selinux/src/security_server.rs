@@ -847,8 +847,7 @@ impl Query for SecurityServer {
         let allow = if !base_permit { XpermsBitmap::NONE } else { xperms_decision.allow };
         let audit = if base_audit { XpermsBitmap::ALL } else { xperms_decision.audit() };
         let permissive = (base_decision_raw.flags & SELINUX_AVD_FLAGS_PERMISSIVE) != 0;
-        let has_todo = base_decision_raw.todo_bug.is_some();
-        KernelXpermsAccessDecision { allow, audit, permissive, has_todo }
+        KernelXpermsAccessDecision { allow, audit, permissive }
     }
 }
 
@@ -1377,12 +1376,7 @@ pub(crate) mod tests {
         // Since the permission is granted by policy, the check will not be audit logged.
         assert_eq!(
             permission_check.has_permission(sid, sid, ProcessPermission::Fork),
-            PermissionCheckResult {
-                granted: true,
-                audit: AccessVector::NONE,
-                permissive: false,
-                todo_bug: None
-            }
+            PermissionCheckResult { granted: true, audit: AccessVector::NONE, permissive: false }
         );
 
         // Test policy does not grant "type0" the process-getrlimit permission to itself, but
@@ -1395,7 +1389,6 @@ pub(crate) mod tests {
                 granted: false,
                 audit: ProcessPermission::GetRlimit.as_access_vector(),
                 permissive: true,
-                todo_bug: None
             }
         );
         assert!(result.permit());
@@ -1416,7 +1409,6 @@ pub(crate) mod tests {
                     .for_class(FileClass::BlkFile)
                     .as_access_vector(),
                 permissive: true,
-                todo_bug: None
             }
         );
         assert!(result.permit());
@@ -1437,12 +1429,7 @@ pub(crate) mod tests {
         let result = permission_check.has_permission(sid, sid, ProcessPermission::Fork);
         assert_eq!(
             result,
-            PermissionCheckResult {
-                granted: true,
-                audit: AccessVector::NONE,
-                permissive: false,
-                todo_bug: None
-            }
+            PermissionCheckResult { granted: true, audit: AccessVector::NONE, permissive: false }
         );
         assert!(result.permit());
 
@@ -1455,7 +1442,6 @@ pub(crate) mod tests {
                 granted: false,
                 audit: ProcessPermission::GetRlimit.as_access_vector(),
                 permissive: false,
-                todo_bug: None
             }
         );
         assert!(!result.permit());
@@ -1475,7 +1461,6 @@ pub(crate) mod tests {
                     .for_class(FileClass::BlkFile)
                     .as_access_vector(),
                 permissive: false,
-                todo_bug: None
             }
         );
         assert!(!result.permit());
@@ -1505,12 +1490,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             result,
-            PermissionCheckResult {
-                granted: true,
-                audit: AccessVector::NONE,
-                permissive: true,
-                todo_bug: None
-            }
+            PermissionCheckResult { granted: true, audit: AccessVector::NONE, permissive: true }
         );
         assert!(result.permit());
         let result = permission_check.has_permission(
@@ -1520,12 +1500,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             result,
-            PermissionCheckResult {
-                granted: true,
-                audit: AccessVector::NONE,
-                permissive: false,
-                todo_bug: None
-            }
+            PermissionCheckResult { granted: true, audit: AccessVector::NONE, permissive: false }
         );
         assert!(result.permit());
 
@@ -1542,7 +1517,6 @@ pub(crate) mod tests {
                 granted: false,
                 audit: ProcessPermission::GetSched.as_access_vector(),
                 permissive: true,
-                todo_bug: None
             }
         );
         assert!(result.permit());
@@ -1557,7 +1531,6 @@ pub(crate) mod tests {
                 granted: false,
                 audit: ProcessPermission::GetSched.as_access_vector(),
                 permissive: false,
-                todo_bug: None
             }
         );
         assert!(!result.permit());
@@ -1579,7 +1552,6 @@ pub(crate) mod tests {
                     .for_class(FileClass::BlkFile)
                     .as_access_vector(),
                 permissive: true,
-                todo_bug: None
             }
         );
         assert!(result.permit());
@@ -1596,7 +1568,6 @@ pub(crate) mod tests {
                     .for_class(FileClass::BlkFile)
                     .as_access_vector(),
                 permissive: false,
-                todo_bug: None
             }
         );
         assert!(!result.permit());
@@ -1623,7 +1594,6 @@ pub(crate) mod tests {
                 granted: true,
                 audit: ProcessPermission::Fork.as_access_vector(),
                 permissive: false,
-                todo_bug: None
             }
         );
         assert!(result.permit());
@@ -1633,12 +1603,7 @@ pub(crate) mod tests {
             permission_check.has_permission(audit_sid, audit_sid, ProcessPermission::SetSched);
         assert_eq!(
             result,
-            PermissionCheckResult {
-                granted: true,
-                audit: AccessVector::NONE,
-                permissive: false,
-                todo_bug: None
-            }
+            PermissionCheckResult { granted: true, audit: AccessVector::NONE, permissive: false }
         );
         assert!(result.permit());
 
@@ -1647,12 +1612,7 @@ pub(crate) mod tests {
             permission_check.has_permission(audit_sid, audit_sid, ProcessPermission::GetSched);
         assert_eq!(
             result,
-            PermissionCheckResult {
-                granted: false,
-                audit: AccessVector::NONE,
-                permissive: false,
-                todo_bug: None
-            }
+            PermissionCheckResult { granted: false, audit: AccessVector::NONE, permissive: false }
         );
         assert!(!result.permit());
 
@@ -1665,7 +1625,6 @@ pub(crate) mod tests {
                 granted: false,
                 audit: ProcessPermission::GetPgid.as_access_vector(),
                 permissive: false,
-                todo_bug: None
             }
         );
         assert!(!result.permit());
@@ -1703,7 +1662,6 @@ pub(crate) mod tests {
                 granted: true,
                 audit: ProcessPermission::Fork.as_access_vector(),
                 permissive: false,
-                todo_bug: None
             }
         );
         assert!(result.permit());
@@ -1722,7 +1680,6 @@ pub(crate) mod tests {
                 granted: false,
                 audit: ProcessPermission::GetPgid.as_access_vector(),
                 permissive: false,
-                todo_bug: None
             }
         );
         assert!(!result.permit());
@@ -1742,7 +1699,6 @@ pub(crate) mod tests {
                 granted: false,
                 audit: ProcessPermission::GetPgid.as_access_vector(),
                 permissive: false,
-                todo_bug: None
             }
         );
         assert!(!result.permit());
@@ -1757,12 +1713,7 @@ pub(crate) mod tests {
         });
         assert_eq!(
             result,
-            PermissionCheckResult {
-                granted: false,
-                audit: AccessVector::NONE,
-                permissive: false,
-                todo_bug: None
-            }
+            PermissionCheckResult { granted: false, audit: AccessVector::NONE, permissive: false }
         );
         assert!(!result.permit());
     }
@@ -1799,7 +1750,6 @@ pub(crate) mod tests {
                 granted: false,
                 audit: ProcessPermission::GetSched.as_access_vector(),
                 permissive: false,
-                todo_bug: None
             }
         );
         assert!(!result.permit());
@@ -1810,7 +1760,6 @@ pub(crate) mod tests {
                 granted: false,
                 audit: DirPermission::AddName.as_access_vector(),
                 permissive: false,
-                todo_bug: None
             }
         );
         assert!(!result.permit());
@@ -1819,12 +1768,7 @@ pub(crate) mod tests {
         let result = permission_check.has_permission(sid, sid, DirPermission::Search);
         assert_eq!(
             result,
-            PermissionCheckResult {
-                granted: true,
-                audit: AccessVector::NONE,
-                permissive: false,
-                todo_bug: None
-            }
+            PermissionCheckResult { granted: true, audit: AccessVector::NONE, permissive: false }
         );
         assert!(result.permit());
         let result = permission_check.has_permission(sid, sid, DirPermission::Reparent);
@@ -1834,7 +1778,6 @@ pub(crate) mod tests {
                 granted: false,
                 audit: DirPermission::Reparent.as_access_vector(),
                 permissive: false,
-                todo_bug: None
             }
         );
         assert!(!result.permit());
@@ -1850,23 +1793,13 @@ pub(crate) mod tests {
         let result = permission_check.has_permission(sid, sid, ProcessPermission::GetSched);
         assert_eq!(
             result,
-            PermissionCheckResult {
-                granted: true,
-                audit: AccessVector::NONE,
-                permissive: false,
-                todo_bug: None
-            }
+            PermissionCheckResult { granted: true, audit: AccessVector::NONE, permissive: false }
         );
         assert!(result.permit());
         let result = permission_check.has_permission(sid, sid, DirPermission::AddName);
         assert_eq!(
             result,
-            PermissionCheckResult {
-                granted: true,
-                audit: AccessVector::NONE,
-                permissive: false,
-                todo_bug: None
-            }
+            PermissionCheckResult { granted: true, audit: AccessVector::NONE, permissive: false }
         );
         assert!(result.permit());
 
@@ -1874,12 +1807,7 @@ pub(crate) mod tests {
         let result = permission_check.has_permission(sid, sid, DirPermission::Search);
         assert_eq!(
             result,
-            PermissionCheckResult {
-                granted: true,
-                audit: AccessVector::NONE,
-                permissive: false,
-                todo_bug: None
-            }
+            PermissionCheckResult { granted: true, audit: AccessVector::NONE, permissive: false }
         );
         assert!(result.permit());
 
@@ -1890,7 +1818,6 @@ pub(crate) mod tests {
                 granted: false,
                 audit: DirPermission::Reparent.as_access_vector(),
                 permissive: false,
-                todo_bug: None
             }
         );
         assert!(!result.permit());

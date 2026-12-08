@@ -3,7 +3,6 @@
 // found in the LICENSE file.
 
 use std::hash::Hash;
-use std::num::NonZeroU32;
 use std::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign, Not, Sub, SubAssign};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -460,10 +459,6 @@ pub struct AccessDecision {
     pub auditallow: AccessVector,
     pub auditdeny: AccessVector,
     pub flags: u32,
-
-    /// If this field is set then denials should be audit-logged with "todo_deny" as the reason, with
-    /// the `bug` number included in the audit message.
-    pub todo_bug: Option<NonZeroU32>,
 }
 
 impl Default for AccessDecision {
@@ -476,13 +471,7 @@ impl AccessDecision {
     /// Returns an [`AccessDecision`] with the specified permissions to `allow`, and default audit
     /// behaviour.
     pub const fn allow(allow: AccessVector) -> Self {
-        Self {
-            allow,
-            auditallow: AccessVector::NONE,
-            auditdeny: AccessVector::ALL,
-            flags: 0,
-            todo_bug: None,
-        }
+        Self { allow, auditallow: AccessVector::NONE, auditdeny: AccessVector::ALL, flags: 0 }
     }
 
     /// Returns the [`AccessVector`] of permissions that should be audit-logged given

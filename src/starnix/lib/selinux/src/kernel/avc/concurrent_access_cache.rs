@@ -10,12 +10,12 @@ use crate::policy::{XpermsBitmap, XpermsKind};
 use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
 
 /// Cache for access decisions.
-/// This cache has 4 slots per bucket, with 25 bytes of inline storage. A bucket is 128 bytes.
+/// This cache has 4 slots per bucket, with 21 bytes of inline storage. A bucket is 128 bytes.
 pub type ConcurrentAccessCache = LockFreeQueryCache<
     AccessCacheStorage,
     /* ways4 = */ 1,
-    /* u64 = */ 3,
-    /* u32 = */ 0,
+    /* u64 = */ 2,
+    /* u32 = */ 1,
     /* u16 = */ 0,
     /* u8 = */ 1,
     /* out_of_line_u64s = */ 0,
@@ -50,11 +50,11 @@ pub(super) type ConcurrentSidCache = LockFreeQueryCache<
 pub struct AccessCacheStorage;
 
 /// Storage for an access vector cache entry. We store the two sids (4 bytes each) in a u64, the
-/// allow and audit AccessVectors in another u64, and the class in a u8.
+/// allow and audit AccessVectors in another u64, the flags in a u32, and the class in a u8.
 impl
     StorageStrategy<
-        /* u64 = */ 3,
-        /* u32 = */ 0,
+        /* u64 = */ 2,
+        /* u32 = */ 1,
         /* u16 = */ 0,
         /* u8 = */ 1,
         /* out_of_line_u64s = */ 0,
@@ -67,8 +67,8 @@ impl
     fn check_key(
         &self,
         key: &Self::Key,
-        inline_u64s: &[AtomicU64; 3],
-        _inline_u32s: &[AtomicU32; 0],
+        inline_u64s: &[AtomicU64; 2],
+        _inline_u32s: &[AtomicU32; 1],
         _inline_u16s: &[AtomicU16; 0],
         inline_u8s: &[AtomicU8; 1],
         _out_of_line_u64s: &[AtomicU64; 0],
@@ -81,30 +81,19 @@ impl
     #[inline(always)]
     fn read_value(
         &self,
-        inline_u64s: &[AtomicU64; 3],
-        _inline_u32s: &[AtomicU32; 0],
+        inline_u64s: &[AtomicU64; 2],
+        inline_u32s: &[AtomicU32; 1],
         _inline_u16s: &[AtomicU16; 0],
         _inline_u8s: &[AtomicU8; 1],
         _out_of_line_u64s: &[AtomicU64; 0],
     ) -> Self::Value {
         let u64_1 = inline_u64s[1].load(Ordering::Relaxed);
-        let u64_2 = inline_u64s[2].load(Ordering::Relaxed);
+        let flags = inline_u32s[0].load(Ordering::Relaxed);
 
         let allow_u32 = (u64_1 >> 32) as u32;
         let audit_u32 = (u64_1 & 0xFFFFFFFF) as u32;
-        let flags = (u64_2 >> 32) as u32;
-        let todo_u64 = u64_2 & 0xFFFFFFFF;
 
-        KernelAccessDecision {
-            allow: allow_u32.into(),
-            audit: audit_u32.into(),
-            flags,
-            todo_bug: if todo_u64 == 0 {
-                None
-            } else {
-                Some(std::num::NonZeroU32::new(todo_u64 as u32).unwrap())
-            },
-        }
+        KernelAccessDecision { allow: allow_u32.into(), audit: audit_u32.into(), flags }
     }
 
     #[inline(always)]
@@ -112,8 +101,8 @@ impl
         &self,
         key: &Self::Key,
         value: &Self::Value,
-        inline_u64s: &[AtomicU64; 3],
-        _inline_u32s: &[AtomicU32; 0],
+        inline_u64s: &[AtomicU64; 2],
+        inline_u32s: &[AtomicU32; 1],
         _inline_u16s: &[AtomicU16; 0],
         inline_u8s: &[AtomicU8; 1],
         _out_of_line_u64s: &[AtomicU64; 0],
@@ -126,19 +115,13 @@ impl
         let allow = allow_u32 as u64;
         let audit_u32: u32 = value.audit.into();
         let audit = audit_u32 as u64;
-        let flags = value.flags as u64;
-        let todo_bug = match value.todo_bug {
-            Some(n) => n.get() as u64,
-            None => 0,
-        };
 
         let u64_0 = source_sid | (target_sid << 32);
         let u64_1 = audit | (allow << 32);
-        let u64_2 = todo_bug | (flags << 32);
 
         inline_u64s[0].store(u64_0, Ordering::Relaxed);
         inline_u64s[1].store(u64_1, Ordering::Relaxed);
-        inline_u64s[2].store(u64_2, Ordering::Relaxed);
+        inline_u32s[0].store(value.flags, Ordering::Relaxed);
         inline_u8s[0].store(target_class, Ordering::Relaxed);
     }
 }
@@ -150,7 +133,6 @@ impl XpermsAccessCacheStorage {
     const PERMISSION_ID_MASK: u8 = 0b0001_1111;
     const XPERMS_KIND_BIT_INDEX: usize = 5;
     const PERMISSIVE_BIT_INDEX: usize = 6;
-    const HAS_TODO_BIT_INDEX: usize = 7;
 
     #[inline(always)]
     fn pack_key(key: &XpermsAccessQueryArgs) -> (u64, u16, u8) {
@@ -172,7 +154,7 @@ impl XpermsAccessCacheStorage {
 }
 
 /// Xperms storage: we store the two sids (4 bytes each) in a u64, the class and xperms_prefix in a
-/// u16, and we pack the permission, xperms_kind and 2 bits of flags in an u8. The xperm bitmaps
+/// u16, and we pack the permission, xperms_kind and permissive flag in a u8. The xperm bitmaps
 /// (64 bytes in total) are stored out of line.
 impl
     StorageStrategy<
@@ -219,13 +201,12 @@ impl
     ) -> Self::Value {
         let u8_0 = inline_u8s[0].load(Ordering::Relaxed);
         let permissive = (u8_0 & (1u8 << Self::PERMISSIVE_BIT_INDEX)) != 0;
-        let has_todo = (u8_0 & (1u8 << Self::HAS_TODO_BIT_INDEX)) != 0;
 
         let (chunks, _) = out_of_line_u64s.as_chunks::<{ XpermsBitmap::BITMAP_BLOCKS }>();
         let allow = XpermsBitmap::from_atomics(&chunks[0]);
         let audit = XpermsBitmap::from_atomics(&chunks[1]);
 
-        KernelXpermsAccessDecision { allow, audit, permissive, has_todo }
+        KernelXpermsAccessDecision { allow, audit, permissive }
     }
 
     #[inline(always)]
@@ -240,9 +221,7 @@ impl
         out_of_line_u64s: &[AtomicU64; 8],
     ) {
         let (u64_0, u16_0, u8_0_key) = Self::pack_key(key);
-        let u8_0 = u8_0_key
-            | ((value.permissive as u8) << Self::PERMISSIVE_BIT_INDEX)
-            | ((value.has_todo as u8) << Self::HAS_TODO_BIT_INDEX);
+        let u8_0 = u8_0_key | ((value.permissive as u8) << Self::PERMISSIVE_BIT_INDEX);
 
         inline_u64s[0].store(u64_0, Ordering::Relaxed);
         inline_u16s[0].store(u16_0, Ordering::Relaxed);
@@ -340,7 +319,6 @@ mod tests {
             allow: AccessVector::from(4),
             audit: AccessVector::from(5),
             flags: 42,
-            todo_bug: Some(12345.try_into().unwrap()),
         };
 
         let inline_u64s = std::array::from_fn(|_| AtomicU64::new(0));
@@ -391,8 +369,7 @@ mod tests {
         let value = KernelXpermsAccessDecision {
             allow: XpermsBitmap::NONE,
             audit: XpermsBitmap::NONE,
-            permissive: false,
-            has_todo: true,
+            permissive: true,
         };
 
         let inline_u64s = std::array::from_fn(|_| AtomicU64::new(0));

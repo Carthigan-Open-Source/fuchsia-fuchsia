@@ -435,12 +435,8 @@ fn compute_create_sid_filename_contended_bench(
 
 fn concurrent_access_cache_get_contended_bench(group: &mut BenchmarkGroup<'_, WallTime>) {
     let cache = ConcurrentAccessCache::new(selinux::DEFAULT_SHARED_SIZE.access_cache_capacity);
-    let value = KernelAccessDecision {
-        allow: AccessVector::ALL,
-        audit: AccessVector::NONE,
-        flags: 0,
-        todo_bug: None,
-    };
+    let value =
+        KernelAccessDecision { allow: AccessVector::ALL, audit: AccessVector::NONE, flags: 0 };
 
     let keys: Vec<AccessQueryArgs> = (1..=CACHE_WORKING_SET_SIZE)
         .map(|index| {

@@ -311,7 +311,6 @@ impl PolicyIndex {
             allow: AccessVector::from(kernel_allow),
             audit: AccessVector::from(kernel_audit),
             flags: access_decision.flags,
-            todo_bug: access_decision.todo_bug,
         }
     }
 }

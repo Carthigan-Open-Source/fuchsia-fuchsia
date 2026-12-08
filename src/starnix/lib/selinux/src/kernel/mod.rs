@@ -19,7 +19,6 @@ pub use permissions::*;
 
 use crate::policy::{AccessVector, ClassId, XpermsBitmap};
 use fuchsia_rcu::RcuDroppable;
-use std::num::NonZeroU32;
 
 /// Identifies a specific class by its policy-defined Id, or as a kernel object class enum Id.
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, RcuDroppable)]
@@ -53,18 +52,16 @@ pub struct KernelAccessDecision {
     pub audit: AccessVector,
     /// Flags associated with the access decision (e.g. `SELINUX_AVD_FLAGS_PERMISSIVE`).
     pub flags: u32,
-    /// Bug ID to include in audit logs if denials are permitted via an exception rule.
-    pub todo_bug: Option<NonZeroU32>,
 }
 
 impl KernelAccessDecision {
     /// Access decision that allows all permissions without auditing.
     pub const ALLOW_ALL: Self =
-        Self { allow: AccessVector::ALL, audit: AccessVector::NONE, flags: 0, todo_bug: None };
+        Self { allow: AccessVector::ALL, audit: AccessVector::NONE, flags: 0 };
 
     /// Access decision that denies all permissions and audits all denials.
     pub const DENY_ALL: Self =
-        Self { allow: AccessVector::NONE, audit: AccessVector::ALL, flags: 0, todo_bug: None };
+        Self { allow: AccessVector::NONE, audit: AccessVector::ALL, flags: 0 };
 }
 
 /// Extended permission access decision as seen from the kernel.
@@ -76,27 +73,17 @@ pub(crate) struct KernelXpermsAccessDecision {
     pub audit: XpermsBitmap,
     /// Whether the domain is permissive.
     pub permissive: bool,
-    /// Whether the entry has an associated todo.
-    pub has_todo: bool,
 }
 
 impl KernelXpermsAccessDecision {
     /// Extended permission decision that allows all extended permissions without auditing.
-    pub(crate) const ALLOW_ALL: Self = Self {
-        allow: XpermsBitmap::ALL,
-        audit: XpermsBitmap::NONE,
-        permissive: false,
-        has_todo: false,
-    };
+    pub(crate) const ALLOW_ALL: Self =
+        Self { allow: XpermsBitmap::ALL, audit: XpermsBitmap::NONE, permissive: false };
 
     /// Extended permission decision that denies all extended permissions and audits all denials.
     #[cfg(test)]
-    pub(crate) const DENY_ALL: Self = Self {
-        allow: XpermsBitmap::NONE,
-        audit: XpermsBitmap::ALL,
-        permissive: false,
-        has_todo: false,
-    };
+    pub(crate) const DENY_ALL: Self =
+        Self { allow: XpermsBitmap::NONE, audit: XpermsBitmap::ALL, permissive: false };
 }
 #[cfg(test)]
 mod tests {

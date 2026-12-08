@@ -9,13 +9,9 @@ use crate::{PolicySeqNo, SecurityId};
 use std::cell::Cell;
 use std::sync::atomic::{Ordering, fence};
 
-/// Simple allow decision (allowed, not audited, not permissive, no TODO bug).
-const SIMPLE_ALLOW: PermissionCheckResult = PermissionCheckResult {
-    granted: true,
-    audit: AccessVector::NONE,
-    permissive: false,
-    todo_bug: None,
-};
+/// Simple allow decision (allowed, not audited, not permissive).
+const SIMPLE_ALLOW: PermissionCheckResult =
+    PermissionCheckResult { granted: true, audit: AccessVector::NONE, permissive: false };
 
 /// Sizes for the different caches. These have been experimentally determined.
 ///
@@ -126,10 +122,10 @@ impl XpermCacheKey {
 pub struct PerThreadCache {
     /// Policy version for which this cache is valid.
     policy_seqno: Cell<PolicySeqNo>,
-    /// fd_use cache. Stores "simple allow" decisions (allowed, not audited, not permissive, no TODO bug).
+    /// fd_use cache. Stores "simple allow" decisions (allowed, not audited, not permissive).
     fd_use_cache: [Cell<SidPair>; FD_USE_CACHE_SIZE],
     fd_use_lru: Cell<LruState<FD_USE_CACHE_SIZE>>,
-    /// Access query cache. This only stores "simple" (non-permissive, non-TODO) access decisions.
+    /// Access query cache. This only stores "simple" (non-permissive) access decisions.
     /// Decomposed as a structure-of-array for efficient packing.
     access_cache_sid_idx: [Cell<SidPair>; ACCESS_CACHE_SIZE],
     access_cache_class_idx: [Cell<KernelClass>; ACCESS_CACHE_SIZE],
@@ -324,7 +320,7 @@ impl PerThreadCache {
                     self.access_lru.set(lru);
                 }
                 let (allow, audit) = self.access_cache_result[i].get();
-                return KernelAccessDecision { allow, audit, flags: 0, todo_bug: None };
+                return KernelAccessDecision { allow, audit, flags: 0 };
             }
             sequence >>= 4;
         }
@@ -345,9 +341,9 @@ impl PerThreadCache {
     {
         let result = compute();
 
-        // Only cache decisions that do not have an associated todo bug or flags. This keeps the
-        // cache smaller and focused on the common case.
-        if result.todo_bug.is_none() && result.flags == 0 {
+        // Only cache decisions that do not have flags. This keeps the cache smaller and focused on
+        // the common case.
+        if result.flags == 0 {
             let evicted = lru.evict();
             self.access_lru.set(lru);
             let idx = evicted % ACCESS_CACHE_SIZE;
@@ -413,7 +409,6 @@ mod tests {
                     granted: true,
                     audit: AccessVector::NONE,
                     permissive: false,
-                    todo_bug: None,
                 }
             })
         });
@@ -429,7 +424,6 @@ mod tests {
                     granted: false,
                     audit: AccessVector::NONE,
                     permissive: false,
-                    todo_bug: None,
                 }
             })
         });
@@ -448,19 +442,13 @@ mod tests {
             granted: true,
             audit: AccessVector::NONE,
             permissive: false,
-            todo_bug: None,
         });
 
         // Lookup with policy change count 1: should miss because policy changed.
         let mut compute_called = false;
         let result = cache.lookup_fd_use(PolicySeqNo::OTHER, sid1, sid2, || {
             compute_called = true;
-            PermissionCheckResult {
-                granted: false,
-                audit: AccessVector::NONE,
-                permissive: false,
-                todo_bug: None,
-            }
+            PermissionCheckResult { granted: false, audit: AccessVector::NONE, permissive: false }
         });
         assert!(compute_called);
         assert!(!result.granted);
@@ -481,7 +469,6 @@ mod tests {
                     allow: AccessVector::from(1),
                     audit: AccessVector::NONE,
                     flags: 0,
-                    todo_bug: None,
                 }
             })
         });
@@ -496,41 +483,11 @@ mod tests {
                     allow: AccessVector::NONE,
                     audit: AccessVector::NONE,
                     flags: 0,
-                    todo_bug: None,
                 }
             })
         });
         assert!(!compute_called);
         assert_eq!(result2.allow, AccessVector::from(1));
-    }
-
-    #[test]
-    fn test_access_cache_todo_uncached() {
-        let cache = PerThreadCache::default();
-        let sid1 = SecurityId(1.try_into().unwrap());
-        let sid2 = SecurityId(2.try_into().unwrap());
-        let class = KernelClass::File;
-
-        cache.lookup_access_decision(PolicySeqNo::INITIAL, sid1, sid2, class, || {
-            KernelAccessDecision {
-                allow: AccessVector::from(1),
-                audit: AccessVector::NONE,
-                flags: 0,
-                todo_bug: Some(123.try_into().unwrap()),
-            }
-        });
-
-        let mut compute_called = false;
-        cache.lookup_access_decision(PolicySeqNo::INITIAL, sid1, sid2, class, || {
-            compute_called = true;
-            KernelAccessDecision {
-                allow: AccessVector::NONE,
-                audit: AccessVector::NONE,
-                flags: 0,
-                todo_bug: None,
-            }
-        });
-        assert!(compute_called);
     }
 
     #[test]
@@ -545,19 +502,13 @@ mod tests {
                 allow: AccessVector::from(1),
                 audit: AccessVector::NONE,
                 flags: 1,
-                todo_bug: None,
             }
         });
 
         let mut compute_called = false;
         cache.lookup_access_decision(PolicySeqNo::INITIAL, sid1, sid2, class, || {
             compute_called = true;
-            KernelAccessDecision {
-                allow: AccessVector::NONE,
-                audit: AccessVector::NONE,
-                flags: 0,
-                todo_bug: None,
-            }
+            KernelAccessDecision { allow: AccessVector::NONE, audit: AccessVector::NONE, flags: 0 }
         });
         assert!(compute_called);
     }
@@ -584,7 +535,6 @@ mod tests {
                         granted: true,
                         audit: AccessVector::NONE,
                         permissive: false,
-                        todo_bug: None,
                     }
                 },
             )
@@ -607,7 +557,6 @@ mod tests {
                         granted: false,
                         audit: AccessVector::NONE,
                         permissive: false,
-                        todo_bug: None,
                     }
                 },
             )
@@ -628,19 +577,13 @@ mod tests {
                 allow: AccessVector::from(1),
                 audit: AccessVector::NONE,
                 flags: 0,
-                todo_bug: None,
             }
         });
 
         let mut compute_called = false;
         let result = cache.lookup_access_decision(PolicySeqNo::OTHER, sid1, sid2, class, || {
             compute_called = true;
-            KernelAccessDecision {
-                allow: AccessVector::NONE,
-                audit: AccessVector::NONE,
-                flags: 0,
-                todo_bug: None,
-            }
+            KernelAccessDecision { allow: AccessVector::NONE, audit: AccessVector::NONE, flags: 0 }
         });
         assert!(compute_called);
         assert_eq!(result.allow, AccessVector::NONE);
@@ -664,7 +607,6 @@ mod tests {
                 granted: true,
                 audit: AccessVector::NONE,
                 permissive: false,
-                todo_bug: None,
             },
         );
 
@@ -682,7 +624,6 @@ mod tests {
                     granted: false,
                     audit: AccessVector::NONE,
                     permissive: false,
-                    todo_bug: None,
                 }
             },
         );
@@ -702,12 +643,7 @@ mod tests {
         let mut compute_called = false;
         let result = child.lookup_fd_use(PolicySeqNo::INITIAL, sid1, sid2, || {
             compute_called = true;
-            PermissionCheckResult {
-                granted: false,
-                audit: AccessVector::NONE,
-                permissive: false,
-                todo_bug: None,
-            }
+            PermissionCheckResult { granted: false, audit: AccessVector::NONE, permissive: false }
         });
         assert!(!compute_called);
         assert!(result.granted);
@@ -725,7 +661,6 @@ mod tests {
                 allow: AccessVector::from(3),
                 audit: AccessVector::from(1),
                 flags: 0,
-                todo_bug: None,
             }
         });
 
@@ -733,12 +668,7 @@ mod tests {
         let mut compute_called = false;
         let result = child.lookup_access_decision(PolicySeqNo::INITIAL, sid1, sid2, class, || {
             compute_called = true;
-            KernelAccessDecision {
-                allow: AccessVector::NONE,
-                audit: AccessVector::NONE,
-                flags: 0,
-                todo_bug: None,
-            }
+            KernelAccessDecision { allow: AccessVector::NONE, audit: AccessVector::NONE, flags: 0 }
         });
         assert!(!compute_called);
         assert_eq!(result.allow, AccessVector::from(3));
@@ -777,7 +707,6 @@ mod tests {
                     granted: false,
                     audit: AccessVector::NONE,
                     permissive: false,
-                    todo_bug: None,
                 }
             },
         );
@@ -799,7 +728,6 @@ mod tests {
                 allow: AccessVector::from(1),
                 audit: AccessVector::NONE,
                 flags: 0,
-                todo_bug: None,
             }
         });
         parent.check_xperm(
@@ -823,7 +751,6 @@ mod tests {
                     allow: AccessVector::from(2),
                     audit: AccessVector::NONE,
                     flags: 0,
-                    todo_bug: None,
                 }
             });
             child.check_xperm(
@@ -847,12 +774,7 @@ mod tests {
 
         let access = parent.lookup_access_decision(PolicySeqNo::INITIAL, sid1, sid2, class, || {
             compute_called = true;
-            KernelAccessDecision {
-                allow: AccessVector::NONE,
-                audit: AccessVector::NONE,
-                flags: 0,
-                todo_bug: None,
-            }
+            KernelAccessDecision { allow: AccessVector::NONE, audit: AccessVector::NONE, flags: 0 }
         });
         assert!(!compute_called);
         assert_eq!(access.allow, AccessVector::from(1));
@@ -875,12 +797,7 @@ mod tests {
         let child_only_sid = SecurityId(10.try_into().unwrap());
         parent.lookup_access_decision(PolicySeqNo::INITIAL, sid1, child_only_sid, class, || {
             compute_called = true;
-            KernelAccessDecision {
-                allow: AccessVector::NONE,
-                audit: AccessVector::NONE,
-                flags: 0,
-                todo_bug: None,
-            }
+            KernelAccessDecision { allow: AccessVector::NONE, audit: AccessVector::NONE, flags: 0 }
         });
         assert!(compute_called);
     }
@@ -899,7 +816,6 @@ mod tests {
                 allow: AccessVector::from(1),
                 audit: AccessVector::NONE,
                 flags: 0,
-                todo_bug: None,
             }
         });
         parent.check_xperm(
@@ -918,36 +834,21 @@ mod tests {
         let mut fd_use_computed = false;
         child.lookup_fd_use(PolicySeqNo::OTHER, sid1, sid2, || {
             fd_use_computed = true;
-            PermissionCheckResult {
-                granted: false,
-                audit: AccessVector::NONE,
-                permissive: false,
-                todo_bug: None,
-            }
+            PermissionCheckResult { granted: false, audit: AccessVector::NONE, permissive: false }
         });
         assert!(fd_use_computed);
 
         let mut access_computed = false;
         child.lookup_access_decision(PolicySeqNo::OTHER, sid1, sid2, class, || {
             access_computed = true;
-            KernelAccessDecision {
-                allow: AccessVector::NONE,
-                audit: AccessVector::NONE,
-                flags: 0,
-                todo_bug: None,
-            }
+            KernelAccessDecision { allow: AccessVector::NONE, audit: AccessVector::NONE, flags: 0 }
         });
         assert!(access_computed);
 
         let mut xperm_computed = false;
         child.check_xperm(PolicySeqNo::OTHER, XpermsKind::Ioctl, sid1, sid2, permission, 1, || {
             xperm_computed = true;
-            PermissionCheckResult {
-                granted: false,
-                audit: AccessVector::NONE,
-                permissive: false,
-                todo_bug: None,
-            }
+            PermissionCheckResult { granted: false, audit: AccessVector::NONE, permissive: false }
         });
         assert!(xperm_computed);
     }
@@ -964,7 +865,6 @@ mod tests {
                 allow: AccessVector::from(5),
                 audit: AccessVector::NONE,
                 flags: 0,
-                todo_bug: None,
             }
         });
 
@@ -978,7 +878,6 @@ mod tests {
                         allow: AccessVector::NONE,
                         audit: AccessVector::NONE,
                         flags: 0,
-                        todo_bug: None,
                     }
                 });
             (compute_called, decision.allow)
