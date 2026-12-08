@@ -1103,21 +1103,34 @@ pub(in crate::security) fn fs_node_xattr_skipcap(name: &FsStr) -> bool {
     name == XATTR_NAME_SELINUX.to_bytes()
 }
 
+fn check_fs_node_owner_or_fowner(
+    current_task: &CurrentTask,
+    fs_node: NonPrivateFsNode<'_>,
+) -> Result<(), Errno> {
+    let file_uid = fs_node.info().uid;
+    if current_task.current_creds().fsuid != file_uid {
+        check_task_capable(current_task, CAP_FOWNER)?;
+    }
+    Ok(())
+}
+
 pub(in crate::security) fn check_fs_node_setxattr_access(
-    security_server: &SecurityServer,
+    security_server: Option<&SecurityServer>,
     current_task: &CurrentTask,
     fs_node: NonPrivateFsNode<'_>,
     name: &FsStr,
     value: &[u8],
     _op: XattrOp,
 ) -> Result<(), Errno> {
-    let current_sid = current_task_state(current_task).current_sid;
-
-    // If any xattr other than the SELinux label is being set then require the "setattr" permission.
-    // If the xattr is in the security.* namespace then the calling logic will already have checked
-    // for CAP_SYS_ADMIN; the capability check is also skipped for the SELinux xattr, via the
-    // `fs_node_xattr_skipcap()` check.
+    // If any xattr other than the SELinux label is being set then require the "setattr" permission
+    // when a policy is loaded. If the xattr is in the security.* namespace then the calling logic
+    // will already have checked for CAP_SYS_ADMIN; the capability check is skipped for the SELinux
+    // xattr via `fs_node_xattr_skipcap()`.
     if name != XATTR_NAME_SELINUX.to_bytes() {
+        let Some(security_server) = security_server else {
+            return Ok(());
+        };
+        let current_sid = current_task_state(current_task).current_sid;
         return has_fs_node_permissions(
             &build_permission_check(current_task, security_server),
             current_task,
@@ -1128,21 +1141,23 @@ pub(in crate::security) fn check_fs_node_setxattr_access(
         );
     }
 
-    // The "security.selinux" attribute is being modified. If re-labeling is not supported by the
-    // filesystem/labeling scheme then report as such.
+    // When no policy is loaded or the filesystem has no security label yet, modifying
+    // "security.selinux" still requires file ownership or CAP_FOWNER (because
+    // `fs_node_xattr_skipcap()` skips the generic CAP_SYS_ADMIN check).
     let fs = fs_node.fs();
-    let Some(fs_label) = fs.security_state.state.label() else {
-        return Ok(());
+    let Some((security_server, fs_label)) = security_server.zip(fs.security_state.state.label())
+    else {
+        return check_fs_node_owner_or_fowner(current_task, fs_node);
     };
+
+    // The "security.selinux" attribute is being modified with a policy loaded. If re-labeling is
+    // not supported by the filesystem/labeling scheme then report as such.
     if !fs.security_state.state.supports_relabel() {
         return error!(ENOTSUP);
     }
 
     // Check whether the caller "owns" the file, or has the CAP_FOWNER capability.
-    let file_uid = fs_node.info().uid;
-    if current_task.current_creds().uid != file_uid {
-        check_task_capable(current_task, CAP_FOWNER)?;
-    }
+    check_fs_node_owner_or_fowner(current_task, fs_node)?;
 
     // TODO: https://fxbug.dev/367585803 - Lock the `fs_node` security label here, and return a
     // guard from this hook, for the caller to hold until after setxattr/setsecurity, to ensure
@@ -1352,12 +1367,14 @@ mod tests {
     };
     use super::*;
     use crate::fs::fuchsia::{create_file_from_handle, create_fuchsia_pipe, new_remote_file};
+    use crate::fs::tmpfs::TmpFs;
     use crate::mm::PAGE_SIZE;
     use crate::testing::spawn_kernel_and_run;
     use crate::vfs::{FsNode, XattrOp};
     use bstr::BStr;
     use fidl_fuchsia_io as fio;
     use selinux::SocketClass;
+    use starnix_uapi::auth::Capabilities;
     use starnix_uapi::errno;
     use starnix_uapi::open_flags::OpenFlags;
 
@@ -1821,7 +1838,7 @@ mod tests {
             // passing `relabelfrom`.
             assert_eq!(
                 check_fs_node_setxattr_access(
-                    &security_server,
+                    Some(&security_server),
                     current_task,
                     node,
                     XATTR_NAME_SELINUX.to_bytes().into(),
@@ -1842,7 +1859,7 @@ mod tests {
             let entries_before = security_server.sid_table_hash_stats().entries;
             assert_eq!(
                 check_fs_node_setxattr_access(
-                    &security_server,
+                    Some(&security_server),
                     current_task,
                     node,
                     XATTR_NAME_SELINUX.to_bytes().into(),
@@ -1858,6 +1875,44 @@ mod tests {
                 .security_context_to_sid(UNALLOCATED_VALID_CONTEXT.into())
                 .expect("unallocated test context should be valid");
             assert_eq!(security_server.sid_table_hash_stats().entries, entries_before + 1);
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn check_fs_node_setxattr_selinux_unlabeled_fs_with_policy() {
+        spawn_kernel_with_selinux_hooks_test_policy_and_run(|current_task, security_server| {
+            // Run in permissive mode so the minimal hooks test policy does not block `fowner`
+            // capability checks while exercising the unlabeled-filesystem owner/CAP_FOWNER path.
+            security_server.set_enforcing(false);
+
+            let unlabeled_fs = TmpFs::new_fs(current_task.kernel());
+            assert!(unlabeled_fs.security_state.state.label().is_none());
+
+            let node = NonPrivateFsNode::new(&unlabeled_fs.root().node).unwrap();
+            let check_setxattr = |uid: u32, fsuid: u32, cap_effective| {
+                let mut creds = Credentials::clone(&current_task.current_creds());
+                creds.uid = uid;
+                creds.euid = uid;
+                creds.saved_uid = uid;
+                creds.fsuid = fsuid;
+                creds.cap_effective = cap_effective;
+                current_task.override_creds(creds.into(), || {
+                    check_fs_node_setxattr_access(
+                        Some(security_server),
+                        current_task,
+                        node,
+                        XATTR_NAME_SELINUX.to_bytes().into(),
+                        VALID_SECURITY_CONTEXT,
+                        XattrOp::Set,
+                    )
+                })
+            };
+
+            assert_eq!(check_setxattr(1, 1, Capabilities::empty()), error!(EPERM));
+            assert_eq!(check_setxattr(1, 1, CAP_FOWNER), Ok(()));
+            assert_eq!(check_setxattr(1, 0, Capabilities::empty()), Ok(()));
+            assert_eq!(check_setxattr(0, 1, Capabilities::empty()), error!(EPERM));
         })
         .await;
     }

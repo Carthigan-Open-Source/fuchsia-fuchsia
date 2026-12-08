@@ -3143,6 +3143,12 @@
             ]
         },
         {
+            "name": "XattrTest.SetSelinuxNonOwnerWithCapFownerRequiresPolicyPermission",
+            "audit_expectations": [
+                "avc:  denied  { fowner } for capability=3  scontext=test_u:test_r:test_xattr_access_relabel_t:s0 tcontext=test_u:test_r:test_xattr_access_relabel_t:s0 tclass=capability permissive=0"
+            ]
+        },
+        {
             "name": "XattrTest.SetTrustedAndSecurityXattrRequiresCapSysAdminAndSetAttr",
             "audit_expectations": [
                 "avc:  denied  { setattr } for name=\"proc_test_file_Q5ZsCu\" dev=\"tmpfs\" ino=2 scontext=test_u:test_r:test_xattr_access_capsysadmin_nosetgetattr_t:s0 tcontext=test_u:object_r:test_xattr_access_file_t:s0 tclass=file permissive=0",
@@ -3165,6 +3171,13 @@
             "audit_expectations": [
                 "avc:  denied  { write } for name=\"proc_test_file_aFfZIv\" dev=\"tmpfs\" ino=5 scontext=test_u:test_r:test_xattr_access_user_nowrite_t:s0 tcontext=test_u:object_r:test_xattr_access_file_t:s0 tclass=file permissive=0",
                 "avc:  denied  { setattr } for name=\"proc_test_file_aFfZIv\" dev=\"tmpfs\" ino=5 scontext=test_u:test_r:test_xattr_access_user_nosetattr_t:s0 tcontext=test_u:object_r:test_xattr_access_file_t:s0 tclass=file permissive=0"
+            ]
+        },
+        {
+            "name": "XattrTest.SetUserStickyDirRequiresCapFownerBeforeDirWrite",
+            "audit_expectations": [
+                "avc:  denied  { fowner } for capability=3  scontext=test_u:test_r:test_xattr_access_user_t:s0 tcontext=test_u:test_r:test_xattr_access_user_t:s0 tclass=capability permissive=0",
+                "avc:  denied  { fowner } for capability=3  scontext=test_u:test_r:test_xattr_access_user_t:s0 tcontext=test_u:test_r:test_xattr_access_user_t:s0 tclass=capability permissive=0"
             ]
         },
         {

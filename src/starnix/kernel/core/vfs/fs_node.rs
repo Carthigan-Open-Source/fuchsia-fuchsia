@@ -2794,15 +2794,20 @@ impl FsNode {
         // man xattr(7) describes the different access checks applied to each extended attribute
         // namespace.
         if name.starts_with(XATTR_USER_PREFIX.to_bytes()) {
-            {
+            let (mode, uid) = {
                 let info = self.info();
-                if !info.mode.is_reg() && !info.mode.is_dir() {
-                    return Err(enodata_if_read(errno!(EPERM)));
-                }
+                (info.mode, info.uid)
+            };
+            if !mode.is_reg() && !mode.is_dir() {
+                return Err(enodata_if_read(errno!(EPERM)));
             }
-
-            // TODO: https://fxbug.dev/460734830 - Perform capability check(s) if file has sticky
-            // bit set.
+            if access == Access::WRITE
+                && mode.is_dir()
+                && mode.contains(FileMode::ISVTX)
+                && current_task.current_creds().fsuid != uid
+            {
+                security::check_task_capable(current_task, CAP_FOWNER)?;
+            }
 
             self.check_access(
                 current_task,

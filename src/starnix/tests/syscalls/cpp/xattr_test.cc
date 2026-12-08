@@ -4,6 +4,7 @@
 
 #include <endian.h>
 #include <fcntl.h>
+#include <sys/fsuid.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
@@ -13,6 +14,7 @@
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -147,28 +149,53 @@ TEST_F(XattrTest, SecuritySelinuxRequiresCapSysAdminWhenSelinuxDisabled) {
 
   constexpr char kSelinuxAttr[] = "security.selinux";
   constexpr char kVal[] = "u:object_r:unlabeled:s0";
+  const bool can_test_cap_fowner =
+      test_helper::IsStarnix() || test_helper::HasCapabilityEffective(CAP_FOWNER);
 
-  // Without CAP_SYS_ADMIN, setting security.selinux must fail with EPERM.
+  // Without CAP_SYS_ADMIN, setting security.selinux must fail with EPERM even for the file owner
+  // holding CAP_FOWNER.
   test_helper::ForkHelper helper;
-  helper.RunInForkedProcess([this, kSelinuxAttr, kVal] {
-    test_helper::UnsetCapabilityEffective(CAP_SYS_ADMIN);
-    EXPECT_THAT(setxattr(path().c_str(), kSelinuxAttr, kVal, sizeof(kVal), 0),
-                SyscallFailsWithErrno(EPERM));
-    EXPECT_THAT(fsetxattr(fd(), kSelinuxAttr, kVal, sizeof(kVal), 0), SyscallFailsWithErrno(EPERM));
-    EXPECT_THAT(lsetxattr(path().c_str(), kSelinuxAttr, kVal, sizeof(kVal), 0),
-                SyscallFailsWithErrno(EPERM));
-  });
-  EXPECT_TRUE(helper.WaitForChildren());
+  if (can_test_cap_fowner) {
+    helper.RunInForkedProcess([this, kSelinuxAttr, kVal] {
+      test_helper::UnsetCapabilityEffective(CAP_SYS_ADMIN);
+      ASSERT_TRUE(test_helper::HasCapabilityEffective(CAP_FOWNER));
+      EXPECT_THAT(setxattr(path().c_str(), kSelinuxAttr, kVal, sizeof(kVal), 0),
+                  SyscallFailsWithErrno(EPERM));
+      EXPECT_THAT(fsetxattr(fd(), kSelinuxAttr, kVal, sizeof(kVal), 0),
+                  SyscallFailsWithErrno(EPERM));
+      EXPECT_THAT(lsetxattr(path().c_str(), kSelinuxAttr, kVal, sizeof(kVal), 0),
+                  SyscallFailsWithErrno(EPERM));
+    });
+    EXPECT_TRUE(helper.WaitForChildren());
+  }
 
   // With CAP_SYS_ADMIN, setting security.selinux succeeds.
   ASSERT_THAT(setxattr(path().c_str(), kSelinuxAttr, kVal, sizeof(kVal), 0), SyscallSucceeds());
 
-  // Without CAP_SYS_ADMIN, removing security.selinux must fail with EPERM.
-  helper.RunInForkedProcess([this, kSelinuxAttr] {
-    test_helper::UnsetCapabilityEffective(CAP_SYS_ADMIN);
-    EXPECT_THAT(removexattr(path().c_str(), kSelinuxAttr), SyscallFailsWithErrno(EPERM));
+  // Reading security.selinux succeeds for an unprivileged non-owner without CAP_FOWNER or
+  // CAP_SYS_ADMIN.
+  helper.RunInForkedProcess([this, kSelinuxAttr, kVal] {
+    ASSERT_THAT(chdir(dir().c_str()), SyscallSucceeds());
+    ASSERT_TRUE(test_helper::SwitchToUnprivilegedUser(1, 1, /*keep_caps=*/false));
+    ASSERT_FALSE(test_helper::HasCapabilityEffective(CAP_FOWNER));
+    ASSERT_FALSE(test_helper::HasCapabilityEffective(CAP_SYS_ADMIN));
+    char buf[64]{};
+    EXPECT_THAT(getxattr("xattr_test_file", kSelinuxAttr, buf, sizeof(buf)),
+                SyscallSucceedsWithValue(static_cast<ssize_t>(sizeof(kVal))));
+    EXPECT_EQ(std::string_view(kVal), buf);
   });
   EXPECT_TRUE(helper.WaitForChildren());
+
+  // Without CAP_SYS_ADMIN, removing security.selinux must fail with EPERM even for the file owner
+  // holding CAP_FOWNER.
+  if (can_test_cap_fowner) {
+    helper.RunInForkedProcess([this, kSelinuxAttr] {
+      test_helper::UnsetCapabilityEffective(CAP_SYS_ADMIN);
+      ASSERT_TRUE(test_helper::HasCapabilityEffective(CAP_FOWNER));
+      EXPECT_THAT(removexattr(path().c_str(), kSelinuxAttr), SyscallFailsWithErrno(EPERM));
+    });
+    EXPECT_TRUE(helper.WaitForChildren());
+  }
 
   // With CAP_SYS_ADMIN, removing security.selinux succeeds.
   EXPECT_THAT(removexattr(path().c_str(), kSelinuxAttr), SyscallSucceeds());
@@ -185,6 +212,145 @@ void ExpectSetAndRemoveFailWithErrno(int fd, const std::string& path, const char
   EXPECT_THAT(removexattr(path.c_str(), name), SyscallFailsWithErrno(expected_errno));
   EXPECT_THAT(fremovexattr(fd, name), SyscallFailsWithErrno(expected_errno));
   EXPECT_THAT(lremovexattr(path.c_str(), name), SyscallFailsWithErrno(expected_errno));
+}
+
+TEST_F(XattrTest, NonSelinuxPrivilegedXattrsDoNotAcceptCapFowner) {
+  const bool can_test_cap_fowner =
+      test_helper::IsStarnix() || test_helper::HasCapabilityEffective(CAP_FOWNER);
+  const bool can_test_cap_setfcap =
+      test_helper::IsStarnix() || test_helper::HasCapabilityEffective(CAP_SETFCAP);
+  if (!can_test_cap_fowner) {
+    GTEST_SKIP() << "Requires CAP_FOWNER.";
+  }
+
+  constexpr char kSecurityAttr[] = "security.test";
+  constexpr char kTrustedAttr[] = "trusted.test";
+  constexpr char kCapabilityAttr[] = "security.capability";
+  constexpr char kVal[] = "value";
+
+  ASSERT_THAT(setxattr(path().c_str(), kSecurityAttr, kVal, sizeof(kVal), 0), SyscallSucceeds());
+  ASSERT_THAT(setxattr(path().c_str(), kTrustedAttr, kVal, sizeof(kVal), 0), SyscallSucceeds());
+
+  test_helper::ForkHelper helper;
+  // File owner with CAP_FOWNER (but without CAP_SYS_ADMIN) cannot modify security.* or access
+  // trusted.*.
+  helper.RunInForkedProcess([this, kSecurityAttr, kTrustedAttr, kVal] {
+    test_helper::UnsetCapabilityEffective(CAP_SYS_ADMIN);
+    ASSERT_TRUE(test_helper::HasCapabilityEffective(CAP_FOWNER));
+    EXPECT_THAT(setxattr(path().c_str(), kSecurityAttr, kVal, sizeof(kVal), 0),
+                SyscallFailsWithErrno(EPERM));
+    EXPECT_THAT(removexattr(path().c_str(), kSecurityAttr), SyscallFailsWithErrno(EPERM));
+    EXPECT_THAT(setxattr(path().c_str(), kTrustedAttr, kVal, sizeof(kVal), 0),
+                SyscallFailsWithErrno(EPERM));
+    EXPECT_THAT(removexattr(path().c_str(), kTrustedAttr), SyscallFailsWithErrno(EPERM));
+    char buf[64]{};
+    EXPECT_THAT(getxattr(path().c_str(), kTrustedAttr, buf, sizeof(buf)),
+                SyscallFailsWithErrno(ENODATA));
+  });
+  if (can_test_cap_setfcap) {
+    ASSERT_THAT(test_helper::SetFileCapabilitiesV2(path(), 1ULL << CAP_NET_RAW), SyscallSucceeds());
+    // File owner with CAP_FOWNER (but without CAP_SETFCAP) cannot modify or remove
+    // security.capability.
+    helper.RunInForkedProcess([this, kCapabilityAttr] {
+      test_helper::UnsetCapabilityEffective(CAP_SETFCAP);
+      ASSERT_TRUE(test_helper::HasCapabilityEffective(CAP_FOWNER));
+      EXPECT_THAT(test_helper::SetFileCapabilitiesV2(path(), 1ULL << CAP_NET_RAW),
+                  SyscallFailsWithErrno(EPERM));
+      EXPECT_THAT(removexattr(path().c_str(), kCapabilityAttr), SyscallFailsWithErrno(EPERM));
+    });
+  }
+  EXPECT_TRUE(helper.WaitForChildren());
+}
+
+TEST_F(XattrTest, UserXattrOnStickyDirRequiresOwnerOrCapFowner) {
+  constexpr char kVal[] = "sticky_val";
+  const std::string sticky_dir = dir() + "/sticky_dir";
+  const std::string user_sticky_dir = dir() + "/user_sticky_dir";
+  const std::string non_writable_sticky_dir = dir() + "/non_writable_sticky_dir";
+
+  ASSERT_THAT(mkdir(sticky_dir.c_str(), 0777), SyscallSucceeds());
+  ASSERT_THAT(chmod(sticky_dir.c_str(), 01777), SyscallSucceeds());
+  ASSERT_THAT(setxattr(sticky_dir.c_str(), kAttrName, kVal, sizeof(kVal), 0), SyscallSucceeds());
+
+  ASSERT_THAT(mkdir(user_sticky_dir.c_str(), 0777), SyscallSucceeds());
+  ASSERT_THAT(chown(user_sticky_dir.c_str(), 1, 1), SyscallSucceeds());
+  ASSERT_THAT(chmod(user_sticky_dir.c_str(), 01777), SyscallSucceeds());
+
+  ASSERT_THAT(mkdir(non_writable_sticky_dir.c_str(), 0777), SyscallSucceeds());
+  ASSERT_THAT(chmod(non_writable_sticky_dir.c_str(), 01755), SyscallSucceeds());
+  ASSERT_THAT(setxattr(non_writable_sticky_dir.c_str(), kAttrName, kVal, sizeof(kVal), 0),
+              SyscallSucceeds());
+
+  // Control: sticky bit on a regular file does not restrict user.* xattr writes.
+  ASSERT_THAT(fchmod(fd(), 01666), SyscallSucceeds());
+
+  test_helper::ForkHelper helper;
+  // Non-owner without CAP_FOWNER can read, but cannot set or remove user.* on a sticky directory;
+  // setting/removing user.* on a sticky regular file still succeeds.
+  helper.RunInForkedProcess([this, kVal] {
+    ASSERT_THAT(chdir(dir().c_str()), SyscallSucceeds());
+    ASSERT_TRUE(test_helper::SwitchToUnprivilegedUser(1, 1, /*keep_caps=*/false));
+    ASSERT_FALSE(test_helper::HasCapabilityEffective(CAP_FOWNER));
+
+    char buf[64]{};
+    EXPECT_THAT(getxattr("sticky_dir", kAttrName, buf, sizeof(buf)),
+                SyscallSucceedsWithValue(static_cast<ssize_t>(sizeof(kVal))));
+    EXPECT_EQ(std::string_view(kVal), buf);
+    EXPECT_THAT(setxattr("sticky_dir", kAttrName, kVal, sizeof(kVal), 0),
+                SyscallFailsWithErrno(EPERM));
+    EXPECT_THAT(removexattr("sticky_dir", kAttrName), SyscallFailsWithErrno(EPERM));
+    EXPECT_THAT(setxattr("non_writable_sticky_dir", kAttrName, kVal, sizeof(kVal), 0),
+                SyscallFailsWithErrno(EPERM));
+    EXPECT_THAT(removexattr("non_writable_sticky_dir", kAttrName), SyscallFailsWithErrno(EPERM));
+
+    EXPECT_THAT(setxattr("xattr_test_file", kAttrName, kVal, sizeof(kVal), 0), SyscallSucceeds());
+    EXPECT_THAT(removexattr("xattr_test_file", kAttrName), SyscallSucceeds());
+  });
+  EXPECT_TRUE(helper.WaitForChildren());
+
+  // Ownership check uses `fsuid` rather than real `uid`.
+  helper.RunInForkedProcess([this, kVal] {
+    ASSERT_THAT(chdir(dir().c_str()), SyscallSucceeds());
+    ASSERT_EQ(setfsuid(1), 0);
+    ASSERT_EQ(setfsuid(-1), 1);
+    ASSERT_FALSE(test_helper::HasCapabilityEffective(CAP_FOWNER));
+
+    EXPECT_THAT(setxattr("sticky_dir", kAttrName, kVal, sizeof(kVal), 0),
+                SyscallFailsWithErrno(EPERM));
+    EXPECT_THAT(removexattr("sticky_dir", kAttrName), SyscallFailsWithErrno(EPERM));
+    EXPECT_THAT(setxattr("user_sticky_dir", kAttrName, kVal, sizeof(kVal), 0), SyscallSucceeds());
+    EXPECT_THAT(removexattr("user_sticky_dir", kAttrName), SyscallSucceeds());
+  });
+  EXPECT_TRUE(helper.WaitForChildren());
+
+  // Non-owner with CAP_DAC_OVERRIDE (without CAP_FOWNER) still cannot bypass the sticky check.
+  helper.RunInForkedProcess([this, kVal] {
+    ASSERT_THAT(chdir(dir().c_str()), SyscallSucceeds());
+    ASSERT_TRUE(test_helper::SwitchToUnprivilegedUser(1, 1, /*keep_caps=*/true));
+    test_helper::SetCapabilityEffective(CAP_DAC_OVERRIDE);
+    ASSERT_FALSE(test_helper::HasCapabilityEffective(CAP_FOWNER));
+
+    EXPECT_THAT(setxattr("sticky_dir", kAttrName, kVal, sizeof(kVal), 0),
+                SyscallFailsWithErrno(EPERM));
+    EXPECT_THAT(removexattr("sticky_dir", kAttrName), SyscallFailsWithErrno(EPERM));
+  });
+  EXPECT_TRUE(helper.WaitForChildren());
+
+  // Non-owner with only CAP_FOWNER (without CAP_DAC_OVERRIDE) can set and remove user.* on a
+  // world-writable sticky directory, but cannot bypass missing write DAC permission on 01755.
+  helper.RunInForkedProcess([this, kVal] {
+    ASSERT_THAT(chdir(dir().c_str()), SyscallSucceeds());
+    ASSERT_TRUE(test_helper::SwitchToUnprivilegedUser(1, 1, /*keep_caps=*/true));
+    test_helper::SetCapabilityEffective(CAP_FOWNER);
+    ASSERT_FALSE(test_helper::HasCapabilityEffective(CAP_DAC_OVERRIDE));
+
+    EXPECT_THAT(setxattr("sticky_dir", kAttrName, kVal, sizeof(kVal), 0), SyscallSucceeds());
+    EXPECT_THAT(removexattr("sticky_dir", kAttrName), SyscallSucceeds());
+    EXPECT_THAT(setxattr("non_writable_sticky_dir", kAttrName, kVal, sizeof(kVal), 0),
+                SyscallFailsWithErrno(EACCES));
+    EXPECT_THAT(removexattr("non_writable_sticky_dir", kAttrName), SyscallFailsWithErrno(EACCES));
+  });
+  EXPECT_TRUE(helper.WaitForChildren());
 }
 
 void ExpectAllXattrOpsFailWithErrno(int fd, const std::string& path, const char* name,

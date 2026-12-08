@@ -2193,16 +2193,20 @@ pub fn check_fs_node_setxattr_access(
         return Ok(());
     };
     common_cap::fs_node_setxattr(current_task, fs_node, name, value, op)?;
-    if_selinux_else_default_ok(current_task, |security_server| {
-        selinux_hooks::fs_node::check_fs_node_setxattr_access(
+    // Invoke the SELinux hook whenever SELinux is enabled (even before policy load), because
+    // `fs_node_xattr_skipcap()` already skipped `CAP_SYS_ADMIN` for `security.selinux`.
+    if let Some(state) = &current_task.kernel().security_state.state {
+        let security_server = state.has_policy().then_some(&state.server);
+        return selinux_hooks::fs_node::check_fs_node_setxattr_access(
             security_server,
             current_task,
             fs_node,
             name,
             value,
             op,
-        )
-    })
+        );
+    }
+    Ok(())
 }
 
 /// Corresponds to the `inode_getxattr()` LSM hook.
@@ -2635,7 +2639,7 @@ mod tests {
     use linux_uapi::{XATTR_NAME_CAPS, XATTR_NAME_SELINUX};
     use selinux::InitialSid;
     use starnix_uapi::auth::{
-        CAP_NET_RAW, CAP_SETPCAP, CAP_SYS_ADMIN, CAP_SYS_PTRACE, PTRACE_MODE_ATTACH,
+        CAP_FOWNER, CAP_NET_RAW, CAP_SETPCAP, CAP_SYS_ADMIN, CAP_SYS_PTRACE, PTRACE_MODE_ATTACH,
         PTRACE_MODE_ATTACH_REALCREDS, PTRACE_MODE_NOAUDIT, PTRACE_MODE_READ_FSCREDS,
     };
     use starnix_uapi::file_mode::mode;
@@ -3156,6 +3160,7 @@ mod tests {
 
             let mut creds = Credentials::clone(&current_task.current_creds());
             creds.cap_effective &= !CAP_SYS_ADMIN;
+            assert!(creds.cap_effective.contains(CAP_FOWNER));
             current_task.set_creds(creds);
 
             assert_eq!(
@@ -3184,6 +3189,7 @@ mod tests {
 
             let mut creds = Credentials::clone(&current_task.current_creds());
             creds.cap_effective &= !CAP_SYS_ADMIN;
+            assert!(creds.cap_effective.contains(CAP_FOWNER));
             current_task.set_creds(creds);
 
             assert_eq!(
@@ -3200,6 +3206,36 @@ mod tests {
                 node.remove_xattr(current_task, mount, XATTR_NAME_SELINUX.to_bytes().into()),
                 Ok(())
             );
+
+            // Without policy loaded, non-owner `set_xattr` requires `CAP_FOWNER`.
+            let mut creds = Credentials::clone(&current_task.current_creds());
+            creds.fsuid = 1;
+            creds.cap_effective &= !CAP_FOWNER;
+            current_task.set_creds(creds);
+            assert_eq!(
+                node.set_xattr(
+                    current_task,
+                    mount,
+                    XATTR_NAME_SELINUX.to_bytes().into(),
+                    VALID_SECURITY_CONTEXT.into(),
+                    XattrOp::Set,
+                ),
+                error!(EPERM)
+            );
+
+            let mut creds = Credentials::clone(&current_task.current_creds());
+            creds.cap_effective |= CAP_FOWNER;
+            current_task.set_creds(creds);
+            assert_eq!(
+                node.set_xattr(
+                    current_task,
+                    mount,
+                    XATTR_NAME_SELINUX.to_bytes().into(),
+                    VALID_SECURITY_CONTEXT.into(),
+                    XattrOp::Set,
+                ),
+                Ok(())
+            );
         })
         .await;
 
@@ -3212,6 +3248,7 @@ mod tests {
 
             let mut creds = Credentials::clone(&current_task.current_creds());
             creds.cap_effective &= !CAP_SYS_ADMIN;
+            assert!(creds.cap_effective.contains(CAP_FOWNER));
             current_task.set_creds(creds);
 
             assert_eq!(

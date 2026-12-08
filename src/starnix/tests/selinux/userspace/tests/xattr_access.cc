@@ -3,6 +3,9 @@
 // found in the LICENSE file.
 
 #include <endian.h>
+#include <sys/fsuid.h>
+#include <sys/prctl.h>
+#include <sys/stat.h>
 #include <sys/xattr.h>
 #include <unistd.h>
 
@@ -347,6 +350,89 @@ TEST(XattrTest, SetSelinuxNonOwnerFailsWithoutCapFOwner) {
 
     EXPECT_THAT(SetXattr(file.name(), kSelinuxAttrName, kTestFileNewLabel),
                 SyscallFailsWithErrno(EPERM));
+  }));
+}
+
+TEST(XattrTest, SetSelinuxNonOwnerWithCapFownerRequiresPolicyPermission) {
+  auto enforcing = ScopedEnforcement::SetEnforcing();
+
+  auto check_relabel_as = [](const char* context, auto&& matcher) {
+    auto file = ScopedTempFDWithLabel(kTestFileLabel);
+    EXPECT_TRUE(RunSubprocessAs(context, [&]() {
+      SAFE_SYSCALL(prctl(PR_SET_KEEPCAPS, 1, 0, 0, 0));
+      SAFE_SYSCALL(setuid(1));
+      test_helper::SetCapabilityEffective(CAP_FOWNER);
+      ASSERT_TRUE(test_helper::HasCapabilityEffective(CAP_FOWNER));
+
+      EXPECT_THAT(SetXattr(file.name(), kSelinuxAttrName, kTestFileNewLabel), matcher);
+    }));
+  };
+
+  // Retained CAP_FOWNER is denied by SELinux when `capability { fowner }` is not granted.
+  check_relabel_as("test_u:test_r:test_xattr_access_relabel_t:s0", SyscallFailsWithErrno(EPERM));
+
+  // Retained CAP_FOWNER succeeds when SELinux grants `capability { fowner }`.
+  check_relabel_as("test_u:test_r:test_xattr_access_relabel_capfowner_t:s0", SyscallSucceeds());
+}
+
+TEST(XattrTest, SetUserStickyDirRequiresCapFownerBeforeDirWrite) {
+  auto sticky_dir = ScopedTempDirWithLabel(kTestFileLabel);
+  ASSERT_THAT(chmod(sticky_dir.path().c_str(), 01777), SyscallSucceeds());
+  ASSERT_THAT(SetXattr(sticky_dir.path(), kTestUserAttrName, kTestAttrValue), SyscallSucceeds());
+
+  auto enforcing = ScopedEnforcement::SetEnforcing();
+
+  // Sticky-dir ownership/CAP_FOWNER check runs before SELinux `dir { write }`, failing with EPERM
+  // rather than EACCES.
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_xattr_access_user_nowrite_t:s0", [&]() {
+    SAFE_SYSCALL(setuid(1));
+
+    EXPECT_THAT(SetXattr(sticky_dir.path(), kTestUserAttrName, kTestAttrValue),
+                SyscallFailsWithErrno(EPERM));
+    EXPECT_THAT(removexattr(sticky_dir.path().c_str(), kTestUserAttrName),
+                SyscallFailsWithErrno(EPERM));
+  }));
+
+  auto check_sticky_dir_with_cap_fowner = [&](const char* context, auto&& matcher) {
+    EXPECT_TRUE(RunSubprocessAs(context, [&]() {
+      SAFE_SYSCALL(prctl(PR_SET_KEEPCAPS, 1, 0, 0, 0));
+      SAFE_SYSCALL(setuid(1));
+      test_helper::SetCapabilityEffective(CAP_FOWNER);
+      ASSERT_TRUE(test_helper::HasCapabilityEffective(CAP_FOWNER));
+
+      EXPECT_THAT(SetXattr(sticky_dir.path(), kTestUserAttrName, kTestAttrValue), matcher);
+      EXPECT_THAT(removexattr(sticky_dir.path().c_str(), kTestUserAttrName), matcher);
+    }));
+  };
+
+  // Retained CAP_FOWNER is denied by SELinux when `capability { fowner }` is not granted.
+  check_sticky_dir_with_cap_fowner("test_u:test_r:test_xattr_access_user_t:s0",
+                                   SyscallFailsWithErrno(EPERM));
+
+  // Retained CAP_FOWNER succeeds when SELinux grants both `capability { fowner }` and `:dir`
+  // permissions.
+  check_sticky_dir_with_cap_fowner("test_u:test_r:test_xattr_access_user_capfowner_t:s0",
+                                   SyscallSucceeds());
+}
+
+TEST(XattrTest, SetSelinuxOwnershipChecksFsuid) {
+  auto root_file = ScopedTempFDWithLabel(kTestFileLabel);
+  auto user_file = ScopedTempFDWithLabel(kTestFileLabel);
+  ASSERT_THAT(fchown(user_file.fd(), 1, 1), SyscallSucceeds());
+
+  auto enforcing = ScopedEnforcement::SetEnforcing();
+
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_xattr_access_relabel_t:s0", [&]() {
+    ASSERT_EQ(setfsuid(1), 0);
+    ASSERT_EQ(setfsuid(-1), 1);
+    ASSERT_FALSE(test_helper::HasCapabilityEffective(CAP_FOWNER));
+
+    // Real UID matches `root_file` owner, but `fsuid` does not.
+    EXPECT_THAT(SetXattr(root_file.name(), kSelinuxAttrName, kTestFileNewLabel),
+                SyscallFailsWithErrno(EPERM));
+
+    // Real UID does not match `user_file` owner, but `fsuid` does.
+    EXPECT_THAT(SetXattr(user_file.name(), kSelinuxAttrName, kTestFileNewLabel), SyscallSucceeds());
   }));
 }
 

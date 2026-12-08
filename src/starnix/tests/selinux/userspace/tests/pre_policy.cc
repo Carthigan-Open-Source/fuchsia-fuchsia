@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 #include <fcntl.h>
+#include <sys/fsuid.h>
 #include <sys/mount.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
@@ -12,6 +13,7 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -35,7 +37,9 @@ constexpr char kTestFileWithXattr[] = "/tmp/test-file-with-xattr";
 constexpr char kTestFileWithInvalidXattr[] = "/tmp/test-file-with-invalid-xattr";
 
 constexpr char kSelinuxAttrName[] = "security.selinux";
+constexpr char kCapabilityAttrName[] = "security.capability";
 constexpr char kTestSecurityAttrName[] = "security.test";
+constexpr char kTestTrustedAttrName[] = "trusted.test";
 constexpr char kTestAttrValue[] = "test_value";
 constexpr char kTestXattrFileLabel[] = "test_u:object_r:test_xattr_access_file_t:s0";
 
@@ -61,6 +65,9 @@ std::map<std::string, fit::result<int>> g_pre_policy_mount_results;
 std::optional<PrePolicyProcAttrs> g_pre_policy_procattrs;
 std::vector<std::pair<int, fit::result<int, std::string>>> g_pre_policy_peersec;
 std::optional<bool> g_pre_policy_skipcap_passed;
+std::optional<bool> g_pre_policy_selinux_owner_or_fowner_passed;
+std::optional<bool> g_pre_policy_unprivileged_get_remove_selinux_passed;
+std::optional<bool> g_pre_policy_non_selinux_rejects_fowner_passed;
 
 int SetXattr(const std::string& path, const char* name, const std::string& value) {
   return setxattr(path.c_str(), name, value.c_str(), value.size() + 1, 0);
@@ -142,6 +149,7 @@ extern void DoPrePolicyLoadWork() {
     test_helper::ForkHelper helper;
     helper.RunInForkedProcess([&] {
       test_helper::UnsetCapabilityEffective(CAP_SYS_ADMIN);
+      ASSERT_TRUE(test_helper::HasCapabilityEffective(CAP_FOWNER));
       EXPECT_THAT(SetXattr(file.name(), kSelinuxAttrName, kTestXattrFileLabel), SyscallSucceeds());
       EXPECT_THAT(fsetxattr(file.fd(), kSelinuxAttrName, kTestXattrFileLabel,
                             sizeof(kTestXattrFileLabel), 0),
@@ -156,6 +164,106 @@ extern void DoPrePolicyLoadWork() {
                   SyscallFailsWithErrno(EPERM));
     });
     g_pre_policy_skipcap_passed = helper.WaitForChildren();
+  }
+
+  // 8. Verify that setting `security.selinux` before policy load enforces file ownership (by
+  // `fsuid`) or `CAP_FOWNER`, without requiring `CAP_SYS_ADMIN`.
+  {
+    test_helper::ScopedTempFD root_file;
+    test_helper::ScopedTempFD user_file;
+    ASSERT_THAT(fchown(user_file.fd(), 1, 1), SyscallSucceeds());
+
+    test_helper::ForkHelper helper;
+    // Non-owner without CAP_FOWNER or CAP_SYS_ADMIN is denied.
+    helper.RunInForkedProcess([&] {
+      ASSERT_TRUE(test_helper::SwitchToUnprivilegedUser(1, 1, /*keep_caps=*/false));
+      ASSERT_FALSE(test_helper::HasCapabilityEffective(CAP_FOWNER));
+      ASSERT_FALSE(test_helper::HasCapabilityEffective(CAP_SYS_ADMIN));
+      EXPECT_THAT(SetXattr(root_file.name(), kSelinuxAttrName, kTestXattrFileLabel),
+                  SyscallFailsWithErrno(EPERM));
+      EXPECT_THAT(fsetxattr(root_file.fd(), kSelinuxAttrName, kTestXattrFileLabel,
+                            sizeof(kTestXattrFileLabel), 0),
+                  SyscallFailsWithErrno(EPERM));
+      EXPECT_THAT(lsetxattr(root_file.name().c_str(), kSelinuxAttrName, kTestXattrFileLabel,
+                            sizeof(kTestXattrFileLabel), 0),
+                  SyscallFailsWithErrno(EPERM));
+    });
+    // Non-owner with only CAP_FOWNER (no CAP_SYS_ADMIN) succeeds.
+    helper.RunInForkedProcess([&] {
+      ASSERT_TRUE(test_helper::SwitchToUnprivilegedUser(1, 1, /*keep_caps=*/true));
+      test_helper::SetCapabilityEffective(CAP_FOWNER);
+      ASSERT_FALSE(test_helper::HasCapabilityEffective(CAP_SYS_ADMIN));
+      EXPECT_THAT(SetXattr(root_file.name(), kSelinuxAttrName, kTestXattrFileLabel),
+                  SyscallSucceeds());
+    });
+    // Real UID matches file owner, but `fsuid` does not (and CAP_FOWNER is cleared): denied.
+    // Real UID does not match `user_file` owner, but `fsuid` does (without CAP_FOWNER): allowed.
+    helper.RunInForkedProcess([&] {
+      test_helper::UnsetCapabilityEffective(CAP_SYS_ADMIN);
+      ASSERT_EQ(setfsuid(1), 0);
+      ASSERT_EQ(setfsuid(-1), 1);
+      ASSERT_FALSE(test_helper::HasCapabilityEffective(CAP_FOWNER));
+      ASSERT_FALSE(test_helper::HasCapabilityEffective(CAP_SYS_ADMIN));
+      EXPECT_THAT(SetXattr(root_file.name(), kSelinuxAttrName, kTestXattrFileLabel),
+                  SyscallFailsWithErrno(EPERM));
+      EXPECT_THAT(SetXattr(user_file.name(), kSelinuxAttrName, kTestXattrFileLabel),
+                  SyscallSucceeds());
+    });
+    g_pre_policy_selinux_owner_or_fowner_passed = helper.WaitForChildren();
+  }
+
+  // 9. Verify unprivileged non-owner `getxattr` and `removexattr` on `security.selinux` before
+  // policy load.
+  {
+    test_helper::ScopedTempFD file;
+    ASSERT_THAT(SetXattr(file.name(), kSelinuxAttrName, kTestXattrFileLabel), SyscallSucceeds());
+
+    test_helper::ForkHelper helper;
+    helper.RunInForkedProcess([&] {
+      ASSERT_TRUE(test_helper::SwitchToUnprivilegedUser(1, 1, /*keep_caps=*/false));
+      ASSERT_FALSE(test_helper::HasCapabilityEffective(CAP_FOWNER));
+      ASSERT_FALSE(test_helper::HasCapabilityEffective(CAP_SYS_ADMIN));
+
+      char buffer[256]{};
+      EXPECT_THAT(getxattr(file.name().c_str(), kSelinuxAttrName, buffer, sizeof(buffer)),
+                  SyscallSucceedsWithValue(sizeof(kTestXattrFileLabel)));
+      EXPECT_EQ(std::string_view(kTestXattrFileLabel), buffer);
+      // On Linux, before policy load, `security.selinux` skips `CAP_SYS_ADMIN` and `removexattr`
+      // does not enforce file ownership or `CAP_FOWNER`, so an unprivileged non-owner succeeds.
+      EXPECT_THAT(removexattr(file.name().c_str(), kSelinuxAttrName), SyscallSucceeds());
+    });
+    g_pre_policy_unprivileged_get_remove_selinux_passed = helper.WaitForChildren();
+  }
+
+  // 10. Verify that `CAP_FOWNER` and file ownership do not grant access to non-SELinux privileged
+  // xattrs before policy load.
+  {
+    test_helper::ScopedTempFD file;
+    ASSERT_THAT(SetXattr(file.name(), kTestTrustedAttrName, kTestAttrValue), SyscallSucceeds());
+    ASSERT_THAT(test_helper::SetFileCapabilitiesV2(file.name(), 1ULL << CAP_NET_RAW),
+                SyscallSucceeds());
+
+    test_helper::ForkHelper helper;
+    helper.RunInForkedProcess([&] {
+      test_helper::UnsetCapabilityEffective(CAP_SYS_ADMIN);
+      ASSERT_TRUE(test_helper::HasCapabilityEffective(CAP_FOWNER));
+      EXPECT_THAT(SetXattr(file.name(), kTestTrustedAttrName, kTestAttrValue),
+                  SyscallFailsWithErrno(EPERM));
+      EXPECT_THAT(removexattr(file.name().c_str(), kTestTrustedAttrName),
+                  SyscallFailsWithErrno(EPERM));
+      char buffer[64]{};
+      EXPECT_THAT(getxattr(file.name().c_str(), kTestTrustedAttrName, buffer, sizeof(buffer)),
+                  SyscallFailsWithErrno(ENODATA));
+    });
+    helper.RunInForkedProcess([&] {
+      test_helper::UnsetCapabilityEffective(CAP_SETFCAP);
+      ASSERT_TRUE(test_helper::HasCapabilityEffective(CAP_FOWNER));
+      EXPECT_THAT(test_helper::SetFileCapabilitiesV2(file.name(), 1ULL << CAP_NET_RAW),
+                  SyscallFailsWithErrno(EPERM));
+      EXPECT_THAT(removexattr(file.name().c_str(), kCapabilityAttrName),
+                  SyscallFailsWithErrno(EPERM));
+    });
+    g_pre_policy_non_selinux_rejects_fowner_passed = helper.WaitForChildren();
   }
 }
 
@@ -231,6 +339,21 @@ TEST(SocketPeerSecTest, PrePolicyLoad) {
 TEST(XattrTest, PrePolicySecuritySelinuxSkipsCapSysAdmin) {
   ASSERT_TRUE(g_pre_policy_skipcap_passed.has_value());
   EXPECT_TRUE(*g_pre_policy_skipcap_passed);
+}
+
+TEST(XattrTest, PrePolicySetSecuritySelinuxRequiresOwnerOrCapFowner) {
+  ASSERT_TRUE(g_pre_policy_selinux_owner_or_fowner_passed.has_value());
+  EXPECT_TRUE(*g_pre_policy_selinux_owner_or_fowner_passed);
+}
+
+TEST(XattrTest, PrePolicyUnprivilegedGetAndRemoveSecuritySelinux) {
+  ASSERT_TRUE(g_pre_policy_unprivileged_get_remove_selinux_passed.has_value());
+  EXPECT_TRUE(*g_pre_policy_unprivileged_get_remove_selinux_passed);
+}
+
+TEST(XattrTest, PrePolicyNonSelinuxXattrsDoNotAcceptCapFowner) {
+  ASSERT_TRUE(g_pre_policy_non_selinux_rejects_fowner_passed.has_value());
+  EXPECT_TRUE(*g_pre_policy_non_selinux_rejects_fowner_passed);
 }
 
 }  // namespace
