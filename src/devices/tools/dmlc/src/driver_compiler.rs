@@ -49,6 +49,16 @@ pub fn compile_driver(args: &CompileDriverArgs, year: &str) -> Result<(), anyhow
         load_driver_dml_with_includes(Path::new(&args.input_file), &include_opts)?;
     let driver_name = &driver_dml.name;
 
+    if driver_dml.program.as_object().is_some_and(|o| o.contains_key("devfs_class_names")) {
+        anyhow::bail!("{}", crate::devfs::PROGRAM_DEVFS_CLASS_NAMES_ERROR);
+    }
+
+    let (devfs_class_names, devfs_errors) =
+        crate::devfs::extract_and_validate_devfs_classes(&driver_dml.capabilities);
+    if let Some(err) = devfs_errors.into_iter().next() {
+        anyhow::bail!("{}", err.message());
+    }
+
     for cap_val in &driver_dml.capabilities {
         if cap_val.as_object().is_some_and(|obj| obj.contains_key("metadata")) {
             anyhow::bail!(
@@ -276,14 +286,24 @@ pub fn compile_driver(args: &CompileDriverArgs, year: &str) -> Result<(), anyhow
                 "bind".to_string(),
                 Value::String(format!("meta/bind/{}.bindbc", driver_name)),
             );
+            if let Some(names) = &devfs_class_names {
+                obj.insert(
+                    "devfs_class_names".to_string(),
+                    Value::Array(names.iter().cloned().map(Value::String).collect()),
+                );
+            }
         }
 
         let expose = driver_dml.expose.clone();
         let mut capabilities = driver_dml.capabilities.clone();
 
-        // Remove DML-only capability schema entries/fields before writing CML.
+        // Remove DML-only capability entries/fields before writing CML.
         capabilities.retain(|cap| {
-            if let Some(obj) = cap.as_object() { !obj.contains_key("driver_config") } else { true }
+            if let Some(obj) = cap.as_object() {
+                !obj.contains_key("driver_config") && !obj.contains_key("devfs_class")
+            } else {
+                true
+            }
         });
         for cap in &mut capabilities {
             if let Some(obj) = cap.as_object_mut() {
@@ -1796,6 +1816,188 @@ mod tests {
                 err.contains(expected),
                 "Expected '{expected}' in error for {bad_dml}, got: {err}"
             );
+        }
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_compile_driver_devfs_class_valid_and_lowered() {
+        let temp_dir = std::env::temp_dir().join("test_temp_devfs_class_valid");
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let dml_path = temp_dir.join("sample.dml");
+        let cml_path = temp_dir.join("sample.cml");
+        let args = CompileDriverArgs {
+            input_file: dml_path.to_str().unwrap().to_string(),
+            h_output: None,
+            cc_output: None,
+            rs_output: None,
+            cml_output: Some(cml_path.to_str().unwrap().to_string()),
+            bind_output: None,
+            namespace: None,
+            includeroot: None,
+            includepath: vec![],
+            depfile: None,
+        };
+
+        let parse_cml = || -> Value {
+            let text = std::fs::read_to_string(&cml_path).unwrap();
+            serde_json5::from_str(&text).expect("generated CML should be valid JSON5")
+        };
+
+        // Omitted: program.devfs_class_names MUST NOT be emitted.
+        std::fs::write(&dml_path, r#"{ name: "d" }"#).unwrap();
+        compile_driver(&args, "2026").unwrap();
+        let cml = parse_cml();
+        assert!(cml["program"].get("devfs_class_names").is_none(), "Got: {cml}");
+        assert_eq!(cml["capabilities"], serde_json::json!([]));
+
+        // Single string, devfs_class-only capabilities: lowered and stripped cleanly.
+        std::fs::write(&dml_path, r#"{ name: "d", capabilities: [ { devfs_class: "adc" } ] }"#)
+            .unwrap();
+        compile_driver(&args, "2026").unwrap();
+        let cml = parse_cml();
+        assert_eq!(cml["program"]["devfs_class_names"], serde_json::json!(["adc"]));
+        assert_eq!(cml["capabilities"], serde_json::json!([]));
+
+        // Array form: order preserved.
+        std::fs::write(
+            &dml_path,
+            r#"{ name: "d", capabilities: [ { devfs_class: ["audio-input", "audio-output", "midi"] } ] }"#,
+        )
+        .unwrap();
+        compile_driver(&args, "2026").unwrap();
+        let cml = parse_cml();
+        assert_eq!(
+            cml["program"]["devfs_class_names"],
+            serde_json::json!(["audio-input", "audio-output", "midi"])
+        );
+        assert_eq!(cml["capabilities"], serde_json::json!([]));
+
+        // Multiple entries (mix of string and array) with sibling capability preserved.
+        std::fs::write(
+            &dml_path,
+            r#"{
+                name: "d",
+                capabilities: [
+                    { service: "fuchsia.hardware.audio.Service" },
+                    { devfs_class: "power" },
+                    { devfs_class: ["temperature", "test"] },
+                    { protocol: "fuchsia.example.Proto" },
+                    { devfs_class: "thermal" },
+                ],
+            }"#,
+        )
+        .unwrap();
+        compile_driver(&args, "2026").unwrap();
+        let cml = parse_cml();
+        assert_eq!(
+            cml["program"]["devfs_class_names"],
+            serde_json::json!(["power", "temperature", "test", "thermal"])
+        );
+        assert_eq!(
+            cml["capabilities"],
+            serde_json::json!([
+                { "service": "fuchsia.hardware.audio.Service" },
+                { "protocol": "fuchsia.example.Proto" },
+            ])
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_compile_driver_devfs_class_invalid_fails_fast() {
+        let temp_dir = std::env::temp_dir().join("test_temp_devfs_class_invalid");
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let dml_path = temp_dir.join("sample.dml");
+        let h_path = temp_dir.join("sample.h");
+        let cml_path = temp_dir.join("sample.cml");
+        let args = CompileDriverArgs {
+            input_file: dml_path.to_str().unwrap().to_string(),
+            h_output: Some(h_path.to_str().unwrap().to_string()),
+            cc_output: None,
+            rs_output: None,
+            cml_output: Some(cml_path.to_str().unwrap().to_string()),
+            bind_output: None,
+            namespace: None,
+            includeroot: None,
+            includepath: vec![],
+            depfile: None,
+        };
+
+        let cases = [
+            (r#"{ name: "d", capabilities: [ { devfs_class: [] } ] }"#, "must not be empty"),
+            (
+                r#"{ name: "d", capabilities: [ { devfs_class: "" } ] }"#,
+                "must not be an empty string",
+            ),
+            (
+                r#"{ name: "d", capabilities: [ { devfs_class: [""] } ] }"#,
+                "must not be an empty string",
+            ),
+            (
+                r#"{ name: "d", capabilities: [ { devfs_class: true } ] }"#,
+                "must be a non-empty string or non-empty array",
+            ),
+            (
+                r#"{ name: "d", capabilities: [ { devfs_class: {} } ] }"#,
+                "must be a non-empty string or non-empty array",
+            ),
+            (
+                r#"{ name: "d", capabilities: [ { devfs_class: 42 } ] }"#,
+                "must be a non-empty string or non-empty array",
+            ),
+            (
+                r#"{ name: "d", capabilities: [ { devfs_class: null } ] }"#,
+                "must be a non-empty string or non-empty array",
+            ),
+            (
+                r#"{ name: "d", capabilities: [ { devfs_class: [123] } ] }"#,
+                "must be a non-empty string",
+            ),
+            (
+                r#"{ name: "d", capabilities: [ { devfs_class: ["gpio", "gpio"] } ] }"#,
+                "Duplicate devfs class name 'gpio'",
+            ),
+            (
+                r#"{ name: "d", capabilities: [ { devfs_class: "gpio" }, { devfs_class: ["i2c", "gpio"] } ] }"#,
+                "Duplicate devfs class name 'gpio'",
+            ),
+            (
+                r#"{ name: "d", capabilities: [ { service: "fuchsia.foo.Service", devfs_class: "adc" } ] }"#,
+                "cannot combine 'devfs_class' with other capability keys",
+            ),
+            (
+                r#"{ name: "d", capabilities: [ { devfs_class: "not-a-real-class" } ] }"#,
+                "//src/devices/bin/driver_manager/devfs/class_names.h",
+            ),
+            (
+                r#"{ name: "d", capabilities: [ { devfs_class: ["not-a-real-class"] } ] }"#,
+                "'not-a-real-class'",
+            ),
+            (
+                r#"{ name: "d", program: { devfs_class_names: ["gpio"] } }"#,
+                "declare '{ devfs_class: ... }' in 'capabilities'",
+            ),
+            (
+                r#"{ name: "d", program: { devfs_class_names: [] } }"#,
+                "declare '{ devfs_class: ... }' in 'capabilities'",
+            ),
+            (
+                r#"{ name: "d", program: { devfs_class_names: ["gpio"] }, capabilities: [ { devfs_class: "gpio" } ] }"#,
+                "declare '{ devfs_class: ... }' in 'capabilities'",
+            ),
+        ];
+
+        for (bad_dml, expected) in cases {
+            std::fs::write(&dml_path, bad_dml).unwrap();
+            let err = compile_driver(&args, "2026").unwrap_err().to_string();
+            assert!(err.contains(expected), "Expected '{expected}' for {bad_dml}, got: {err}");
+            assert!(!h_path.exists(), "Should fail fast before writing h_output for {bad_dml}");
+            assert!(!cml_path.exists(), "Should fail fast before writing cml_output for {bad_dml}");
         }
 
         let _ = std::fs::remove_dir_all(&temp_dir);

@@ -15,7 +15,10 @@ pub enum State {
     DevfsAndService,
 }
 
-// LINT.IfChange
+// When removing an entry here, first remove any `program.devfs_class_names`
+// declarations referencing it in driver `.dml` manifests (including external
+// repositories such as `vendor/google`) for cross-repo soft-transition safety.
+// LINT.IfChange(devfs_class_names)
 pub static CLASS_NAME_TO_SERVICE: phf::Map<&'static str, ServiceEntry> = phf_map! {
     "acpi" => ServiceEntry { state: State::Devfs, service_name: "", member_name: "" },
     "adc" => ServiceEntry {
@@ -97,16 +100,6 @@ pub static CLASS_NAME_TO_SERVICE: phf::Map<&'static str, ServiceEntry> = phf_map
         state: State::DevfsAndService,
         service_name: "fuchsia.hardware.pin.DebugService",
         member_name: "device",
-    },
-    "gpu-dependency-injection" => ServiceEntry {
-        state: State::DevfsAndService,
-        service_name: "fuchsia.gpu.magma.DependencyInjectionService",
-        member_name: "device",
-    },
-    "gpu-performance-counters" => ServiceEntry {
-        state: State::DevfsAndService,
-        service_name: "fuchsia.gpu.magma.PerformanceCounterService",
-        member_name: "access",
     },
     "gpu" => ServiceEntry {
         state: State::Devfs,
@@ -215,11 +208,6 @@ pub static CLASS_NAME_TO_SERVICE: phf::Map<&'static str, ServiceEntry> = phf_map
         service_name: "fuchsia.tpm.Service",
         member_name: "device",
     },
-    "trippoint" => ServiceEntry {
-        state: State::DevfsAndService,
-        service_name: "fuchsia.hardware.trippoint.Service",
-        member_name: "trippoint",
-    },
     "usb-device" => ServiceEntry {
         state: State::DevfsAndService,
         service_name: "fuchsia.hardware.usb.device.Service",
@@ -236,7 +224,12 @@ pub static CLASS_NAME_TO_SERVICE: phf::Map<&'static str, ServiceEntry> = phf_map
         member_name: "device",
     },
 };
+// LINT.ThenChange(
+//   //src/devices/bin/driver_manager/devfs/class_names.h:devfs_class_names,
+//   //src/devices/tools/dmlc/src/devfs.rs:devfs_class_names,
+// )
 
+// LINT.IfChange(devfs_class_policies)
 pub static CLASSES_THAT_ASSUME_ORDERING: phf::Set<&'static str> = phf_set! {
     "adc",
     "goldfish-address-space",
@@ -250,4 +243,4 @@ pub static CLASSES_THAT_ASSUME_ORDERING: phf::Set<&'static str> = phf_set! {
 pub static CLASSES_THAT_ALLOW_TOPOLOGICAL_PATH: phf::Set<&'static str> = phf_set! {
     "devfs_service_test",
 };
-// LINT.ThenChange(//src/devices/bin/driver_manager/devfs/class_names.h)
+// LINT.ThenChange(//src/devices/bin/driver_manager/devfs/class_names.h:devfs_class_policies)

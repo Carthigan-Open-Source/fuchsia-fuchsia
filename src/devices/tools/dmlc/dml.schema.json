@@ -395,9 +395,58 @@
                 }
             }
         },
+        "DevfsClassName": {
+            "type": "string",
+            "description": "Recognized '/dev/class/<name>' directory name listed in '//src/devices/bin/driver_manager/devfs/class_names.h'.",
+            "enum": [
+                "acpi",
+                "adc",
+                "audio-composite",
+                "audio-input",
+                "audio-output",
+                "battery",
+                "clock-impl",
+                "codec",
+                "cpu-ctrl",
+                "dai",
+                "devfs_service_test",
+                "display-coordinator",
+                "goldfish-address-space",
+                "goldfish-control",
+                "goldfish-pipe",
+                "goldfish-sync",
+                "gpio",
+                "gpu",
+                "hrtimer",
+                "i2c",
+                "input",
+                "light",
+                "media-codec",
+                "midi",
+                "ot-radio",
+                "power",
+                "power-sensor",
+                "radar",
+                "registers",
+                "rtc",
+                "sdio",
+                "securemem",
+                "serial",
+                "skip-block",
+                "spi",
+                "temperature",
+                "test",
+                "test-asix-function",
+                "thermal",
+                "tpm",
+                "usb-device",
+                "usb-tester",
+                "virtual-bus-test"
+            ]
+        },
         "CapabilityEntry": {
             "type": "object",
-            "description": "Capability declaration exposed by this driver, or a driver_config/service constraint schema definition.",
+            "description": "Capability declaration exposed by this driver, a devfs_class capability, or a driver_config/service constraint schema definition.",
             "properties": {
                 "service": {
                     "type": [
@@ -412,6 +461,22 @@
                         "array"
                     ],
                     "description": "FIDL protocol name or list of protocols."
+                },
+                "devfs_class": {
+                    "description": "One or more '/dev/class/<name>' directories this driver is allowed to publish nodes under, validated against '//src/devices/bin/driver_manager/devfs/class_names.h'. Lowered by dmlc into 'program.devfs_class_names' in the generated CML and stripped from CML 'capabilities'. Must be non-empty and must not be combined with other keys in the same capability entry.",
+                    "oneOf": [
+                        {
+                            "$ref": "#/definitions/DevfsClassName"
+                        },
+                        {
+                            "type": "array",
+                            "minItems": 1,
+                            "uniqueItems": true,
+                            "items": {
+                                "$ref": "#/definitions/DevfsClassName"
+                            }
+                        }
+                    ]
                 },
                 "driver_config": {
                     "type": "string",

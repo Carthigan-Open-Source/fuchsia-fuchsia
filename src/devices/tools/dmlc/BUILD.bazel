@@ -17,6 +17,7 @@ rustc_binary(
         "src/cml_generator.rs",
         "src/constants.rs",
         "src/cpp_generator.rs",
+        "src/devfs.rs",
         "src/driver_compiler.rs",
         "src/json5_span.rs",
         "src/lint.rs",

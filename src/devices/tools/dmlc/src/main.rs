@@ -11,6 +11,7 @@ mod board_compiler;
 mod cml_generator;
 mod constants;
 mod cpp_generator;
+mod devfs;
 mod driver_compiler;
 mod json5_span;
 mod lint;

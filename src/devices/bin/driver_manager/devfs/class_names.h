@@ -46,7 +46,7 @@ struct ServiceEntry {
 // update the driver_test entry in kClassNameToService to:
 // {"driver_test", {ServiceEntry::kDevfsAndService,
 //                        "fidl.examples.echo.DriverEchoService", "echo_device"}},
-// LINT.IfChange
+// LINT.IfChange(devfs_class_names)
 const std::unordered_map<std::string_view, ServiceEntry> kClassNameToService = {
     {"acpi", {ServiceEntry::kDevfs, "", ""}},
     {"adc", {ServiceEntry::kDevfsAndService, "fuchsia.hardware.adc.Service", "device"}},
@@ -119,7 +119,12 @@ const std::unordered_map<std::string_view, ServiceEntry> kClassNameToService = {
     {"virtual-bus-test",
      {ServiceEntry::kDevfsAndService, "fuchsia.hardware.usb.virtualbustest.Service", "device"}},
 };
+// LINT.ThenChange(
+//   //src/devices/bin/driver_manager_rust/devfs/src/class_names.rs:devfs_class_names,
+//   //src/devices/tools/dmlc/src/devfs.rs:devfs_class_names,
+// )
 
+// LINT.IfChange(devfs_class_policies)
 // TODO(https://fxbug.dev/42064970): shrink this list to zero.
 //
 // Do not add to this list.
@@ -162,7 +167,7 @@ std::unordered_map<std::string_view, uint8_t> classes_that_assume_ordering({
 const std::unordered_set<std::string> kClassesThatAllowTopologicalPath({
     "devfs_service_test",
 });
-// LINT.ThenChange(//src/devices/bin/driver_manager_rust/devfs/src/class_names.rs)
+// LINT.ThenChange(//src/devices/bin/driver_manager_rust/devfs/src/class_names.rs:devfs_class_policies)
 
 }  // namespace driver_manager
 

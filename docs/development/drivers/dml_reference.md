@@ -160,7 +160,7 @@ Services representing platform init steps (such as `fuchsia.gpio.Init` and `fuch
 
 #### Capabilities
 
-Declares capabilities provided by the driver. In addition to standard CML capability types, DML supports declarative **`driver_config`** and service **`constraints`** schemas:
+Declares capabilities provided by the driver. In addition to standard CML capability types, DML supports **`devfs_class`** declarations and declarative **`driver_config`** and service **`constraints`** schemas:
 
 ```json5
 capabilities: [
@@ -192,6 +192,28 @@ capabilities: [
 ```
 
 `driver_config` entries are stripped from the generated `.cml` (and `constraints`/`defs`/`required` fields are stripped from service capabilities). When `dmlc compile-driver` is executed with `--h-output`, `--cc-output`, or `--rs-output`, it generates complete C++ and Rust parser code that parses and validates incoming metadata against the schema.
+
+##### Devfs class capabilities (`devfs_class`)
+
+Drivers that publish nodes under `/dev/class/<name>` declare allowed class names using `devfs_class` entries in `capabilities` (either a single non-empty string or a non-empty array of unique strings):
+
+```json5
+capabilities: [
+  { devfs_class: "adc" },
+  {
+    devfs_class: [
+      "audio-input",
+      "audio-output",
+      "midi",
+    ],
+  },
+]
+```
+
+* Each name is validated against the canonical list in `//src/devices/bin/driver_manager/devfs/class_names.h` (unknown names, empty strings, empty arrays `[]`, and duplicates within an array or across entries are rejected).
+* A `devfs_class` entry must not be combined with other keys (such as `service` or `protocol`) in the same capability object.
+* `dmlc` strips `devfs_class` entries from the generated `.cml` `capabilities` array and lowers all declared names (flattened in declaration order) into `program.devfs_class_names` in the generated `.cml`. Writing `program.devfs_class_names` directly in a `.dml` file is rejected.
+* Note: before removing a class name from `class_names.h`, remove all `devfs_class` declarations referencing it from driver `.dml` manifests (including external/vendor repositories) first.
 
 #### Expose
 

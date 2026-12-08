@@ -688,6 +688,7 @@ impl<'a> Linter<'a> {
                 }
 
                 self.lint_program_bind(program);
+                self.lint_program_devfs_class_names(program);
             }
         }
 
@@ -753,7 +754,7 @@ impl<'a> Linter<'a> {
             }
         }
 
-        // Capabilities: reject legacy `metadata` schema entries.
+        // Capabilities: reject legacy `metadata` schema entries and validate `devfs_class`.
         if let Some(capabilities) = root.get("capabilities").and_then(|v| v.as_array()) {
             for (idx, cap_val) in capabilities.iter().enumerate() {
                 if cap_val.as_object().is_some_and(|obj| obj.contains_key("metadata")) {
@@ -771,11 +772,47 @@ impl<'a> Linter<'a> {
                     );
                 }
             }
+            self.lint_capabilities_devfs_class(capabilities);
         }
 
         // Use rules (5, 9, 10, 11, 12, 19, 20, plus structural & bind rules)
         if let Some(use_entries) = root.get("use").and_then(|v| v.as_array()) {
             self.lint_use_entries(use_entries, /* is_driver= */ true);
+        }
+    }
+
+    fn lint_program_devfs_class_names(&mut self, program: &Map<String, Value>) {
+        if program.contains_key("devfs_class_names") {
+            let span = self.spans.key_span(&[
+                PathSeg::Key("program".into()),
+                PathSeg::Key("devfs_class_names".into()),
+            ]);
+            self.emit(
+                crate::devfs::PROGRAM_DEVFS_CLASS_NAMES_RULE,
+                LintLevel::Error,
+                crate::devfs::PROGRAM_DEVFS_CLASS_NAMES_ERROR.to_string(),
+                span,
+            );
+        }
+    }
+
+    fn lint_capabilities_devfs_class(&mut self, capabilities: &[Value]) {
+        let (_, errors) = crate::devfs::extract_and_validate_devfs_classes(capabilities);
+        for err in errors {
+            let mut path =
+                vec![PathSeg::Key("capabilities".into()), PathSeg::Index(err.cap_index())];
+            if !err.is_entry_level() {
+                path.push(PathSeg::Key("devfs_class".into()));
+                if let Some(elem_idx) = err.elem_index() {
+                    path.push(PathSeg::Index(elem_idx));
+                }
+            }
+            self.emit(
+                err.lint_rule(),
+                LintLevel::Error,
+                err.message(),
+                self.spans.entry_span(&path),
+            );
         }
     }
 
@@ -3557,5 +3594,104 @@ mod tests {
     ],
 }"#;
         assert!(lint_str("meta/d.dml", sole_primary).is_empty());
+    }
+
+    #[test]
+    fn test_capabilities_devfs_class_validation() {
+        // Valid single string, array, and multiple entries with sibling service.
+        let valid = r#"{
+    name: "d",
+    capabilities: [
+        { service: "fuchsia.hardware.adc.Service" },
+        { devfs_class: "adc" },
+        { devfs_class: [ "audio-input", "audio-output", "midi" ] },
+    ],
+}"#;
+        assert!(
+            lint_str("meta/d.dml", valid).is_empty(),
+            "Expected valid devfs_class entries to have 0 findings: {:?}",
+            lint_str("meta/d.dml", valid)
+        );
+
+        // program.devfs_class_names rejected alone.
+        let legacy_only = r#"{
+    name: "d",
+    program: {
+        devfs_class_names: [ "gpio" ],
+    },
+}"#;
+        let findings = lint_str("meta/d.dml", legacy_only);
+        let legacy = find_by_rule(&findings, "legacy-program-devfs-class-names");
+        assert_eq!(legacy.len(), 1, "Got: {findings:?}");
+        assert_eq!(legacy[0].level, LintLevel::Error);
+        assert_eq!(legacy[0].line, 4);
+        assert!(legacy[0].message.contains("capabilities"));
+
+        // program.devfs_class_names rejected alongside capabilities[].devfs_class.
+        let legacy_and_cap = r#"{
+    name: "d",
+    program: {
+        devfs_class_names: [ "gpio" ],
+    },
+    capabilities: [
+        { devfs_class: "gpio" },
+    ],
+}"#;
+        let findings = lint_str("meta/d.dml", legacy_and_cap);
+        let legacy = find_by_rule(&findings, "legacy-program-devfs-class-names");
+        assert_eq!(legacy.len(), 1, "Got: {findings:?}");
+        assert_eq!(legacy[0].line, 4);
+
+        // Empty array, empty string, wrong type, mixed keys, cross-entry dup, unknown.
+        let bad = r#"{
+    name: "d",
+    capabilities: [
+        { devfs_class: [] },
+        { devfs_class: "" },
+        { devfs_class: 42 },
+        { service: "fuchsia.foo.Service", devfs_class: "adc" },
+        {
+            devfs_class: [
+                "gpio",
+                123,
+                "",
+                "gpio",
+                "adc",
+                "not-a-real-class",
+            ],
+        },
+        { devfs_class: "also-unknown" },
+    ],
+}"#;
+        let findings = lint_str("meta/d.dml", bad);
+
+        let invalid = find_by_rule(&findings, "invalid-devfs-class");
+        assert_eq!(invalid.len(), 6, "Got: {findings:?}");
+        assert!(invalid.iter().all(|f| f.level == LintLevel::Error));
+        assert_eq!(invalid[0].line, 4); // empty array
+        assert_eq!(invalid[1].line, 5); // empty string
+        assert_eq!(invalid[2].line, 6); // wrong type
+        assert_eq!(invalid[3].line, 7); // mixed keys
+        assert_eq!(invalid[4].line, 11); // non-string element
+        assert_eq!(invalid[5].line, 12); // empty string element
+
+        let dup = find_by_rule(&findings, "duplicate-devfs-class-name");
+        assert_eq!(dup.len(), 2, "Got: {findings:?}");
+        assert!(dup.iter().all(|f| f.level == LintLevel::Error));
+        assert_eq!(dup[0].line, 13); // within-array duplicate
+        assert!(dup[0].message.contains("'gpio'"));
+        assert_eq!(dup[1].line, 14); // cross-entry duplicate
+        assert!(dup[1].message.contains("'adc'"));
+
+        let unknown = find_by_rule(&findings, "unknown-devfs-class-name");
+        assert_eq!(unknown.len(), 2, "Got: {findings:?}");
+        assert!(unknown.iter().all(|f| f.level == LintLevel::Error));
+        assert_eq!(unknown[0].line, 15);
+        assert!(unknown[0].message.contains("'not-a-real-class'"));
+        assert!(
+            unknown[0].message.contains("//src/devices/bin/driver_manager/devfs/class_names.h")
+        );
+        assert_eq!(unknown[1].line, 18);
+        assert!(unknown[1].message.contains("'also-unknown'"));
     }
 }
