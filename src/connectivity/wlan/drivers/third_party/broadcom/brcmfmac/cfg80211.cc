@@ -5199,6 +5199,13 @@ void brcmf_if_query(net_device* ndev, fuchsia_wlan_fullmac::WlanFullmacImplQuery
     return;
   }
   list = (struct brcmf_chanspec_list*)pbuf;
+  // |count| is provided by firmware. Reject lists that don't fit in |pbuf|.
+  constexpr size_t kMaxChanspecs = (BRCMF_DCMD_MEDLEN - offsetof(brcmf_chanspec_list, element)) /
+                                   sizeof(brcmf_chanspec_list::element[0]);
+  if (list->count > kMaxChanspecs) {
+    BRCMF_ERR("Invalid chanspec count %u, max %zu", list->count, kMaxChanspecs);
+    return;
+  }
   for (uint32_t i = 0; i < list->count; i++) {
     const chanspec_t chspec = static_cast<chanspec_t>(list->element[i]);
     const auto ch = chanspec_to_channel(&cfg->d11inf, chspec);

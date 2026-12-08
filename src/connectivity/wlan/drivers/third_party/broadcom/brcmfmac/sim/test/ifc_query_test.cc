@@ -355,4 +355,28 @@ TEST_F(QueryTest, BadNchainIovar) {
   // This test just verifies that we don't crash when the iovar is retrieved
 }
 
+// Verify that a chanspec list whose count overruns the iovar buffer is rejected.
+TEST_F(QueryTest, ChanspecCountTooLarge) {
+  // The smallest count that doesn't fit in the driver's buffer, followed by a valid chanspec
+  // that must not be reported.
+  const uint32_t bad_chanspecs[] = {
+      BRCMF_DCMD_MEDLEN / sizeof(uint32_t),
+      BRCMU_CHSPEC_D11AC_BND_2G | BRCMU_CHSPEC_D11AC_BW_20 | (7 & BRCMU_CHSPEC_CH_MASK),
+  };
+  const std::vector<uint8_t> alt_chanspecs_data(
+      reinterpret_cast<const uint8_t*>(bad_chanspecs),
+      reinterpret_cast<const uint8_t*>(bad_chanspecs) + sizeof(bad_chanspecs));
+  WithSimDevice([&](brcmfmac::SimDevice* device) {
+    brcmf_simdev* sim = device->GetSim();
+    sim->sim_fw->err_inj_.AddErrInjIovar("chanspecs", ZX_OK, BCME_OK, client_ifc_.iface_id_,
+                                         &alt_chanspecs_data);
+  });
+
+  fuchsia_wlan_fullmac::WlanFullmacImplQueryResponse ifc_query_result = Query();
+  AssertBandCapsSize(ifc_query_result.band_caps());
+  for (auto& band_cap : *ifc_query_result.band_caps()) {
+    EXPECT_EQ(band_cap.primary_channels()->size(), 0);
+  }
+}
+
 }  // namespace wlan::brcmfmac
