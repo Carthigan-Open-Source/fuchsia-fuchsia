@@ -3971,10 +3971,11 @@ From //zircon/kernel/switch/BUILD.gn:37
 
 **NOTE: Experimental** Opt supported packages into linking against the new
 libc and startup dynamic linker (https://fxbug.dev/492249787).
+LINT.IfChange(experimental_libc_opt_in)
 
 **Current value (from the default):** `false`
 
-From //sdk/lib/c/experimental.gni:8
+From //sdk/lib/c/experimental.gni:9
 
 ### experimental_mem_enabled
 
@@ -8861,10 +8862,11 @@ From //src/developer/ffx/tools/starnix/args.gni:10
 Whether to default the RUST_BACKTRACE environment variable to 1 for the
 Starnix kernel. This is useful for identifying the stacks that acquired a
 lock in a deadlock cycle.
+LINT.IfChange(starnix_enable_rust_backtrace)
 
 **Current value (from the default):** `false`
 
-From //src/starnix/build/args.gni:32
+From //src/starnix/build/args.gni:33
 
 ### starnix_enable_trace_and_debug_logs_in_release
 
@@ -8899,7 +8901,7 @@ $host_toolchain.
 
 **Current value (from the default):** `"//build/toolchain:linux_x64"`
 
-From //src/starnix/build/args.gni:36
+From //src/starnix/build/args.gni:39
 
 ### starnix_kgsl_debug
 
