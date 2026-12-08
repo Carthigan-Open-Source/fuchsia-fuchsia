@@ -465,7 +465,7 @@ assembly_input_bundle(
     drivers = [
         {
             "set": "bootfs",
-            "package_target": "//bundles/assembly/bazel_inputs/src/devices/usb/drivers/usb-peripheral:package",
+            "package_target": "//src/devices/usb/drivers/usb-peripheral:package",
             "driver_components": ["meta/usb-peripheral.cm"],
         },
     ],
@@ -477,7 +477,7 @@ assembly_input_bundle(
     drivers = [
         {
             "set": "base",
-            "package_target": "//bundles/assembly/bazel_inputs/src/devices/usb/drivers/usb-peripheral:package",
+            "package_target": "//src/devices/usb/drivers/usb-peripheral:package",
             "driver_components": ["meta/usb-peripheral.cm"],
         },
     ],

@@ -219,11 +219,11 @@ group("network_drivers_base") {
 }
 
 group("usb_peripheral_drivers_boot") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/devices/usb/drivers/usb-peripheral:package" ]
+  deps = []
 }
 
 group("usb_peripheral_drivers_base") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/devices/usb/drivers/usb-peripheral:package" ]
+  deps = []
 }
 
 group("input_drivers") {
