@@ -51,6 +51,7 @@ impl SparseHeader {
         self.magic == SPARSE_HEADER_MAGIC
             && self.major_version == MAJOR_VERSION
             && self.minor_version == MINOR_VERSION
+            && self.blk_sz != 0
     }
 }
 

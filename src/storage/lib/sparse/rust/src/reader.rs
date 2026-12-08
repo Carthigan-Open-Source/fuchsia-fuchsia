@@ -51,21 +51,24 @@ impl<R: Read + Seek> SparseReader<R> {
         if !header.valid() {
             return Err(SparseError::InvalidHeader);
         }
-        let num_chunks = header.total_chunks as usize;
 
         let mut chunks = vec![];
-        let mut offset = 0;
-        for _ in 0..num_chunks {
+        let mut offset = 0u64;
+        for _ in 0..header.total_chunks {
             let chunk = Chunk::read_metadata(rewinder.reader, offset, header.blk_sz)?;
+            let output_size = chunk.output_size();
             let data_offset = if chunk.chunk_type() == crate::format::CHUNK_TYPE_RAW {
                 let data_offset = rewinder.reader.stream_position()?;
+                data_offset.checked_add(output_size).ok_or(SparseError::OffsetOverflow)?;
                 // Skip past the data payload
-                rewinder.reader.seek(SeekFrom::Current(chunk.output_size() as i64))?;
+                let skip_len = i64::try_from(output_size)
+                    .map_err(|_| SparseError::InvalidChunkSize(output_size))?;
+                rewinder.reader.seek(SeekFrom::Current(skip_len))?;
                 Some(data_offset)
             } else {
                 None
             };
-            offset += chunk.output_size() as u64;
+            offset = offset.checked_add(output_size).ok_or(SparseError::OffsetOverflow)?;
             chunks.push((chunk, data_offset));
         }
 
@@ -75,15 +78,14 @@ impl<R: Read + Seek> SparseReader<R> {
 
     /// Returns the index of the current chunk in `self.chunks`.
     fn current_chunk(&self) -> Option<usize> {
-        let mut off = 0;
-        let mut i = 0;
-        for (chunk, _) in &self.chunks {
-            let size = chunk.output_size() as u64;
-            if self.offset >= off && self.offset < off + size {
+        let mut off = 0u64;
+        for (i, (chunk, _)) in self.chunks.iter().enumerate() {
+            let size = chunk.output_size();
+            let end = off.checked_add(size)?;
+            if self.offset >= off && self.offset < end {
                 return Some(i);
             }
-            off += size;
-            i += 1;
+            off = end;
         }
         None
     }
@@ -156,13 +158,15 @@ impl<R: Read + Seek> Read for SparseReader<R> {
             };
             let (current_chunk, chunk_start_offset) = &self.chunks[current_chunk_idx];
             let offset_in_chunk = self.offset - current_chunk.output_offset().unwrap();
-            debug_assert!(offset_in_chunk < current_chunk.output_size() as u64);
-            let to_read = std::cmp::min(
-                buf.len() - bytes_read,
-                current_chunk.output_size() as usize - offset_in_chunk as usize,
-            );
+            let remaining_in_chunk = current_chunk.output_size() - offset_in_chunk;
+            debug_assert!(offset_in_chunk < current_chunk.output_size());
+            let to_read =
+                std::cmp::min((buf.len() - bytes_read) as u64, remaining_in_chunk) as usize;
             if let Some(offset) = chunk_start_offset {
-                self.reader.seek(SeekFrom::Start(*offset + offset_in_chunk))?;
+                let seek_offset = offset
+                    .checked_add(offset_in_chunk)
+                    .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+                self.reader.seek(SeekFrom::Start(seek_offset))?;
             }
             let bytes_read_from_chunk = read_from_chunk(
                 &mut self.reader,
@@ -196,11 +200,15 @@ impl<R: Read + Seek> Seek for SparseReader<R> {
 
 #[cfg(test)]
 mod test {
+    use crate::SparseError;
     use crate::builder::{DataSource, SparseImageBuilder};
+    use crate::format::{
+        CHUNK_HEADER_SIZE, CHUNK_TYPE_DONT_CARE, CHUNK_TYPE_RAW, ChunkHeader, SparseHeader,
+    };
     use crate::reader::SparseReader;
     use rand::Rng as _;
     use rand::rngs::SmallRng;
-    use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+    use std::io::{self, Cursor, Error, ErrorKind, Read, Seek, SeekFrom, Write as _};
     use tempfile::{NamedTempFile, TempDir};
 
     #[test]
@@ -442,5 +450,124 @@ mod test {
             .expect("Failed to seek");
         let _ = reader.read(&mut buffer[..9]).expect("Failed to read");
         assert_eq!(&buffer[..9], &[0x02, 0x01, 0x04, 0x03, 0x02, 0x01, 0x00, 0x00, 0x00]);
+    }
+
+    struct OffsetWindowReader {
+        inner: Cursor<Vec<u8>>,
+        base_offset: u64,
+        pos: u64,
+    }
+
+    impl OffsetWindowReader {
+        fn new(bytes: Vec<u8>, base_offset: u64) -> Self {
+            Self { inner: Cursor::new(bytes), base_offset, pos: base_offset }
+        }
+    }
+
+    impl Read for OffsetWindowReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let rel = self
+                .pos
+                .checked_sub(self.base_offset)
+                .ok_or_else(|| Error::from(ErrorKind::InvalidInput))?;
+            self.inner.set_position(rel);
+            let n = self.inner.read(buf)?;
+            self.pos = self
+                .pos
+                .checked_add(n as u64)
+                .ok_or_else(|| Error::from(ErrorKind::InvalidInput))?;
+            Ok(n)
+        }
+    }
+
+    impl Seek for OffsetWindowReader {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            self.pos = match pos {
+                SeekFrom::Start(p) => p,
+                SeekFrom::Current(delta) => {
+                    assert!(delta >= 0, "unexpected negative SeekFrom::Current({delta})");
+                    self.pos
+                        .checked_add_signed(delta)
+                        .ok_or_else(|| Error::from(ErrorKind::InvalidInput))?
+                }
+                SeekFrom::End(_) => {
+                    return Err(Error::from(ErrorKind::Unsupported));
+                }
+            };
+            Ok(self.pos)
+        }
+    }
+
+    #[test]
+    fn new_rejects_offset_overflow() {
+        let mut bytes = Vec::new();
+        let header = SparseHeader::new(u32::MAX, 0, 2);
+        bincode::serialize_into(&mut bytes, &header).unwrap();
+        let chunk = ChunkHeader::new(CHUNK_TYPE_DONT_CARE, 0, u32::MAX, CHUNK_HEADER_SIZE);
+        bincode::serialize_into(&mut bytes, &chunk).unwrap();
+        bincode::serialize_into(&mut bytes, &chunk).unwrap();
+
+        let mut cursor = Cursor::new(bytes);
+        let err = SparseReader::new(&mut cursor).err().expect("expected offset overflow");
+        assert!(matches!(err, SparseError::OffsetOverflow), "unexpected error: {err:?}");
+        assert_eq!(cursor.position(), 0, "Rewinder should rewind on error");
+    }
+
+    #[test]
+    fn new_rejects_raw_chunk_exceeding_i64_max() {
+        let chunk_sz = 0x8000_0002u32;
+        let blk_sz = u32::MAX;
+        let expected_size = u64::from(chunk_sz) * u64::from(blk_sz);
+        assert!(i64::try_from(expected_size).is_err());
+
+        let mut bytes = Vec::new();
+        let header = SparseHeader::new(blk_sz, 0, 1);
+        bincode::serialize_into(&mut bytes, &header).unwrap();
+        let chunk = ChunkHeader::new(CHUNK_TYPE_RAW, 0, chunk_sz, CHUNK_HEADER_SIZE);
+        bincode::serialize_into(&mut bytes, &chunk).unwrap();
+
+        // Starting at offset 0 gives data_offset = 40, so data_offset + expected_size < 2^64
+        // passes checked_add and i64::try_from rejects expected_size > i64::MAX before seek.
+        let reader = OffsetWindowReader::new(bytes, 0);
+        let err = SparseReader::new(reader).err().expect("expected InvalidChunkSize");
+        assert!(
+            matches!(err, SparseError::InvalidChunkSize(sz) if sz == expected_size),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn new_rejects_raw_chunk_stream_offset_overflow() {
+        let mut bytes = Vec::new();
+        let header = SparseHeader::new(4096, 1, 1);
+        bincode::serialize_into(&mut bytes, &header).unwrap();
+        let chunk = ChunkHeader::new(CHUNK_TYPE_RAW, 0, 1, CHUNK_HEADER_SIZE + 4096);
+        bincode::serialize_into(&mut bytes, &chunk).unwrap();
+
+        // After reading 28B header + 12B chunk header, data_offset is u64::MAX - 2008,
+        // so data_offset + 4096 overflows u64.
+        let base_offset = u64::MAX - 2048;
+        let mut reader = OffsetWindowReader::new(bytes, base_offset);
+        let err = SparseReader::new(&mut reader).err().expect("expected OffsetOverflow");
+        assert!(matches!(err, SparseError::OffsetOverflow), "unexpected error: {err:?}");
+        // Rewinder::drop rewinds to 0; reading below base_offset must fail cleanly.
+        assert_eq!(reader.stream_position().unwrap(), 0);
+        let read_err = reader.read(&mut [0u8; 1]).unwrap_err();
+        assert_eq!(read_err.kind(), ErrorKind::InvalidInput);
+        // Absolute seeks preserve SeekFrom::Start semantics without double-counting base_offset.
+        assert_eq!(reader.seek(SeekFrom::Start(base_offset)).unwrap(), base_offset);
+    }
+
+    #[test]
+    fn new_rejects_zero_block_size() {
+        let mut bytes = Vec::new();
+        let header = SparseHeader::new(0, 0, 0);
+        bincode::serialize_into(&mut bytes, &header).unwrap();
+
+        assert!(!SparseReader::is_sparse_file(&mut Cursor::new(&bytes)).unwrap());
+        let err = SparseReader::new(Cursor::new(bytes))
+            .err()
+            .expect("expected InvalidHeader for zero block size");
+        assert!(matches!(err, SparseError::InvalidHeader), "unexpected error: {err:?}");
     }
 }

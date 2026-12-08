@@ -128,6 +128,12 @@ pub enum SparseError {
 
     #[error("Sparse image would contain too many blocks")]
     TooManyBlocks,
+
+    #[error("Invalid sparse image chunk size {0}")]
+    InvalidChunkSize(u64),
+
+    #[error("Sparse image offset overflow")]
+    OffsetOverflow,
 }
 
 fn deserialize_from<'a, T: DeserializeOwned, R: Read + ?Sized>(
@@ -162,13 +168,13 @@ impl Writer for Cursor<Vec<u8>> {
 // This is distinct from `std::io::Take` in that it does not modify the seek offset of the
 // underlying reader.  In other words, `LimitedReader` can be used to read a window within the
 // reader (by setting seek offset to the start, and the size limit to the end).
-struct LimitedReader<'a, R>(pub &'a mut R, pub usize);
+struct LimitedReader<'a, R>(pub &'a mut R, pub u64);
 
 impl<'a, R: Read + Seek> Read for LimitedReader<'a, R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let offset = self.0.stream_position()?;
-        let avail = self.1.saturating_sub(offset as usize);
-        let to_read = std::cmp::min(avail, buf.len());
+        let avail = self.1.saturating_sub(offset);
+        let to_read = std::cmp::min(avail, buf.len() as u64) as usize;
         self.0.read(&mut buf[..to_read])
     }
 }
@@ -224,7 +230,7 @@ impl Chunk {
             return Err(SparseError::InvalidChunkHeader);
         }
 
-        let size = header.chunk_sz as u64 * block_size as u64;
+        let size = u64::from(header.chunk_sz) * u64::from(block_size);
         match header.chunk_type {
             format::CHUNK_TYPE_RAW => Ok(Self::Raw { start: offset, size }),
             format::CHUNK_TYPE_FILL => {
@@ -457,7 +463,10 @@ impl SparseFileWriter {
                 if reader.stream_position()? != start {
                     reader.seek(SeekFrom::Start(start))?;
                 }
-                Some(LimitedReader(reader, start as usize + size as usize))
+                Some(LimitedReader(
+                    reader,
+                    start.checked_add(size).ok_or(SparseError::OffsetOverflow)?,
+                ))
             } else {
                 None
             };
@@ -754,10 +763,11 @@ fn expand_chunk<R: Read + Seek, W: Write + Seek>(
     if !header.valid() {
         return Err(SparseError::InvalidChunkHeader);
     }
-    let size = (header.chunk_sz * block_size) as usize;
+    let size = u64::from(header.chunk_sz) * u64::from(block_size);
     match header.chunk_type {
         format::CHUNK_TYPE_RAW => {
-            let limit = source.stream_position()? as usize + size;
+            let limit =
+                source.stream_position()?.checked_add(size).ok_or(SparseError::OffsetOverflow)?;
             std::io::copy(&mut LimitedReader(source, limit), dest)
                 .map_err(SparseError::CopyContents)?;
         }
@@ -765,12 +775,24 @@ fn expand_chunk<R: Read + Seek, W: Write + Seek>(
             let value: [u8; 4] = deserialize_from(source).map_err(|e| {
                 SparseError::Deserialize { ty: SparseDataType::FillValue, source: e }
             })?;
-            assert!(size % 4 == 0);
-            let repeated = value.repeat(size / 4);
-            dest.write_all(&repeated).map_err(SparseError::FillContents)?;
+            if size % 4 != 0 {
+                return Err(SparseError::InvalidChunkSize(size));
+            }
+            const FILL_BUF_U32S: usize = 1024;
+            let mut buf = [0u8; FILL_BUF_U32S * 4];
+            for slot in buf.chunks_exact_mut(4) {
+                slot.copy_from_slice(&value);
+            }
+            let mut remaining = size;
+            while remaining > 0 {
+                let to_write = std::cmp::min(remaining, buf.len() as u64) as usize;
+                dest.write_all(&buf[..to_write]).map_err(SparseError::FillContents)?;
+                remaining -= to_write as u64;
+            }
         }
         format::CHUNK_TYPE_DONT_CARE => {
-            dest.seek(SeekFrom::Current(size as i64)).map_err(SparseError::SkipContents)?;
+            let skip = i64::try_from(size).map_err(|_| SparseError::InvalidChunkSize(size))?;
+            dest.seek(SeekFrom::Current(skip)).map_err(SparseError::SkipContents)?;
         }
         format::CHUNK_TYPE_CRC32 => {
             let _: u32 = deserialize_from(source).map_err(|e| SparseError::Deserialize {
@@ -1159,6 +1181,10 @@ pub fn build_sparse_files(
 mod test {
     #[cfg(target_os = "linux")]
     use crate::build_sparse_files;
+    use crate::format::{
+        CHUNK_HEADER_SIZE, CHUNK_TYPE_DONT_CARE, CHUNK_TYPE_FILL, ChunkHeader, SparseHeader,
+    };
+    use crate::{SparseError, Writer};
 
     use super::builder::{DataSource, SparseImageBuilder};
     use super::{
@@ -1166,7 +1192,7 @@ mod test {
     };
     use rand::Rng as _;
     use rand::rngs::SmallRng;
-    use std::io::{Cursor, Read as _, Seek as _, SeekFrom, Write as _};
+    use std::io::{self, Cursor, Error, ErrorKind, Read as _, Seek, SeekFrom, Write};
     #[cfg(target_os = "linux")]
     use std::path::Path;
     #[cfg(target_os = "linux")]
@@ -1746,5 +1772,121 @@ mod test {
 
         assert_eq!(expected, read_bytes);
         assert_eq!(read_bytes.len() as u64, writer.file_size());
+    }
+
+    struct SparseTestWriter {
+        pos: u64,
+        len: u64,
+        written: u64,
+        expected_fill: Option<[u8; 4]>,
+    }
+
+    impl SparseTestWriter {
+        fn new(expected_fill: Option<[u8; 4]>) -> Self {
+            Self { pos: 0, len: 0, written: 0, expected_fill }
+        }
+    }
+
+    impl Write for SparseTestWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if let Some(pattern) = self.expected_fill {
+                for (i, &b) in buf.iter().enumerate() {
+                    let pat_idx = ((self.pos + i as u64) % 4) as usize;
+                    assert_eq!(b, pattern[pat_idx]);
+                }
+            }
+            self.pos = self.pos.saturating_add(buf.len() as u64);
+            self.written = self.written.saturating_add(buf.len() as u64);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Seek for SparseTestWriter {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            self.pos = match pos {
+                SeekFrom::Start(p) => p,
+                SeekFrom::Current(d) => self
+                    .pos
+                    .checked_add_signed(d)
+                    .ok_or_else(|| Error::from(ErrorKind::InvalidInput))?,
+                SeekFrom::End(d) => self
+                    .len
+                    .checked_add_signed(d)
+                    .ok_or_else(|| Error::from(ErrorKind::InvalidInput))?,
+            };
+            Ok(self.pos)
+        }
+    }
+
+    impl Writer for SparseTestWriter {
+        fn set_len(&mut self, size: u64) -> Result<(), SparseError> {
+            self.len = size;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn test_unsparse_handles_4gib_dont_care_and_rejects_overflow() {
+        // 1. 4 GiB DontCare chunk (4096 * 1_048_576) previously wrapped u32*u32 to 0.
+        let mut four_gib_bytes = Vec::new();
+        let header = SparseHeader::new(4096, 1_048_576, 1);
+        bincode::serialize_into(&mut four_gib_bytes, &header).unwrap();
+        let chunk = ChunkHeader::new(CHUNK_TYPE_DONT_CARE, 0, 1_048_576, CHUNK_HEADER_SIZE);
+        bincode::serialize_into(&mut four_gib_bytes, &chunk).unwrap();
+        let mut dest = SparseTestWriter::new(None);
+        unsparse(&mut Cursor::new(four_gib_bytes), &mut dest).unwrap();
+        assert_eq!(dest.len, 4 * 1024 * 1024 * 1024u64);
+
+        // 2. DontCare chunk exceeding i64::MAX must fail cleanly rather than seeking negatively.
+        let mut oversized_bytes = Vec::new();
+        let header = SparseHeader::new(u32::MAX, 0, 1);
+        bincode::serialize_into(&mut oversized_bytes, &header).unwrap();
+        let chunk = ChunkHeader::new(CHUNK_TYPE_DONT_CARE, 0, 0x8000_0002, CHUNK_HEADER_SIZE);
+        bincode::serialize_into(&mut oversized_bytes, &chunk).unwrap();
+        let mut dest = SparseTestWriter::new(None);
+        let err = unsparse(&mut Cursor::new(oversized_bytes), &mut dest).unwrap_err();
+        assert!(matches!(err, SparseError::InvalidChunkSize(_)), "unexpected error: {err:?}");
+
+        // 3. Zero block size fails SparseHeader::valid() in unsparse().
+        let mut zero_blk_bytes = Vec::new();
+        let header = SparseHeader::new(0, 0, 0);
+        assert!(!header.valid());
+        bincode::serialize_into(&mut zero_blk_bytes, &header).unwrap();
+        let mut dest = SparseTestWriter::new(None);
+        let err = unsparse(&mut Cursor::new(zero_blk_bytes), &mut dest).unwrap_err();
+        assert!(matches!(err, SparseError::InvalidHeader), "unexpected error: {err:?}");
+    }
+
+    #[test]
+    fn test_unsparse_fill_streams_and_rejects_unaligned_size() {
+        // 1. Multi-buffer Fill chunk (32 KiB + 4 B) streams accurately without Vec::repeat.
+        let fill_val = 0x01EF_CDABu32;
+        let fill_bytes = fill_val.to_le_bytes();
+        let blk_sz = 32 * 1024 + 4;
+        let mut valid_bytes = Vec::new();
+        let header = SparseHeader::new(blk_sz, 1, 1);
+        bincode::serialize_into(&mut valid_bytes, &header).unwrap();
+        let chunk = ChunkHeader::new(CHUNK_TYPE_FILL, 0, 1, CHUNK_HEADER_SIZE + 4);
+        bincode::serialize_into(&mut valid_bytes, &chunk).unwrap();
+        bincode::serialize_into(&mut valid_bytes, &fill_val).unwrap();
+        let mut dest = SparseTestWriter::new(Some(fill_bytes));
+        unsparse(&mut Cursor::new(valid_bytes), &mut dest).unwrap();
+        assert_eq!(dest.written, u64::from(blk_sz));
+        assert_eq!(dest.len, u64::from(blk_sz));
+
+        // 2. Fill chunk whose byte size is not a multiple of 4 fails with InvalidChunkSize(3).
+        let mut unaligned_bytes = Vec::new();
+        let header = SparseHeader::new(3, 1, 1);
+        bincode::serialize_into(&mut unaligned_bytes, &header).unwrap();
+        let chunk = ChunkHeader::new(CHUNK_TYPE_FILL, 0, 1, CHUNK_HEADER_SIZE + 4);
+        bincode::serialize_into(&mut unaligned_bytes, &chunk).unwrap();
+        bincode::serialize_into(&mut unaligned_bytes, &fill_val).unwrap();
+        let mut dest = SparseTestWriter::new(None);
+        let err = unsparse(&mut Cursor::new(unaligned_bytes), &mut dest).unwrap_err();
+        assert!(matches!(err, SparseError::InvalidChunkSize(3)), "unexpected error: {err:?}");
+        assert_eq!(err.to_string(), "Invalid sparse image chunk size 3");
     }
 }
