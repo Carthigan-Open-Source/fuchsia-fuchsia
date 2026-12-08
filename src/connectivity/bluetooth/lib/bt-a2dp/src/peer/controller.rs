@@ -3,13 +3,13 @@
 // found in the LICENSE file.
 
 use bt_avdtp::{Error, MediaCodecType, MediaType, ServiceCapability, StreamEndpointId};
+use detachable_map::DetachableWeak;
 use fidl::endpoints::RequestStream;
 use fidl_fuchsia_bluetooth_avdtp_test::{
     PeerControllerMarker, PeerControllerRequest, PeerControllerRequestStream, PeerError,
     PeerManagerControlHandle, PeerManagerRequest, PeerManagerRequestStream,
 };
 use fuchsia_async as fasync;
-use fuchsia_bluetooth::detachable_map::DetachableWeak;
 use fuchsia_bluetooth::types::PeerId;
 use fuchsia_sync::Mutex;
 use futures::{FutureExt, TryFutureExt, TryStreamExt, select_biased};
@@ -451,11 +451,11 @@ mod tests {
     use super::*;
     use bt_avdtp::{EndpointType, ErrorCode, Peer as AvdtpPeer, Request, StreamInformation};
     use bt_channel_test_support::{Transport, create_test_channels};
+    use detachable_map::DetachableMap;
     use fidl::endpoints::{Proxy, create_endpoints, create_proxy_and_stream};
     use fidl_fuchsia_bluetooth_avdtp_test::*;
     use fidl_fuchsia_bluetooth_bredr::{ProfileMarker, ProfileRequestStream};
     use fuchsia_async as fasync;
-    use fuchsia_bluetooth::detachable_map::DetachableMap;
     use fuchsia_bluetooth::types::Channel;
     use futures::StreamExt;
     use std::task::Poll;

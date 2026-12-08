@@ -124,6 +124,7 @@ rustc_binary(
         "//sdk/fidl/fuchsia.bluetooth:fuchsia.bluetooth_rust",
         "//sdk/rust/zx",
         "//src/connectivity/bluetooth/lib/bt-rfcomm",
+        "//src/connectivity/bluetooth/lib/detachable-map",
         "//src/connectivity/bluetooth/lib/fuchsia-bluetooth",
         "//src/lib/async-utils",
         "//src/lib/fidl/rust/fidl",

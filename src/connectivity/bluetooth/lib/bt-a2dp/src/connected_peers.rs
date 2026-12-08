@@ -4,11 +4,11 @@
 
 use anyhow::{Error, format_err};
 use bt_avdtp as avdtp;
+use detachable_map::{DetachableMap, DetachableWeak};
 use fidl_fuchsia_bluetooth::ChannelParameters;
 use fidl_fuchsia_bluetooth_avrcp as avrcp;
 use fidl_fuchsia_bluetooth_bredr::{self as bredr, ProfileDescriptor, ProfileProxy};
 use fuchsia_async as fasync;
-use fuchsia_bluetooth::detachable_map::{DetachableMap, DetachableWeak};
 use fuchsia_bluetooth::inspect::DebugExt;
 use fuchsia_bluetooth::types::{Channel, PeerId};
 use fuchsia_inspect::{self as inspect, NumericProperty, Property};

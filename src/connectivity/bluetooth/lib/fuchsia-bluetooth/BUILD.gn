@@ -38,7 +38,6 @@ rustc_library("fuchsia-bluetooth") {
     "src/assigned_numbers/constants.rs",
     "src/assigned_numbers/ltv.rs",
     "src/constants.rs",
-    "src/detachable_map.rs",
     "src/error.rs",
     "src/expectation.rs",
     "src/expectation/asynchronous.rs",
@@ -79,7 +78,6 @@ rustc_library("fuchsia-bluetooth") {
   deps += [
     "//src/lib/fidl/rust/fidl",
     "//src/lib/fidl_table_validation",
-    "//src/lib/fuchsia-sync",
     "//third_party/rust_crates:anyhow",
     "//third_party/rust_crates:bitflags",
     "//third_party/rust_crates:log",
@@ -104,6 +102,7 @@ rustc_library("fuchsia-bluetooth") {
       "//src/lib/diagnostics/inspect/derive",
       "//src/lib/diagnostics/inspect/rust",
       "//src/lib/fuchsia-async",
+      "//src/lib/fuchsia-sync",
       "//third_party/rust_crates:futures",
       "//third_party/rust_crates:slab",
     ]
@@ -124,7 +123,6 @@ if (is_fuchsia) {
       "src/assigned_numbers/constants.rs",
       "src/assigned_numbers/ltv.rs",
       "src/constants.rs",
-      "src/detachable_map.rs",
       "src/error.rs",
       "src/expectation.rs",
       "src/expectation/asynchronous.rs",
@@ -156,7 +154,6 @@ if (is_fuchsia) {
     deps += [
       "//src/lib/fidl/rust/fidl",
       "//src/lib/fidl_table_validation",
-      "//src/lib/fuchsia-sync",
       "//third_party/rust_crates:anyhow",
       "//third_party/rust_crates:bitflags",
       "//third_party/rust_crates:log",
@@ -181,6 +178,7 @@ if (is_fuchsia) {
         "//src/lib/diagnostics/inspect/derive",
         "//src/lib/diagnostics/inspect/rust",
         "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-sync",
         "//third_party/rust_crates:futures",
         "//third_party/rust_crates:slab",
       ]

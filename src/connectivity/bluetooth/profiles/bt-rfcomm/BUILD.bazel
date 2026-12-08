@@ -39,6 +39,7 @@ rustc_binary(
         "//sdk/lib/scheduler/rust",
         "//sdk/rust/zx",
         "//src/connectivity/bluetooth/lib/bt-rfcomm",
+        "//src/connectivity/bluetooth/lib/detachable-map",
         "//src/connectivity/bluetooth/lib/fuchsia-bluetooth",
         "//src/connectivity/bluetooth/lib/packet-encoding",
         "//src/lib/async-utils",

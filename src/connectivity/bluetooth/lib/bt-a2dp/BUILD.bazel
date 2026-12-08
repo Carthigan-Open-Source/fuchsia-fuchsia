@@ -41,6 +41,7 @@ rustc_library(
         "//src/connectivity/bluetooth/lib/bt-avdtp",
         "//src/connectivity/bluetooth/lib/bt-avrcp-vol-control",
         "//src/connectivity/bluetooth/lib/bt-metrics",
+        "//src/connectivity/bluetooth/lib/detachable-map",
         "//src/connectivity/bluetooth/lib/fuchsia-bluetooth",
         "//src/lib/async-utils",
         "//src/lib/diagnostics/inspect/derive",

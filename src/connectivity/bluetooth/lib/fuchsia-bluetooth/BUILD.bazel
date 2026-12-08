@@ -15,7 +15,6 @@ rustc_library(
         "src/assigned_numbers/constants.rs",
         "src/assigned_numbers/ltv.rs",
         "src/constants.rs",
-        "src/detachable_map.rs",
         "src/error.rs",
         "src/expectation.rs",
         "src/expectation/asynchronous.rs",
@@ -56,7 +55,6 @@ rustc_library(
     deps = [
         "//src/lib/fidl/rust/fidl",
         "//src/lib/fidl_table_validation",
-        "//src/lib/fuchsia-sync",
         "//third_party/rust_crates/vendor:anyhow",
         "//third_party/rust_crates/vendor:bitflags",
         "//third_party/rust_crates/vendor:log",
@@ -80,6 +78,7 @@ rustc_library(
             "//src/lib/diagnostics/inspect/derive",
             "//src/lib/diagnostics/inspect/rust",
             "//src/lib/fuchsia-async",
+            "//src/lib/fuchsia-sync",
             "//third_party/rust_crates/vendor:futures",
             "//third_party/rust_crates/vendor:slab",
         ],

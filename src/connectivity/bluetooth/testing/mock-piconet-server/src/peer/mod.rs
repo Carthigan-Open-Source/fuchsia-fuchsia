@@ -3,9 +3,9 @@
 // found in the LICENSE file.
 
 use anyhow::{Error, format_err};
+use detachable_map::DetachableMap;
 use fidl_fuchsia_bluetooth_bredr as bredr;
 use fidl_fuchsia_bluetooth_bredr_test as bredr_test;
-use fuchsia_bluetooth::detachable_map::DetachableMap;
 use fuchsia_bluetooth::profile::Psm;
 use fuchsia_bluetooth::types::{Channel, PeerId};
 use fuchsia_sync::RwLock;

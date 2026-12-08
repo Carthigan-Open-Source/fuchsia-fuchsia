@@ -5,10 +5,10 @@
 use anyhow::{Error, format_err};
 use bt_rfcomm::ServerChannel;
 use bt_rfcomm::profile::build_rfcomm_protocol;
+use detachable_map::{DetachableMap, DetachableWeak};
 use fidl_fuchsia_bluetooth::ErrorCode;
 use fidl_fuchsia_bluetooth_bredr as bredr;
 use fidl_fuchsia_bluetooth_rfcomm_test::RfcommTestRequest;
-use fuchsia_bluetooth::detachable_map::{DetachableMap, DetachableWeak};
 use fuchsia_bluetooth::profile::{SecurityRequirements, security_requirements_satisfied};
 use fuchsia_bluetooth::types::{Channel, PeerId};
 use fuchsia_inspect as inspect;
