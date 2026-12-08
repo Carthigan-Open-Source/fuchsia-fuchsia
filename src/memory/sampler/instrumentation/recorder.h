@@ -110,6 +110,12 @@ class Recorder {
   // Records a deallocation's address and communicates it to the
   // profiler.
   void ForgetAllocation(void *address) __TA_EXCLUDES(&lock_);
+#if FUCHSIA_API_LEVEL_AT_LEAST(NEXT)
+  // Encodes a wire `SamplerDatagram` in place on the stack and writes it to
+  // `socket_`. Returns `true` if the datagram was written.
+  template <typename BuildDatagram>
+  bool SendSocketDatagram(BuildDatagram &&build_datagram) __TA_EXCLUDES(&lock_);
+#endif
 };
 }  // namespace memory_sampler
 
