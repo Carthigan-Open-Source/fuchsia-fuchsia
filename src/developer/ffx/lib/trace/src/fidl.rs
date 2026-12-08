@@ -233,7 +233,9 @@ fn fmt_value(
                     }
                 }
             } else {
-                write!(f, "name({value})")
+                write!(f, "{name}(")?;
+                fmt_value(*value, message, f)?;
+                write!(f, ")")
             }
         }
         Enum(id, value) => {
@@ -247,11 +249,15 @@ fn fmt_value(
             if let Some(member) = member {
                 write!(f, "{name}.{member}", member = member.name)
             } else {
-                write!(f, "{name}({value})")
+                write!(f, "{name}(")?;
+                fmt_value(*value, message, f)?;
+                write!(f, ")")
             }
         }
         Union(id, variant, value) => {
-            write!(f, "{union_type}.{variant}({value})", union_type = trim_identifier(&id))
+            write!(f, "{union_type}.{variant}(", union_type = trim_identifier(&id))?;
+            fmt_value(*value, message, f)?;
+            write!(f, ")")
         }
         List(values) => {
             write!(f, "[")?;
@@ -519,7 +525,7 @@ mod tests {
         assert_eq!(r#""Hello, world""#, to_string(String("Hello, world".to_string())));
     }
 
-    #[test]
+    #[fuchsia::test]
     fn test_compound_types() {
         let for_test = FidlMessageForTest::default();
         let message = for_test.message();
@@ -552,6 +558,27 @@ mod tests {
                 ("George".to_string(), I64(1943)),
                 ("Ringo".to_string(), I64(1940))
             )))
+        );
+
+        // Unions recurse into fmt_value so nested strings (including C0, DEL, C1) are escaped.
+        assert_eq!(
+            "MyUnion.text(\"bad\\u{1b}[31m\\nfake\\u{9b}H\\u{7f}\")",
+            to_string(Union(
+                "lib/MyUnion".to_string(),
+                "text".to_string(),
+                Box::new(String("bad\x1b[31m\nfake\u{009b}H\x7f".to_string()))
+            ))
+        );
+        assert_eq!(
+            "Outer.inner({msg: \"x\\r\\u{1b}[2J\", items: [\"y\\u{9d}\"]})",
+            to_string(Union(
+                "lib/Outer".to_string(),
+                "inner".to_string(),
+                Box::new(Object(vec![
+                    ("msg".to_string(), String("x\r\x1b[2J".to_string())),
+                    ("items".to_string(), List(vec![String("y\u{009d}".to_string())])),
+                ]))
+            ))
         );
     }
 }
