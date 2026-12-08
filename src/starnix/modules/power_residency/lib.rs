@@ -175,7 +175,7 @@ fn add_power_residency_devices(
     scope: &mut ServiceBindingScope,
 ) {
     let mut files_by_device: HashMap<&'static str, Vec<ResidencyFileSpec>> = HashMap::new();
-    for spec in provider.entity_names().iter().filter_map(|name| residency_file_spec(name)) {
+    for spec in provider.entity_names().filter_map(residency_file_spec) {
         files_by_device.entry(spec.device).or_default().push(spec);
     }
     let registry = &kernel.device_registry;

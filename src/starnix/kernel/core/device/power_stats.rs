@@ -18,9 +18,10 @@
 //!
 //! `Device.GetStats` fetches residency snapshots for all entities served by a provider in one RPC.
 //! [`PowerStatsProvider::entity_stats`] reuses the most recent `GetStats` outcome for
-//! [`STATS_CACHE_TTL`] on the boot timeline and performs blocking synchronous FIDL IPC (bounded by
-//! [`PROVIDER_TIMEOUT`]), so it must only be called from blocking syscall or worker threads, never
-//! on the kernel's main async executor.
+//! [`STATS_CACHE_TTL`] on the boot timeline, rejects entity names absent from the provider's
+//! advertised entity set immediately with `EIO` without issuing an RPC, and performs blocking
+//! synchronous FIDL IPC (bounded by [`PROVIDER_TIMEOUT`]), so it must only be called from blocking
+//! syscall or worker threads, never on the kernel's main async executor.
 
 use crate::device::service_watcher::{ServiceBindingScope, ServiceWatcher};
 use crate::task::{CurrentTask, Kernel};
@@ -31,7 +32,7 @@ use starnix_logging::log_warn;
 use starnix_sync::{LockDepMutex, PowerStatsSnapshotCacheLock};
 use starnix_uapi::error;
 use starnix_uapi::errors::Errno;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 /// How long to wait for a power stats provider to respond to a FIDL request before failing.
@@ -85,30 +86,61 @@ impl CacheClock for SystemClock {
 }
 
 /// Connected `fuchsia.hardware.power.stats.Service` provider instance with its discovered entity
-/// set and short-lived `GetStats` snapshot cache.
+/// metadata and short-lived `GetStats` snapshot cache.
 #[derive(Debug)]
 pub struct PowerStatsProvider {
     instance_name: String,
-    entity_names: HashSet<String>,
+    entities: HashMap<String, fpowerstats::Entity>,
     proxy: Arc<fpowerstats::DeviceSynchronousProxy>,
     cache: LockDepMutex<StatsCache, PowerStatsSnapshotCacheLock>,
 }
 
 impl PowerStatsProvider {
     /// Creates a [`PowerStatsProvider`] backed by `proxy` for `instance_name` advertising
-    /// `entity_names`.
+    /// `entity_names` with empty state lists.
     ///
-    /// Used both by service discovery and by tests injecting a fake `Device` channel without going
-    /// through [`ServiceWatcher`]. `entity_names` records the set returned by
-    /// [`Self::entity_names`] and is not re-validated by [`Self::entity_stats`].
+    /// Convenience wrapper over [`Self::from_entities`], commonly used by tests injecting a fake
+    /// `Device` channel without going through [`ServiceWatcher`]. Queries for entity names absent
+    /// from `entity_names` fail immediately with `EIO` without issuing `GetStats`.
     pub fn new(
         instance_name: impl Into<String>,
         entity_names: impl IntoIterator<Item = impl Into<String>>,
         proxy: fpowerstats::DeviceSynchronousProxy,
     ) -> Self {
+        Self::from_entities(
+            instance_name,
+            entity_names
+                .into_iter()
+                .map(|name| fpowerstats::Entity { name: name.into(), states: Vec::new() }),
+            proxy,
+        )
+    }
+
+    /// Creates a [`PowerStatsProvider`] backed by `proxy` for `instance_name` advertising
+    /// `entities` with their full [`fpowerstats::Entity`] metadata.
+    ///
+    /// Used both by service discovery and by tests injecting a fake `Device` channel. If
+    /// `entities` contains duplicate entity names, later entries overwrite earlier ones (matching
+    /// `GetStats` snapshot lookup) and a warning is logged. Queries for entity names absent from
+    /// `entities` fail immediately with `EIO` without issuing `GetStats`.
+    pub fn from_entities(
+        instance_name: impl Into<String>,
+        entities: impl IntoIterator<Item = fpowerstats::Entity>,
+        proxy: fpowerstats::DeviceSynchronousProxy,
+    ) -> Self {
+        let instance_name = instance_name.into();
+        let mut entity_map = HashMap::new();
+        for entity in entities {
+            if let Some(prev) = entity_map.insert(entity.name.clone(), entity) {
+                log_warn!(
+                    "Power stats provider {instance_name} reported duplicate entity {}",
+                    prev.name
+                );
+            }
+        }
         Self {
-            instance_name: instance_name.into(),
-            entity_names: entity_names.into_iter().map(Into::into).collect(),
+            instance_name,
+            entities: entity_map,
             proxy: Arc::new(proxy),
             cache: LockDepMutex::new(StatsCache::default()),
         }
@@ -162,8 +194,19 @@ impl PowerStatsProvider {
     }
 
     /// Names of the power entities advertised by this provider's initial `GetEntities` response.
-    pub fn entity_names(&self) -> &HashSet<String> {
-        &self.entity_names
+    pub fn entity_names(&self) -> impl Iterator<Item = &str> {
+        self.entities.keys().map(String::as_str)
+    }
+
+    /// [`fpowerstats::Entity`] metadata (including its states) for `entity_name`, or `None` if
+    /// this provider did not advertise `entity_name`.
+    pub fn entity(&self, entity_name: &str) -> Option<&fpowerstats::Entity> {
+        self.entities.get(entity_name)
+    }
+
+    /// Iterator over all [`fpowerstats::Entity`] descriptions advertised by this provider.
+    pub fn entities(&self) -> impl Iterator<Item = &fpowerstats::Entity> {
+        self.entities.values()
     }
 
     fn lookup_entity(
@@ -194,7 +237,9 @@ impl PowerStatsProvider {
     /// async executor (including inside [`Self::watch`] or [`ServiceBindingScope::on_disconnect`]
     /// callbacks).
     ///
-    /// Returns `Err(EIO)` if the provider is disconnected, times out, or omits `entity_name` from
+    /// Returns `Err(EIO)` immediately without issuing an RPC if `entity_name` was not advertised
+    /// by this provider's initial `GetEntities` response. Also returns `Err(EIO)` if the provider
+    /// is disconnected (after [`STATS_CACHE_TTL`] elapses), times out, or omits `entity_name` from
     /// its report.
     pub fn entity_stats(&self, entity_name: &str) -> Result<fpowerstats::Stats, Errno> {
         self.entity_stats_with_clock(entity_name, &SystemClock)
@@ -205,6 +250,9 @@ impl PowerStatsProvider {
         entity_name: &str,
         clock: &impl CacheClock,
     ) -> Result<fpowerstats::Stats, Errno> {
+        if !self.entities.contains_key(entity_name) {
+            return error!(EIO);
+        }
         // `GetStats` runs with `cache` unlocked, so that readers never wait on the lock for a slow
         // or hung provider. Readers that find the report expired at the same time each call
         // `GetStats`.
@@ -290,9 +338,8 @@ impl PowerStatsProvider {
                 return None;
             }
         };
-        let entity_names = entities.into_iter().map(|entity| entity.name);
         let sync_proxy = fpowerstats::DeviceSynchronousProxy::new(client_end.into_channel());
-        Some(Arc::new(PowerStatsProvider::new(instance_name, entity_names, sync_proxy)))
+        Some(Arc::new(PowerStatsProvider::from_entities(instance_name, entities, sync_proxy)))
     }
 }
 
@@ -306,6 +353,7 @@ mod tests {
     use futures::channel::{mpsc, oneshot};
     use futures::future::{join, select};
     use starnix_sync::Mutex;
+    use std::collections::HashSet;
     use std::pin::pin;
     use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
     use vfs::directory::helper::DirectlyMutable as _;
@@ -328,33 +376,33 @@ mod tests {
         fpowerstats::Stats { entity: entity.to_string(), state_residency_data }
     }
 
+    async fn serve_provider_with_entities(
+        mut stream: fpowerstats::DeviceRequestStream,
+        entities: Vec<fpowerstats::Entity>,
+        reports: Vec<fpowerstats::Stats>,
+    ) {
+        while let Some(Ok(request)) = stream.next().await {
+            match request {
+                fpowerstats::DeviceRequest::GetEntities { responder } => {
+                    let _ = responder.send(&entities);
+                }
+                fpowerstats::DeviceRequest::GetStats { responder } => {
+                    let _ = responder.send(&reports);
+                }
+                _ => {}
+            }
+        }
+    }
+
     async fn serve_provider(
         stream: fpowerstats::DeviceRequestStream,
         reports: Vec<fpowerstats::Stats>,
     ) {
-        let _ = stream
-            .for_each(|request| {
-                let reports = &reports;
-                async move {
-                    match request {
-                        Ok(fpowerstats::DeviceRequest::GetEntities { responder }) => {
-                            let entities: Vec<_> = reports
-                                .iter()
-                                .map(|stats| fpowerstats::Entity {
-                                    name: stats.entity.clone(),
-                                    states: vec![],
-                                })
-                                .collect();
-                            let _ = responder.send(&entities);
-                        }
-                        Ok(fpowerstats::DeviceRequest::GetStats { responder }) => {
-                            let _ = responder.send(reports);
-                        }
-                        _ => {}
-                    }
-                }
-            })
-            .await;
+        let entities = reports
+            .iter()
+            .map(|report| fpowerstats::Entity { name: report.entity.clone(), states: vec![] })
+            .collect();
+        serve_provider_with_entities(stream, entities, reports).await;
     }
 
     fn start_test_service_dir(kernel: &Kernel) -> Arc<Simple> {
@@ -400,8 +448,8 @@ mod tests {
             let provider = notified_rx.next().await.expect("provider discovered");
             assert_eq!(provider.instance_name(), "default");
             assert_eq!(
-                *provider.entity_names(),
-                HashSet::from(["cpu_c2".to_string(), "lpcm_soc".to_string()])
+                provider.entity_names().collect::<HashSet<_>>(),
+                HashSet::from(["cpu_c2", "lpcm_soc"])
             );
             let cpu_c2 = provider.entity_stats("cpu_c2").expect("GetStats succeeded");
             assert_eq!(cpu_c2.state_residency_data.len(), 1);
@@ -495,12 +543,12 @@ mod tests {
             let second = notified_rx.next().await.expect("second provider discovered");
 
             assert_eq!(
-                *first.entity_names(),
-                HashSet::from(["shared".to_string(), "only_first".to_string()])
+                first.entity_names().collect::<HashSet<_>>(),
+                HashSet::from(["shared", "only_first"])
             );
             assert_eq!(
-                *second.entity_names(),
-                HashSet::from(["shared".to_string(), "only_second".to_string()])
+                second.entity_names().collect::<HashSet<_>>(),
+                HashSet::from(["shared", "only_second"])
             );
 
             assert_eq!(
@@ -564,8 +612,8 @@ mod tests {
             let first = announced_rx.next().await.expect("first provider discovered");
             assert_eq!(first.instance_name(), "first");
             assert_eq!(
-                *first.entity_names(),
-                HashSet::from(["cpu_c2".to_string(), "unrecovered_entity".to_string()])
+                first.entity_names().collect::<HashSet<_>>(),
+                HashSet::from(["cpu_c2", "unrecovered_entity"])
             );
             let cpu_c2 = first.entity_stats("cpu_c2").unwrap();
             assert_eq!(cpu_c2.state_residency_data[0].total_time_ms, 100);
@@ -587,7 +635,7 @@ mod tests {
 
             let restarted = announced_rx.next().await.expect("restarted provider discovered");
             assert_eq!(restarted.instance_name(), "first_restarted");
-            assert_eq!(*restarted.entity_names(), HashSet::from(["cpu_c2".to_string()]));
+            assert_eq!(restarted.entity_names().collect::<HashSet<_>>(), HashSet::from(["cpu_c2"]));
             let recovered = restarted.entity_stats("cpu_c2").unwrap();
             assert_eq!(recovered.state_residency_data[0].total_time_ms, 250);
             assert_eq!(restarted.entity_stats("unrecovered_entity"), error!(EIO));
@@ -904,5 +952,84 @@ mod tests {
 
         clock.advance(STATS_CACHE_TTL);
         assert_eq!(total_time_ms(&provider, "a", &clock), error!(EIO));
+    }
+
+    #[::fuchsia::test]
+    async fn retains_full_entity_metadata_including_states() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let dir = start_test_service_dir(kernel);
+
+            let (notified_tx, mut notified_rx) = mpsc::unbounded();
+            PowerStatsProvider::watch(kernel, move |_, provider, _| {
+                let _ = notified_tx.unbounded_send(provider.clone());
+                Ok(())
+            });
+
+            let stale_duplicate = fpowerstats::Entity {
+                name: "cap_dvfs_clk_dsu".to_string(),
+                states: vec![fpowerstats::State { id: 0, name: "stale".to_string() }],
+            };
+            let expected_dsu = fpowerstats::Entity {
+                name: "cap_dvfs_clk_dsu".to_string(),
+                states: vec![
+                    fpowerstats::State { id: 3, name: "2188000000".to_string() },
+                    fpowerstats::State { id: 23, name: "115000000".to_string() },
+                ],
+            };
+            let expected_soc =
+                fpowerstats::Entity { name: "lpcm_soc".to_string(), states: Vec::new() };
+            let entities = vec![stale_duplicate, expected_dsu.clone(), expected_soc.clone()];
+            add_service_instance(
+                &dir,
+                "dsu",
+                vfs::service::host(move |stream| {
+                    serve_provider_with_entities(stream, entities.clone(), vec![])
+                }),
+            );
+
+            let provider = notified_rx.next().await.expect("provider discovered");
+            assert_eq!(provider.entity("cap_dvfs_clk_dsu"), Some(&expected_dsu));
+            assert_eq!(provider.entity("lpcm_soc"), Some(&expected_soc));
+            assert_eq!(provider.entity("missing"), None);
+            let mut reported: Vec<_> = provider.entities().collect();
+            reported.sort_by(|a, b| a.name.cmp(&b.name));
+            assert_eq!(reported, vec![&expected_dsu, &expected_soc]);
+            assert_eq!(
+                provider.entity_names().collect::<HashSet<_>>(),
+                HashSet::from(["cap_dvfs_clk_dsu", "lpcm_soc"])
+            );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn entity_stats_short_circuits_unknown_entity_without_rpc() {
+        let (proxy, stream) = create_sync_proxy_and_stream::<fpowerstats::DeviceMarker>();
+        let call_count = Arc::new(AtomicU64::new(0));
+        join(
+            serve_stats(stream, call_count.clone(), |_| {
+                vec![
+                    stats("known", vec![state(0, 1, 42)]),
+                    stats("unadvertised", vec![state(0, 1, 99)]),
+                ]
+            }),
+            fasync::unblock(move || {
+                let provider = PowerStatsProvider::new("test", ["known"], proxy);
+                let clock = FakeClock::at(zx::BootInstant::get());
+
+                assert_eq!(total_time_ms(&provider, "unadvertised", &clock), error!(EIO));
+                assert_eq!(call_count.load(Ordering::Relaxed), 0);
+
+                assert_eq!(total_time_ms(&provider, "known", &clock), Ok(42));
+                assert_eq!(call_count.load(Ordering::Relaxed), 1);
+
+                // Even after the snapshot cache is populated with a report containing
+                // `"unadvertised"`, unadvertised entities remain rejected with `EIO`.
+                assert_eq!(total_time_ms(&provider, "unadvertised", &clock), error!(EIO));
+                assert_eq!(call_count.load(Ordering::Relaxed), 1);
+            }),
+        )
+        .await;
     }
 }
