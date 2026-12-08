@@ -1,8 +1,10 @@
 use super::super::{BitMask, Tag};
-use core::mem;
 use core::num::NonZeroU16;
 
-use core::arch::loongarch64::*;
+#[cfg(target_arch = "x86")]
+use core::arch::x86;
+#[cfg(target_arch = "x86_64")]
+use core::arch::x86_64 as x86;
 
 pub(crate) type BitMaskWord = u16;
 pub(crate) type NonZeroBitMaskWord = NonZeroU16;
@@ -12,15 +14,15 @@ pub(crate) const BITMASK_ITER_MASK: BitMaskWord = !0;
 /// Abstraction over a group of control tags which can be scanned in
 /// parallel.
 ///
-/// This implementation uses a 128-bit LSX value.
+/// This implementation uses a 128-bit SSE value.
 #[derive(Copy, Clone)]
-pub(crate) struct Group(m128i);
+pub(crate) struct Group(x86::__m128i);
 
 // FIXME: https://github.com/rust-lang/rust-clippy/issues/3859
 #[expect(clippy::use_self)]
 impl Group {
     /// Number of bytes in the group.
-    pub(crate) const WIDTH: usize = mem::size_of::<Self>();
+    pub(crate) const WIDTH: usize = size_of::<Self>();
 
     /// Returns a full group of empty tags, suitable for use as the initial
     /// value for an empty hash table.
@@ -43,24 +45,24 @@ impl Group {
     /// Loads a group of tags starting at the given address.
     #[inline]
     pub(crate) unsafe fn load(ptr: *const Tag) -> Self {
-        unsafe { Group(lsx_vld::<0>(ptr.cast())) }
+        unsafe { Group(x86::_mm_loadu_si128(ptr.cast())) }
     }
 
     /// Loads a group of tags starting at the given address, which must be
-    /// aligned to `mem::align_of::<Group>()`.
+    /// aligned to `align_of::<Group>()`.
     #[inline]
     pub(crate) unsafe fn load_aligned(ptr: *const Tag) -> Self {
-        debug_assert_eq!(ptr.align_offset(mem::align_of::<Self>()), 0);
-        unsafe { Group(lsx_vld::<0>(ptr.cast())) }
+        debug_assert_eq!(ptr.align_offset(align_of::<Self>()), 0);
+        unsafe { Group(x86::_mm_load_si128(ptr.cast())) }
     }
 
     /// Stores the group of tags to the given address, which must be
-    /// aligned to `mem::align_of::<Group>()`.
+    /// aligned to `align_of::<Group>()`.
     #[inline]
     pub(crate) unsafe fn store_aligned(self, ptr: *mut Tag) {
-        debug_assert_eq!(ptr.align_offset(mem::align_of::<Self>()), 0);
+        debug_assert_eq!(ptr.align_offset(align_of::<Self>()), 0);
         unsafe {
-            lsx_vst::<0>(self.0, ptr.cast());
+            x86::_mm_store_si128(ptr.cast(), self.0);
         }
     }
 
@@ -68,9 +70,17 @@ impl Group {
     /// the given value.
     #[inline]
     pub(crate) fn match_tag(self, tag: Tag) -> BitMask {
+        #[expect(
+            clippy::cast_possible_wrap, // tag.0: Tag as i8
+            // tag: i32 as u16
+            //   note: _mm_movemask_epi8 returns a 16-bit mask in a i32, the
+            //   upper 16-bits of the i32 are zeroed:
+            clippy::cast_sign_loss,
+            clippy::cast_possible_truncation
+        )]
         unsafe {
-            let cmp = lsx_vseq_b(self.0, lsx_vreplgr2vr_b(tag.0 as i32));
-            BitMask(lsx_vpickve2gr_hu::<0>(lsx_vmskltz_b(cmp)) as u16)
+            let cmp = x86::_mm_cmpeq_epi8(self.0, x86::_mm_set1_epi8(tag.0 as i8));
+            BitMask(x86::_mm_movemask_epi8(cmp) as u16)
         }
     }
 
@@ -78,29 +88,30 @@ impl Group {
     /// `EMPTY`.
     #[inline]
     pub(crate) fn match_empty(self) -> BitMask {
-        unsafe {
-            let cmp = lsx_vseqi_b::<{ Tag::EMPTY.0 as i8 as i32 }>(self.0);
-            BitMask(lsx_vpickve2gr_hu::<0>(lsx_vmskltz_b(cmp)) as u16)
-        }
+        self.match_tag(Tag::EMPTY)
     }
 
     /// Returns a `BitMask` indicating all tags in the group which are
     /// `EMPTY` or `DELETED`.
     #[inline]
     pub(crate) fn match_empty_or_deleted(self) -> BitMask {
+        #[expect(
+            // tag: i32 as u16
+            //   note: _mm_movemask_epi8 returns a 16-bit mask in a i32, the
+            //   upper 16-bits of the i32 are zeroed:
+            clippy::cast_sign_loss,
+            clippy::cast_possible_truncation
+        )]
         unsafe {
             // A tag is EMPTY or DELETED iff the high bit is set
-            BitMask(lsx_vpickve2gr_hu::<0>(lsx_vmskltz_b(self.0)) as u16)
+            BitMask(x86::_mm_movemask_epi8(self.0) as u16)
         }
     }
 
     /// Returns a `BitMask` indicating all tags in the group which are full.
     #[inline]
     pub(crate) fn match_full(&self) -> BitMask {
-        unsafe {
-            // A tag is EMPTY or DELETED iff the high bit is set
-            BitMask(lsx_vpickve2gr_hu::<0>(lsx_vmskgez_b(self.0)) as u16)
-        }
+        BitMask(!self.match_empty_or_deleted().0)
     }
 
     /// Performs the following transformation on all tags in the group:
@@ -116,9 +127,16 @@ impl Group {
         //   let special = 0 > tag = 1111_1111 (true) or 0000_0000 (false)
         //   1111_1111 | 1000_0000 = 1111_1111
         //   0000_0000 | 1000_0000 = 1000_0000
+        #[expect(
+            clippy::cast_possible_wrap, // tag: Tag::DELETED.0 as i8
+        )]
         unsafe {
-            let special = lsx_vslti_b::<0>(self.0);
-            Group(lsx_vori_b::<{ Tag::DELETED.0 as u32 }>(special))
+            let zero = x86::_mm_setzero_si128();
+            let special = x86::_mm_cmpgt_epi8(zero, self.0);
+            Group(x86::_mm_or_si128(
+                special,
+                x86::_mm_set1_epi8(Tag::DELETED.0 as i8),
+            ))
         }
     }
 }

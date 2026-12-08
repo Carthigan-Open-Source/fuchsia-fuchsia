@@ -126,7 +126,7 @@ googletest = "0.14.4"
 gpt = "4.1.0"
 half = "2.7.1"
 handlebars = "6.4.4"
-hashbrown = { version = "0.17.1", default-features = false, features = ["inline-more", "serde", "default-hasher"] }
+hashbrown = { version = "0.17.2", default-features = false, features = ["inline-more", "serde", "default-hasher"] }
 heck = { package = "heck", version = "0.5" }
 heck-0_3 = { package = "heck", version = "=0.3.3" }
 hex = { version = "0.4.3", features = ["serde"] }

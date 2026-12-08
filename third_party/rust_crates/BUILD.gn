@@ -816,11 +816,11 @@ group("handlebars-6.4.4") {
 }
 
 group("hashbrown") {
-  public_deps = [ ":hashbrown-v0_17_1" ]
+  public_deps = [ ":hashbrown-v0_17_2" ]
 }
 
-group("hashbrown-0.17.1") {
-  public_deps = [ ":hashbrown-v0_17_1" ]
+group("hashbrown-0.17.2") {
+  public_deps = [ ":hashbrown-v0_17_2" ]
 }
 
 group("heck-0_3") {
@@ -10812,18 +10812,18 @@ rustc_library("hashbrown-v0_15_5") {
   applicable_licenses = [ ":hashbrown-v0_15_5.license" ]
 }
 
-license("hashbrown-v0_17_1.license") {
+license("hashbrown-v0_17_2.license") {
   public_package_name = "hashbrown"
   license_files = [
-    "//third_party/rust_crates/vendor/hashbrown-0.17.1/LICENSE-APACHE",
-    "//third_party/rust_crates/vendor/hashbrown-0.17.1/LICENSE-MIT",
+    "//third_party/rust_crates/vendor/hashbrown-0.17.2/LICENSE-APACHE",
+    "//third_party/rust_crates/vendor/hashbrown-0.17.2/LICENSE-MIT",
   ]
 }
 
-rustc_library("hashbrown-v0_17_1") {
+rustc_library("hashbrown-v0_17_2") {
   crate_name = "hashbrown"
-  source_root = "//third_party/rust_crates/vendor/hashbrown-0.17.1/src/lib.rs"
-  output_name = "hashbrown-1ab733e54c5afb1f"
+  source_root = "//third_party/rust_crates/vendor/hashbrown-0.17.2/src/lib.rs"
+  output_name = "hashbrown-169705d20471da5"
   edition = "2024"
   disable_clippy = true
   enforce_source_listing = false
@@ -10840,8 +10840,8 @@ rustc_library("hashbrown-v0_17_1") {
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=1ab733e54c5afb1f",
-    "-Cextra-filename=-1ab733e54c5afb1f",
+    "-Cmetadata=169705d20471da5",
+    "-Cextra-filename=-169705d20471da5",
     "--cfg=feature=\"default-hasher\"",
     "--cfg=feature=\"inline-more\"",
     "--cfg=feature=\"serde\"",
@@ -10849,7 +10849,7 @@ rustc_library("hashbrown-v0_17_1") {
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":hashbrown-v0_17_1.license" ]
+  applicable_licenses = [ ":hashbrown-v0_17_2.license" ]
 }
 
 license("heck-v0_3_3.license") {
@@ -12199,7 +12199,7 @@ rustc_library("indexmap-v2_14_2") {
 
   deps = []
   deps += [ ":equivalent-v1_0_3" ]
-  deps += [ ":hashbrown-v0_17_1" ]
+  deps += [ ":hashbrown-v0_17_2" ]
   deps += [ ":serde_core-v1_0_229" ]
   if (true) {
     deps += [ ":serde-v1_0_229" ]
@@ -13090,7 +13090,7 @@ rustc_library("lru-v0_19_1") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":hashbrown-v0_17_1" ]
+  deps += [ ":hashbrown-v0_17_2" ]
 
   rustenv = []
 
@@ -18558,7 +18558,7 @@ rustc_library("rkyv-v0_8_18") {
   deps = []
   deps += [ ":bytecheck-v0_8_3" ]
   deps += [ ":bytes-v1_12_2" ]
-  deps += [ ":hashbrown-v0_17_1" ]
+  deps += [ ":hashbrown-v0_17_2" ]
   deps += [ ":indexmap-v2_14_2" ]
   deps += [ ":munge-v0_4_7" ]
   deps += [ ":ptr_meta-v0_3_2" ]

@@ -1168,14 +1168,14 @@ alias(
 )
 
 alias(
-    name = "hashbrown-0.17.1",
-    actual = "//third_party/rust_crates/vendor/hashbrown-0.17.1:hashbrown",
+    name = "hashbrown-0.17.2",
+    actual = "//third_party/rust_crates/vendor/hashbrown-0.17.2:hashbrown",
     tags = ["manual"],
 )
 
 alias(
     name = "hashbrown",
-    actual = "//third_party/rust_crates/vendor/hashbrown-0.17.1:hashbrown",
+    actual = "//third_party/rust_crates/vendor/hashbrown-0.17.2:hashbrown",
     tags = ["manual"],
 )
 

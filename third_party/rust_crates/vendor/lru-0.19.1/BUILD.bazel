@@ -75,6 +75,6 @@ rust_library(
     }),
     version = "0.19.1",
     deps = [
-        "//third_party/rust_crates/vendor/hashbrown-0.17.1:hashbrown",
+        "//third_party/rust_crates/vendor/hashbrown-0.17.2:hashbrown",
     ],
 )

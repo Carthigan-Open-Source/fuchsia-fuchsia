@@ -397,7 +397,7 @@ _NORMAL_DEPENDENCIES = {
             "gpt": Label("//third_party/rust_crates/vendor/gpt-4.1.0:gpt"),
             "half": Label("//third_party/rust_crates/vendor/half-2.7.1:half"),
             "handlebars": Label("//third_party/rust_crates/vendor/handlebars-6.4.4:handlebars"),
-            "hashbrown": Label("//third_party/rust_crates/vendor/hashbrown-0.17.1:hashbrown"),
+            "hashbrown": Label("//third_party/rust_crates/vendor/hashbrown-0.17.2:hashbrown"),
             "heck": Label("//third_party/rust_crates/vendor/heck-0.5.0:heck"),
             "heck_0_3": Label("//third_party/rust_crates/vendor/heck-0.3.3:heck"),
             "hex": Label("//third_party/rust_crates/vendor/hex-0.4.3:hex"),
