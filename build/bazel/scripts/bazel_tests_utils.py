@@ -43,6 +43,18 @@ _HOST_TEST_TARGETS_FILE = "bazel_host_test_targets.txt"
 _TARGET_TEST_TARGETS_FILE = "bazel_target_test_targets.txt"
 # LINT.ThenChange(//build/bazel/host_tests/BUILD.gn:test_targets_file, //build/bazel/target_tests/BUILD.gn:test_targets_file)
 
+# The Bazel targets that //build/bazel/assembly_host_tests builds, relative to the Ninja
+# build directory.
+# LINT.IfChange(assembly_host_test_targets_file)
+_ASSEMBLY_HOST_TEST_TARGETS_FILE = "bazel_assembly_host_test_targets.txt"
+# LINT.ThenChange(//build/bazel/assembly_host_tests/BUILD.gn:test_targets_file)
+
+# Tag attached to Bazel host tests (e.g. by emulator_go_test()) that need
+# Fuchsia assembly inputs, such as a product bundle, alongside `--config=host`.
+# LINT.IfChange(needs_assembly_tag)
+_NEEDS_ASSEMBLY_TAG = "fuchsia:needs_assembly"
+# LINT.ThenChange(//build/bazel/rules/host_tests/test_tags.bzl:needs_assembly_tag)
+
 
 @enum.unique
 class _RuleKind(enum.StrEnum):
@@ -134,6 +146,9 @@ class _DiscoveredTests:
 
     # Maps each discovered test's label to its rule kind, e.g. "fx_test".
     kind_by_label: dict[str, str]
+
+    # Discovered tests tagged with _NEEDS_ASSEMBLY_TAG.
+    needs_assembly_tests: Set[str]
 
     # The BUILD.bazel files of the packages that the suites' patterns cover,
     # relative to the Fuchsia source directory.
@@ -274,6 +289,9 @@ class _DiscoveryQueryResult:
     # The labels in `kind_by_label` that are tagged "manual".
     manual_tests: Set[str]
 
+    # The labels in `kind_by_label` tagged with _NEEDS_ASSEMBLY_TAG.
+    needs_assembly_tests: Set[str]
+
     # Maps each main-repo package that `buildfiles()` returned to its
     # BUILD.bazel file, relative to the Fuchsia source directory, e.g.
     # "//src/foo" to `Path("src/foo/BUILD.bazel")`.
@@ -334,6 +352,7 @@ def _run_discovery_query(
 
     kind_by_label: dict[str, str] = {}
     manual_tests: set[str] = set()
+    needs_assembly_tests: set[str] = set()
     build_files: dict[str, Path] = {}
     for line in ret.stdout.splitlines():
         if not line.strip():
@@ -355,11 +374,15 @@ def _run_discovery_query(
         label = normalize_label(rule["name"])
         kind_by_label[label] = rule["ruleClass"]
         for attr in rule.get("attribute", []):
-            if attr["name"] == "tags" and "manual" in attr.get(
-                "stringListValue", []
-            ):
-                manual_tests.add(label)
-    return _DiscoveryQueryResult(kind_by_label, manual_tests, build_files)
+            if attr["name"] == "tags":
+                tags = attr.get("stringListValue", [])
+                if "manual" in tags:
+                    manual_tests.add(label)
+                if _NEEDS_ASSEMBLY_TAG in tags:
+                    needs_assembly_tests.add(label)
+    return _DiscoveryQueryResult(
+        kind_by_label, manual_tests, needs_assembly_tests, build_files
+    )
 
 
 def _build_files_covered(
@@ -460,7 +483,10 @@ def _discover_tests(
     """
     if not suites:
         return _DiscoveredTests(
-            tests_by_suite={}, kind_by_label={}, build_files=()
+            tests_by_suite={},
+            kind_by_label={},
+            needs_assembly_tests=set(),
+            build_files=(),
         )
 
     # The same `bazel_test_suite()` can appear several times, e.g. once per
@@ -488,6 +514,7 @@ def _discover_tests(
             for suite in unique_suites
         },
         kind_by_label=kind_by_label,
+        needs_assembly_tests=query.needs_assembly_tests,
         build_files=_build_files_covered(unique_suites, query.build_files),
     )
 
@@ -523,7 +550,13 @@ def generate_tests_json(
     # running either `cquery` (and leave it pointing there afterward) so that
     # Bazel does not see the `@gn_targets` local_path_override change between
     # the host and device queries or across consecutive regenerations.
-    gn_targets_dir = _write_target_tests_gn_targets_dir(bazel_paths)
+    (
+        manifests,
+        has_assembly_host_tests_action,
+    ) = _read_tests_json_gn_targets_manifests(bazel_paths)
+    gn_targets_dir = _write_target_tests_gn_targets_dir(
+        bazel_paths, manifests=manifests
+    )
     bazel_action_utils.update_gn_targets_symlink(bazel_paths, gn_targets_dir)
 
     # Every suite in `ungrouped_bazel_tests.json` is also in
@@ -589,16 +622,32 @@ def generate_tests_json(
     grouped_host_tests = {
         test for tests in pb_host_tests for test in tests
     } - set(tests_of_kind(ungrouped_suites, (_RuleKind.HOST_TEST,)))
+    discovered_host_tests = sorted(
+        {
+            *tests_of_kind(built_suites, (_RuleKind.HOST_TEST,)),
+            *(test for tests in pb_host_tests for test in tests),
+        }
+    )
+    # Check this before running `cquery`: without //build/bazel/assembly_host_tests,
+    # @gn_targets lacks the board and assembly inputs that these tests depend
+    # on, so `cquery` would fail with an obscure "no such package" error.
+    if assembly_host_tests := sorted(
+        set(discovered_host_tests) & discovered.needs_assembly_tests
+    ):
+        if not has_assembly_host_tests_action:
+            tests_list = "\n".join(f"  - {t}" for t in assembly_host_tests)
+            raise RuntimeError(
+                "These Bazel tests need Fuchsia assembly inputs, which are only "
+                "available in builds with a board that aren't bringup builds "
+                "(where //build/bazel/assembly_host_tests is defined):\n"
+                f"{tests_list}"
+            )
     host_tests_by_label, host_inputs = _generate_host_tests_json(
         bazel_paths,
         command_runner,
         quiet,
-        discovered_tests=sorted(
-            {
-                *tests_of_kind(built_suites, (_RuleKind.HOST_TEST,)),
-                *(test for tests in pb_host_tests for test in tests),
-            }
-        ),
+        discovered_tests=discovered_host_tests,
+        needs_assembly_tests=discovered.needs_assembly_tests,
     )
     host_tests_json = [
         test
@@ -829,7 +878,8 @@ def _write_bazel_targets_file(path: Path, labels: Sequence[str]) -> None:
     """Write the Bazel labels that a test `bazel_action()` builds, one per line.
 
     These files are the `extra_bazel_targets_file`s of
-    //build/bazel/host_tests and //build/bazel/target_tests.
+    //build/bazel/host_tests, //build/bazel/assembly_host_tests, and
+    //build/bazel/target_tests.
     """
     # The file is an input of the action's depfile, so rewriting it with the
     # same contents would rerun the action on the `fx build` after every
@@ -843,6 +893,7 @@ def _generate_host_tests_json(
     quiet: bool = True,
     *,
     discovered_tests: Sequence[str],
+    needs_assembly_tests: Set[str] = frozenset(),
 ) -> tuple[Mapping[str, TestSpec], set[Path]]:
     """Generate tests.json entries for all Bazel host test targets.
 
@@ -851,6 +902,10 @@ def _generate_host_tests_json(
         command_runner: An optional CommandRunner instance.
         quiet: Whether to print status updates.
         discovered_tests: `host_test()` labels found by `_discover_tests()`.
+        needs_assembly_tests: Labels tagged `_NEEDS_ASSEMBLY_TAG`, which are
+            written to `bazel_assembly_host_test_targets.txt` for
+            //build/bazel/assembly_host_tests rather than to
+            `bazel_host_test_targets.txt`.
 
     Returns:
         A pair of two values which are:
@@ -880,8 +935,12 @@ def _generate_host_tests_json(
 
     targets = list(discovered_tests)
     host_targets_file = bazel_paths.ninja_build_dir / _HOST_TEST_TARGETS_FILE
+    assembly_host_targets_file = (
+        bazel_paths.ninja_build_dir / _ASSEMBLY_HOST_TEST_TARGETS_FILE
+    )
     if not targets:
         _write_bazel_targets_file(host_targets_file, ())
+        _write_bazel_targets_file(assembly_host_targets_file, ())
         # Skip running `bazel cquery` to get the full list of tests if no Bazel
         # host tests are included in the build graph, to save time on regen.
         return {}, {starlark_input}
@@ -925,10 +984,26 @@ def _generate_host_tests_json(
     targets_missing_test_info |= wrong_kind_targets
     # `bazel build` fails on an incompatible test that's listed explicitly,
     # unlike one that a `test_suite()` expands to.
+    compatible_targets = [
+        t for t in targets if normalize_label(t) not in own_incompatible
+    ]
+    normalized_needs_assembly = {
+        normalize_label(t) for t in needs_assembly_tests
+    }
+    assembly_host_targets = [
+        t
+        for t in compatible_targets
+        if normalize_label(t) in normalized_needs_assembly
+    ]
     _write_bazel_targets_file(
         host_targets_file,
-        [t for t in targets if normalize_label(t) not in own_incompatible],
+        [
+            t
+            for t in compatible_targets
+            if normalize_label(t) not in normalized_needs_assembly
+        ],
     )
+    _write_bazel_targets_file(assembly_host_targets_file, assembly_host_targets)
 
     # Write out the debug_symbols.json manifest for all Bazel host tests
     # so `copy_bazel_debug_symbols.py` can populate `$BUILD_DIR/.build-id/`
@@ -1731,8 +1806,10 @@ def _check_unique_test_names(tests: T.Sequence[TestSpec]) -> None:
 # TODO(https://fxbug.dev/519243783, https://fxbug.dev/519244675): Remove
 # `_write_target_tests_gn_targets_dir` once `cmc` and `package-tool` are
 # migrated to Bazel and `fx_package()` no longer depends on `@gn_targets`.
-def _write_target_tests_gn_targets_dir(bazel_paths: BazelPaths) -> Path:
-    """Populate `build/bazel/tests_json.gn_targets` from `//build/bazel/{target,host}_tests`."""
+def _read_tests_json_gn_targets_manifests(
+    bazel_paths: BazelPaths,
+) -> tuple[list[Path], bool]:
+    """Return `(manifests, has_assembly_host_tests_action)` for `tests_json.gn_targets`."""
     target_infos_file = bazel_paths.ninja_build_dir / "bazel_target_infos.json"
     bazel_target_infos = json.loads(target_infos_file.read_text())
     # LINT.IfChange(target_tests_bazel_target)
@@ -1741,6 +1818,11 @@ def _write_target_tests_gn_targets_dir(bazel_paths: BazelPaths) -> Path:
     # LINT.IfChange(host_tests_bazel_target)
     host_tests_label = "//build/bazel/host_tests:host_tests_stamp"
     # LINT.ThenChange(//build/bazel/host_tests/BUILD.gn:host_tests_bazel_target)
+    # LINT.IfChange(assembly_host_tests_bazel_target)
+    assembly_host_tests_label = (
+        "//build/bazel/assembly_host_tests:assembly_host_tests_stamp"
+    )
+    # LINT.ThenChange(//build/bazel/assembly_host_tests/BUILD.gn:assembly_host_tests_bazel_target)
     target_tests_manifests = {
         bazel_paths.ninja_build_dir / info["gn_targets_manifest"]
         for info in bazel_target_infos
@@ -1755,7 +1837,28 @@ def _write_target_tests_gn_targets_dir(bazel_paths: BazelPaths) -> Path:
         for info in bazel_target_infos
         if info["bazel_target"] == host_tests_label
     }
-    manifests = sorted(target_tests_manifests | host_tests_manifests)
+    assembly_host_tests_manifests = {
+        bazel_paths.ninja_build_dir / info["gn_targets_manifest"]
+        for info in bazel_target_infos
+        if info["bazel_target"] == assembly_host_tests_label
+    }
+    return (
+        sorted(
+            target_tests_manifests
+            | host_tests_manifests
+            | assembly_host_tests_manifests
+        ),
+        bool(assembly_host_tests_manifests),
+    )
+
+
+def _write_target_tests_gn_targets_dir(
+    bazel_paths: BazelPaths,
+    manifests: list[Path] | None = None,
+) -> Path:
+    """Populate `build/bazel/tests_json.gn_targets` from `//build/bazel/{target,host,assembly_host}_tests`."""
+    if manifests is None:
+        manifests, _ = _read_tests_json_gn_targets_manifests(bazel_paths)
 
     # LINT.IfChange(tests_json_gn_targets_dir)
     gn_targets_dir = (
@@ -1775,8 +1878,8 @@ def _write_target_tests_gn_targets_dir(bazel_paths: BazelPaths) -> Path:
         licenses_file.parent.mkdir(parents=True, exist_ok=True)
         licenses_file.write_text(licenses_content)
 
-    # Parse `//build/bazel/target_tests`'s manifest into the entry map expected
-    # by `record_gn_targets_dir_from_entries()`.
+    # Merge manifests from `//build/bazel/{target,host,assembly_host}_tests` into the
+    # entry map expected by `record_gn_targets_dir_from_entries()`.
     generated = workspace_utils.GeneratedWorkspaceFiles()
     entries = workspace_utils.merge_gn_target_manifests(manifests)
     workspace_utils.record_gn_targets_dir_from_entries(

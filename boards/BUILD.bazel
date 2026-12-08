@@ -2,6 +2,8 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("@fuchsia_build_info//:args.bzl", "target_cpu")
+
 package(default_applicable_licenses = ["//:license"])
 
 package_group(
@@ -11,6 +13,18 @@ package_group(
         "//products/...",
         "//vendor/...",
     ],
+)
+
+alias(
+    name = "default_for_emulator",
+    # Picked from GN's target_cpu at loading time rather than with select(),
+    # because buildfiles genquery()s walk every select() branch, and the
+    # @gn_targets inputs of other CPUs' boards don't exist in this build.
+    actual = {
+        "arm64": ":qemu-arm64",
+        "riscv64": ":riscv64",
+    }.get(target_cpu, ":x64"),
+    visibility = [":board_users"],
 )
 
 alias(

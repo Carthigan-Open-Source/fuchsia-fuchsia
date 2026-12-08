@@ -4,7 +4,9 @@
 
 """Macros and aspects for defining runtime test data for Fuchsia `host_test()` targets."""
 
+load("@fuchsia_rules_common//assembly:providers.bzl", "FuchsiaProductBundleInfo")
 load("//build/bazel/aspects:utils.bzl", "get_target_deps_from_attributes")
+load("//build/bazel/platforms/transitions:transitions.bzl", "host_to_fuchsia_sdk_transition")
 
 FuchsiaHostTestDataInfo = provider(
     doc = "Runtime test data information for Fuchsia host_test() targets.",
@@ -150,6 +152,42 @@ host_test_data_files = rule(
             doc = """
                 Optional installation sub-directory, relative to the test's runtime directory.
             """,
+            default = "",
+        ),
+    },
+)
+
+def _host_test_data_product_bundle_impl(ctx):
+    pb_target = ctx.attr.product_bundle[0]
+    pb_info = pb_target[FuchsiaProductBundleInfo]
+    if pb_info.is_remote or not pb_info.product_bundle:
+        fail("product_bundle {} does not provide a local product bundle directory".format(pb_target.label))
+    pb_dir = pb_info.product_bundle
+    dest = ctx.attr.dest_dir or pb_dir.basename
+
+    # Only expose FuchsiaHostTestDataInfo (not DefaultInfo.files) so
+    # host_test_impl doesn't double-stage pb_dir into both *.runfiles/ and
+    # runtime_dir/<dest>.
+    return [
+        FuchsiaHostTestDataInfo(
+            label = ctx.label,
+            files = {dest: pb_dir},
+        ),
+    ]
+
+host_test_data_product_bundle = rule(
+    doc = """Stage a local Fuchsia product bundle directory into a host_test() runtime directory.""",
+    implementation = _host_test_data_product_bundle_impl,
+    provides = [FuchsiaHostTestDataInfo],
+    attrs = {
+        "product_bundle": attr.label(
+            doc = "Product bundle target providing FuchsiaProductBundleInfo.",
+            providers = [FuchsiaProductBundleInfo],
+            cfg = host_to_fuchsia_sdk_transition,
+            mandatory = True,
+        ),
+        "dest_dir": attr.string(
+            doc = "Sub-directory relative to the test runtime directory; defaults to the product bundle directory basename.",
             default = "",
         ),
     },

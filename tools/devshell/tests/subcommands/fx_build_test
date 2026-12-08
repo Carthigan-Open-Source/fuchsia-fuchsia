@@ -634,6 +634,79 @@ EOF
     BT_EXPECT grep -q -e "@//src/foo" stdout.txt
 }
 
+# Writes a gn_targets manifest for //build/bazel/assembly_host_tests with one file
+# output and one directory output, as `fx gen` would.
+setup_assembly_host_tests_manifest() {
+    local manifest="obj/build/bazel/assembly_host_tests/assembly_host_tests.gn_targets_manifest.json"
+    mkdir -p "$(dirname "${TEST_BUILD_DIR}/${manifest}")"
+    cat > "${TEST_BUILD_DIR}/bazel_target_infos.json" <<EOF
+[{"bazel_target": "//build/bazel/assembly_host_tests:assembly_host_tests_stamp", "gn_targets_manifest": "${manifest}"}]
+EOF
+    cat > "${TEST_BUILD_DIR}/${manifest}" <<EOF
+[
+  {"bazel_package": "boards/x64", "bazel_name": "x64_bibs", "output_directory": "obj/boards/x64/x64_bibs"},
+  {"bazel_package": "toolchain_host_x64/build/assembly/tools/assembly", "bazel_name": "assembly", "output_files": ["host_x64/assembly"]}
+]
+EOF
+}
+
+TEST_fx-build-with-bazel-host-label-needing-assembly-directory() {
+    setup_build_test
+    setup_assembly_host_tests_manifest
+    export FX_BUILD_DRY_RUN=1
+    # On a clean build, a directory output's glob is empty, so only its
+    # filegroup shows up in the query.
+    cat > "${bazel}.mock_stdout.1" <<EOF
+@@gn_targets+//boards/x64:x64_bibs
+@gn_targets//toolchain_host_x64/build/assembly/tools/assembly:_files/host_x64/assembly
+EOF
+    BT_EXPECT "${fx}" build --host @//src/tests/shutdown:all ">" stdout.txt
+    BT_EXPECT grep -q -e "build/bazel/assembly_host_tests:assembly_host_tests.bazel_inputs" stdout.txt
+    # Individual file outputs are still built directly.
+    BT_EXPECT grep -q -e "host_x64/assembly" stdout.txt
+    BT_EXPECT grep -q -e "--config=host" stdout.txt
+    BT_EXPECT grep -q -e "@//src/tests/shutdown:all" stdout.txt
+}
+
+TEST_fx-build-with-bazel-host-label-needing-assembly-directory-files() {
+    setup_build_test
+    setup_assembly_host_tests_manifest
+    export FX_BUILD_DRY_RUN=1
+    # Once Ninja has built the directory, its files show up too, but they
+    # aren't Ninja targets.
+    echo "@gn_targets//boards/x64:_files/obj/boards/x64/x64_bibs/board_input_bundle_set.json" \
+        > "${bazel}.mock_stdout.1"
+    BT_EXPECT "${fx}" build --host @//src/tests/shutdown:all ">" stdout.txt
+    BT_EXPECT grep -q -e "build/bazel/assembly_host_tests:assembly_host_tests.bazel_inputs" stdout.txt
+    BT_EXPECT_FAIL grep -q -e "board_input_bundle_set.json" stdout.txt
+}
+
+TEST_fx-build-with-bazel-host-label-needing-assembly-directory-alias() {
+    setup_build_test
+    setup_assembly_host_tests_manifest
+    export FX_BUILD_DRY_RUN=1
+    # The `.directory` alias points at the directory itself.
+    echo "@gn_targets//boards/x64:_files/obj/boards/x64/x64_bibs" > "${bazel}.mock_stdout.1"
+    BT_EXPECT "${fx}" build --host @//src/tests/shutdown:all ">" stdout.txt
+    BT_EXPECT grep -q -e "build/bazel/assembly_host_tests:assembly_host_tests.bazel_inputs" stdout.txt
+    BT_EXPECT_FAIL grep -q -e "obj/boards/x64/x64_bibs" stdout.txt
+}
+
+TEST_fx-build-with-bazel-host-label-sharing-assembly-host-tests-files() {
+    setup_build_test
+    setup_assembly_host_tests_manifest
+    export FX_BUILD_DRY_RUN=1
+    # Depending on an assembly host test's individual file inputs (not its directory
+    # inputs) doesn't need all of //build/bazel/assembly_host_tests's inputs.
+    cat > "${bazel}.mock_stdout.1" <<EOF
+@gn_targets//toolchain_host_x64/build/assembly/tools/assembly:assembly
+@gn_targets//toolchain_host_x64/build/assembly/tools/assembly:_files/host_x64/assembly
+EOF
+    BT_EXPECT "${fx}" build --host @//src/foo ">" stdout.txt
+    BT_EXPECT grep -q -e "host_x64/assembly" stdout.txt
+    BT_EXPECT_FAIL grep -q -e "assembly_host_tests.bazel_inputs" stdout.txt
+}
+
 TEST_fx-build-with-bazel-label-after-fuchsia-platform() {
     setup_build_test
     export FX_BUILD_DRY_RUN=1

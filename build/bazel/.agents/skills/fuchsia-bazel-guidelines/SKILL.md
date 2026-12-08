@@ -194,10 +194,10 @@ hand-maintained `test_suite()` rollups:
   (`"//pkg/..."`) and full test labels (`"//pkg:name"`). Listing a
   `test_suite()` label is an error, and `fx gen` fails if any entry matches no
   tests. Patterns skip tests tagged `"manual"`; listing a manual test by label
-  includes it. `host_rustc_test()`, `host_go_test()` and `host_cc_test()` don't
-  forward `tags` to their `host_test()`, so use `exclude_tests` for them. Use
-  `exclude_tests` (with a comment) for tests an area shouldn't run, such as
-  tests that still run from their GN twin.
+  includes it. `host_rustc_test()` and `host_cc_test()` don't forward `tags` to
+  their `host_test()`, so use `exclude_tests` for them. Use `exclude_tests`
+  (with a comment) for tests an area shouldn't run, such as tests that still run
+  from their GN twin.
 - **Product bundle groups:** A `product_bundle_test_group()` finds
   `bazel_test_suite()`s through its `target_tests` (device tests) and
   `host_tests` (host tests).

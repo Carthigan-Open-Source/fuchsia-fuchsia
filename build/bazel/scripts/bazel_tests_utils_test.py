@@ -675,6 +675,7 @@ class BazelTestsUtilsTest(unittest.TestCase):
                 for suite in suites
                 for test in suite.tests
             },
+            needs_assembly_tests=set(),
             build_files=(),
         )
 
@@ -2659,13 +2660,17 @@ def _device_cquery_line(label: str) -> str:
 
 
 def _query_output(
-    *rules: str, manual: Sequence[str] = (), source_files: Sequence[str] = ()
+    *rules: str,
+    manual: Sequence[str] = (),
+    needs_assembly: Sequence[str] = (),
+    source_files: Sequence[str] = (),
 ) -> str:
     """Fake `bazel query --output=streamed_jsonproto` output.
 
     Args:
         rules: Rules, as "<kind> <label>".
         manual: Labels of rules tagged "manual".
+        needs_assembly: Labels of rules tagged "fuchsia:needs_assembly".
         source_files: Labels of source files, e.g. from `buildfiles()`.
     """
     lines = [
@@ -2675,8 +2680,13 @@ def _query_output(
     for rule in rules:
         kind, label = rule.split()
         tags: dict[str, object] = {"name": "tags", "type": "STRING_LIST"}
+        tag_values: list[str] = []
         if label in manual:
-            tags["stringListValue"] = ["manual"]
+            tag_values.append("manual")
+        if label in needs_assembly:
+            tag_values.append("fuchsia:needs_assembly")
+        if tag_values:
+            tags["stringListValue"] = tag_values
         lines.append(
             json.dumps(
                 {
@@ -2850,6 +2860,12 @@ class BazelTestDiscoveryTest(unittest.TestCase):
             "//other:t\n//src/area:host\n//src/barriered:host\n",
         )
         self.assertEqual(
+            (
+                self.build_dir / "bazel_assembly_host_test_targets.txt"
+            ).read_text(),
+            "",
+        )
+        self.assertEqual(
             (self.build_dir / "bazel_target_test_targets.txt").read_text(),
             "//src/area/sub:device\n//src/barriered:device\n",
         )
@@ -2864,6 +2880,81 @@ class BazelTestDiscoveryTest(unittest.TestCase):
                 "@@//src/area/sub:device",
             ],
         )
+
+    def test_routes_needs_assembly_tests_to_assembly_host_targets_file(
+        self,
+    ) -> None:
+        (
+            self.build_dir / "assembly_host_tests.gn_targets_manifest.json"
+        ).write_text("[]")
+        (self.build_dir / "bazel_target_infos.json").write_text(
+            json.dumps(
+                [
+                    {
+                        "bazel_target": "//build/bazel/target_tests:target_tests_stamp",
+                        "gn_targets_manifest": "target_tests.gn_targets_manifest.json",
+                    },
+                    {
+                        "bazel_target": "//build/bazel/assembly_host_tests:assembly_host_tests_stamp",
+                        "gn_targets_manifest": "assembly_host_tests.gn_targets_manifest.json",
+                    },
+                ]
+            )
+        )
+        self._write_suites(
+            ungrouped=[("//src/area:bazel_tests", ["//src/area/..."])],
+            built=[("//src/area:bazel_tests", ["//src/area/..."])],
+        )
+        runner = _QueryCapturingRunner()
+        runner.push_result(
+            stdout=_query_output(
+                "host_test @@//src/area:host",
+                "host_test @@//src/area:e2e",
+                needs_assembly=("@@//src/area:e2e",),
+            )
+        )
+        runner.push_result(
+            stdout="\n".join(
+                _host_cquery_line(label)
+                for label in ("@@//src/area:host", "@@//src/area:e2e")
+            )
+        )
+
+        tests = self._generate(runner).tests
+        self.assertEqual(
+            (self.build_dir / "bazel_host_test_targets.txt").read_text(),
+            "//src/area:host\n",
+        )
+        self.assertEqual(
+            (
+                self.build_dir / "bazel_assembly_host_test_targets.txt"
+            ).read_text(),
+            "//src/area:e2e\n",
+        )
+        self.assertEqual(
+            [t["test"]["label"] for t in tests],
+            ["@@//src/area:host", "@@//src/area:e2e"],
+        )
+
+    def test_needs_assembly_tests_fail_when_assembly_host_tests_action_absent(
+        self,
+    ) -> None:
+        self._write_suites(
+            ungrouped=[("//src/area:bazel_tests", ["//src/area/..."])],
+            built=[("//src/area:bazel_tests", ["//src/area/..."])],
+        )
+        runner = _QueryCapturingRunner()
+        runner.push_result(
+            stdout=_query_output(
+                "host_test @@//src/area:e2e",
+                needs_assembly=("@@//src/area:e2e",),
+            )
+        )
+
+        with self.assertRaisesRegex(RuntimeError, r"need Fuchsia assembly"):
+            self._generate(runner)
+        # It fails before `cquery`, which would hit missing @gn_targets.
+        self.assertEqual(len(runner.commands), 1)
 
     def test_product_bundle_groups(self) -> None:
         area = ("//area:bazel_tests", ["//area/..."])

@@ -763,10 +763,11 @@ function main {
 
     local gn_targets_dir
     if [[ -n "${has_bazel_host_flag}" || -n "${has_bazel_fuchsia_platform_flag}" ]]; then
-      # Expose the gn_targets inputs declared on //build/bazel/{target,host}_tests
-      # (configc for target tests, and ffx/subtools for host tests). This
-      # directory is written by `fx gen`, and any referenced Ninja outputs are
-      # built below.
+      # Expose the gn_targets inputs declared on
+      # //build/bazel/{target,host,assembly_host}_tests (configc for target
+      # tests, ffx/subtools for host tests, and assembly inputs for assembly
+      # host tests). This directory is written by `fx gen`, and any referenced
+      # Ninja outputs are built below.
       # LINT.IfChange(tests_json_gn_targets_dir)
       gn_targets_dir="${FUCHSIA_BUILD_DIR}/build/bazel/tests_json.gn_targets"
       # LINT.ThenChange(//build/bazel/scripts/bazel_tests_utils.py:tests_json_gn_targets_dir)
@@ -894,13 +895,50 @@ function main {
             fi
             query_expr+="\"${target}\""
           done
+          # //build/bazel/assembly_host_tests's GN directory outputs (such as board
+          # input bundles) are exposed as globbed filegroups, so their files
+          # aren't Ninja targets and the globs are empty until Ninja has
+          # built them once. When a requested target depends on one of those
+          # filegroups, build all of //build/bazel/assembly_host_tests's inputs instead,
+          # since there's no Ninja target for just that directory.
+          local -A assembly_directory_labels=()
+          local -a assembly_directories=()
+          local target_infos_file="${FUCHSIA_BUILD_DIR}/bazel_target_infos.json"
+          if [[ -f "${target_infos_file}" ]]; then
+            # LINT.IfChange(assembly_host_tests_bazel_target)
+            local assembly_host_tests_label="//build/bazel/assembly_host_tests:assembly_host_tests_stamp"
+            # LINT.ThenChange(//build/bazel/assembly_host_tests/BUILD.gn:assembly_host_tests_bazel_target)
+            local assembly_host_tests_manifest
+            assembly_host_tests_manifest="$("$jq" -r --arg label "${assembly_host_tests_label}" \
+              'first(.[] | select(.bazel_target == $label) | .gn_targets_manifest) // empty' \
+              "${target_infos_file}")"
+            if [[ -n "${assembly_host_tests_manifest}" && -f "${FUCHSIA_BUILD_DIR}/${assembly_host_tests_manifest}" ]]; then
+              local entry_label entry_directory
+              while read -r entry_label entry_directory; do
+                assembly_directory_labels["${entry_label}"]=1
+                assembly_directories+=("${entry_directory}/")
+              done < <("$jq" -r '.[] | select(.output_directory) | "//\(.bazel_package):\(.bazel_name) \(.output_directory)"' "${FUCHSIA_BUILD_DIR}/${assembly_host_tests_manifest}")
+            fi
+          fi
+
           local query_file
           query_file="$(mktemp --tmpdir fx_build_gn_targets_query.XXXXXX)"
-          printf 'filter("^@@?gn_targets\\+?//.*:_files/", deps(%s))\n' "${query_expr}" > "${query_file}"
-          local query_line
+          printf 'filter("^@@?gn_targets\\+?//", deps(%s))\n' "${query_expr}" > "${query_file}"
+          local query_line needs_assembly_host_tests_inputs=""
           while IFS= read -r query_line; do
             if [[ "${query_line}" == *":_files/"* ]]; then
-              ninja_targets+=("${query_line#*":_files/"}")
+              local file_path="${query_line#*":_files/"}" directory
+              for directory in "${assembly_directories[@]}"; do
+                # Also match the directory itself (from its `.directory`
+                # alias), which has no trailing slash.
+                if [[ "${file_path}/" == "${directory}"* ]]; then
+                  needs_assembly_host_tests_inputs=1
+                  continue 2
+                fi
+              done
+              ninja_targets+=("${file_path}")
+            elif [[ -n "${assembly_directory_labels["//${query_line#*//}"]:-}" ]]; then
+              needs_assembly_host_tests_inputs=1
             fi
           done < <(FX_BUILD_LOGDIR="${FX_BUILD_LOGDIR:-${FUCHSIA_BUILD_DIR}}" "$(fx-get-bazel)" query \
             --config=quiet \
@@ -908,6 +946,9 @@ function main {
             --override_repository=gn_targets+="${gn_targets_dir}" \
             --query_file="${query_file}" 2>/dev/null | LC_ALL=C sort -u)
           rm -f "${query_file}"
+          if [[ -n "${needs_assembly_host_tests_inputs}" ]]; then
+            ninja_targets+=(build/bazel/assembly_host_tests:assembly_host_tests.bazel_inputs)
+          fi
         fi
       fi
       if [[ "${#ninja_targets[@]}" -gt 0 ]]; then

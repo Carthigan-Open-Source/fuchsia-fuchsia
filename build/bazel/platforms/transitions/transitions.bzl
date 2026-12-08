@@ -2,7 +2,11 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-visibility(["//build/bazel/rules/assembly"])
+"""Starlark configuration transitions for Fuchsia Bazel rules."""
+
+load("@fuchsia_build_info//:args.bzl", fuchsia_target_cpu = "target_cpu")
+
+visibility(["//build/bazel/rules/assembly", "//build/bazel/rules/host_tests"])
 
 def _sdk_to_platform_transition_impl(settings, _attr):
     current_platforms = settings["//command_line_option:platforms"]
@@ -22,5 +26,18 @@ def _sdk_to_platform_transition_impl(settings, _attr):
 sdk_to_platform_transition = transition(
     implementation = _sdk_to_platform_transition_impl,
     inputs = ["//command_line_option:platforms"],
+    outputs = ["//command_line_option:platforms"],
+)
+
+def _host_to_fuchsia_sdk_transition_impl(_settings, _attr):
+    return {
+        "//command_line_option:platforms": [
+            str(Label("//build/bazel/platforms:fuchsia_sdk_" + fuchsia_target_cpu)),
+        ],
+    }
+
+host_to_fuchsia_sdk_transition = transition(
+    implementation = _host_to_fuchsia_sdk_transition_impl,
+    inputs = [],
     outputs = ["//command_line_option:platforms"],
 )

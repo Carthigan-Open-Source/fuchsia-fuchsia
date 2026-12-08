@@ -7,8 +7,10 @@ package emulatortest
 
 import (
 	"context"
+	"flag"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -16,6 +18,28 @@ import (
 	"go.fuchsia.dev/fuchsia/tools/lib/productbundle"
 	fvdpb "go.fuchsia.dev/fuchsia/tools/virtual_device/proto"
 )
+
+var testDataDirFlag = flag.String(
+	"emulator.test-data-dir",
+	"",
+	"Directory containing emulator/{qemu,femu}.tar.gz. Defaults to test_data next to the test executable.")
+
+// TestDataDir returns the directory to pass to UnpackFrom().
+//
+// GN host tests stage the emulator in test_data next to the test executable.
+// Bazel host tests can't find it that way, because os.Executable() resolves
+// outside the test's runtime directory, so emulator_go_test() passes
+// --emulator.test-data-dir instead.
+func TestDataDir(t *testing.T) string {
+	if *testDataDirFlag != "" {
+		return *testDataDirFlag
+	}
+	ex, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return filepath.Join(filepath.Dir(ex), "test_data")
+}
 
 // Distribution wraps emulator.Distribution.
 type Distribution struct {

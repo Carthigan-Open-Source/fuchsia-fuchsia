@@ -1,0 +1,58 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/assembly/developer_overrides.gni")
+import("//build/bazel/bazel_action.gni")
+
+# Builds host tests that need Fuchsia assembly inputs, such as emulator tests
+# that build their own product bundle.
+#
+# Unlike //build/bazel/host_tests, these targets consume IDK, sysroot, assembly
+# input bundles, board BIBs, and ffx inputs from GN alongside `--config=host`.
+# `regenerator.py` writes the labels of tests tagged `"fuchsia:needs_assembly"`
+# to `$root_build_dir/bazel_assembly_host_test_targets.txt` instead of
+# `bazel_host_test_targets.txt`.
+bazel_action("assembly_host_tests") {
+  testonly = true
+  command = "build"
+
+  # LINT.IfChange(assembly_host_tests_bazel_target)
+  bazel_target = "//build/bazel/assembly_host_tests:assembly_host_tests_stamp"
+
+  # LINT.ThenChange(//build/bazel/scripts/bazel_tests_utils.py:assembly_host_tests_bazel_target,
+  # //tools/devshell/build:assembly_host_tests_bazel_target)
+  copy_outputs = [
+    {
+      bazel = "{{BAZEL_TARGET_OUT_DIR}}/assembly_host_tests.stamp"
+      ninja = "assembly_host_tests.stamp"
+    },
+  ]
+  bazel_config = "host"
+  copy_debug_symbols = true
+
+  # LINT.IfChange(test_targets_file)
+  extra_bazel_targets_file =
+      "$root_build_dir/bazel_assembly_host_test_targets.txt"
+
+  # LINT.ThenChange(//build/bazel/scripts/bazel_tests_utils.py:assembly_host_test_targets_file)
+
+  deps = [
+    "//build/bazel:fuchsia_internal_only_idk.hash",
+    "//bundles/assembly/bazel_inputs:bringup_inputs",
+    "//bundles/assembly/bazel_inputs:platform_inputs",
+    "//sdk:ensure_bazel_in_tree_idk_is_populated_for_bazel_action",
+    "//src/developer/ffx:host_test_data_bazel_inputs($host_toolchain)",
+    "//zircon/public/sysroot_sdk:sysroot_for_fuchsia_platform",
+  ]
+  if (target_cpu == "x64") {
+    deps += [ "//boards/x64:x64.bazel_input" ]
+  } else if (target_cpu == "arm64") {
+    deps += [ "//boards/qemu-arm64:qemu-arm64.bazel_input" ]
+  } else if (target_cpu == "riscv64") {
+    deps += [ "//boards/riscv64:riscv64.bazel_input" ]
+  }
+  foreach(overrides_def, all_product_assembly_overrides) {
+    deps += [ "${overrides_def.overrides}.bazel_input" ]
+  }
+}

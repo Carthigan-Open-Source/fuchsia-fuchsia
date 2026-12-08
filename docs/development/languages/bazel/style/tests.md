@@ -168,8 +168,8 @@ There are two ways to keep a test that a pattern matches from running:
   run on their own, such as a test target that another test depends on. A
   `bazel_test_suite()` can still include a manual test by listing its label.
   This only works if the tag ends up on the `fx_test()` or `host_test()` rule.
-  `host_rustc_test()`, `host_go_test()` and `host_cc_test()` don't forward
-  `tags` to their `host_test()` yet, so use `exclude_tests` for those.
+  `host_rustc_test()` and `host_cc_test()` don't forward `tags` to their
+  `host_test()` yet, so use `exclude_tests` for those.
 
 * List the test, or a pattern that covers it, in the `bazel_test_suite()`'s
   `exclude_tests`. Use this for area-level exceptions, such as a test that

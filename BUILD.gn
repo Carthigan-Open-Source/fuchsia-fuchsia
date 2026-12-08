@@ -1314,6 +1314,7 @@ generated_file("tests_from_metadata") {
     "//build/images:main_assembly",
 
     # Pull in tests from the non-device type-specific test groups.
+    "//:assembly_host_tests",
     "//:host_tests",
 
     # Bazel device tests are not in the metadata graph; this dep only makes
@@ -2407,6 +2408,24 @@ group("target_tests") {
   visibility = [ ":*" ]
 
   deps = [ "//build/bazel/target_tests" ]
+}
+
+# Bazel host tests tagged "fuchsia:needs_assembly", which need board BIBs and
+# non-bringup assembly inputs.
+_has_assembly_host_tests =
+    has_board && build_info_product != "bringup" &&
+    build_info_product != "bringup_with_tests" &&
+    bazel_product_bundle_prefix != "//products/bringup:product_bundle" &&
+    bazel_product_bundle_prefix !=
+    "//products/bringup:product_bundle_with_tests"
+
+group("assembly_host_tests") {
+  testonly = true
+  visibility = [ ":*" ]
+
+  if (_has_assembly_host_tests) {
+    deps = [ "//build/bazel/assembly_host_tests" ]
+  }
 }
 
 # Can be any test-type. This is for local-developer use only.  It is not for use

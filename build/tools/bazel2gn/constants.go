@@ -271,9 +271,11 @@ var bazelRuleToGNTemplate = map[string]string{
 	// Bind rules tests run only in Bazel, through `bazel_test_suite()`.
 	"driver_bind_bytecode_test": noGNEquivalent,
 
-	// Runtime data for Bazel host tests, so it's only consumed by the rules
-	// above.
-	"host_test_data_files": noGNEquivalent,
+	// Runtime data and wrappers for Bazel host tests, so they are only consumed
+	// by host test rules.
+	"host_test_data_files":          noGNEquivalent,
+	"host_test_data_product_bundle": noGNEquivalent,
+	"emulator_go_test":              noGNEquivalent,
 
 	// `ffx_tool` and `idk_ffx_tool` targets are Bazel-only and reach GN via
 	// handwritten `bazel_ffx_tool()` / `bazel_host_tool()` wrappers when needed.

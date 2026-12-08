@@ -40,7 +40,8 @@ def legacy_host_go_test(
       binary_name: Optional. The name of the go_test target, defaults to 'name + "_bin"'.
       test_args: Arguments to pass to the test binary. Do not use `args`.
       test_data: Optional. The data dependencies for the test target itself.
-      tags: Optional. Standard Bazel tags forwarded to `go_test` (with `"manual"` appended).
+      tags: Optional. Standard Bazel tags forwarded to `host_test` and `go_test`
+         (with `"manual"` appended for `go_test`).
       timeout: Optional. Override default timeout. Values must be valid Go durations
          such as "300ms", "1.5h" or "2h45m". See
          https://golang.org/cmd/go/#hdr-Testing_flags for details on timeout. See
@@ -58,13 +59,14 @@ def legacy_host_go_test(
 
     binary_as_test_data = binary_name + ".test_data"
 
-    tags = (tags or [])
-    if "manual" not in tags:
-        tags = tags + ["manual"]
+    host_tags = list(tags) if tags else []
+    go_tags = list(host_tags)
+    if "manual" not in go_tags:
+        go_tags.append("manual")
 
     go_test(
         name = binary_name,
-        tags = tags,
+        tags = go_tags,
         target_compatible_with = target_compatible_with,
         visibility = visibility,
         **kwargs
@@ -95,6 +97,7 @@ def legacy_host_go_test(
         binary = wrapper_script,
         test_args = test_args,
         data = test_data,
+        tags = host_tags,
         target_compatible_with = target_compatible_with,
         visibility = visibility,
     )

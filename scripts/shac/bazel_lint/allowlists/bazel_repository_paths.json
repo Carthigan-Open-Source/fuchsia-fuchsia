@@ -450,6 +450,10 @@
             "targets": [
                 "my_driver_rust"
             ]
+        },
+        {
+            "path": "tools/emulator/emulatortest/emulator_go_test.bzl",
+            "bug": "https://fxbug.dev/570203009"
         }
     ]
 }

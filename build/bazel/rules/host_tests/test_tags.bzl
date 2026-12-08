@@ -1,0 +1,14 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+"""Bazel test tags that Fuchsia's test discovery treats specially."""
+
+visibility(["//..."])
+
+# Marks host tests that need Fuchsia assembly inputs, such as a product bundle
+# built at build time, so `regenerator.py` routes them to
+# //build/bazel/assembly_host_tests rather than //build/bazel/host_tests.
+# LINT.IfChange(needs_assembly_tag)
+NEEDS_ASSEMBLY_TAG = "fuchsia:needs_assembly"
+# LINT.ThenChange(//build/bazel/scripts/bazel_tests_utils.py:needs_assembly_tag)
