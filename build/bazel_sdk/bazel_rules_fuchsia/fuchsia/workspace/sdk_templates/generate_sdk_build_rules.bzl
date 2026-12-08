@@ -897,10 +897,7 @@ def _generate_cc_source_library_build_rules(
         # Example:    { "binding_type": "hlcpp", "deps": [ "fuchsia.images" ] }
         for deps_per_type in meta["fidl_binding_deps"]:
             binding_type = deps_per_type["binding_type"]
-            if binding_type == "hlcpp":
-                suffixes = ["cc"]
-            else:
-                suffixes = ["cpp"]
+            suffix = "cc" if binding_type == "hlcpp" else "cpp"
             for fidl in deps_per_type["deps"]:
                 dep_path = _find_dep_path(
                     fidl,
@@ -908,12 +905,7 @@ def _generate_cc_source_library_build_rules(
                     ctx.attr.parent_sdk,
                     parent_sdk_contents,
                 )
-                fidl_deps.extend(
-                    [
-                        dep_path + ":" + fidl + "_" + suffix
-                        for suffix in suffixes
-                    ],
-                )
+                fidl_deps.append(dep_path + ":" + fidl + "_" + suffix)
 
     deps = []
     for bind in meta.get("bind_deps", []):
