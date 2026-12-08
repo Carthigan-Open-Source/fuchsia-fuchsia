@@ -31,6 +31,7 @@ rustc_binary("bin") {
   sources = [
     "src/bootloader.rs",
     "src/fdr.rs",
+    "src/logs.rs",
     "src/main.rs",
     "src/menu.rs",
     "src/power.rs",
@@ -87,6 +88,7 @@ if (is_fuchsia) {
     sources = [
       "src/bootloader.rs",
       "src/fdr.rs",
+      "src/logs.rs",
       "src/main.rs",
       "src/menu.rs",
       "src/power.rs",
@@ -142,6 +144,7 @@ rustc_binary("bin_with_fake_time") {
   sources = [
     "src/bootloader.rs",
     "src/fdr.rs",
+    "src/logs.rs",
     "src/main.rs",
     "src/menu.rs",
     "src/power.rs",
@@ -198,5 +201,8 @@ rustc_binary("bin_with_fake_time") {
 fuchsia_unittest_package("system_recovery_android_unittests") {
   package_name = "system_recovery_android_unittests-gn"
   component_name = "system_recovery_android_unittests"
-  deps = [ ":bin_test" ]
+  deps = [
+    ":bin_test",
+    "//src/recovery/system:roboto_regular",
+  ]
 }

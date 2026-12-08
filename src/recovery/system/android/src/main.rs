@@ -36,6 +36,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 mod bootloader;
+mod logs;
+use logs::{LogView, ScrollDirection};
 mod menu;
 use menu::Menu;
 mod fdr;
@@ -74,6 +76,13 @@ enum Screen {
     Logs,
     /// Full-screen centered status message with input disabled (for example, "Erasing").
     Message(&'static str),
+}
+
+struct LogLayout {
+    text_size: f32,
+    max_width: f32,
+    available_lines: usize,
+    bottom_margin: f32,
 }
 
 struct RecoveryAppAssistant {
@@ -159,7 +168,7 @@ struct RecoveryViewAssistant {
     fastboot_info: String,
     scene: Option<Scene>,
     screen: Screen,
-    logs: Vec<String>,
+    logs: LogView,
     wheel_diff: i32,
     // tuple of touch contact id, start location, current location
     active_contact: Option<(input::touch::ContactId, IntPoint, IntPoint)>,
@@ -248,7 +257,7 @@ impl RecoveryViewAssistant {
             fastboot_info,
             scene: None,
             screen: Screen::Menu(initial_menu),
-            logs: Vec::new(),
+            logs: LogView::default(),
             wheel_diff: 0,
             active_contact: None,
             touch_screen_enabled,
@@ -295,7 +304,6 @@ impl RecoveryViewAssistant {
     }
 
     fn request_render(&mut self) {
-        self.wheel_diff = 0;
         self.scene = None;
         self.view_sender.request_render();
     }
@@ -312,9 +320,13 @@ impl RecoveryViewAssistant {
     }
 
     fn set_screen(&mut self, screen: Screen) {
+        if matches!(screen, Screen::Logs) {
+            self.logs.scroll_to_bottom();
+        }
         self.screen = screen;
         self.active_task = None;
         self.active_contact = None;
+        self.wheel_diff = 0;
         self.reset_power_key_count();
         self.request_render();
     }
@@ -411,11 +423,7 @@ impl RecoveryViewAssistant {
                 self.log(log);
             }
             RecoveryMessages::ReplaceLastLog(log) => {
-                if let Some(last) = self.logs.last_mut() {
-                    *last = log;
-                } else {
-                    self.logs.push(log);
-                }
+                self.logs.replace_last(log);
                 self.request_render();
             }
             RecoveryMessages::TaskResult { id, message } => {
@@ -499,6 +507,36 @@ impl RecoveryViewAssistant {
             }
         }
     }
+    fn line_height(&self, text_size: f32) -> f32 {
+        self.font_face.ascent(text_size) - self.font_face.descent(text_size)
+    }
+
+    fn log_layout(&self, view_context: &ViewAssistantContext) -> LogLayout {
+        let size = view_context.size;
+        let scale = Self::display_scale(view_context);
+        let text_size = TEXT_FONT_SIZE * scale;
+        let max_width = size.width;
+        let bottom_margin = self.bottom_margin(scale);
+        let line_height = self.line_height(text_size);
+        let available_height = (size.height - self.vertical_margin as f32 - bottom_margin).max(0.0);
+        let available_lines =
+            if line_height > 0.0 { (available_height / line_height).floor() as usize } else { 1 };
+        LogLayout { text_size, max_width, available_lines, bottom_margin }
+    }
+
+    fn scroll_logs(&mut self, view_context: &ViewAssistantContext, direction: ScrollDirection) {
+        let layout = self.log_layout(view_context);
+        if self.logs.scroll(
+            &self.font_face,
+            layout.text_size,
+            layout.max_width,
+            layout.available_lines,
+            direction,
+        ) {
+            self.request_render();
+        }
+    }
+
     fn display_scale(view_context: &ViewAssistantContext) -> f32 {
         let size = view_context.size;
         view_context
@@ -568,11 +606,18 @@ impl RecoveryViewAssistant {
         builder.build()
     }
 
-    fn build_log_scene(&self, view_context: &ViewAssistantContext) -> Scene {
+    fn build_log_scene(&self, view_context: &ViewAssistantContext, log_view: &LogView) -> Scene {
         let size = view_context.size;
-        let scale = Self::display_scale(view_context);
-        let text_size = TEXT_FONT_SIZE * scale;
-        let bottom_margin = self.bottom_margin(scale);
+        let layout = self.log_layout(view_context);
+        let window = log_view.visible_window(
+            &self.font_face,
+            layout.text_size,
+            layout.max_width,
+            layout.available_lines,
+        );
+        let status = window.status;
+        let visible_text = window.lines.join("\n");
+
         let mut builder = SceneBuilder::new().background_color(BG_COLOR).round_scene_corners(true);
         builder
             .group()
@@ -581,17 +626,27 @@ impl RecoveryViewAssistant {
             .main_align(MainAxisAlignment::End)
             .cross_align(CrossAxisAlignment::Start)
             .contents(|builder| {
-                if !self.logs.is_empty() {
+                if !visible_text.is_empty() {
                     Self::add_text_row(
                         builder,
                         &self.font_face,
-                        &self.logs.join("\n"),
-                        text_size,
+                        &visible_text,
+                        layout.text_size,
                         LOG_COLOR,
-                        Some(size.width),
+                        None,
                     );
-                    builder.space(size2(size.width, bottom_margin));
                 }
+                if let Some(status) = &status {
+                    Self::add_text_row(
+                        builder,
+                        &self.font_face,
+                        status,
+                        layout.text_size,
+                        HEADER_COLOR,
+                        None,
+                    );
+                }
+                builder.space(size2(size.width, layout.bottom_margin));
             });
         builder.build()
     }
@@ -764,7 +819,7 @@ impl RecoveryViewAssistant {
                         Self::add_text_row(
                             builder,
                             &self.font_face,
-                            &self.logs.join("\n"),
+                            &self.logs.entries().join("\n"),
                             text_size,
                             LOG_COLOR,
                             Some(size.width),
@@ -791,7 +846,7 @@ impl ViewAssistant for RecoveryViewAssistant {
         if self.scene.is_none() {
             let scene = match &self.screen {
                 Screen::Menu(menu) => self.build_menu_scene(view_context, menu),
-                Screen::Logs => self.build_log_scene(view_context),
+                Screen::Logs => self.build_log_scene(view_context, &self.logs),
                 Screen::Message(message) => self.build_message_scene(view_context, message),
             };
             self.scene = Some(scene);
@@ -801,28 +856,39 @@ impl ViewAssistant for RecoveryViewAssistant {
 
     fn handle_mouse_event(
         &mut self,
-        _context: &mut ViewAssistantContext,
+        context: &mut ViewAssistantContext,
         _event: &input::Event,
         mouse_event: &input::mouse::Event,
     ) -> Result<(), Error> {
         if matches!(mouse_event.phase, input::mouse::Phase::Wheel(_)) {
             self.reset_power_key_count();
         }
-        let Screen::Menu(menu) = &mut self.screen else {
+        if matches!(self.screen, Screen::Message(_)) {
             return Ok(());
-        };
-        match mouse_event.phase {
-            input::mouse::Phase::Wheel(vector) => {
-                self.wheel_diff += vector.y;
-                if self.wheel_diff > 80 {
-                    menu.move_up();
-                    self.request_render();
-                } else if self.wheel_diff < -80 {
-                    menu.move_down();
-                    self.request_render();
+        }
+        if let input::mouse::Phase::Wheel(vector) = mouse_event.phase {
+            self.wheel_diff += vector.y;
+            if self.wheel_diff > 80 {
+                self.wheel_diff = 0;
+                match &mut self.screen {
+                    Screen::Menu(menu) => {
+                        menu.move_up();
+                        self.request_render();
+                    }
+                    Screen::Logs => self.scroll_logs(context, ScrollDirection::Up),
+                    Screen::Message(_) => {}
+                }
+            } else if self.wheel_diff < -80 {
+                self.wheel_diff = 0;
+                match &mut self.screen {
+                    Screen::Menu(menu) => {
+                        menu.move_down();
+                        self.request_render();
+                    }
+                    Screen::Logs => self.scroll_logs(context, ScrollDirection::Down),
+                    Screen::Message(_) => {}
                 }
             }
-            _ => {}
         }
         Ok(())
     }
@@ -839,7 +905,7 @@ impl ViewAssistant for RecoveryViewAssistant {
         if !touch_event.contacts.is_empty() {
             self.reset_power_key_count();
         }
-        if !matches!(self.screen, Screen::Menu(_)) {
+        if matches!(self.screen, Screen::Message(_)) {
             return Ok(());
         }
         match *touch_event.contacts {
@@ -877,13 +943,24 @@ impl ViewAssistant for RecoveryViewAssistant {
                     let x = delta.x.abs() as f32;
                     let y = delta.y.abs() as f32;
                     if y > context.size.height * 0.4 && y > x * 2.0 {
-                        if let Screen::Menu(menu) = &mut self.screen {
-                            if delta.y > 0 {
-                                menu.move_down();
-                            } else {
-                                menu.move_up();
+                        match &mut self.screen {
+                            Screen::Menu(menu) => {
+                                if delta.y > 0 {
+                                    menu.move_down();
+                                } else {
+                                    menu.move_up();
+                                }
+                                self.request_render();
                             }
-                            self.request_render();
+                            Screen::Logs => {
+                                let direction = if delta.y > 0 {
+                                    ScrollDirection::Up
+                                } else {
+                                    ScrollDirection::Down
+                                };
+                                self.scroll_logs(context, direction);
+                            }
+                            Screen::Message(_) => {}
                         }
                     } else if x > context.size.width * 0.4 && x > y * 2.0 {
                         if let Screen::Menu(menu) = &mut self.screen {
@@ -903,7 +980,7 @@ impl ViewAssistant for RecoveryViewAssistant {
 
     fn handle_consumer_control_event(
         &mut self,
-        _context: &mut ViewAssistantContext,
+        context: &mut ViewAssistantContext,
         _event: &input::Event,
         consumer_control_event: &input::consumer_control::Event,
     ) -> Result<(), Error> {
@@ -927,40 +1004,51 @@ impl ViewAssistant for RecoveryViewAssistant {
             self.reset_power_key_count();
         }
 
-        let Screen::Menu(menu) = &mut self.screen else {
-            return Ok(());
-        };
-        match consumer_control_event {
-            input::consumer_control::Event {
-                button: ConsumerControlButton::Power,
-                phase: input::consumer_control::Phase::Down,
-            } => {
-                menu.set_active(true);
-                self.request_render();
-            }
-            input::consumer_control::Event {
-                button: ConsumerControlButton::Function | ConsumerControlButton::VolumeDown,
-                phase: input::consumer_control::Phase::Up,
-            } => {
-                menu.move_down();
-                self.request_render();
-            }
-            input::consumer_control::Event {
-                button: ConsumerControlButton::VolumeUp,
-                phase: input::consumer_control::Phase::Up,
-            } => {
-                menu.move_up();
-                self.request_render();
-            }
-            input::consumer_control::Event {
-                button: ConsumerControlButton::Power,
-                phase: input::consumer_control::Phase::Up,
-            } => {
-                if menu.is_active() {
-                    self.on_menu_select();
+        match &mut self.screen {
+            Screen::Message(_) => {}
+            Screen::Logs => match consumer_control_event {
+                input::consumer_control::Event {
+                    button: ConsumerControlButton::Function | ConsumerControlButton::VolumeDown,
+                    phase: input::consumer_control::Phase::Up,
+                } => self.scroll_logs(context, ScrollDirection::Down),
+                input::consumer_control::Event {
+                    button: ConsumerControlButton::VolumeUp,
+                    phase: input::consumer_control::Phase::Up,
+                } => self.scroll_logs(context, ScrollDirection::Up),
+                _ => {}
+            },
+            Screen::Menu(menu) => match consumer_control_event {
+                input::consumer_control::Event {
+                    button: ConsumerControlButton::Power,
+                    phase: input::consumer_control::Phase::Down,
+                } => {
+                    menu.set_active(true);
+                    self.request_render();
                 }
-            }
-            _ => return Ok(()),
+                input::consumer_control::Event {
+                    button: ConsumerControlButton::Function | ConsumerControlButton::VolumeDown,
+                    phase: input::consumer_control::Phase::Up,
+                } => {
+                    menu.move_down();
+                    self.request_render();
+                }
+                input::consumer_control::Event {
+                    button: ConsumerControlButton::VolumeUp,
+                    phase: input::consumer_control::Phase::Up,
+                } => {
+                    menu.move_up();
+                    self.request_render();
+                }
+                input::consumer_control::Event {
+                    button: ConsumerControlButton::Power,
+                    phase: input::consumer_control::Phase::Up,
+                } => {
+                    if menu.is_active() {
+                        self.on_menu_select();
+                    }
+                }
+                _ => {}
+            },
         }
         Ok(())
     }

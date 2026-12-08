@@ -26,11 +26,14 @@ group("tests") {
   ]
 }
 
+# LINT.IfChange
 resource("roboto_regular") {
   deps = [ "//build/prebuilt/third_party/fonts:roboto_regular" ]
   sources = [ "${cipd_prebuilt_root}/prebuilt/third_party/fonts/roboto/Roboto-Regular.ttf" ]
   outputs = [ "data/fonts/Roboto-Regular.ttf" ]
 }
+
+# LINT.ThenChange(BUILD.bazel)
 
 fuchsia_package("system_recovery_fdr") {
   deps = [

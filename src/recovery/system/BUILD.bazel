@@ -2,6 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("//build/bazel/rules:cipd_prebuilt.bzl", "cipd_prebuilt_file")
 load(
     "//build/bazel/rules/components:fx_component.bzl",
     "fx_component",
@@ -15,12 +16,31 @@ load(
     "//build/bazel/rules/packages:fx_packaged_binary.bzl",
     "fx_packaged_binary",
 )
+load("//build/bazel/rules/packages:resources.bzl", "resource")
 load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
 load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
 load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
 load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
 
 package(default_applicable_licenses = ["//:license"])
+
+# LINT.IfChange
+# @bazel2gn:skip
+cipd_prebuilt_file(
+    name = "roboto_regular_prebuilt",
+    path = "//prebuilt/third_party/fonts/roboto/Roboto-Regular.ttf",
+)
+
+# Kept in BUILD.gn above the sentinel, backed by
+# //build/prebuilt/third_party/fonts:roboto_regular.
+# @bazel2gn:skip
+resource(
+    name = "roboto_regular",
+    src = ":roboto_regular_prebuilt",
+    dest = "data/fonts/Roboto-Regular.ttf",
+    visibility = ["//src/recovery/system/android:__pkg__"],
+)
+# LINT.ThenChange(BUILD.gn)
 
 exports_files(
     [

@@ -13,6 +13,7 @@ rustc_binary(
     srcs = [
         "src/bootloader.rs",
         "src/fdr.rs",
+        "src/logs.rs",
         "src/main.rs",
         "src/menu.rs",
         "src/power.rs",
@@ -80,6 +81,7 @@ rustc_binary(
     srcs = [
         "src/bootloader.rs",
         "src/fdr.rs",
+        "src/logs.rs",
         "src/main.rs",
         "src/menu.rs",
         "src/power.rs",
@@ -132,5 +134,6 @@ rustc_binary(
 
 fx_unittest_package(
     name = "system_recovery_android_unittests",
+    resources = ["//src/recovery/system:roboto_regular"],
     unit_tests = [":bin_test"],
 )
