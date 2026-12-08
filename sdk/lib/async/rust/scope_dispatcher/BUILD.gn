@@ -48,14 +48,7 @@ rustc_library("scope_dispatcher") {
   crate_name = "libasync_scope_dispatcher"
   edition = "2024"
   lint_config = "//build/config/rust/lints:clippy_warn_all"
-  visibility = [
-    ":*",
-    "//sdk/lib/driver/metadata/rust:*",
-    "//src/devices/bin/driver-host:*",
-    "//src/starnix/kernel:*",
-    "//src/starnix/runner:*",
-    "//src/sys/test_runners/starnix:*",
-  ]
+  visibility = [ "//*" ]
   deps = [
     "//sdk/lib/async/rust/dispatcher",
     "//sdk/lib/async/rust/sys",
