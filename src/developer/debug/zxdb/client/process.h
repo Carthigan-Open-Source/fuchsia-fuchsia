@@ -238,6 +238,15 @@ class Process : public ClientObject, public unwinder::AsyncMemory::Delegate {
                                               std::unique_ptr<AsyncTaskProvider> provider) = 0;
 
   StartType start_type() const { return start_type_; }
+  debug_ipc::AttachConfig::Priority attach_priority() const { return attach_priority_; }
+  void set_attach_priority(debug_ipc::AttachConfig::Priority priority) {
+    attach_priority_ = priority;
+  }
+  bool CanUpgradeAttach(const debug_ipc::AttachConfig& config) const {
+    return attach_priority_ == debug_ipc::AttachConfig::Priority::kMinimal &&
+           config.target == debug_ipc::TaskType::kProcess &&
+           config.priority > debug_ipc::AttachConfig::Priority::kMinimal;
+  }
   Kind kind() const { return kind_; }
   void set_kind(Kind kind) { kind_ = kind; }
 
@@ -252,6 +261,7 @@ class Process : public ClientObject, public unwinder::AsyncMemory::Delegate {
 
  private:
   StartType start_type_;
+  debug_ipc::AttachConfig::Priority attach_priority_ = debug_ipc::AttachConfig::Priority::kStrong;
   Kind kind_ = Kind::kNormal;
 
   fxl::WeakPtrFactory<Process> weak_factory_;

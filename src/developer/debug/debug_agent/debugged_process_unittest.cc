@@ -1440,5 +1440,90 @@ TEST(DebuggedProcess, FinishClientSuspendAllThreadsExitsOnExpiredDeadline) {
   }
 }
 
+TEST(DebuggedProcess, AttachNowPrunesDeadThreadsAndEmitsNotifyThreadExiting) {
+  constexpr zx_koid_t kLiveThread = 101;
+  constexpr zx_koid_t kDeadThread = 102;
+  constexpr zx_koid_t kMockAddedThread = 103;
+
+  MockDebugAgentHarness harness;
+  DebuggedProcessCreateInfo info(std::make_unique<MockProcessHandle>(kProcessKoid, kProcessName));
+  info.priority = debug_ipc::AttachConfig::Priority::kMinimal;
+  auto unique_process = std::make_unique<MockProcess>(harness.debug_agent(), std::move(info));
+  MockProcess* process = unique_process.get();
+  harness.debug_agent()->InjectProcessForTest(std::move(unique_process));
+  ASSERT_FALSE(process->IsAttached());
+
+  MockThreadHandle live_thread(kLiveThread, "live");
+  MockThreadHandle dead_thread(kDeadThread, "dead");
+  process->mock_process_handle().set_threads({live_thread, dead_thread});
+  process->PopulateCurrentThreads();
+  process->AddThread(kMockAddedThread);
+  ASSERT_EQ(harness.stream_backend()->thread_starts().size(), 2u);
+
+  // Simulate the thread exiting while the process is minimally tracked (!IsAttached()).
+  dead_thread.set_state(ThreadHandle::State(debug_ipc::ThreadRecord::State::kDead));
+
+  ASSERT_TRUE(process->AttachNow(debug_ipc::AttachConfig::Priority::kStrong).ok());
+  EXPECT_TRUE(process->IsAttached());
+  EXPECT_EQ(process->GetThread(kDeadThread), nullptr);
+  EXPECT_NE(process->GetThread(kLiveThread), nullptr);
+  EXPECT_NE(process->GetThread(kMockAddedThread), nullptr);
+
+  ASSERT_EQ(harness.stream_backend()->thread_exits().size(), 1u);
+  EXPECT_EQ(harness.stream_backend()->thread_exits()[0].record.id.process, kProcessKoid);
+  EXPECT_EQ(harness.stream_backend()->thread_exits()[0].record.id.thread, kDeadThread);
+  EXPECT_EQ(harness.stream_backend()->thread_exits()[0].record.state,
+            debug_ipc::ThreadRecord::State::kDead);
+  EXPECT_TRUE(harness.stream_backend()->modules().empty());
+
+  // FinalizeProcessAttach's PopulateCurrentThreads() must not re-add the pruned dead thread.
+  process->PopulateCurrentThreads();
+  EXPECT_EQ(process->GetThread(kDeadThread), nullptr);
+  EXPECT_EQ(harness.stream_backend()->thread_starts().size(), 2u);
+}
+
+TEST(DebuggedProcess, UnattachedProcessRefreshesModulesOnException) {
+  constexpr zx_koid_t kThreadKoid = 201;
+
+  MockDebugAgentHarness harness;
+  auto clear_callback =
+      fit::defer([&harness] { harness.stream_backend()->set_notify_exception_callback({}); });
+  DebuggedProcessCreateInfo info(std::make_unique<MockProcessHandle>(kProcessKoid, kProcessName));
+  info.priority = debug_ipc::AttachConfig::Priority::kMinimal;
+  auto unique_process = std::make_unique<MockProcess>(harness.debug_agent(), std::move(info));
+  MockProcess* process = unique_process.get();
+  harness.debug_agent()->InjectProcessForTest(std::move(unique_process));
+
+  ASSERT_FALSE(process->IsAttached());
+  ASSERT_TRUE(process->module_list().modules().empty());
+
+  process->mock_process_handle().set_threads({MockThreadHandle(kThreadKoid, "initial-thread")});
+  process->PopulateCurrentThreads();
+
+  const debug_ipc::Module loaded_module = {
+      .name = "libdynamic.so",
+      .base = 0x10000,
+      .debug_address = 0x10200,
+      .build_id = "deadbeef",
+  };
+  process->mock_process_handle().set_modules({loaded_module});
+
+  std::vector<debug_ipc::Module> modules_at_notify;
+  harness.stream_backend()->set_notify_exception_callback([&](const debug_ipc::NotifyException&) {
+    modules_at_notify = process->module_list().modules();
+  });
+
+  process->OnException(std::make_unique<MockExceptionHandle>(kProcessKoid, kThreadKoid,
+                                                             debug_ipc::ExceptionType::kPageFault));
+
+  EXPECT_TRUE(harness.stream_backend()->modules().empty());
+  ASSERT_EQ(harness.stream_backend()->exceptions().size(), 1u);
+  ASSERT_EQ(modules_at_notify.size(), 1u);
+  EXPECT_EQ(modules_at_notify[0].name, "libdynamic.so");
+  EXPECT_EQ(modules_at_notify[0].base, 0x10000u);
+  ASSERT_EQ(process->module_list().modules().size(), 1u);
+  EXPECT_EQ(process->module_list().modules()[0].build_id, "deadbeef");
+}
+
 }  // namespace
 }  // namespace debug_agent

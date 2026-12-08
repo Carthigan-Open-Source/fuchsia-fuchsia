@@ -43,7 +43,14 @@ class MockStreamBackend : public LocalStreamBackend {
   }
   const std::vector<debug_ipc::NotifyModules>& modules() const { return modules_; }
 
+  void set_notify_exception_callback(fit::function<void(const debug_ipc::NotifyException&)> cb) {
+    notify_exception_callback_ = std::move(cb);
+  }
+
   void HandleNotifyException(debug_ipc::NotifyException exception) override {
+    if (notify_exception_callback_) {
+      notify_exception_callback_(exception);
+    }
     exceptions_.push_back(std::move(exception));
   }
 
@@ -71,6 +78,12 @@ class MockStreamBackend : public LocalStreamBackend {
     return thread_starts_;
   }
 
+  void HandleNotifyThreadExiting(debug_ipc::NotifyThreadExiting notification) override {
+    thread_exits_.push_back(std::move(notification));
+  }
+
+  const std::vector<debug_ipc::NotifyThreadExiting>& thread_exits() const { return thread_exits_; }
+
  private:
   std::vector<debug_ipc::AttachReply> attach_replies_;
   std::vector<debug_ipc::NotifyComponentStarting> component_starts_;
@@ -79,6 +92,8 @@ class MockStreamBackend : public LocalStreamBackend {
   std::vector<debug_ipc::NotifyException> exceptions_;
   std::vector<debug_ipc::NotifyFilterCreated> filters_;
   std::vector<debug_ipc::NotifyThreadStarting> thread_starts_;
+  std::vector<debug_ipc::NotifyThreadExiting> thread_exits_;
+  fit::function<void(const debug_ipc::NotifyException&)> notify_exception_callback_;
   fit::function<void(const debug_ipc::NotifyThreadStarting&)> notify_thread_starting_callback_;
 };
 

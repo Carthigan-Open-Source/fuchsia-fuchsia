@@ -239,6 +239,7 @@ void DebugAgent::OnStatus(const debug_ipc::StatusRequest& request, debug_ipc::St
     }
 
     process_record.shared_address_space = proc->process_handle().GetSharedAddressSpace();
+    process_record.attach_priority = proc->GetAttachPriority();
 
     reply->processes.emplace_back(std::move(process_record));
   }
@@ -894,12 +895,14 @@ void DebugAgent::OnAttach(const debug_ipc::AttachRequest& request, debug_ipc::At
 
       // If we get here it means we deferred binding the exception channel of this process, and the
       // client has requested explicitly to attach.
-      reply->status = proc->AttachNow();
+      reply->status = proc->AttachNow(request.config.priority);
       if (reply->status.has_error()) {
-        DEBUG_LOG(Agent) << std::format("Could not attach to process {}", proc->koid())
-                         << reply->status.message();
+        DEBUG_LOG(Agent) << std::format("Could not attach to process {}: {}", proc->koid(),
+                                        reply->status.message());
+        return;
       }
 
+      FinalizeProcessAttach(proc, request.config, reply);
       DEBUG_LOG(Agent) << std::format("Attached to process {}", proc->koid());
       return;
     }
@@ -1004,6 +1007,13 @@ debug::Status DebugAgent::AttachToExistingProcess(zx_koid_t process_koid,
   if (auto status = AddDebuggedProcess(std::move(create_info), &process); status.has_error())
     return status;
 
+  FinalizeProcessAttach(process, config, reply);
+  return debug::Status();
+}
+
+void DebugAgent::FinalizeProcessAttach(DebuggedProcess* process,
+                                       const debug_ipc::AttachConfig& config,
+                                       debug_ipc::AttachReply* reply) {
   reply->koid = process->koid();
   reply->name = process->process_handle().GetName();
   reply->components =
@@ -1013,16 +1023,26 @@ debug::Status DebugAgent::AttachToExistingProcess(zx_koid_t process_koid,
   // Send the reply first, then the notifications about the process and threads.
   debug::MessageLoop::Current()->PostTask(
       FROM_HERE, [weak_this = GetWeakPtr(), koid = reply->koid, config] mutable {
-        if (!weak_this)
+        if (!weak_this) {
           return;
+        }
         if (DebuggedProcess* process = weak_this->GetDebuggedProcess(koid)) {
           process->PopulateCurrentThreads();
-          if (!debug_ipc::AttachConfig::ShouldDeferModules(config))
-            process->SuspendAndSendModules();
+          if (!debug_ipc::AttachConfig::ShouldDeferModules(config)) {
+            const auto threads = process->GetThreads();
+            const bool any_stopped = std::ranges::any_of(threads, [](const DebuggedThread* t) {
+              return t->in_exception() || t->is_client_suspended();
+            });
+            if (!any_stopped) {
+              process->SuspendAndSendModules();
+            } else if (weak_this->ipc_version_ >= 79) {
+              // Clients at protocol v79+ respect should_resume = false without issuing a blind
+              // resume off the active stop; older clients would blindly resume.
+              process->SendModules(/*should_resume=*/false);
+            }
+          }
         }
       });
-
-  return debug::Status();
 }
 
 debug::Status DebugAgent::AttachToRootJob() {

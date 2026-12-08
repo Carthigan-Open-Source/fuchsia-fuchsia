@@ -79,10 +79,12 @@ class DebuggedProcess : public ProcessHandleObserver {
   // The object is not usable if |Init| is not called or fails.
   debug::Status Init(DebuggedProcessCreateInfo create_info);
 
-  // After a process has been initialized, but hasn't bound this object to the process' exception
-  // channel (i.e. initialized with |deferred_attach| set to true), use this to attach.
-  debug::Status AttachNow();
+  // Upgrades a minimally tracked (!IsAttached()) process to claim its debugger exception channel
+  // with |priority| (must be > kMinimal).
+  debug::Status AttachNow(
+      debug_ipc::AttachConfig::Priority priority = debug_ipc::AttachConfig::Priority::kStrong);
   bool IsAttached() const;
+  debug_ipc::AttachConfig::Priority GetAttachPriority() const;
 
   void SetStdout(OwnedStdioHandle handle);
   void SetStderr(OwnedStdioHandle handle);
@@ -155,13 +157,17 @@ class DebuggedProcess : public ProcessHandleObserver {
   void OnThreadStarting(std::unique_ptr<ExceptionHandle> exception) override;
   void OnThreadExiting(std::unique_ptr<ExceptionHandle> exception) override;
   void OnException(std::unique_ptr<ExceptionHandle> exception) override;
+  void OnException(std::unique_ptr<ExceptionHandle> exception, bool supports_second_chance);
   void OnProcessStarting(std::unique_ptr<ProcessHandle> new_process_handle) override;
 
   // Checks if a breakpoint at the given address is the loader's internal one.
   // If it is, handles it and returns true. If it's not, does nothing and returns false.
   bool HandleLoaderBreakpoint(uint64_t address);
 
-  // Suspend all thread and send the module list. This does not refresh the module list.
+  // Refreshes the module list and sends a NotifyModules notification with |should_resume|.
+  void SendModules(bool should_resume);
+
+  // Suspends all threads and sends the refreshed module list with should_resume = true.
   // The client expects the threads to be suspended so it can resolve breakpoints and resume them.
   virtual void SuspendAndSendModules();
 
@@ -262,6 +268,9 @@ class DebuggedProcess : public ProcessHandleObserver {
 
   // Sends NotifyThreadStarting for each tracked thread in |thread_koids|.
   void NotifyNewThreads(const std::vector<zx_koid_t>& thread_koids) const;
+
+  // Sends NotifyThreadExiting for |thread_id|.
+  void SendThreadExitingNotification(zx_koid_t thread_id);
 
   void OnStdout(bool close);
   void OnStderr(bool close);

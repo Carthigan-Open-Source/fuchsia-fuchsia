@@ -138,6 +138,31 @@ TEST_F(ProcessImplTest, OnModules) {
   EXPECT_EQ(debug_ipc::ProcessThreadId{.process = kProcessKoid}, resume.ids[0]);
 }
 
+// Tests that NotifyModules with should_resume=false loads modules and syncs threads without
+// issuing a blind Resume.
+TEST_F(ProcessImplTest, OnModulesWithoutResume) {
+  constexpr uint64_t kProcessKoid = 1234;
+  Process* process = InjectProcess(kProcessKoid);
+  ASSERT_TRUE(process);
+
+  EXPECT_FALSE(process->HasLoadedSymbols());
+  EXPECT_FALSE(sink()->thread_request_made());
+
+  debug_ipc::NotifyModules notify;
+  notify.process_koid = kProcessKoid;
+  notify.should_resume = false;
+  notify.modules.resize(1);
+  notify.modules[0].name = "libfoo.so";
+  notify.modules[0].base = 0x1000;
+  notify.modules[0].build_id = "abcd";
+
+  session().DispatchNotifyModules(notify);
+
+  EXPECT_TRUE(process->HasLoadedSymbols());
+  EXPECT_TRUE(sink()->thread_request_made());
+  EXPECT_EQ(0, sink()->resume_count());
+}
+
 TEST_F(ProcessImplTest, GetTLSHelpers) {
   constexpr uint64_t kProcessKoid = 1234;
   constexpr uint64_t kThreadKoid = 5678;
@@ -431,6 +456,24 @@ TEST_F(ProcessImplTest, ObserverOrder) {
 
   session().process_observers().RemoveObserver(&observer);
   session().thread_observers().RemoveObserver(&observer);
+}
+
+TEST_F(ProcessImplTest, FromPreviousProcessPreservesAttachPriority) {
+  TargetImpl* target = session().system().GetTargetImpls()[0];
+
+  for (auto priority : {
+           debug_ipc::AttachConfig::Priority::kMinimal,
+           debug_ipc::AttachConfig::Priority::kWeak,
+           debug_ipc::AttachConfig::Priority::kStrong,
+       }) {
+    debug_ipc::ProcessRecord record;
+    record.process_koid = 1234;
+    record.process_name = "process";
+    record.attach_priority = priority;
+
+    auto process = ProcessImpl::FromPreviousProcess(target, record);
+    EXPECT_EQ(process->attach_priority(), priority);
+  }
 }
 
 TEST_F(ProcessImplTest, AllThreadsStopped) {

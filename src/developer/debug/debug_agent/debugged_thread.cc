@@ -92,9 +92,13 @@ DebuggedThread::~DebuggedThread() = default;
 
 fxl::WeakPtr<DebuggedThread> DebuggedThread::GetWeakPtr() { return weak_factory_.GetWeakPtr(); }
 
-void DebuggedThread::OnException(std::unique_ptr<ExceptionHandle> exception_handle) {
+void DebuggedThread::OnException(std::unique_ptr<ExceptionHandle> exception_handle,
+                                 bool supports_second_chance) {
   FX_DCHECK(exception_handle);
-  ExceptionState& state = exception_.emplace(ExceptionState{.handle = std::move(exception_handle)});
+  ExceptionState& state = exception_.emplace(ExceptionState{
+      .handle = std::move(exception_handle),
+      .supports_second_chance = supports_second_chance,
+  });
 
   debug_ipc::ExceptionType type = state.handle->GetType(*thread_handle_);
 
@@ -103,6 +107,7 @@ void DebuggedThread::OnException(std::unique_ptr<ExceptionHandle> exception_hand
     // This can happen, for example, if the thread was killed during the time the exception message
     // was waiting to be delivered to us.
     LOGS(Warn) << "Could not read registers from thread.";
+    exception_.reset();
     return;
   }
 
@@ -291,41 +296,38 @@ void DebuggedThread::HandleSingleStep(debug_ipc::NotifyException* exception,
 
 void DebuggedThread::HandleGeneralException(debug_ipc::NotifyException* exception,
                                             const GeneralRegisters& regs, ExceptionState& state) {
-  auto strategy = state.handle->GetStrategy();
-  if (strategy.is_error()) {
+  debug_ipc::ExceptionStrategy applied = debug_ipc::ExceptionStrategy::kNone;
+
+  if (auto strategy = state.handle->GetStrategy(); strategy.is_error()) {
     LOGS(Warn) << "Failed to determine current exception strategy: "
                << strategy.error_value().message();
-    return;
+  } else {
+    applied = strategy.value();
   }
-
-  debug_ipc::ExceptionStrategy applied = strategy.value();
-  bool handle_now = true;
 
   // If the strategy is first-chance, then this is the first that we've seen this exception.
   // Further, if the applied strategy for this type is second-chance, update and handle it
   // accordingly.
   auto applicable_strategy = debug_agent_->GetExceptionStrategy(exception->type);
-  if (strategy.value() == debug_ipc::ExceptionStrategy::kFirstChance &&
+  if (state.supports_second_chance && applied == debug_ipc::ExceptionStrategy::kFirstChance &&
       applicable_strategy == debug_ipc::ExceptionStrategy::kSecondChance) {
     if (auto status = state.handle->SetStrategy(applicable_strategy); status.has_error()) {
       LOGS(Warn) << "Failed to apply default exception strategy: " << status.message();
+    } else {
+      DEBUG_LOG(Thread) << ThreadPreamble(this) << "Exception strategy: "
+                        << debug_ipc::ExceptionStrategyToString(applicable_strategy);
+      // Reset and close the handle to "forward" the exception back to the
+      // program to resolve.
+      exception_.reset();
       return;
     }
-    applied = applicable_strategy;
-    handle_now = false;
   }
 
   DEBUG_LOG(Thread) << ThreadPreamble(this)
                     << "Exception strategy: " << debug_ipc::ExceptionStrategyToString(applied);
 
-  if (handle_now) {
-    exception->exception.strategy = applied;
-    SendExceptionNotification(exception, regs);
-  } else {
-    // Reset and close the handle to "forward" the exception back to the
-    // program to resolve.
-    exception_.reset();
-  }
+  exception->exception.strategy = applied;
+  SendExceptionNotification(exception, regs);
 }
 
 void DebuggedThread::HandleSoftwareBreakpoint(debug_ipc::NotifyException* exception,
@@ -471,11 +473,16 @@ void DebuggedThread::InternalResumeException() {
   if (run_mode_ == debug_ipc::ResumeRequest::How::kForwardAndContinue ||
       (debug_ipc::ResumeRequest::MakesStep(run_mode_) &&
        !debug_ipc::IsDebug(state.handle->GetType(thread_handle())))) {
-    DEBUG_LOG(Thread) << ThreadPreamble(this) << "Resuming from exception (second chance).";
-    if (auto status = state.handle->SetStrategy(debug_ipc::ExceptionStrategy::kSecondChance);
-        status.has_error()) {
+    if (state.supports_second_chance) {
+      DEBUG_LOG(Thread) << ThreadPreamble(this) << "Resuming from exception (second chance).";
+      if (auto status = state.handle->SetStrategy(debug_ipc::ExceptionStrategy::kSecondChance);
+          status.has_error()) {
+        DEBUG_LOG(Thread) << ThreadPreamble(this)
+                          << "Failed to set exception as second-chance: " << status.message();
+      }
+    } else {
       DEBUG_LOG(Thread) << ThreadPreamble(this)
-                        << "Failed to set exception as second-chance: " << status.message();
+                        << "Resuming from exception (forwarding without second chance).";
     }
   } else {
     DEBUG_LOG(Thread) << ThreadPreamble(this) << "Resuming from exception (handled).";

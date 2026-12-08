@@ -99,11 +99,20 @@ class MockExceptionHandle : public ExceptionHandle {
     return debug::Status();
   }
 
+  void set_get_strategy_status(debug::Status s) { get_strategy_status_ = std::move(s); }
+  void set_set_strategy_status(debug::Status s) { set_strategy_status_ = std::move(s); }
+
   fit::result<debug::Status, debug_ipc::ExceptionStrategy> GetStrategy() const override {
+    if (get_strategy_status_.has_error()) {
+      return fit::error(get_strategy_status_);
+    }
     return fit::ok(strategy_);
   }
 
   debug::Status SetStrategy(debug_ipc::ExceptionStrategy strategy) override {
+    if (set_strategy_status_.has_error()) {
+      return set_strategy_status_;
+    }
     strategy_ = strategy;
     on_strategy_change_(strategy);
     return debug::Status();
@@ -123,6 +132,8 @@ class MockExceptionHandle : public ExceptionHandle {
   debug_ipc::ExceptionStrategy strategy_ = debug_ipc::ExceptionStrategy::kFirstChance;
   SetStateCallback on_state_change_ = [](Resolution) {};
   SetStrategyCallback on_strategy_change_ = [](debug_ipc::ExceptionStrategy) {};
+  debug::Status get_strategy_status_;
+  debug::Status set_strategy_status_;
 };
 
 }  // namespace debug_agent

@@ -35,15 +35,6 @@ DAP_IMPLEMENT_STRUCT_TYPEINFO_EXT(AttachRequestZxdb, AttachRequest, "attach",
 namespace zxdb {
 namespace {
 
-Target* FindOrCreateIdleTarget(System& system) {
-  for (Target* target : system.GetTargets()) {
-    if (target && target->GetState() == Target::State::kNone) {
-      return target;
-    }
-  }
-  return system.CreateNewTarget(/*clone=*/nullptr);
-}
-
 // Reuses an existing filter from this DAP session if one matches (pattern, type), or creates
 // and tracks a new connection-scoped filter so disconnect teardown leaves persistent user
 // filters (e.g. from ~/.fuchsia/debug/zxdbrc) untouched.
@@ -98,11 +89,10 @@ dap::ResponseOrError<dap::AttachResponse> OnRequestAttach(DebugAdapterContext* c
       return err;
     }
 
-    Target* target = FindOrCreateIdleTarget(context->session()->system());
     const debug_ipc::AttachConfig::Priority priority =
         is_weak ? debug_ipc::AttachConfig::Priority::kWeak
                 : debug_ipc::AttachConfig::Priority::kStrong;
-    target->Attach(
+    context->session()->system().AttachToPid(
         koid, {.priority = priority, .target = debug_ipc::TaskType::kProcess},
         [](const fxl::WeakPtr<Target>& /*target*/, const Err& err, uint64_t /*timestamp*/) {
           if (err.has_error()) {

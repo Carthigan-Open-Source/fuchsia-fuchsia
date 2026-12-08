@@ -183,11 +183,32 @@ debug::Status DebuggedProcess::Init(DebuggedProcessCreateInfo create_info) {
   return debug::Status();
 }
 
-debug::Status DebuggedProcess::AttachNow() {
+debug::Status DebuggedProcess::AttachNow(debug_ipc::AttachConfig::Priority priority) {
   // This object should have already been initialized.
   FX_DCHECK(process_handle_);
+  FX_DCHECK(priority > debug_ipc::AttachConfig::Priority::kMinimal);
 
-  return process_handle_->Attach(this, ProcessHandle::AttachConfig());
+  if (debug::Status status = process_handle_->Attach(this, ProcessHandle::AttachConfig());
+      status.has_error()) {
+    return status;
+  }
+
+  is_weakly_attached_ = priority == debug_ipc::AttachConfig::Priority::kWeak;
+
+  // Prune threads that exited while minimally tracked (!IsAttached()) and missed
+  // ZX_EXCP_THREAD_EXITING before FinalizeProcessAttach emits NotifyModules or syncs threads.
+  for (auto it = threads_.begin(); it != threads_.end();) {
+    if (it->second->thread_handle().GetState().state == debug_ipc::ThreadRecord::State::kDead) {
+      const zx_koid_t dead_thread_koid = it->first;
+      it = threads_.erase(it);
+      SendThreadExitingNotification(dead_thread_koid);
+    } else {
+      ++it;
+    }
+  }
+
+  module_list_.Update(process_handle());
+  return debug::Status();
 }
 
 bool DebuggedProcess::IsAttached() const {
@@ -195,6 +216,14 @@ bool DebuggedProcess::IsAttached() const {
   FX_DCHECK(process_handle_);
 
   return process_handle_->IsAttached();
+}
+
+debug_ipc::AttachConfig::Priority DebuggedProcess::GetAttachPriority() const {
+  if (!IsAttached()) {
+    return debug_ipc::AttachConfig::Priority::kMinimal;
+  }
+  return is_weakly_attached_ ? debug_ipc::AttachConfig::Priority::kWeak
+                             : debug_ipc::AttachConfig::Priority::kStrong;
 }
 
 void DebuggedProcess::OnResume(const debug_ipc::ResumeRequest& request) {
@@ -284,6 +313,8 @@ void DebuggedProcess::PopulateCurrentThreads(zx_koid_t running_thread_koid) {
     zx_koid_t thread_koid = thread->GetKoid();
     if (threads_.contains(thread_koid))
       continue;
+    if (thread->GetState().state == debug_ipc::ThreadRecord::State::kDead)
+      continue;
 
     auto new_thread = std::make_unique<DebuggedThread>(debug_agent_, this, std::move(thread));
     DebuggedThread* new_thread_ptr = new_thread.get();  // Save for notification.
@@ -322,21 +353,27 @@ bool DebuggedProcess::HandleLoaderBreakpoint(uint64_t address) {
   return true;
 }
 
-void DebuggedProcess::SuspendAndSendModules() {
-  // Suspend all threads while the module list is being sent. The client will resume the threads
-  // once it's loaded symbols and processed breakpoints (this may take a while and we'd like to
-  // get any breakpoints as early as possible).
-  ClientSuspendAllThreads();
+void DebuggedProcess::SendModules(bool should_resume) {
+  module_list_.Update(process_handle());
 
   // Notify the client of any libraries.
   debug_ipc::NotifyModules notify;
   notify.process_koid = koid();
   notify.modules = module_list_.modules();
   notify.timestamp = GetNowTimestamp();
+  notify.should_resume = should_resume;
 
   DEBUG_LOG(Process) << LogPreamble(this) << "Sending " << notify.modules.size() << " modules.";
 
   debug_agent_->SendNotification(notify);
+}
+
+void DebuggedProcess::SuspendAndSendModules() {
+  // Suspend all threads while the module list is being sent. The client will resume the threads
+  // once it's loaded symbols and processed breakpoints (this may take a while and we'd like to
+  // get any breakpoints as early as possible).
+  ClientSuspendAllThreads();
+  SendModules(/*should_resume=*/true);
 }
 
 SoftwareBreakpoint* DebuggedProcess::FindSoftwareBreakpoint(uint64_t address) const {
@@ -580,6 +617,13 @@ void DebuggedProcess::OnThreadExiting(std::unique_ptr<ExceptionHandle> exception
   exception.reset();
 
   // Notify the client. Can't call GetThreadRecord since the thread doesn't exist any more.
+  SendThreadExitingNotification(thread_id);
+}
+
+void DebuggedProcess::SendThreadExitingNotification(zx_koid_t thread_id) {
+  if (!debug_agent_) {
+    return;
+  }
   debug_ipc::NotifyThreadExiting notify;
   notify.record.id = {.process = koid(), .thread = thread_id};
   notify.record.state = debug_ipc::ThreadRecord::State::kDead;
@@ -589,8 +633,18 @@ void DebuggedProcess::OnThreadExiting(std::unique_ptr<ExceptionHandle> exception
 }
 
 void DebuggedProcess::OnException(std::unique_ptr<ExceptionHandle> exception) {
-  auto excepting_thread_handle = exception->GetThreadHandle();
-  zx_koid_t thread_id = excepting_thread_handle->GetKoid();
+  OnException(std::move(exception), /*supports_second_chance=*/true);
+}
+
+void DebuggedProcess::OnException(std::unique_ptr<ExceptionHandle> exception,
+                                  bool supports_second_chance) {
+  // Refresh the module list before unwinding because minimally tracked (!IsAttached()) processes
+  // skip ZX_PROP_PROCESS_BREAK_ON_LOAD and may have loaded modules since Init().
+  if (!IsAttached()) {
+    module_list_.Update(process_handle());
+  }
+
+  const zx_koid_t thread_id = exception->GetTid();
 
   DebuggedThread* thread = GetThread(thread_id);
   if (!thread) {
@@ -607,7 +661,7 @@ void DebuggedProcess::OnException(std::unique_ptr<ExceptionHandle> exception) {
 
   // If we get here thread should always be valid.
   FX_DCHECK(thread);
-  thread->OnException(std::move(exception));
+  thread->OnException(std::move(exception), supports_second_chance);
 }
 
 void DebuggedProcess::OnProcessStarting(std::unique_ptr<ProcessHandle> new_process_handle) {

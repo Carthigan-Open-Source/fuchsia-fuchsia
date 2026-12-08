@@ -39,6 +39,16 @@ struct ThreadTestHarness {
   MockThread* thread = process->AddThread(kThreadKoid);
 };
 
+void SetGlobalExceptionStrategy(RemoteAPI* remote_api, debug_ipc::ExceptionType type,
+                                debug_ipc::ExceptionStrategy strategy) {
+  const debug_ipc::UpdateGlobalSettingsRequest request = {
+      .exception_strategies = {{.type = type, .value = strategy}},
+  };
+  debug_ipc::UpdateGlobalSettingsReply reply;
+  remote_api->OnUpdateGlobalSettings(request, &reply);
+  ASSERT_TRUE(reply.status.ok());
+}
+
 std::shared_ptr<MockExceptionHandle::TrackedState> DeliverHardcodedSoftwareBreakpoint(
     MockProcess* process, MockThread* thread, uint64_t breakpoint_address) {
   std::vector<uint8_t> break_bytes(arch::kBreakInstructionSize);
@@ -285,6 +295,70 @@ TEST(DebuggedThread, OnException) {
 
     EXPECT_EQ(debug_ipc::ExceptionStrategy::kNone, applied_strategy);
   }
+}
+
+TEST(DebuggedThread, SupportsSecondChanceFalsePreventsDeferral) {
+  ThreadTestHarness test;
+  ASSERT_NO_FATAL_FAILURE(SetGlobalExceptionStrategy(test.harness.debug_agent(),
+                                                     debug_ipc::ExceptionType::kGeneral,
+                                                     debug_ipc::ExceptionStrategy::kSecondChance));
+
+  auto [exception, state] = MockExceptionHandle::CreateTracked(debug_ipc::ExceptionType::kGeneral);
+  test.thread->OnException(std::move(exception), /*supports_second_chance=*/false);
+
+  EXPECT_TRUE(test.thread->in_exception());
+  EXPECT_FALSE(state->strategy_set);
+  EXPECT_EQ(test.harness.stream_backend()->exceptions().size(), 1u);
+
+  // Forwarding must not call SetStrategy(kSecondChance) when second-chance is unsupported.
+  test.thread->ClientResume(
+      debug_ipc::ResumeRequest{.how = debug_ipc::ResumeRequest::How::kForwardAndContinue});
+  EXPECT_FALSE(test.thread->in_exception());
+  EXPECT_FALSE(state->strategy_set);
+  EXPECT_EQ(ExceptionHandle::Resolution::kTryNext, state->resolution);
+}
+
+TEST(DebuggedThread, HandleGeneralExceptionNotifiesWhenGetStrategyFails) {
+  ThreadTestHarness test;
+
+  auto [exception, state] = MockExceptionHandle::CreateTracked(debug_ipc::ExceptionType::kGeneral);
+  exception->set_get_strategy_status(debug::Status("get strategy failed"));
+
+  test.thread->OnException(std::move(exception));
+
+  EXPECT_TRUE(test.thread->in_exception());
+  ASSERT_EQ(test.harness.stream_backend()->exceptions().size(), 1u);
+  EXPECT_EQ(test.harness.stream_backend()->exceptions()[0].exception.strategy,
+            debug_ipc::ExceptionStrategy::kNone);
+
+  test.thread->ClientResume(
+      debug_ipc::ResumeRequest{.how = debug_ipc::ResumeRequest::How::kResolveAndContinue});
+  EXPECT_FALSE(test.thread->in_exception());
+  EXPECT_EQ(ExceptionHandle::Resolution::kHandled, state->resolution);
+}
+
+TEST(DebuggedThread, HandleGeneralExceptionNotifiesWhenSetStrategyFails) {
+  ThreadTestHarness test;
+  ASSERT_NO_FATAL_FAILURE(SetGlobalExceptionStrategy(test.harness.debug_agent(),
+                                                     debug_ipc::ExceptionType::kGeneral,
+                                                     debug_ipc::ExceptionStrategy::kSecondChance));
+
+  auto [exception, state] = MockExceptionHandle::CreateTracked(
+      debug_ipc::ExceptionType::kGeneral, debug_ipc::ExceptionStrategy::kFirstChance);
+  exception->set_set_strategy_status(debug::Status("set strategy failed"));
+
+  test.thread->OnException(std::move(exception));
+
+  EXPECT_TRUE(test.thread->in_exception());
+  EXPECT_FALSE(state->strategy_set);
+  ASSERT_EQ(test.harness.stream_backend()->exceptions().size(), 1u);
+  EXPECT_EQ(test.harness.stream_backend()->exceptions()[0].exception.strategy,
+            debug_ipc::ExceptionStrategy::kFirstChance);
+
+  test.thread->ClientResume(
+      debug_ipc::ResumeRequest{.how = debug_ipc::ResumeRequest::How::kResolveAndContinue});
+  EXPECT_FALSE(test.thread->in_exception());
+  EXPECT_EQ(ExceptionHandle::Resolution::kHandled, state->resolution);
 }
 
 TEST(DebuggedThread, DetachReleasesNonDebugExceptionsAsTryNextAndClearsSingleStep) {
@@ -601,6 +675,19 @@ TEST(DebuggedThread, DetachReleasesLimboSoftwareBreakpointAsTryNextWithoutAdvanc
   auto post_regs = test.thread->mock_thread_handle().GetGeneralRegisters();
   ASSERT_TRUE(post_regs.has_value());
   EXPECT_EQ(kExceptionIp, post_regs->ip());
+}
+
+TEST(DebuggedThread, OnExceptionResetsExceptionWhenRegisterReadFails) {
+  ThreadTestHarness test;
+  test.thread->mock_thread_handle().set_get_general_registers_fails(true);
+
+  auto [exception, state] = MockExceptionHandle::CreateTracked(debug_ipc::ExceptionType::kGeneral);
+  test.thread->OnException(std::move(exception));
+
+  EXPECT_FALSE(test.thread->in_exception());
+  EXPECT_EQ(ExceptionHandle::Resolution::kTryNext, state->resolution);
+  EXPECT_FALSE(state->strategy_set);
+  EXPECT_TRUE(test.harness.stream_backend()->exceptions().empty());
 }
 
 }  // namespace

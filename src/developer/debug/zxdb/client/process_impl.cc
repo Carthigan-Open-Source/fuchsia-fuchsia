@@ -42,15 +42,17 @@ namespace zxdb {
 ProcessImpl::ProcessImpl(TargetImpl* target, uint64_t koid, const std::string& name,
                          Process::StartType start_type,
                          const std::vector<debug_ipc::ComponentInfo>& component_info,
-                         std::optional<debug_ipc::AddressRegion> shared_aspace)
+                         std::optional<debug_ipc::AddressRegion> shared_aspace,
+                         debug_ipc::AttachConfig::Priority attach_priority)
     : Process(target->session(), start_type),
       target_(target),
       koid_(koid),
       name_(name),
-      component_info_(std::move(component_info)),
+      component_info_(component_info),
       shared_aspace_(std::move(shared_aspace)),
       symbols_(this, target->symbols()),
       weak_factory_(this) {
+  set_attach_priority(attach_priority);
   std::vector<std::unique_ptr<AsyncTaskProvider>> rust_providers;
   rust_providers.emplace_back(std::make_unique<FuchsiaAsyncRustTaskProvider>());
 
@@ -74,7 +76,7 @@ std::unique_ptr<ProcessImpl> ProcessImpl::FromPreviousProcess(
     TargetImpl* target, const debug_ipc::ProcessRecord& record) {
   auto process = std::make_unique<ProcessImpl>(target, record.process_koid, record.process_name,
                                                StartType::kAttach, record.components,
-                                               record.shared_address_space);
+                                               record.shared_address_space, record.attach_priority);
 
   for (auto& observer : target->session()->process_observers()) {
     observer.DidCreateProcess(process.get(), 0);
@@ -468,19 +470,21 @@ debug_ipc::ResumeRequest::How ProcessImpl::OnException(const StopInfo& info) {
   return how;
 }
 
-void ProcessImpl::OnModules(std::vector<debug_ipc::Module> modules) {
+void ProcessImpl::OnModules(std::vector<debug_ipc::Module> modules, bool should_resume) {
   FixupEmptyModuleNames(modules);
   symbols_.SetModules(modules, false);
 
-  // The process is stopped so we have time to load symbols and enable any pending breakpoints.
-  // Now that the notification is complete, resume the process.
-  //
-  // Note that this is a "blind" resume, as the |this| does not yet know about any threads that are
-  // currently running. It will issue a sync call shortly.
-  debug_ipc::ResumeRequest request;
-  request.how = debug_ipc::ResumeRequest::How::kResolveAndContinue;
-  request.ids.push_back({.process = koid_});
-  session()->remote_api()->Resume(request, [](const Err& err, debug_ipc::ResumeReply) {});
+  if (should_resume) {
+    // The process is stopped so we have time to load symbols and enable any pending breakpoints.
+    // Now that the notification is complete, resume the process.
+    //
+    // Note that this is a "blind" resume, as the |this| does not yet know about any threads that
+    // are currently running. It will issue a sync call shortly.
+    debug_ipc::ResumeRequest request;
+    request.how = debug_ipc::ResumeRequest::How::kResolveAndContinue;
+    request.ids.push_back({.process = koid_});
+    session()->remote_api()->Resume(request, [](const Err& err, debug_ipc::ResumeReply) {});
+  }
 
   // We get the list of threads for the process we are attaching.
   SyncThreads({});

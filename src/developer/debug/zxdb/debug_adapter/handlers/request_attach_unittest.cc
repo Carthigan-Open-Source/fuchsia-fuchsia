@@ -8,6 +8,7 @@
 
 #include "src/developer/debug/zxdb/client/filter.h"
 #include "src/developer/debug/zxdb/client/mock_remote_api.h"
+#include "src/developer/debug/zxdb/client/process.h"
 #include "src/developer/debug/zxdb/client/system.h"
 #include "src/developer/debug/zxdb/client/target.h"
 #include "src/developer/debug/zxdb/debug_adapter/context_test.h"
@@ -348,6 +349,43 @@ TEST_F(RequestAttachTest, MultipleFiltersTearDown) {
 
   // Teardown will now occur when the test exits, verifying that
   // DeleteAllFilters() does not crash when multiple filters are present.
+}
+
+TEST_F(RequestAttachTest, AttachKoidUpgradesMinimalProcessWithoutDuplicateTarget) {
+  InitializeDebugging();
+
+  constexpr uint64_t kMinimalKoid = 54321;
+  debug_ipc::NotifyProcessStarting notify;
+  notify.type = debug_ipc::NotifyProcessStarting::Type::kAttach;
+  notify.koid = kMinimalKoid;
+  notify.name = "job-child";
+  notify.attach_config = {
+      .priority = debug_ipc::AttachConfig::Priority::kMinimal,
+      .target = debug_ipc::TaskType::kJob,
+  };
+  context().session()->DispatchNotifyProcessStarting(notify);
+  // Drain the dap::ProcessEvent queued by DidCreateProcess before calling SendAttachRequest.
+  RunPendingClientCalls();
+
+  ASSERT_EQ(context().session()->system().GetTargets().size(), 1u);
+  Process* proc = context().session()->system().ProcessFromKoid(kMinimalKoid);
+  ASSERT_NE(proc, nullptr);
+  EXPECT_EQ(proc->attach_priority(), debug_ipc::AttachConfig::Priority::kMinimal);
+
+  dap::AttachRequestZxdb req = {};
+  req.process = std::to_string(kMinimalKoid);
+  auto got = SendAttachRequest(req);
+  EXPECT_FALSE(got.error);
+
+  loop().RunUntilNoTasks();
+
+  EXPECT_EQ(context().session()->system().GetTargets().size(), 1u);
+  ASSERT_TRUE(mock_remote_api()->last_attach().has_value());
+  EXPECT_EQ(mock_remote_api()->last_attach()->koid, kMinimalKoid);
+  EXPECT_EQ(mock_remote_api()->last_attach()->config.priority,
+            debug_ipc::AttachConfig::Priority::kStrong);
+  EXPECT_EQ(mock_remote_api()->last_attach()->config.target, debug_ipc::TaskType::kProcess);
+  EXPECT_EQ(proc->attach_priority(), debug_ipc::AttachConfig::Priority::kStrong);
 }
 
 }  // namespace

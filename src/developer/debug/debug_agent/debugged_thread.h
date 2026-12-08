@@ -63,7 +63,8 @@ class DebuggedThread {
 
   fxl::WeakPtr<DebuggedThread> GetWeakPtr();
 
-  void OnException(std::unique_ptr<ExceptionHandle> exception_handle);
+  void OnException(std::unique_ptr<ExceptionHandle> exception_handle,
+                   bool supports_second_chance = true);
 
   // Detaches from this thread when its process detaches. Debugger-owned exceptions (debugger
   // breakpoints, loader breakpoints, and debugger single-steps) resolve as handled, while
@@ -208,6 +209,9 @@ class DebuggedThread {
     // hardcoded software breakpoint so OnProcessDetaching() can restore it before releasing
     // TRY_NEXT.
     bool rewound_sw_breakpoint_ip = false;
+    // Whether |handle| supports second-chance strategy deferral. False for exceptions caught from
+    // non-direct-parent job channels or normal job exception channels.
+    bool supports_second_chance = true;
   };
 
   std::unique_ptr<ThreadHandle> thread_handle_;

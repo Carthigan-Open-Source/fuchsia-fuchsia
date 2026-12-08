@@ -67,8 +67,6 @@ class VerbAttach : public ConsoleTest {
 // a large but valid koid, as kernel-generated koids only use 63 bits.
 constexpr uint64_t kLargeKoid = 0x1ull << 60;
 
-}  // namespace
-
 TEST_F(VerbAttach, Bad) {
   // Missing argument.
   console().ProcessInputLine("attach");
@@ -235,5 +233,89 @@ TEST_F(VerbAttach, Filter) {
   EXPECT_EQ(debug_ipc::Filter::Type::kComponentName, GetLastFilter().type);
   EXPECT_TRUE(GetLastFilter().config.job_only);
 }
+
+TEST_F(VerbAttach, KoidUpgradesMinimalProcessInPlace) {
+  constexpr uint64_t kMinimalKoid = 0x2ull << 60u;
+  const std::string kKoidStr = std::to_string(kMinimalKoid);
+
+  debug_ipc::NotifyProcessStarting notify;
+  notify.type = debug_ipc::NotifyProcessStarting::Type::kAttach;
+  notify.koid = kMinimalKoid;
+  notify.name = "job-child";
+  notify.attach_config = {
+      .priority = debug_ipc::AttachConfig::Priority::kMinimal,
+      .target = debug_ipc::TaskType::kJob,
+  };
+  console().context().session()->DispatchNotifyProcessStarting(notify);
+
+  // Flush the DidCreateProcess console output from DispatchNotifyProcessStarting.
+  auto created_event = console().GetOutputEvent();
+  EXPECT_EQ(MockConsole::OutputEvent::Type::kOutput, created_event.type);
+  ASSERT_EQ(console().context().session()->system().GetTargets().size(), 2u);
+
+  // Explicit wrong `process 1 attach <koid>` is rejected.
+  console().ProcessInputLine("process 1 attach " + kKoidStr);
+  auto wrong_ctx_event = console().GetOutputEvent();
+  EXPECT_EQ(MockConsole::OutputEvent::Type::kOutput, wrong_ctx_event.type);
+  EXPECT_EQ("Process " + kKoidStr + " is already tracked by another process context.",
+            wrong_ctx_event.output.AsString());
+
+  // `attach --weak <koid>` upgrades process 2 in place without creating a 3rd target.
+  console().ProcessInputLine("attach --weak " + kKoidStr);
+  auto& last_attach = attach_remote_api()->last_attach;
+  ASSERT_TRUE(last_attach.has_value());
+  EXPECT_EQ(last_attach->request.koid, kMinimalKoid);
+  EXPECT_EQ(last_attach->request.config.priority, debug_ipc::AttachConfig::Priority::kWeak);
+  EXPECT_EQ(console().context().session()->system().GetTargets().size(), 2u);
+
+  debug_ipc::AttachReply reply;
+  reply.status = debug::Status();
+  reply.koid = kMinimalKoid;
+  reply.name = "job-child";
+  last_attach->cb(Err(), reply);
+
+  auto attached_event = console().GetOutputEvent();
+  EXPECT_EQ(MockConsole::OutputEvent::Type::kOutput, attached_event.type);
+  EXPECT_EQ("Attached Process 2 state=Running koid=" + kKoidStr + " name=job-child\n",
+            attached_event.output.AsString());
+  EXPECT_EQ(
+      console().context().session()->system().ProcessFromKoid(kMinimalKoid)->attach_priority(),
+      debug_ipc::AttachConfig::Priority::kWeak);
+
+  // Subsequent `attach <koid>` is rejected because the process is no longer kMinimal.
+  console().ProcessInputLine("attach " + kKoidStr);
+  auto dup_event = console().GetOutputEvent();
+  EXPECT_EQ(MockConsole::OutputEvent::Type::kOutput, dup_event.type);
+  EXPECT_EQ("Process " + kKoidStr + " is already being debugged.", dup_event.output.AsString());
+
+  // A second kMinimal process upgrades in place with strong `attach <koid>`.
+  constexpr uint64_t kMinimalKoid2 = (0x2ull << 60u) + 1;
+  const std::string kKoidStr2 = std::to_string(kMinimalKoid2);
+  notify.koid = kMinimalKoid2;
+  notify.name = "job-child-2";
+  console().context().session()->DispatchNotifyProcessStarting(notify);
+  console().GetOutputEvent();
+  ASSERT_EQ(console().context().session()->system().GetTargets().size(), 3u);
+
+  console().ProcessInputLine("attach " + kKoidStr2);
+  ASSERT_TRUE(last_attach.has_value());
+  EXPECT_EQ(last_attach->request.koid, kMinimalKoid2);
+  EXPECT_EQ(last_attach->request.config.priority, debug_ipc::AttachConfig::Priority::kStrong);
+  EXPECT_EQ(console().context().session()->system().GetTargets().size(), 3u);
+
+  reply.koid = kMinimalKoid2;
+  reply.name = "job-child-2";
+  last_attach->cb(Err(), reply);
+
+  auto attached_event2 = console().GetOutputEvent();
+  EXPECT_EQ(MockConsole::OutputEvent::Type::kOutput, attached_event2.type);
+  EXPECT_EQ("Attached Process 3 state=Running koid=" + kKoidStr2 + " name=job-child-2\n",
+            attached_event2.output.AsString());
+  EXPECT_EQ(
+      console().context().session()->system().ProcessFromKoid(kMinimalKoid2)->attach_priority(),
+      debug_ipc::AttachConfig::Priority::kStrong);
+}
+
+}  // namespace
 
 }  // namespace zxdb

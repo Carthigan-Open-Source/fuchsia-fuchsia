@@ -21,6 +21,7 @@
 #include "src/developer/debug/zxdb/client/session.h"
 #include "src/developer/debug/zxdb/client/setting_schema_definition.h"
 #include "src/developer/debug/zxdb/client/system.h"
+#include "src/developer/debug/zxdb/client/thread.h"
 #include "src/lib/fxl/strings/string_printf.h"
 
 namespace zxdb {
@@ -49,12 +50,13 @@ std::unique_ptr<TargetImpl> TargetImpl::Clone(System* system) {
 void TargetImpl::CreateProcess(Process::StartType start_type, uint64_t koid,
                                const std::string& process_name, uint64_t timestamp,
                                const std::vector<debug_ipc::ComponentInfo>& component_info,
-                               std::optional<debug_ipc::AddressRegion> shared_aspace) {
+                               std::optional<debug_ipc::AddressRegion> shared_aspace,
+                               debug_ipc::AttachConfig::Priority attach_priority) {
   FX_DCHECK(!process_.get());  // Shouldn't have a process.
 
   state_ = State::kRunning;
-  process_ = std::make_unique<ProcessImpl>(this, koid, process_name, start_type,
-                                           std::move(component_info), std::move(shared_aspace));
+  process_ = std::make_unique<ProcessImpl>(this, koid, process_name, start_type, component_info,
+                                           std::move(shared_aspace), attach_priority);
 
   for (auto& observer : session()->process_observers())
     observer.DidCreateProcess(process_.get(), timestamp);
@@ -65,8 +67,9 @@ void TargetImpl::CreateProcessForTesting(uint64_t koid, const std::string& proce
   state_ = State::kStarting;
   uint64_t cur_mock_timestamp = mock_timestamp_;
   mock_timestamp_ += 1000;
-  OnLaunchOrAttachReply(CallbackWithTimestamp(), Err(), koid, process_name, cur_mock_timestamp, {},
-                        std::nullopt);
+  OnLaunchOrAttachReply(CallbackWithTimestamp(), Err(), koid,
+                        debug_ipc::AttachConfig::Priority::kStrong, process_name,
+                        cur_mock_timestamp, {}, std::nullopt);
 }
 
 void TargetImpl::ImplicitlyDetach() {
@@ -111,9 +114,10 @@ void TargetImpl::Launch(CallbackWithTimestamp callback) {
   session()->remote_api()->RunBinary(
       request, [callback = std::move(callback), weak_target = impl_weak_factory_.GetWeakPtr()](
                    const Err& err, debug_ipc::RunBinaryReply reply) mutable {
-        TargetImpl::OnLaunchOrAttachReplyThunk(weak_target, std::move(callback), err,
-                                               reply.process_id, reply.status, reply.process_name,
-                                               reply.timestamp, {}, std::nullopt);
+        TargetImpl::OnLaunchOrAttachReplyThunk(
+            weak_target, std::move(callback), err, reply.process_id,
+            debug_ipc::AttachConfig::Priority::kStrong, reply.status, reply.process_name,
+            reply.timestamp, {}, std::nullopt);
       });
 }
 
@@ -144,6 +148,39 @@ void TargetImpl::Kill(Callback callback) {
 
 void TargetImpl::Attach(uint64_t koid, debug_ipc::AttachConfig config,
                         CallbackWithTimestamp callback) {
+  if (state_ == State::kRunning && !upgrading_attach_ && process_ && process_->GetKoid() == koid &&
+      process_->CanUpgradeAttach(config)) {
+    // Keep state_ == kRunning so concurrent OnProcessExiting assertions remain valid while the
+    // upgrade RPC is in flight.
+    upgrading_attach_ = true;
+
+    debug_ipc::AttachRequest request;
+    request.koid = koid;
+    request.config = config;
+    session()->remote_api()->Attach(
+        request, [koid, priority = config.priority, callback = std::move(callback),
+                  weak_target = impl_weak_factory_.GetWeakPtr()](
+                     const Err& input_err, const debug_ipc::AttachReply& reply) mutable {
+          Err err = input_err;
+          if (err.ok()) {
+            err = Err(reply.status);
+          }
+
+          if (weak_target) {
+            weak_target->OnUpgradeAttachReply(std::move(callback), err, koid, priority,
+                                              reply.timestamp);
+          } else if (callback) {
+            if (err.has_error()) {
+              callback(weak_target, err, reply.timestamp);
+            } else {
+              callback(weak_target, Err("Target destroyed while upgrading process attach."),
+                       reply.timestamp);
+            }
+          }
+        });
+    return;
+  }
+
   if (state_ != State::kNone) {
     // Avoid reentering caller to dispatch the error.
     debug::MessageLoop::Current()->PostTask(
@@ -156,16 +193,19 @@ void TargetImpl::Attach(uint64_t koid, debug_ipc::AttachConfig config,
 
   state_ = State::kAttaching;
 
+  const debug_ipc::AttachConfig::Priority attach_priority =
+      config.target == debug_ipc::TaskType::kJob ? debug_ipc::AttachConfig::Priority::kStrong
+                                                 : config.priority;
   debug_ipc::AttachRequest request;
   request.koid = koid;
   request.config = config;
   session()->remote_api()->Attach(
-      request,
-      [koid, callback = std::move(callback), weak_target = impl_weak_factory_.GetWeakPtr()](
-          const Err& err, debug_ipc::AttachReply reply) mutable {
+      request, [koid, attach_priority, callback = std::move(callback),
+                weak_target = impl_weak_factory_.GetWeakPtr()](
+                   const Err& err, const debug_ipc::AttachReply& reply) mutable {
         OnLaunchOrAttachReplyThunk(std::move(weak_target), std::move(callback), err, koid,
-                                   reply.status, reply.name, reply.timestamp,
-                                   std::move(reply.components), reply.shared_address_space);
+                                   attach_priority, reply.status, reply.name, reply.timestamp,
+                                   reply.components, reply.shared_address_space);
       });
 }
 
@@ -197,6 +237,7 @@ void TargetImpl::Detach(Callback callback) {
 void TargetImpl::OnProcessExiting(int return_code, uint64_t timestamp) {
   FX_DCHECK(state_ == State::kRunning);
   state_ = State::kNone;
+  upgrading_attach_ = false;
 
   for (auto& observer : session()->process_observers())
     observer.WillDestroyProcess(process_.get(), ProcessObserver::DestroyReason::kExit, return_code,
@@ -209,7 +250,8 @@ void TargetImpl::OnProcessExiting(int return_code, uint64_t timestamp) {
 // static
 void TargetImpl::OnLaunchOrAttachReplyThunk(
     fxl::WeakPtr<TargetImpl> target, CallbackWithTimestamp callback, const Err& input_err,
-    uint64_t koid, const debug::Status& status, const std::string& process_name, uint64_t timestamp,
+    uint64_t koid, debug_ipc::AttachConfig::Priority attach_priority, const debug::Status& status,
+    const std::string& process_name, uint64_t timestamp,
     const std::vector<debug_ipc::ComponentInfo>& component_info,
     std::optional<debug_ipc::AddressRegion> shared_aspace) {
   // The input Err indicates a transport error while the debug::Status indicates the remote error,
@@ -219,8 +261,8 @@ void TargetImpl::OnLaunchOrAttachReplyThunk(
     err = Err(status);
 
   if (target) {
-    target->OnLaunchOrAttachReply(std::move(callback), err, koid, process_name, timestamp,
-                                  std::move(component_info), std::move(shared_aspace));
+    target->OnLaunchOrAttachReply(std::move(callback), err, koid, attach_priority, process_name,
+                                  timestamp, component_info, std::move(shared_aspace));
   } else {
     // The reply that the process was launched came after the local objects were destroyed.
     if (err.has_error()) {
@@ -235,8 +277,9 @@ void TargetImpl::OnLaunchOrAttachReplyThunk(
 }
 
 void TargetImpl::OnLaunchOrAttachReply(CallbackWithTimestamp callback, const Err& err,
-                                       uint64_t koid, const std::string& process_name,
-                                       uint64_t timestamp,
+                                       uint64_t koid,
+                                       debug_ipc::AttachConfig::Priority attach_priority,
+                                       const std::string& process_name, uint64_t timestamp,
                                        const std::vector<debug_ipc::ComponentInfo>& component_info,
                                        std::optional<debug_ipc::AddressRegion> shared_aspace) {
   FX_DCHECK(state_ == State::kAttaching || state_ == State::kStarting);
@@ -254,12 +297,44 @@ void TargetImpl::OnLaunchOrAttachReply(CallbackWithTimestamp callback, const Err
   } else {
     Process::StartType start_type =
         state_ == State::kAttaching ? Process::StartType::kAttach : Process::StartType::kLaunch;
-    CreateProcess(start_type, koid, process_name, timestamp, std::move(component_info),
-                  std::move(shared_aspace));
+    CreateProcess(start_type, koid, process_name, timestamp, component_info,
+                  std::move(shared_aspace), attach_priority);
   }
 
   if (callback)
     callback(GetWeakPtr(), err, timestamp);
+}
+
+void TargetImpl::OnUpgradeAttachReply(CallbackWithTimestamp callback, const Err& err, uint64_t koid,
+                                      debug_ipc::AttachConfig::Priority priority,
+                                      uint64_t timestamp) {
+  if (!upgrading_attach_ || !process_ || process_->GetKoid() != koid) {
+    if (callback) {
+      callback(GetWeakPtr(),
+               err.has_error() ? err : Err("Process exited before attach upgrade completed."),
+               timestamp);
+    }
+    return;
+  }
+
+  upgrading_attach_ = false;
+  if (err.has_error()) {
+    Err reported_err = err;
+    if (err.type() == ErrType::kAlreadyExists) {
+      reported_err =
+          Err(err.type(), "Process " + std::to_string(koid) + " is already being debugged.");
+    }
+    if (callback) {
+      callback(GetWeakPtr(), reported_err, timestamp);
+    }
+    return;
+  }
+
+  process_->set_attach_priority(priority);
+
+  if (callback) {
+    callback(GetWeakPtr(), Err(), timestamp);
+  }
 }
 
 void TargetImpl::OnKillOrDetachReply(ProcessObserver::DestroyReason reason, const Err& err,
@@ -271,6 +346,7 @@ void TargetImpl::OnKillOrDetachReply(ProcessObserver::DestroyReason reason, cons
   if (err.has_error()) {
     // Error from transport.
     state_ = State::kNone;
+    upgrading_attach_ = false;
     issue_err = err;
   } else if (status.has_error()) {
     // Error from detaching.
@@ -281,6 +357,7 @@ void TargetImpl::OnKillOrDetachReply(ProcessObserver::DestroyReason reason, cons
   } else {
     // Successfully detached.
     state_ = State::kNone;
+    upgrading_attach_ = false;
 
     // Keep the process alive for the observer call, but remove it from the target as per the
     // observer specification.
@@ -299,11 +376,17 @@ void TargetImpl::AssignPreviousConnectedProcess(const debug_ipc::ProcessRecord& 
 
   state_ = State::kRunning;
 
-  // We won't get a modules notification, since DebugAgent is already attached to this process, so
-  // we must request them explicitly. We don't need to do anything in the callback, failure modes
-  // will be output separately (like failed downloads) and observer notifications will be sent from
-  // the symbol handlers.
-  process_->GetModules(false, [](const Err& err, std::vector<debug_ipc::Module> modules) {});
+  const auto threads = process_->GetThreads();
+  const bool any_stopped =
+      std::ranges::any_of(threads, [](const Thread* t) { return t->CurrentStopSupportsFrames(); });
+  if (record.attach_priority == debug_ipc::AttachConfig::Priority::kStrong || any_stopped) {
+    // We won't get a modules notification, since DebugAgent is already attached to this process, so
+    // we must request them explicitly. We don't need to do anything in the callback, failure modes
+    // will be output separately (like failed downloads) and observer notifications will be sent
+    // from the symbol handlers.
+    process_->GetModules(false,
+                         [](const Err& err, const std::vector<debug_ipc::Module>& modules) {});
+  }
 }
 
 }  // namespace zxdb

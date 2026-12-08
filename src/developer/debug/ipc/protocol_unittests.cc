@@ -100,7 +100,9 @@ TEST(Protocol, StatusRequest) {
 TEST(Protocol, StatusReply) {
   StatusReply one;
   one.processes.push_back(CreateProcessRecord(0x1, 1, ComponentInfo{.moniker = "/", .url = "url"}));
+  one.processes[0].attach_priority = AttachConfig::Priority::kMinimal;
   one.processes.push_back(CreateProcessRecord(0x2, 2, std::nullopt));
+  one.processes[1].attach_priority = AttachConfig::Priority::kWeak;
   auto& one_components = one.processes[0].components;
 
   one.limbo.push_back(CreateProcessRecord(0x3, 3, std::nullopt));
@@ -111,6 +113,7 @@ TEST(Protocol, StatusReply) {
   ASSERT_EQ(two.processes.size(), 2u);
   EXPECT_EQ(two.processes[0].process_koid, one.processes[0].process_koid);
   EXPECT_EQ(two.processes[0].process_name, one.processes[0].process_name);
+  EXPECT_EQ(two.processes[0].attach_priority, AttachConfig::Priority::kMinimal);
   ASSERT_FALSE(two.processes[0].components.empty());
   ASSERT_EQ(two.processes[0].components.size(), 1ull);
 
@@ -123,6 +126,7 @@ TEST(Protocol, StatusReply) {
 
   EXPECT_EQ(two.processes[1].process_koid, one.processes[1].process_koid);
   EXPECT_EQ(two.processes[1].process_name, one.processes[1].process_name);
+  EXPECT_EQ(two.processes[1].attach_priority, AttachConfig::Priority::kWeak);
   ASSERT_TRUE(two.processes[1].components.empty());
   ASSERT_EQ(two.processes[1].threads.size(), 2u);
   ASSERT_EQ(two.processes[1].threads[0].id, one.processes[1].threads[0].id);
@@ -133,6 +137,7 @@ TEST(Protocol, StatusReply) {
   ASSERT_EQ(two.limbo.size(), 1u);
   EXPECT_EQ(two.limbo[0].process_koid, one.limbo[0].process_koid);
   EXPECT_EQ(two.limbo[0].process_name, one.limbo[0].process_name);
+  EXPECT_EQ(two.limbo[0].attach_priority, AttachConfig::Priority::kStrong);
   ASSERT_TRUE(two.limbo[0].components.empty());
   ASSERT_EQ(two.limbo[0].threads.size(), 3u);
   ASSERT_EQ(two.limbo[0].threads[0].id, one.limbo[0].threads[0].id);
@@ -141,6 +146,13 @@ TEST(Protocol, StatusReply) {
   ASSERT_EQ(two.limbo[0].threads[1].name, one.limbo[0].threads[1].name);
   ASSERT_EQ(two.limbo[0].threads[2].id, one.limbo[0].threads[2].id);
   ASSERT_EQ(two.limbo[0].threads[2].name, one.limbo[0].threads[2].name);
+
+  // Compatibility: IPC versions < 79 default ProcessRecord::attach_priority to kStrong.
+  StatusReply legacy;
+  ASSERT_TRUE(SerializeDeserialize(one, &legacy, 78));
+  ASSERT_EQ(legacy.processes.size(), 2u);
+  EXPECT_EQ(legacy.processes[0].attach_priority, AttachConfig::Priority::kStrong);
+  EXPECT_EQ(legacy.processes[1].attach_priority, AttachConfig::Priority::kStrong);
 }
 
 // Launch ------------------------------------------------------------------------------------------
@@ -1135,6 +1147,7 @@ TEST(Protocol, NotifyModules) {
   initial.modules[1].name = "bar";
   initial.modules[1].base = 0x43567;
   initial.timestamp = kTestTimestampDefault;
+  initial.should_resume = false;
 
   NotifyModules second;
   ASSERT_TRUE(SerializeDeserialize(initial, &second));
@@ -1146,6 +1159,12 @@ TEST(Protocol, NotifyModules) {
   EXPECT_EQ(initial.modules[1].name, second.modules[1].name);
   EXPECT_EQ(initial.modules[1].base, second.modules[1].base);
   EXPECT_EQ(initial.timestamp, second.timestamp);
+  EXPECT_FALSE(second.should_resume);
+
+  // Compatibility: IPC versions < 79 default NotifyModules::should_resume to true.
+  NotifyModules legacy;
+  ASSERT_TRUE(SerializeDeserialize(initial, &legacy, 78));
+  EXPECT_TRUE(legacy.should_resume);
 }
 
 TEST(Protocol, NotifyProcessStartingWithVersion) {

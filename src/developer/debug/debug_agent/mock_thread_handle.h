@@ -64,6 +64,7 @@ class MockThreadHandle final : public ThreadHandle {
   }
 
   void set_suspend_fails(bool fails) { *suspend_fails_ = fails; }
+  void set_get_general_registers_fails(bool fails) { get_general_registers_fails_ = fails; }
   void set_on_wait_for_suspension(fit::function<bool()> cb) {
     *on_wait_for_suspension_ = std::move(cb);
   }
@@ -114,6 +115,7 @@ class MockThreadHandle final : public ThreadHandle {
 
   std::shared_ptr<State> state_ = std::make_shared<State>();
   bool in_thread_starting_exception_ = false;
+  bool get_general_registers_fails_ = false;
   bool single_step_ = false;
   bool single_step_set_while_suspended_ = false;
   int wait_for_suspension_calls_at_last_set_single_step_ = 0;

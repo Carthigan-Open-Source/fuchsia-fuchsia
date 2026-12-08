@@ -851,8 +851,8 @@ void System::OnFilterMatches(const std::vector<debug_ipc::FilterMatch>& matches)
 
   // Now we can attach to all of the matched pids.
   for (const auto& [pid, config] : pids_to_attach) {
-    // If we found an already attached process, we don't care about this match.
-    if (ProcessFromKoid(pid)) {
+    // Skip already tracked processes unless this filter upgrades a minimal tracking entry.
+    if (Process* existing = ProcessFromKoid(pid); existing && !existing->CanUpgradeAttach(config)) {
       continue;
     }
     AttachToPid(pid, config,
@@ -895,11 +895,15 @@ Target* System::GetNextTarget() {
 
 void System::AttachToPid(uint64_t pid, debug_ipc::AttachConfig config,
                          Target::CallbackWithTimestamp callback) {
-  // Don't allow attaching to a process more than once.
+  // Upgrade minimally tracked processes in place; reject duplicates that are already attached.
   if (Process* process = ProcessFromKoid(pid)) {
+    if (process->CanUpgradeAttach(config)) {
+      process->GetTarget()->Attach(pid, config, std::move(callback));
+      return;
+    }
     debug::MessageLoop::Current()->PostTask(
         FROM_HERE, [callback = std::move(callback),
-                    weak_target = process->GetTarget()->GetWeakPtr(), pid]() mutable {
+                    weak_target = process->GetTarget()->GetWeakPtr(), pid] mutable {
           callback(weak_target,
                    Err("Process " + std::to_string(pid) + " is already being debugged."), 0);
         });

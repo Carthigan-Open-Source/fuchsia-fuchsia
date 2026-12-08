@@ -213,6 +213,8 @@ class DebugAgent : public RemoteAPI,  // NOLINT(misc-multiple-inheritance)
   debug::Status AttachToExistingProcess(zx_koid_t process_koid,
                                         const debug_ipc::AttachConfig& config,
                                         debug_ipc::AttachReply* reply);
+  void FinalizeProcessAttach(DebuggedProcess* process, const debug_ipc::AttachConfig& config,
+                             debug_ipc::AttachReply* reply);
   debug::Status AttachToRootJob();
   debug::Status AttachToExistingJob(zx_koid_t job_koid, const debug_ipc::AttachConfig& config,
                                     debug_ipc::AttachReply* reply);

@@ -41,6 +41,11 @@ class MockProcessHandle : public ProcessHandle {
   // to GetChildThreads().
   void set_threads(std::vector<MockThreadHandle> threads);
 
+  void set_modules(std::vector<debug_ipc::Module> modules) { modules_ = std::move(modules); }
+  void set_shared_address_space(std::optional<debug_ipc::AddressRegion> shared_aspace) {
+    shared_address_space_ = std::move(shared_aspace);
+  }
+
   // Instead of injecting the threads directly into the respective objects, this method takes the
   // given thread handle, adds it to our list of threads, and then sends a
   // ProcessHandleObserver::OnThreadStarting event to the registered |observer_|, if present.
@@ -53,6 +58,10 @@ class MockProcessHandle : public ProcessHandle {
 
   // Value to return from Kill().
   void set_kill_status(debug::Status s) { kill_status_ = std::move(s); }
+  // Value to return from Attach() when claiming the exception channel.
+  void set_claim_exception_channel_status(debug::Status s) {
+    claim_exception_channel_status_ = std::move(s);
+  }
 
   int suspend_count() const { return *suspend_count_; }
 
@@ -110,11 +119,14 @@ class MockProcessHandle : public ProcessHandle {
 
   ProcessHandleObserver* observer_ = nullptr;
   mutable std::vector<MockThreadHandle> threads_;
+  std::vector<debug_ipc::Module> modules_;
+  std::optional<debug_ipc::AddressRegion> shared_address_space_;
 
   debug::MockMemory mock_memory_;
   std::vector<MemoryWrite> memory_writes_;
 
   debug::Status kill_status_;
+  debug::Status claim_exception_channel_status_;
   std::shared_ptr<int> suspend_count_ = std::make_shared<int>(0);
   std::shared_ptr<fit::function<void(std::vector<MockThreadHandle>&)>> on_get_child_threads_ =
       std::make_shared<fit::function<void(std::vector<MockThreadHandle>&)>>();

@@ -32,7 +32,9 @@ class ProcessImpl : public Process, public ProcessSymbols::Notifications {
   ProcessImpl(TargetImpl* target, uint64_t koid, const std::string& name,
               Process::StartType start_type,
               const std::vector<debug_ipc::ComponentInfo>& component_info,
-              std::optional<debug_ipc::AddressRegion> shared_aspace);
+              std::optional<debug_ipc::AddressRegion> shared_aspace,
+              debug_ipc::AttachConfig::Priority attach_priority =
+                  debug_ipc::AttachConfig::Priority::kStrong);
   ~ProcessImpl() override;
 
   static std::unique_ptr<ProcessImpl> FromPreviousProcess(TargetImpl* target,
@@ -84,7 +86,7 @@ class ProcessImpl : public Process, public ProcessSymbols::Notifications {
   void OnThreadExiting(const debug_ipc::ThreadRecord& record);
 
   // Notification that the list of loaded modules may have been updated.
-  void OnModules(std::vector<debug_ipc::Module> modules);
+  void OnModules(std::vector<debug_ipc::Module> modules, bool should_resume = true);
 
   // Returns true if the caller should show the output. False means silence.
   bool HandleIO(const debug_ipc::NotifyIO&);

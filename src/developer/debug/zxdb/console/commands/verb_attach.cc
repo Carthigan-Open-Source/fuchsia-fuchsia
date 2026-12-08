@@ -8,10 +8,12 @@
 #include "src/developer/debug/ipc/records.h"
 #include "src/developer/debug/shared/string_util.h"
 #include "src/developer/debug/zxdb/client/filter.h"
+#include "src/developer/debug/zxdb/client/process.h"
 #include "src/developer/debug/zxdb/client/session.h"
 #include "src/developer/debug/zxdb/console/command.h"
 #include "src/developer/debug/zxdb/console/command_utils.h"
 #include "src/developer/debug/zxdb/console/console.h"
+#include "src/developer/debug/zxdb/console/format_target.h"
 #include "src/developer/debug/zxdb/console/verbs.h"
 #include "src/developer/debug/zxdb/format/output_buffer.h"
 
@@ -207,13 +209,42 @@ void RunVerbAttach(const Command& cmd, fxl::RefPtr<CommandContext> cmd_context) 
   uint64_t koid = 0;
   if (!cmd.HasSwitch(kSwitchJob) && !cmd.HasSwitch(kSwitchExact) &&
       ReadUint64Arg(cmd, 0, "process id/koid", &koid).ok()) {
-    // Check for duplicate koids before doing anything else to avoid creating a container target
-    // in this case. It's easy to hit enter twice which will cause a duplicate attach. The
-    // duplicate target is the only reason to check here, the attach will fail later if there's
-    // a duplicate (say, created in a race condition).
-    if (console_context->session()->system().ProcessFromKoid(koid)) {
-      return cmd_context->ReportError(
-          Err("Process " + std::to_string(koid) + " is already being debugged."));
+    // Check for existing processes before creating a new target. Upgrade minimally tracked
+    // processes in place on their existing target, and reject already-attached duplicates.
+    const debug_ipc::AttachConfig config{
+        .priority = cmd.HasSwitch(kSwitchWeak) ? debug_ipc::AttachConfig::Priority::kWeak
+                                               : debug_ipc::AttachConfig::Priority::kStrong,
+        .target = debug_ipc::TaskType::kProcess,
+    };
+    if (Process* existing = console_context->session()->system().ProcessFromKoid(koid)) {
+      if (!existing->CanUpgradeAttach(config)) {
+        cmd_context->ReportError(
+            Err("Process " + std::to_string(koid) + " is already being debugged."));
+        return;
+      }
+      if (cmd.GetNounIndex(Noun::kProcess) != Command::kNoIndex &&
+          cmd.target() != existing->GetTarget()) {
+        cmd_context->ReportError(Err("Process " + std::to_string(koid) +
+                                     " is already tracked by another process context."));
+        return;
+      }
+      console_context->SetActiveTarget(existing->GetTarget());
+      existing->GetTarget()->Attach(
+          koid, config,
+          [cmd_context](const fxl::WeakPtr<Target>& target, const Err& err,
+                        uint64_t timestamp) mutable {
+            if (err.has_error()) {
+              cmd_context->ReportError(err);
+              return;
+            }
+            if (ConsoleContext* console_context = cmd_context->GetConsoleContext();
+                console_context && target) {
+              OutputBuffer out("Attached ");
+              out.Append(FormatTarget(console_context, target.get()));
+              cmd_context->Output(out);
+            }
+          });
+      return;
     }
 
     // Attach to a process by KOID.
@@ -221,11 +252,8 @@ void RunVerbAttach(const Command& cmd, fxl::RefPtr<CommandContext> cmd_context) 
     if (err_or_target.has_error())
       return cmd_context->ReportError(err_or_target.err());
 
-    debug_ipc::AttachConfig::Priority priority = cmd.HasSwitch(kSwitchWeak)
-                                                     ? debug_ipc::AttachConfig::Priority::kWeak
-                                                     : debug_ipc::AttachConfig::Priority::kStrong;
     err_or_target.value()->Attach(
-        koid, {.priority = priority, .target = debug_ipc::TaskType::kProcess},
+        koid, config,
         [cmd_context](fxl::WeakPtr<Target> target, const Err& err, uint64_t timestamp) mutable {
           // Don't display a message on success because the ConsoleContext will print the new
           // process information when it's detected.

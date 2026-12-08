@@ -238,6 +238,38 @@ void RunZirconJobStartupTest(debug::MessageLoop& loop, debug_ipc::FilterConfig f
 
 // Tests -------------------------------------------------------------------------------------------
 
+TEST_F(DebugAgentTests, OnStatusReportsAttachPriority) {
+  MockDebugAgentHarness harness;
+
+  constexpr zx_koid_t kMinimalKoid = 0x2001;
+  constexpr zx_koid_t kWeakKoid = 0x2002;
+  constexpr zx_koid_t kStrongKoid = 0x2003;
+
+  auto minimal_proc = std::make_unique<MockProcess>(nullptr, kMinimalKoid, "minimal-proc");
+  minimal_proc->process_handle().Detach();
+  harness.debug_agent()->InjectProcessForTest(std::move(minimal_proc));
+
+  DebuggedProcessCreateInfo weak_info(std::make_unique<MockProcessHandle>(kWeakKoid, "weak-proc"));
+  weak_info.priority = debug_ipc::AttachConfig::Priority::kWeak;
+  harness.debug_agent()->InjectProcessForTest(
+      std::make_unique<MockProcess>(nullptr, std::move(weak_info)));
+
+  harness.debug_agent()->InjectProcessForTest(
+      std::make_unique<MockProcess>(nullptr, kStrongKoid, "strong-proc"));
+
+  debug_ipc::StatusRequest request = {};
+  debug_ipc::StatusReply reply = {};
+  harness.debug_agent()->OnStatus(request, &reply);
+
+  ASSERT_EQ(reply.processes.size(), 3u);
+  EXPECT_EQ(reply.processes[0].process_koid, kMinimalKoid);
+  EXPECT_EQ(reply.processes[0].attach_priority, debug_ipc::AttachConfig::Priority::kMinimal);
+  EXPECT_EQ(reply.processes[1].process_koid, kWeakKoid);
+  EXPECT_EQ(reply.processes[1].attach_priority, debug_ipc::AttachConfig::Priority::kWeak);
+  EXPECT_EQ(reply.processes[2].process_koid, kStrongKoid);
+  EXPECT_EQ(reply.processes[2].attach_priority, debug_ipc::AttachConfig::Priority::kStrong);
+}
+
 TEST_F(DebugAgentTests, OnGlobalStatus) {
   MockDebugAgentHarness harness;
   RemoteAPI* remote_api = harness.debug_agent();
@@ -821,6 +853,232 @@ TEST_F(DebugAgentTests, JobOnlyFilter) {
   debug_ipc::AttachReply minimal_attach_reply;
   remote_api->OnAttach(minimal_attach_request, &minimal_attach_reply);
   EXPECT_FALSE(harness.debug_agent()->GetDebuggedProcess(kProcessKoid)->IsAttached());
+}
+
+TEST_F(DebugAgentTests, UpgradeMinimallyTrackedProcessAttach) {
+  constexpr zx_koid_t kJobKoid = 8;
+  constexpr zx_koid_t kProcessKoid = 9;
+  constexpr zx_koid_t kThread1Koid = 10;
+  constexpr zx_koid_t kThread2Koid = 1010;
+  const debug_ipc::Module kInitialModule = {
+      .name = "app",
+      .base = 0x1000,
+      .debug_address = 0x1200,
+      .build_id = "abcd",
+  };
+  const debug_ipc::Module kLoadedModule = {
+      .name = "libextra.so",
+      .base = 0x2000,
+      .debug_address = 0x2200,
+      .build_id = "ef01",
+  };
+
+  auto track_process = [&](MockDebugAgentHarness& harness) -> DebuggedProcess* {
+    auto proc_handle = std::make_unique<MockProcessHandle>(kProcessKoid, "job1-p1");
+    proc_handle->set_job_koid(kJobKoid);
+    proc_handle->set_threads({
+        MockThreadHandle(kThread1Koid, "t1"),
+        MockThreadHandle(kThread2Koid, "t2"),
+    });
+    proc_handle->set_modules({kInitialModule});
+    proc_handle->set_shared_address_space(
+        debug_ipc::AddressRegion{.name = "shared", .base = 0x100000, .size = 0x200000});
+
+    DebuggedProcess* proc = nullptr;
+    EXPECT_TRUE(harness.debug_agent()->TrackProcess(std::move(proc_handle), &proc).ok());
+    EXPECT_NE(proc, nullptr);
+    EXPECT_FALSE(proc->IsAttached());
+    return proc;
+  };
+
+  // Strong upgrade populates reply metadata, threads, and modules, and clears weak mode.
+  {
+    MockDebugAgentHarness harness;
+    DebuggedProcess* proc = track_process(harness);
+    ASSERT_NE(proc, nullptr);
+
+    static_cast<MockProcessHandle&>(proc->process_handle())
+        .set_modules({kInitialModule, kLoadedModule});
+
+    debug_ipc::AttachRequest req;
+    req.koid = kProcessKoid;
+    req.config.target = debug_ipc::TaskType::kProcess;
+    req.config.priority = debug_ipc::AttachConfig::Priority::kStrong;
+
+    debug_ipc::AttachReply reply;
+    harness.debug_agent()->OnAttach(req, &reply);
+
+    ASSERT_TRUE(reply.status.ok()) << reply.status.message();
+    EXPECT_EQ(reply.koid, kProcessKoid);
+    EXPECT_EQ(reply.name, "job1-p1");
+    ASSERT_EQ(reply.components.size(), 1u);
+    EXPECT_EQ(reply.components[0].moniker, "/moniker");
+    ASSERT_TRUE(reply.shared_address_space.has_value());
+    EXPECT_EQ(reply.shared_address_space->name, "shared");
+    EXPECT_EQ(reply.shared_address_space->base, 0x100000u);
+    EXPECT_EQ(reply.shared_address_space->size, 0x200000u);
+    EXPECT_TRUE(proc->IsAttached());
+
+    loop().RunUntilNoTasks();
+
+    EXPECT_EQ(harness.stream_backend()->thread_starts().size(), 2u);
+    ASSERT_EQ(harness.stream_backend()->modules().size(), 1u);
+    EXPECT_EQ(harness.stream_backend()->modules()[0].process_koid, kProcessKoid);
+    EXPECT_EQ(harness.stream_backend()->modules()[0].modules.size(), 2u);
+
+    // Confirm strong mode: loader breakpoint sends updated modules.
+    static_cast<MockProcessHandle&>(proc->process_handle()).set_modules({kInitialModule});
+    EXPECT_TRUE(proc->HandleLoaderBreakpoint(MockProcessHandle::kLoaderBreakpointAddress));
+    EXPECT_EQ(harness.stream_backend()->modules().size(), 2u);
+  }
+
+  // Strong upgrade on a process stopped on an exception sends NotifyModules with
+  // should_resume = false on protocol >= 79 so modules load without a blind resume.
+  {
+    MockDebugAgentHarness harness;
+    DebuggedProcess* proc = track_process(harness);
+    ASSERT_NE(proc, nullptr);
+
+    auto exception = std::make_unique<MockExceptionHandle>(kProcessKoid, kThread1Koid,
+                                                           debug_ipc::ExceptionType::kPageFault);
+    proc->OnException(std::move(exception), /*supports_second_chance=*/false);
+
+    DebuggedThread* thread = proc->GetThread(kThread1Koid);
+    ASSERT_NE(thread, nullptr);
+    ASSERT_TRUE(thread->in_exception());
+
+    debug_ipc::AttachRequest req;
+    req.koid = kProcessKoid;
+    req.config.target = debug_ipc::TaskType::kProcess;
+    req.config.priority = debug_ipc::AttachConfig::Priority::kStrong;
+
+    debug_ipc::AttachReply reply;
+    harness.debug_agent()->OnAttach(req, &reply);
+
+    ASSERT_TRUE(reply.status.ok()) << reply.status.message();
+    EXPECT_TRUE(proc->IsAttached());
+
+    loop().RunUntilNoTasks();
+
+    EXPECT_TRUE(thread->in_exception());
+    ASSERT_EQ(harness.stream_backend()->modules().size(), 1u);
+    EXPECT_EQ(harness.stream_backend()->modules()[0].process_koid, kProcessKoid);
+    EXPECT_FALSE(harness.stream_backend()->modules()[0].should_resume);
+  }
+
+  // Strong upgrade on a stopped process skips NotifyModules when client protocol is < 79.
+  {
+    MockDebugAgentHarness harness;
+    debug_ipc::HelloRequest hello_req;
+    hello_req.version = 78;
+    debug_ipc::HelloReply hello_reply;
+    harness.debug_agent()->OnHello(hello_req, &hello_reply);
+
+    DebuggedProcess* proc = track_process(harness);
+    ASSERT_NE(proc, nullptr);
+
+    auto exception = std::make_unique<MockExceptionHandle>(kProcessKoid, kThread1Koid,
+                                                           debug_ipc::ExceptionType::kPageFault);
+    proc->OnException(std::move(exception), /*supports_second_chance=*/false);
+
+    debug_ipc::AttachRequest req;
+    req.koid = kProcessKoid;
+    req.config.target = debug_ipc::TaskType::kProcess;
+    req.config.priority = debug_ipc::AttachConfig::Priority::kStrong;
+
+    debug_ipc::AttachReply reply;
+    harness.debug_agent()->OnAttach(req, &reply);
+    ASSERT_TRUE(reply.status.ok()) << reply.status.message();
+
+    loop().RunUntilNoTasks();
+    EXPECT_TRUE(harness.stream_backend()->modules().empty());
+  }
+
+  // Fresh strong AttachToExistingProcess stopped before its PostTask sends should_resume = false.
+  {
+    MockDebugAgentHarness harness;
+    constexpr zx_koid_t kExistingProcKoid = 14;  // MockJobTree job11-p1
+
+    debug_ipc::AttachRequest req;
+    req.koid = kExistingProcKoid;
+    req.config.target = debug_ipc::TaskType::kProcess;
+    req.config.priority = debug_ipc::AttachConfig::Priority::kStrong;
+
+    debug_ipc::AttachReply reply;
+    harness.debug_agent()->OnAttach(req, &reply);
+    ASSERT_TRUE(reply.status.ok()) << reply.status.message();
+
+    DebuggedProcess* proc = harness.debug_agent()->GetDebuggedProcess(kExistingProcKoid);
+    ASSERT_NE(proc, nullptr);
+    proc->PopulateCurrentThreads();
+    ASSERT_FALSE(proc->GetThreads().empty());
+    proc->GetThreads()[0]->ClientSuspend(true);
+
+    loop().RunUntilNoTasks();
+
+    ASSERT_EQ(harness.stream_backend()->modules().size(), 1u);
+    EXPECT_EQ(harness.stream_backend()->modules()[0].process_koid, kExistingProcKoid);
+    EXPECT_FALSE(harness.stream_backend()->modules()[0].should_resume);
+  }
+
+  // Weak upgrade populates reply metadata and threads, defers modules, and preserves weak mode.
+  {
+    MockDebugAgentHarness harness;
+    DebuggedProcess* proc = track_process(harness);
+    ASSERT_NE(proc, nullptr);
+
+    debug_ipc::AttachRequest req;
+    req.koid = kProcessKoid;
+    req.config.target = debug_ipc::TaskType::kProcess;
+    req.config.priority = debug_ipc::AttachConfig::Priority::kWeak;
+
+    debug_ipc::AttachReply reply;
+    harness.debug_agent()->OnAttach(req, &reply);
+
+    ASSERT_TRUE(reply.status.ok()) << reply.status.message();
+    EXPECT_EQ(reply.koid, kProcessKoid);
+    EXPECT_EQ(reply.name, "job1-p1");
+    ASSERT_EQ(reply.components.size(), 1u);
+    EXPECT_TRUE(proc->IsAttached());
+
+    loop().RunUntilNoTasks();
+
+    EXPECT_EQ(harness.stream_backend()->thread_starts().size(), 2u);
+    EXPECT_TRUE(harness.stream_backend()->modules().empty());
+
+    // Confirm weak mode: loader breakpoint updates module list without suspending/sending modules.
+    static_cast<MockProcessHandle&>(proc->process_handle())
+        .set_modules({kInitialModule, kLoadedModule});
+    EXPECT_TRUE(proc->HandleLoaderBreakpoint(MockProcessHandle::kLoaderBreakpointAddress));
+    EXPECT_TRUE(harness.stream_backend()->modules().empty());
+    EXPECT_EQ(proc->module_list().modules().size(), 2u);
+  }
+
+  // Failed upgrade leaves process unattached and does not post thread or module notifications.
+  {
+    MockDebugAgentHarness harness;
+    DebuggedProcess* proc = track_process(harness);
+    ASSERT_NE(proc, nullptr);
+
+    static_cast<MockProcessHandle&>(proc->process_handle())
+        .set_claim_exception_channel_status(debug::Status("channel already claimed"));
+
+    debug_ipc::AttachRequest req;
+    req.koid = kProcessKoid;
+    req.config.target = debug_ipc::TaskType::kProcess;
+    req.config.priority = debug_ipc::AttachConfig::Priority::kStrong;
+
+    debug_ipc::AttachReply reply;
+    harness.debug_agent()->OnAttach(req, &reply);
+
+    EXPECT_TRUE(reply.status.has_error());
+    EXPECT_FALSE(proc->IsAttached());
+
+    loop().RunUntilNoTasks();
+
+    EXPECT_TRUE(harness.stream_backend()->thread_starts().empty());
+    EXPECT_TRUE(harness.stream_backend()->modules().empty());
+  }
 }
 
 TEST_F(DebugAgentTests, JobOnlyFilterDoesNotAttachToChildJobs) {

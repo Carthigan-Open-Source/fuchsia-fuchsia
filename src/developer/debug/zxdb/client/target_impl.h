@@ -36,7 +36,9 @@ class TargetImpl : public Target {
   void CreateProcess(Process::StartType start_type, uint64_t koid, const std::string& process_name,
                      uint64_t timestamp,
                      const std::vector<debug_ipc::ComponentInfo>& component_info,
-                     std::optional<debug_ipc::AddressRegion> shared_aspace);
+                     std::optional<debug_ipc::AddressRegion> shared_aspace,
+                     debug_ipc::AttachConfig::Priority attach_priority =
+                         debug_ipc::AttachConfig::Priority::kStrong);
 
   // Tests can use this to create a target for mocking purposes without making any IPC. To destroy
   // call ImplicitlyDetach().
@@ -69,13 +71,18 @@ class TargetImpl : public Target {
   // transport errors in |err| and the report errors in |status| to a single error value.
   static void OnLaunchOrAttachReplyThunk(
       fxl::WeakPtr<TargetImpl> target, CallbackWithTimestamp callback, const Err& err,
-      uint64_t koid, const debug::Status& status, const std::string& process_name,
-      uint64_t timestamp, const std::vector<debug_ipc::ComponentInfo>& component_info,
+      uint64_t koid, debug_ipc::AttachConfig::Priority attach_priority, const debug::Status& status,
+      const std::string& process_name, uint64_t timestamp,
+      const std::vector<debug_ipc::ComponentInfo>& component_info,
       std::optional<debug_ipc::AddressRegion> shared_aspace);
   void OnLaunchOrAttachReply(CallbackWithTimestamp callback, const Err& err, uint64_t koid,
+                             debug_ipc::AttachConfig::Priority attach_priority,
                              const std::string& process_name, uint64_t timestamp,
                              const std::vector<debug_ipc::ComponentInfo>& component_info,
                              std::optional<debug_ipc::AddressRegion> shared_aspace);
+
+  void OnUpgradeAttachReply(CallbackWithTimestamp callback, const Err& err, uint64_t koid,
+                            debug_ipc::AttachConfig::Priority priority, uint64_t timestamp);
 
   void OnKillOrDetachReply(ProcessObserver::DestroyReason reason, const Err& err,
                            const debug::Status& status, Callback callback, uint64_t timestamp);
@@ -83,6 +90,7 @@ class TargetImpl : public Target {
   System* system_;  // Owns |this|.
 
   State state_ = kNone;
+  bool upgrading_attach_ = false;
 
   std::vector<std::string> args_;
 

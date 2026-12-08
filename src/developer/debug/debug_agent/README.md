@@ -135,6 +135,18 @@ Callers and implementations must preserve these invariants:
   Exception handlers in `DebuggedJob` and `DebuggedProcess` must lazily create
   `DebuggedProcess` and call `PopulateCurrentThreads` upon receiving an
   exception.
+- `DebuggedProcess::AttachNow` upgrades a minimally tracked (`!IsAttached()`)
+  process in place to claim its debugger exception channel (`kWeak` or
+  `kStrong`), prunes any `State::kDead` threads from `threads_` while emitting
+  `NotifyThreadExiting`, and refreshes `module_list_`. Only on non-deferred
+  attaches (`!debug_ipc::AttachConfig::ShouldDeferModules(config)`, i.e.,
+  `kStrong` process attaches, not `kWeak` upgrades), when any thread is already
+  stopped (`in_exception()` or `is_client_suspended()`),
+  `DebugAgent::FinalizeProcessAttach` sends `NotifyModules` with
+  `should_resume = false` (via `DebuggedProcess::SendModules(false)`) on IPC
+  versions `>= 79` instead of `SuspendAndSendModules()` so `zxdb` loads modules
+  without issuing a blind `Resume`, and skips sending `NotifyModules` on older
+  clients (`< 79`).
 - `DebuggedProcess::OnThreadStarting` must insert the new thread into `threads_`
   before it suspends the thread, closes the exception, or sends a notification.
   When `suspend_new_threads_` is false, hold `ZX_EXCP_THREAD_STARTING` until

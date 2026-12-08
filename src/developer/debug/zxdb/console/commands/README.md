@@ -65,9 +65,11 @@ Verb implementations must preserve these invariants:
   stack frame via `AssertStoppedThreadWithFrameCommand`.
 - The `run` verb supports only Linux targets (`debug::Platform::kLinux`) and
   returns an error on Fuchsia targets.
-- Attaching by numeric process KOID rejects duplicate KOIDs in
-  `System::ProcessFromKoid` and rejects filter switches (`--job`, `--exact`).
-  Attaching via filters forbids the `process` noun.
+- Attaching by numeric process KOID upgrades minimally tracked (`kMinimal`)
+  processes in place on their existing target, rejects duplicate KOIDs with
+  higher attach priority in `System::ProcessFromKoid`, and rejects filter
+  switches (`--job`, `--exact`). Attaching via filters forbids the `process`
+  noun.
 - Hardware write and read-write watchpoint addresses must align to an even
   multiple of their byte size.
 

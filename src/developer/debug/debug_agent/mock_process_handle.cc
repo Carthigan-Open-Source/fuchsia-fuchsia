@@ -80,6 +80,9 @@ int64_t MockProcessHandle::GetReturnCode() const { return 0; }
 
 debug::Status MockProcessHandle::Attach(ProcessHandleObserver* observer, AttachConfig config) {
   if (config.claim_exception_channel) {
+    if (claim_exception_channel_status_.has_error()) {
+      return claim_exception_channel_status_;
+    }
     is_attached_ = true;
   }
   observer_ = observer;
@@ -99,14 +102,10 @@ std::vector<debug_ipc::AddressRegion> MockProcessHandle::GetAddressSpace(uint64_
 }
 
 std::optional<debug_ipc::AddressRegion> MockProcessHandle::GetSharedAddressSpace() const {
-  // Not currently implemented in this mock.
-  return std::nullopt;
+  return shared_address_space_;
 }
 
-std::vector<debug_ipc::Module> MockProcessHandle::GetModules() const {
-  // Not currently implemented in this mock.
-  return {};
-}
+std::vector<debug_ipc::Module> MockProcessHandle::GetModules() const { return modules_; }
 
 fit::result<debug::Status, std::vector<debug_ipc::InfoHandle>> MockProcessHandle::GetHandles()
     const {

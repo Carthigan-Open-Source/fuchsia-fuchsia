@@ -146,6 +146,9 @@ bool MockThreadHandle::WaitForSuspensionSignal(TickTimePoint) const {
 }
 
 std::optional<GeneralRegisters> MockThreadHandle::GetGeneralRegisters() const {
+  if (get_general_registers_fails_) {
+    return std::nullopt;
+  }
   return general_registers_;
 }
 
