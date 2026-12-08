@@ -54,3 +54,15 @@ alias(
     actual = "//sdk/lib/fdio",
     visibility = ["//visibility:public"],
 )
+
+# Unlike GN's default `rustc_staticlib` (which links `libstd.so` dynamically),
+# Bazel's `rust_static_library` statically bundles `libstd.rlib`, which calls
+# `zx_futex_*` syscalls directly. Provide `//src/zircon/lib/zircon` (an
+# `INPUT(AS_NEEDED(...))` link stub) via a distinct alias so targets that also
+# list `//src/zircon/lib/zircon` in `link_deps` do not hit duplicate-label
+# errors.
+alias(
+    name = "zircon_for_rust_staticlib",
+    actual = "//src/zircon/lib/zircon",
+    visibility = ["//:__subpackages__"],
+)

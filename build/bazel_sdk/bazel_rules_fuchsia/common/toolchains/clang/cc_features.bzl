@@ -338,7 +338,8 @@ def get_default_compile_flags_feature(
         target_os,
         target_cpu = "",
         sysroot = "",
-        use_default_build_flags = False):
+        use_default_build_flags = False,
+        link_zircon = True):
     """Compute the special "default_compile_flags" feature().
 
     This feature is special because Bazel will place all its flags before all
@@ -355,6 +356,10 @@ def get_default_compile_flags_feature(
            enabled. When True, flags that are already provided by
            @fuchsia_build_info//default_build_flags are omitted to prevent
            duplicate/conflicting flags and allow disable_build_flags to work.
+       link_zircon: When True on Fuchsia targets, add `-lzircon` to default
+           link flags (used by SDK builds). Fuchsia platform toolchains set
+           this to False so targets link `//src/zircon/lib/zircon` explicitly
+           like GN.
 
     Returns:
        A new feature() value.
@@ -556,9 +561,12 @@ def get_default_compile_flags_feature(
                 flag_groups = _iter_ldflags(
                     in_tree_remaining_ldflags + oot_only_ldflags,
                 ) + (
+                    # Fuchsia platform toolchains pass `link_zircon = False` to
+                    # match GN by linking libzircon only via explicit deps, while
+                    # SDK toolchains keep implicit `-lzircon`.
                     _iter_ldflags([
                         _flag_configs.link_zircon,
-                    ]) if target_os == "fuchsia" else []
+                    ]) if target_os == "fuchsia" and link_zircon else []
                 ),
             ),
         ] + ([] if use_default_build_flags else [

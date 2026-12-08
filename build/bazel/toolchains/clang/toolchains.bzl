@@ -155,6 +155,8 @@ def define_fuchsia_platform_prebuilt_clang_cc_toolchains(name, host_os, host_arc
         else:
             return default_value
 
+    # Fuchsia platform builds match GN by linking `//src/zircon/lib/zircon`
+    # explicitly rather than passing an unconditional `-lzircon`.
     generate_clang_cc_toolchain(
         name = name + "_x64",
         host_os = bazel_os,
@@ -166,6 +168,7 @@ def define_fuchsia_platform_prebuilt_clang_cc_toolchains(name, host_os, host_arc
         sysroot_label = filter_for_target_cpu("x64", "@fuchsia_platform_sysroot//:sysroot/empty", None),
         extra_target_compatible_with = ["@//build/bazel/platforms:fuchsia_artifacts_build_without_sdk_rules"],
         fuchsia_api_level = "@//build/bazel/toolchains/clang:_fuchsia_api_level_info",
+        link_zircon = False,
     )
 
     generate_clang_cc_toolchain(
@@ -179,6 +182,7 @@ def define_fuchsia_platform_prebuilt_clang_cc_toolchains(name, host_os, host_arc
         sysroot_label = filter_for_target_cpu("arm64", "@fuchsia_platform_sysroot//:sysroot/empty", None),
         extra_target_compatible_with = ["@//build/bazel/platforms:fuchsia_artifacts_build_without_sdk_rules"],
         fuchsia_api_level = "@//build/bazel/toolchains/clang:_fuchsia_api_level_info",
+        link_zircon = False,
     )
 
     generate_clang_cc_toolchain(
@@ -192,4 +196,5 @@ def define_fuchsia_platform_prebuilt_clang_cc_toolchains(name, host_os, host_arc
         sysroot_label = filter_for_target_cpu("riscv64", "@fuchsia_platform_sysroot//:sysroot/empty", None),
         extra_target_compatible_with = ["@//build/bazel/platforms:fuchsia_artifacts_build_without_sdk_rules"],
         fuchsia_api_level = "@//build/bazel/toolchains/clang:_fuchsia_api_level_info",
+        link_zircon = False,
     )

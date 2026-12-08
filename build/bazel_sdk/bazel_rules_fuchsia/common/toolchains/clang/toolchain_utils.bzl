@@ -44,7 +44,8 @@ def compute_clang_features(
         fuchsia_api_level,
         sysroot = "",
         default_flags_set = None,
-        enabled_features = []):
+        enabled_features = [],
+        link_zircon = True):
     """Compute list of C++ toolchain features required by Clang.
 
     Args:
@@ -56,6 +57,7 @@ def compute_clang_features(
       sysroot: Optional path to sysroot.
       default_flags_set: Optional DefaultBuildFlagsSetInfo value.
       enabled_features: Optional list of feature names to enable by default.
+      link_zircon: Whether Fuchsia targets implicitly link `-lzircon`.
 
     Returns:
       A list of feature() objects.
@@ -76,6 +78,7 @@ def compute_clang_features(
         target_cpu = target_cpu,
         sysroot = sysroot,
         use_default_build_flags = use_default_build_flags,
+        link_zircon = link_zircon,
     )
 
     # A feature that adds a --target=<clang_tuple> to compiler and linker commands.
@@ -870,6 +873,7 @@ def _prebuilt_clang_cc_toolchain_config_impl(ctx):
         sysroot = sysroot_path,
         default_flags_set = default_flags_set,
         enabled_features = enabled_features,
+        link_zircon = ctx.attr.link_zircon,
     )
 
     return cc_common.create_cc_toolchain_config_info(
@@ -912,6 +916,7 @@ _prebuilt_clang_cc_toolchain_config = rule(
             default = None,
             providers = [FuchsiaApiLevelInfo],
         ),
+        "link_zircon": attr.bool(default = True),
         "_use_default_build_flags": attr.label(
             default = "@fuchsia_rules_common//build_flags:use_default_build_flags",
             providers = [BuildSettingInfo],
@@ -943,7 +948,8 @@ def generate_clang_cc_toolchain(
         sysroot_path = "",
         sysroot_label = None,
         extra_target_compatible_with = [],
-        fuchsia_api_level = None):
+        fuchsia_api_level = None,
+        link_zircon = True):
     """Define C++ toolchain related targets for a prebuilt Clang installation.
 
     This defines cc_toolchain(), cc_toolchain_config() and toolchain() targets
@@ -986,6 +992,8 @@ def generate_clang_cc_toolchain(
 
        fuchsia_api_level: (optional) Label to the target API level build setting.
            Must be set if and only if `target_os` is "fuchsia".
+
+       link_zircon: (optional) Whether Fuchsia targets implicitly link `-lzircon`.
     """
     _prebuilt_clang_cc_toolchain_config(
         name = name + "_cc_toolchain_config",
@@ -998,6 +1006,7 @@ def generate_clang_cc_toolchain(
         clang_info = clang_info,
         toolchain_repo_name = native.repo_name(),
         fuchsia_api_level = fuchsia_api_level,
+        link_zircon = link_zircon,
     )
 
     common_compiler_files = [

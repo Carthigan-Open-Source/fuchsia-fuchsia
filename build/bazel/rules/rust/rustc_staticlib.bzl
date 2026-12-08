@@ -137,7 +137,10 @@ def _rustc_staticlib_impl(
     link_deps = library_kwargs.get("link_deps")
     staticlib_link_deps = [":" + shared_link_deps_name] if link_deps == None else link_deps + [":" + shared_link_deps_name]
     if dynamic_libstd:
-        staticlib_link_deps = with_fuchsia_rust_stdlib_link_deps(staticlib_link_deps)
+        staticlib_link_deps = with_fuchsia_rust_stdlib_link_deps(staticlib_link_deps) + select({
+            "@platforms//os:fuchsia": ["//build/bazel/rules/rust:zircon_for_rust_staticlib"],
+            "//conditions:default": [],
+        })
 
     rust_static_library(
         name = name,
@@ -178,9 +181,10 @@ keep output paths stable when migrating an existing GN target. Ignored by Bazel.
             doc = """Whether the Rust standard library is dynamically linked in GN.
 
 In Bazel, `rust_static_library` always bundles Rust `.rlib` dependencies (including
-`libstd`) into the `.a` archive. When `True` (default), `fdio` is automatically added
-to `link_deps` on Fuchsia to satisfy `libstd`'s native link dependency; set to `False`
-to omit automatic `fdio` linking and emit `dynamic_libstd = false` in GN via `bazel2gn`.""",
+`libstd`) into the `.a` archive. When `True` (default), `fdio` and `zircon` are
+automatically added to `link_deps` on Fuchsia to satisfy `libstd`'s native link
+dependencies; set to `False` to omit automatic `fdio`/`zircon` linking and emit
+`dynamic_libstd = false` in GN via `bazel2gn`.""",
             default = True,
             configurable = False,
         ),
