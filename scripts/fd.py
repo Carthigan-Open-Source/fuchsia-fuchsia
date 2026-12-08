@@ -192,9 +192,9 @@ def choose_options(t, key, choice):
         )
         return None
 
-    def list_choices(l):
-        for i in range(l.__len__()):
-            eprint("[{}] {}".format(button(i), l[i]))
+    def list_choices(choices):
+        for i in range(choices.__len__()):
+            eprint("[{}] {}".format(button(i), choices[i]))
         eprint()
 
     choice_dic = {}

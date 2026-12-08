@@ -941,8 +941,8 @@ def main() -> int:
     if args.hermetic_inputs_file:
         assert args.depfile, "--hermetic-inputs-file requires --depfile!"
         with open(args.hermetic_inputs_file) as f:
-            for l in f:
-                line = l.strip()
+            for raw_line in f:
+                line = raw_line.strip()
                 hermetic_inputs.append(os.path.abspath(line))
                 implicit_inputs.append(line)
 

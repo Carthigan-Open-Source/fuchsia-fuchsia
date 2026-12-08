@@ -1503,11 +1503,11 @@ class BazelrcFromGnConfigGenerator(object):
             "# Auto-generated lists of --config=<name> settings, do not edit!\n"
         )
 
-        def to_string(l: T.Any) -> str:
+        def to_string(value: T.Any) -> str:
             assert isinstance(
-                l, list
-            ), f"Expected list of strings, got {type(l)} instead!"
-            return " ".join(str(x) for x in l)
+                value, list
+            ), f"Expected list of strings, got {type(value)} instead!"
+            return " ".join(str(x) for x in value)
 
         config_names = ("host", "fuchsia")
         config_values: dict[str, dict[str, str]] = {}

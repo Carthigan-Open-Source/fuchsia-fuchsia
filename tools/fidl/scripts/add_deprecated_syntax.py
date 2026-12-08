@@ -37,7 +37,7 @@ def main(args):
         with open(path, "r") as f:
             lines = f.readlines()
             # already converted from a previous run; skip
-            if any(l.startswith("deprecated_syntax;") for l in lines):
+            if any(line.startswith("deprecated_syntax;") for line in lines):
                 continue
 
             lib_line = None

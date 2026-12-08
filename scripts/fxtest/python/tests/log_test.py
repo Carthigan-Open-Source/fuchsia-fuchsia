@@ -145,7 +145,7 @@ class TestLogOutput(unittest.IsolatedAsyncioTestCase):
         source = log.LogSource.from_stream(output)
         elements = list(
             source.read_log(
-                line_filter=lambda l: '"build_targets"' in l,
+                line_filter=lambda line: '"build_targets"' in line,
             )
         )
         self.assertEqual(len(elements), 1)

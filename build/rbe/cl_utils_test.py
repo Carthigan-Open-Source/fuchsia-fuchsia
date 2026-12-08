@@ -1110,7 +1110,7 @@ class SubprocessResultTests(unittest.TestCase):
         with contextlib.redirect_stdout(output):
             self.assertEqual(result.verbose_returncode("process"), 1)
         printed_lines = output.getvalue().splitlines()
-        important_lines = [l for l in printed_lines if "----" not in l]
+        important_lines = [line for line in printed_lines if "----" not in line]
         self.assertEqual(important_lines, stdout + stderr)
 
 

@@ -153,7 +153,7 @@ def filter_build_labels(
     assert (
         len(user_labels) > 0
     ), "only call this method if the user provided specific labels to build"
-    user_labels = set(str(GnTarget(l, build_dir)) for l in user_labels)
+    user_labels = set(str(GnTarget(label, build_dir)) for label in user_labels)
 
     filtered_meta = []
     for m in meta:
@@ -181,16 +181,18 @@ def dedup_crate_name(
     for m in meta:
         ret[m.crate_name, m.target_is_fuchsia].append(m)
 
-    for (name, _target_is_fuchsia), l in ret.items():
-        if len(l) > 1 and print_collisions:
+    for (name, _target_is_fuchsia), crates in ret.items():
+        if len(crates) > 1 and print_collisions:
             print(f"crate_name collision: {name}", file=stderr)
-            for m in sorted(l, key=lambda m: m.actual_label):
+            for m in sorted(crates, key=lambda m: m.actual_label):
                 print(f"  {m.actual_label}", file=stderr)
 
     # Return alphabetically greatest crates because these are somewhat more likely to be the latest
     # version. We can only choose one version of a crate to document due to rustdoc restrictions
     # about having multiple crates with the same name.
-    return [max(l, key=lambda m: m.actual_label) for l in ret.values()]
+    return [
+        max(crates, key=lambda m: m.actual_label) for crates in ret.values()
+    ]
 
 
 def generate_target_action(
@@ -252,7 +254,7 @@ def execute_build_action(
         # We use xargs to avoid calling fx build with too many arguments. xargs checks
         # the environment for maximum argument list size and may potentially make
         # several calls to fx build in the case that we have too many to fit in one.
-        labels = "".join(f"{l}\0" for l in build_action.labels)
+        labels = "".join(f"{label}\0" for label in build_action.labels)
         result = run(
             ["xargs", "--null", build_executable],
             text=True,

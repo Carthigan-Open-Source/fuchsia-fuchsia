@@ -51,17 +51,18 @@ def main():
     out.write(HEADER % (varname,))
 
     for i in range(len(lines)):
-        l = lines[i].replace("\n", "")  # Remove the trailing newline
-        l = re.sub("//.*", "", l)  # Remove any comments
-        l = re.sub(r"(^\s+|\s+$)", "", l)  # Remove leading/trailing whitespace
-        l = l.replace("\\", "\\\\")  # Escape all fwd slash
-        l = l.replace('"', '\\"')  # Escape all double-quotes
+        line = lines[i].replace("\n", "")  # Remove the trailing newline
+        line = re.sub("//.*", "", line)  # Remove any comments
+        # Remove leading/trailing whitespace
+        line = re.sub(r"(^\s+|\s+$)", "", line)
+        line = line.replace("\\", "\\\\")  # Escape all fwd slash
+        line = line.replace('"', '\\"')  # Escape all double-quotes
 
         # Skip empty lines
-        if len(l) == 0:
+        if len(line) == 0:
             continue
 
-        out.write('    "%s"' % (l,))
+        out.write('    "%s"' % (line,))
         if (i + 1) == len(lines):
             out.write(";\n")
         else:

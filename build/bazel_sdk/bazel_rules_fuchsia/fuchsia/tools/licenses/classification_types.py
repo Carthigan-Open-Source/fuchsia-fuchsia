@@ -292,10 +292,10 @@ class IdentifiedSnippet:
 
     def _format_conditions(self, conditions: set[str]) -> str:
         assert conditions, f"{conditions} cannot be empty"
-        l = list(conditions)
-        if len(l) == 1:
-            return f"'{l[0]}'"
-        return str(sorted(l))
+        condition_list = list(conditions)
+        if len(condition_list) == 1:
+            return f"'{condition_list[0]}'"
+        return str(sorted(condition_list))
 
     def verify_conditions(
         self, license: "LicenseClassification", allowed_conditions: set[str]
@@ -393,7 +393,7 @@ class IdentifiedSnippet:
         assert self.snippet_text is not None
         assert self.suggested_override_rule is not None
         dependents_str = "\n".join([f"  {d}" for d in license.dependents])
-        license_links = "\n".join([f"  {l}" for l in license.links])
+        license_links = "\n".join([f"  {link}" for link in license.links])
         snippet = self.snippet_text
         max_snippet_length = 1000
         if len(snippet) > max_snippet_length:

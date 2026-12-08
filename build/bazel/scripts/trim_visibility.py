@@ -424,7 +424,7 @@ def parse_macro_locations(
         package of the instantiated target.
     """
     by_name: dict[str, list[Label]] = {}
-    for label in sorted(labels, key=lambda l: len(l.package), reverse=True):
+    for label in sorted(labels, key=lambda lbl: len(lbl.package), reverse=True):
         by_name.setdefault(label.name, []).append(label)
     result: dict[Label, list[str]] = {}
     build_dir: str | None = None

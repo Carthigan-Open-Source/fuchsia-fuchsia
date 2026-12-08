@@ -290,7 +290,9 @@ class MemoryMonitor2EndToEndTest(fuchsia_base_test.FuchsiaBaseTest):
         # Remove `Resource %d not found` line from the output.
         # TODO(b/409272413): simplify this code when stdio and stderr are no longer aggregated.
         cmd_output = "\n".join(
-            l for l in cmd_output.split("\n") if not l.startswith("Resource ")
+            line
+            for line in cmd_output.split("\n")
+            if not line.startswith("Resource ")
         )
         # Assert that this is a ComponentDigest
         profile = json.loads(cmd_output)["ComponentDigest"]

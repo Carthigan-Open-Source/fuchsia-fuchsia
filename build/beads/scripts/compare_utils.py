@@ -706,10 +706,10 @@ def query_bazel_commands(
             if m not in mnemonics:
                 mnemonics.append(m)
             assert query.bazel  # make mypy happy
-            l = _normalize_label(query.bazel.label)
-            if l not in seen_labels:
-                seen_labels.add(l)
-                unique_labels.append(l)
+            normalized_label = _normalize_label(query.bazel.label)
+            if normalized_label not in seen_labels:
+                seen_labels.add(normalized_label)
+                unique_labels.append(normalized_label)
 
         mnemonic_expr = "|".join(mnemonics)
         bazel_target = 'mnemonic("{}", {})'.format(

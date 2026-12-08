@@ -162,8 +162,8 @@ def _verify_string_list(value):
 
 def trim_long_str_list(items: list, max_len: int) -> list:
     """If items is longer than max_len, will trim it and leave a tombstone message at the end"""
-    l = len(items)
-    if l > max_len:
+    length = len(items)
+    if length > max_len:
         items = items[0:max_len]
-        items.append(f"... ({l - max_len} more items)")
+        items.append(f"... ({length - max_len} more items)")
     return items

@@ -252,8 +252,8 @@ def upsert_jsonl_record(jsonl_path: Path, record: Dict[str, Any]) -> bool:
             existing_lines.append(json.dumps(record, sort_keys=False))
 
         with jsonl_path.open("w", encoding="utf-8") as f:
-            for l in existing_lines:
-                f.write(l + "\n")
+            for existing_line in existing_lines:
+                f.write(existing_line + "\n")
         return True
     except OSError:
         return False

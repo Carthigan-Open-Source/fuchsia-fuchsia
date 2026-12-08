@@ -123,7 +123,7 @@ class BazelBuildEventsTest(unittest.TestCase):
         expected_file = os.path.join("fake-out", "bin", "fake/query/output.txt")
         pairs = stream.get_target_output_group_files(
             "default",
-            label_predicate=lambda l: "fake/scope" in l,
+            label_predicate=lambda label: "fake/scope" in label,
         )
         self.assertEqual(pairs, [("//fake/scope:query_target", expected_file)])
 

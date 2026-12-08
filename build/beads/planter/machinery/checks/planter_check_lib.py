@@ -1664,17 +1664,25 @@ def is_includecode_repoint_edit(workdir, change_base, path):
     if not removed or len(removed) != len(added):
         return False
     # Separate includecode directive lines from optional ```gn -> ```bazel fence lines.
-    old_inc = [l for l in removed if _INCLUDECODE_LINE_RE.search(l)]
-    old_fence = [l for l in removed if not _INCLUDECODE_LINE_RE.search(l)]
+    old_inc = [
+        diff_line
+        for diff_line in removed
+        if _INCLUDECODE_LINE_RE.search(diff_line)
+    ]
+    old_fence = [
+        diff_line
+        for diff_line in removed
+        if not _INCLUDECODE_LINE_RE.search(diff_line)
+    ]
     new_inc = [
-        (l, ln)
-        for l, ln in zip(added, added_linenos)
-        if _INCLUDECODE_LINE_RE.search(l)
+        (diff_line, ln)
+        for diff_line, ln in zip(added, added_linenos)
+        if _INCLUDECODE_LINE_RE.search(diff_line)
     ]
     new_fence = [
-        (l, ln)
-        for l, ln in zip(added, added_linenos)
-        if not _INCLUDECODE_LINE_RE.search(l)
+        (diff_line, ln)
+        for diff_line, ln in zip(added, added_linenos)
+        if not _INCLUDECODE_LINE_RE.search(diff_line)
     ]
     if (
         not old_inc
@@ -1721,11 +1729,11 @@ def is_includecode_repoint_edit(workdir, change_base, path):
             return False
         next_nonempty = next(
             (
-                (ln, l)
-                for ln, l in enumerate(
+                (ln, post_line)
+                for ln, post_line in enumerate(
                     post_lines[fence_lineno:], start=fence_lineno + 1
                 )
-                if l.strip()
+                if post_line.strip()
             ),
             None,
         )
@@ -1877,11 +1885,13 @@ def fuchsia_incompatible_ext_repos(workdir):
 
 def _ext_repo_dep_labels(bazel_text, dep_labels):
     labels = set(re.findall(r'"(@[^"\s]+)"', bazel_text or ""))
-    labels.update(l.strip() for l in (dep_labels or ()) if isinstance(l, str))
+    labels.update(
+        label.strip() for label in (dep_labels or ()) if isinstance(label, str)
+    )
     return sorted(
-        l
-        for l in labels
-        if l.startswith("@") and not l.startswith(("@//", "@@//"))
+        label
+        for label in labels
+        if label.startswith("@") and not label.startswith(("@//", "@@//"))
     )
 
 

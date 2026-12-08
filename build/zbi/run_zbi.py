@@ -31,7 +31,7 @@ def main() -> None:
         intermediate_depfile,
     ]
     with open(args.rspfile, "r") as rspfile:
-        command.extend([l.strip() for l in rspfile.readlines()])
+        command.extend([line.strip() for line in rspfile.readlines()])
     subprocess.check_call(command + zbi_args)
 
     # Write the final depfile.

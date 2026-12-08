@@ -158,8 +158,8 @@ def find_cc_file_using_included_from(prev_lines: str):
         "In file included from" not in prev_lines[-1]
     ), f"unexpected {prev_lines}"
     # Go backwards until we hit a '.cc' or '.cpp' file
-    for l in reversed(prev_lines[:-1]):
-        match = included_from_regex.match(l)
+    for line in reversed(prev_lines[:-1]):
+        match = included_from_regex.match(line)
         if match:
             return os.path.normpath(os.path.join(get_out_dir(), match.group(1)))
     raise RuntimeError(f"Cannot find .cc/.cpp file in {prev_lines}")

@@ -127,7 +127,7 @@ def check_ffx_contents(tarball: str) -> None:
         contents = ffx_file.readlines() if ffx_file else []
     # filter the H2 elements these are subcommands
     subcommands_headings = [
-        l.decode() for l in contents if l.startswith(b"## ")
+        line.decode() for line in contents if line.startswith(b"## ")
     ]
     got_subcommands = [h[3:].split()[0] for h in subcommands_headings]
 

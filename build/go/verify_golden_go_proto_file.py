@@ -68,7 +68,7 @@ def filter_line(line: str) -> str:
 def read_file(path: str) -> list[str]:
     """Read input .pb.go file into a list of filtered lines."""
     with open(path) as f:
-        return [filter_line(l) for l in f.readlines()]
+        return [filter_line(line) for line in f.readlines()]
 
 
 def main() -> int:

@@ -219,8 +219,8 @@ class CollectorTest(unittest.TestCase):
         content = []
         if name:
             content.append(f"NAME: {name}")
-        for l in license_files:
-            content.append(f"LICENSE FILE: {l}")
+        for license_file in license_files:
+            content.append(f"LICENSE FILE: {license_file}")
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("\n".join(content))
 

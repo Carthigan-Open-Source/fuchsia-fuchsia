@@ -238,7 +238,7 @@ def do_process_previous(flags: args.Flags) -> int:
         for element in log_source.read_log(
             event_filter=lambda d: isinstance(d.get("payload"), dict)
             and "artifact_directory_path" in d["payload"],
-            line_filter=lambda l: '"artifact_directory_path"' in l,
+            line_filter=lambda line: '"artifact_directory_path"' in line,
         ):
             if (warning := element.warning) is not None:
                 print(f"WARNING: {warning}", file=sys.stderr)
@@ -349,8 +349,8 @@ def do_print_failed(flags: args.Flags) -> int:
     # (such as program_output lines).
     for element in log_source.read_log(
         event_filter=is_suite_event,
-        line_filter=lambda l: '"test_suite_started"' in l
-        or '"test_suite_ended"' in l,
+        line_filter=lambda line: '"test_suite_started"' in line
+        or '"test_suite_ended"' in line,
     ):
         if (log_event := element.log_event) is None:
             continue
@@ -2045,8 +2045,8 @@ class AsyncMain:
                     f.seek(0)
                     meta_manifests = [
                         stripped_line
-                        for l in f.readlines()
-                        if (stripped_line := l.strip()) != ""
+                        for line in f.readlines()
+                        if (stripped_line := line.strip()) != ""
                     ]
             manifest_list = list(set(manifest_list).union(meta_manifests))
 

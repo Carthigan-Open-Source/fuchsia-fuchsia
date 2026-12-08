@@ -412,7 +412,7 @@ class Libraries(list):
                 for f in files
                 if f.endswith(ENDING)
             )
-        self.by_name = dict((l.name, l) for l in self)
+        self.by_name = dict((library.name, library) for library in self)
 
     @property
     def consts(self) -> t.List[Const]:

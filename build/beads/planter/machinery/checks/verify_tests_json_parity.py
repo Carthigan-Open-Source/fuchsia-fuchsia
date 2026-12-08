@@ -2115,7 +2115,9 @@ def verify_parity(
         paired_before_host_ids.add(id(b_rec))
         grp = [b_rec]
         b_stems = host_pkg_stems(b_rec)
-        b_lbls = {l for l in (b_rec["label"], b_rec["source_label"]) if l}
+        b_lbls = {
+            label for label in (b_rec["label"], b_rec["source_label"]) if label
+        }
         for other in before_host_list[i + 1 :]:
             if (
                 id(other) in paired_before_host_ids
@@ -2124,7 +2126,11 @@ def verify_parity(
                 or other["cpu"] != b_rec["cpu"]
             ):
                 continue
-            o_lbls = {l for l in (other["label"], other["source_label"]) if l}
+            o_lbls = {
+                label
+                for label in (other["label"], other["source_label"])
+                if label
+            }
             if (b_lbls & o_lbls) or (
                 b_stems and (b_stems & host_pkg_stems(other))
             ):

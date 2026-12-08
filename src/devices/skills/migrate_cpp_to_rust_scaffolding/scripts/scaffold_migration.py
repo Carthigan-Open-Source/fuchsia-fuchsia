@@ -312,7 +312,7 @@ fuchsia_driver_package("%s-rust") {
 
         if deps_line_index != -1:
             deps_line = lines[deps_line_index]
-            if not any(label in l for l in lines[deps_line_index:]):
+            if not any(label in line for line in lines[deps_line_index:]):
                 if "]" in deps_line:
                     lines[deps_line_index] = deps_line.replace(
                         "]", f', "{label}" ]'
@@ -364,7 +364,7 @@ group("tests") {
 
         if deps_line_index != -1:
             deps_line = lines[deps_line_index]
-            if not any(pkg_label in l for l in lines[deps_line_index:]):
+            if not any(pkg_label in line for line in lines[deps_line_index:]):
                 if "]" in deps_line:
                     lines[deps_line_index] = deps_line.replace(
                         "]", f', "{pkg_label}" ]'
@@ -437,7 +437,8 @@ group("drivers") {
                 parent_label = f'"{dir_name}:tests"'
 
                 if not any(
-                    parent_label in l for l in parent_lines[deps_line_index:]
+                    parent_label in line
+                    for line in parent_lines[deps_line_index:]
                 ):
                     if "]" in parent_deps_line:
                         parent_lines[
@@ -489,7 +490,8 @@ group("drivers") {
                 parent_label = f'"{dir_name}:drivers"'
 
                 if not any(
-                    parent_label in l for l in parent_lines[deps_line_index:]
+                    parent_label in line
+                    for line in parent_lines[deps_line_index:]
                 ):
                     if "]" in parent_deps_line:
                         parent_lines[

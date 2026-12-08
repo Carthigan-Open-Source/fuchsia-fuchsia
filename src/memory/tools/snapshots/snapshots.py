@@ -15,7 +15,9 @@ from multidict import multidict
 
 def _parse_android_ps_into_command_by_pid(path: Path) -> Dict[int, str]:
     with open(path) as f:
-        pid_command = (l.strip().split(maxsplit=1) for l in f.readlines()[1:])
+        pid_command = (
+            line.strip().split(maxsplit=1) for line in f.readlines()[1:]
+        )
         return {int(pid): command for pid, command in pid_command}
 
 

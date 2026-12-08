@@ -2069,8 +2069,8 @@ class RunDetectedTest(unittest.TestCase):
         flags = drifted["cutover_diff_cmd_flags"]["message"].splitlines()
         self.assertTrue(
             any(
-                l.startswith(note) and "allow uncommon_codepoints" in l
-                for l in flags
+                flag.startswith(note) and "allow uncommon_codepoints" in flag
+                for flag in flags
             ),
             flags,
         )

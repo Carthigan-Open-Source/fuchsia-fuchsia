@@ -152,11 +152,11 @@ def read_summary(input: bytes) -> str:
     """Read the first line of the Summary section."""
     lines = input.decode().splitlines()
     saw_summary = False
-    for l in lines:
-        if l == "## Summary":
+    for line in lines:
+        if line == "## Summary":
             saw_summary = True
-        elif saw_summary and l:
-            return l
+        elif saw_summary and line:
+            return line
     return ""
 
 

@@ -95,8 +95,8 @@ class Terminal:
                             "Can only erase to end of screen if we are at the front of a line."
                         )
                     # Clear to end of screen
-                    for l in range(self._line_position, len(self.lines)):
-                        self.lines[l] = ""
+                    for row in range(self._line_position, len(self.lines)):
+                        self.lines[row] = ""
                 else:
                     raise TerminalError(f"Unknown escape code \\x1B{code}")
             else:

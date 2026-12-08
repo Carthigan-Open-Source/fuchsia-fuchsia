@@ -795,15 +795,15 @@ def main() -> int:
                 t["type"] == "executable" and disable != [False]
             ):
                 continue
-            l = t["label"].replace(".actual", "")
-            base = l.split("(")[0]
-            is_host = "(//build/toolchain:host" in l
+            label = t["label"].replace(".actual", "")
+            base = label.split("(")[0]
+            is_host = "(//build/toolchain:host" in label
             if host == is_host:
                 if base == cur:
                     continue
                 cur = base
                 result.append(copy.deepcopy(t))
-                result[-1]["label"] = l
+                result[-1]["label"] = label
         return result
 
     def dump_json(

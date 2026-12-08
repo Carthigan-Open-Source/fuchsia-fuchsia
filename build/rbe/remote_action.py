@@ -1654,8 +1654,8 @@ exec "${{cmd[@]}}"
             fromfile="local.command",
             tofile="remote.command",
         )
-        for l in diffs:
-            self.vmsg(l)
+        for diff_line in diffs:
+            self.vmsg(diff_line)
 
     @property
     def remote_debug_command(self) -> Sequence[str]:

@@ -1559,7 +1559,9 @@ def run_detected(
     raw_changed = os.environ.get("PLANTER_CHANGED_FILES", "")
     if getattr(args, "changed_files", None):
         raw_changed = cu.read_text(args.changed_files) or ""
-    changed = [l.strip() for l in raw_changed.splitlines() if l.strip()]
+    changed = [
+        line.strip() for line in raw_changed.splitlines() if line.strip()
+    ]
     if not changed:
         changed = cu.git(
             checkout.workdir, ["diff", "--name-only", base]
@@ -1742,7 +1744,7 @@ def ambiguous_findings(c: cu.Cutover, base: str) -> list[dict[str, T.Any]]:
             f"`{c.bazel_label}` could not be paired with a GN package."
         )
     else:
-        candidates = ", ".join(f"`{l}`" for l in c.ambiguous)
+        candidates = ", ".join(f"`{candidate}`" for candidate in c.ambiguous)
         detail = (
             f"[{c.key}] Several GN packages named `{c.package_name}` could be the one "
             f"`{c.bazel_label}` replaces: {candidates}. Give the Bazel package the "
@@ -2574,7 +2576,9 @@ def _finding_content(f: dict[str, T.Any]) -> str:
         return "fingerprint:" + str(f["fingerprint"])
     lines = str(f.get("message", "")).splitlines()[1:]
     return "message:" + "\n".join(
-        l for l in lines if not l.startswith(("Target: ", "Device impact: "))
+        line
+        for line in lines
+        if not line.startswith(("Target: ", "Device impact: "))
     )
 
 

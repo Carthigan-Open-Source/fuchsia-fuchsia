@@ -128,8 +128,8 @@ def get_label_parts(label):
 
 def update_tree(tree, labels, value):
     """updates the tree for all the labels in `labels` to assume `value`."""
-    for l in labels:
-        parts = get_label_parts(l)
+    for label in labels:
+        parts = get_label_parts(label)
         n = tree
         for part in parts:
             n = n.ensure_child(part)

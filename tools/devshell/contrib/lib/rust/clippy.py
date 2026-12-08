@@ -75,14 +75,14 @@ def main():
             rust_target_mapping = [
                 t
                 for t in rust_target_mapping
-                for l in args.input
+                for input_label in args.input
                 if (
                     any(
-                        pl.startswith(l[:-2])
+                        pl.startswith(input_label[:-2])
                         for pl in possible_labels(t, args.fuchsia_dir)
                     )
-                    if l.endswith("**")
-                    else str(GnTarget(l, args.fuchsia_dir))
+                    if input_label.endswith("**")
+                    else str(GnTarget(input_label, args.fuchsia_dir))
                     in possible_labels(t, args.fuchsia_dir)
                 )
             ]

@@ -67,11 +67,11 @@ class TestFxCmd(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result.return_code, 0)
 
             self.assertTrue(
-                any(["bar.txt" in l for l in lines]),
+                any(["bar.txt" in line for line in lines]),
                 f"Missing bar.txt in {lines}",
             )
             self.assertTrue(
-                any(["foo.txt" in l for l in lines]),
+                any(["foo.txt" in line for line in lines]),
                 f"Missing foo.txt in {lines}",
             )
 

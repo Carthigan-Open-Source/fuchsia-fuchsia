@@ -568,7 +568,7 @@ class AspectManifestOutputs:
             f"{build_utils.canonicalize_label(label)},{file_path}"
             for label, file_path in stream.get_target_output_group_files(
                 "default",
-                label_predicate=lambda l: "buildfiles_genquery" in l,
+                label_predicate=lambda label: "buildfiles_genquery" in label,
                 execroot=execroot,
             )
         ]

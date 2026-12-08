@@ -65,7 +65,7 @@ def main() -> int:
 
     # Read implicit inputs from file.
     implicit_inputs = [
-        l.rstrip() for l in args.hermetic_inputs_file.readlines()
+        line.rstrip() for line in args.hermetic_inputs_file.readlines()
     ]
 
     # Read command, and remove initial -- if it is found.

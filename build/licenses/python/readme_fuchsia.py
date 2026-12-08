@@ -37,9 +37,9 @@ class Readme:
                 last_license_file_url = ""
 
         lines = file_text.split("\n")
-        for l in lines:
-            if ":" in l:
-                splitted_line = [s.strip() for s in l.split(":", 1)]
+        for line in lines:
+            if ":" in line:
+                splitted_line = [s.strip() for s in line.split(":", 1)]
                 key = splitted_line[0].upper()
                 value = splitted_line[1]
                 if not value:

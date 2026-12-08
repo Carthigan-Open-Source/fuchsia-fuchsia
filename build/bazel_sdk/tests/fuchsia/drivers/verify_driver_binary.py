@@ -119,8 +119,8 @@ def verify_needed_libs(args: argparse.Namespace) -> None:
     # We strip off the first and last lines and then remove the whitepace from
     # each line.
     needed_libs = [
-        l.strip()
-        for l in run(
+        line.strip()
+        for line in run(
             args.readelf, "--needed-libs", args.driver_binary
         ).splitlines()[1:-1]
     ]

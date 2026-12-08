@@ -225,17 +225,17 @@ class RemoveDirTests(unittest.TestCase):
     def test_dir_with_symlink(self) -> None:
         dir = str(tempfile.mkdtemp(dir=self._root))
         _, f = tempfile.mkstemp(dir=dir)
-        l = f"{f}_link"
-        os.symlink(f, l)
-        self._run_checks("dir_with_symlink", dir, {dir, f, l})
+        link = f"{f}_link"
+        os.symlink(f, link)
+        self._run_checks("dir_with_symlink", dir, {dir, f, link})
 
     def test_dir_with_subdir_symlink(self) -> None:
         dir = tempfile.mkdtemp(dir=self._root)
         subdir = tempfile.mkdtemp(dir=dir)
         _, f = tempfile.mkstemp(dir=subdir)
-        l = f"{subdir}_link"
-        os.symlink(subdir, l, target_is_directory=True)
-        self._run_checks("dir_with_subdir_symlink", dir, {dir, subdir, f, l})
+        link = f"{subdir}_link"
+        os.symlink(subdir, link, target_is_directory=True)
+        self._run_checks("dir_with_subdir_symlink", dir, {dir, subdir, f, link})
 
 
 class GnBuildArgsTest(unittest.TestCase):

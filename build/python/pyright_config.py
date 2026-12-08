@@ -56,7 +56,9 @@ def create_pyright_base_config(build_dir: Path, fuchsia_dir: Path) -> set[Path]:
         # Strip comments and trailing commas in containers. Pyright handles them fine,
         # but standard Python json does not like them.
         lines = [
-            l for l in input_file.readlines() if not l.lstrip().startswith("//")
+            line
+            for line in input_file.readlines()
+            if not line.lstrip().startswith("//")
         ]
         content = re.sub(r",(\s*[}\]])", r"\1", "".join(lines))
         source_input: object = json.loads(content)

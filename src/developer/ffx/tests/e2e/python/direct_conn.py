@@ -135,7 +135,7 @@ class FfxDirectTest(ffxtestcase.FfxTestCase):
         # We can't actually guarantee that we get valid JSON from `ffx log`,
         # but we can note when we don't.
         try:
-            logs = [json.loads(l) for l in out.strip().split("\n")]
+            logs = [json.loads(line) for line in out.strip().split("\n")]
             asserts.assert_greater(len(logs), 0)
         except json.decoder.JSONDecodeError:
             _LOGGER.info(f"Got bad JSON from ffx-log: {repr(out[:100])}")

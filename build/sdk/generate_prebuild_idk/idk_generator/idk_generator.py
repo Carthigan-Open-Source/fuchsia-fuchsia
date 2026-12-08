@@ -243,7 +243,7 @@ class PrebuildMap(object):
 
     def resolve_labels(self, labels: T.Sequence[str]) -> list[str]:
         """Resolve list of labels through aliases."""
-        return [self.resolve_label(l) for l in labels]
+        return [self.resolve_label(label) for label in labels]
 
     def resolve_unique_labels(self, labels: T.Sequence[str]) -> list[str]:
         """Resolve list of labels through aliases, removing duplicates."""

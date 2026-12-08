@@ -487,9 +487,9 @@ def compute_stats(log_source: LogSource) -> ExecutionStats:
                 and "parse_flags" in d["payload"]
             )
         ),
-        line_filter=lambda l: '"starting"' in l
-        or '"ending"' in l
-        or '"parse_flags"' in l,
+        line_filter=lambda line: '"starting"' in line
+        or '"ending"' in line
+        or '"parse_flags"' in line,
     ):
         if element.log_event is None or element.log_event.id is None:
             continue

@@ -376,7 +376,9 @@ def check_stack_sizes(data: Json, policy: Policy) -> tuple[list[str], Json]:
         if len(set(limits.values())) > 1:
             errors.append(
                 f"{entry_function} has conflicting limits: "
-                + ", ".join(f"{n}={l}" for n, l in sorted(limits.items()))
+                + ", ".join(
+                    f"{n}={limit}" for n, limit in sorted(limits.items())
+                )
             )
         limit = min(limits.values(), default=policy.max_stack_usage)
         if limit is not None:

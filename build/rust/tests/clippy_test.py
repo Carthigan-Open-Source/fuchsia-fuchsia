@@ -36,7 +36,7 @@ def read_lints(raw: str) -> list[dict[str, Any]]:
 
 
 def extract_codes(lints: list[dict[str, Any]]) -> list[str]:
-    return sorted([l["code"]["code"] for l in lints])
+    return sorted([lint["code"]["code"] for lint in lints])
 
 
 class TestClippy(unittest.TestCase):

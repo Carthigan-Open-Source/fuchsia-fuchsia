@@ -139,15 +139,15 @@ class TestTestsFileMatcher(unittest.TestCase):
     def _write_names(self, dir: str, names: list[str | tuple[str, str]]) -> str:
         path = os.path.join(dir, "tests.json")
         with open(path, "w") as f:
-            l: list[dict[str, Any]] = []
+            entries: list[dict[str, Any]] = []
             if names and isinstance(names[0], str):
-                l = [{"test": {"name": name}} for name in names]
+                entries = [{"test": {"name": name}} for name in names]
             elif names and isinstance(names[0], tuple):
-                l = [
+                entries = [
                     {"test": {"name": value[0], "label": value[1]}}
                     for value in names
                 ]
-            json.dump(l, f)
+            json.dump(entries, f)
         return path
 
     def test_empty_file(self) -> None:

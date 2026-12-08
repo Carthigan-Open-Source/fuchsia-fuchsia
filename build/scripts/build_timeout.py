@@ -270,8 +270,8 @@ def format_timeout_diagnostics(
 
     # Display process trees in chronological order
     label_order = ["stop", "cancel", "shutdown", "kill"]
-    ordered_labels = [l for l in label_order if l in snapshots] + [
-        l for l in snapshots if l not in label_order
+    ordered_labels = [label for label in label_order if label in snapshots] + [
+        label for label in snapshots if label not in label_order
     ]
     for label in ordered_labels:
         snap_file, root_node = snapshots[label]

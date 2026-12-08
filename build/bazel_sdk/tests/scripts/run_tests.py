@@ -286,11 +286,11 @@ def _run_with_launcher(
                 ]
             )
             source_files = set()
-            for l in lines:
-                path, space, label = l.partition(" ")
+            for line in lines:
+                path, space, label = line.partition(" ")
                 assert (
                     space == " " and label == "(null)"
-                ), f"Invalid source file line: {l}"
+                ), f"Invalid source file line: {line}"
                 resolved = bazel_repo_map.resolve_bazel_path(path)
                 if not resolved:
                     continue

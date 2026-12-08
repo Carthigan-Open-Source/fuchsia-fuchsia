@@ -248,9 +248,9 @@ def _check_for_missing_identifications(
 ) -> LicensesClassifications:
     extra_classifications: list[LicenseClassification] = []
     unclassified_licenses = []
-    for l in spdx_doc.extracted_licenses:
-        if l.license_id not in classifications.license_ids():
-            unclassified_licenses.append(l.license_id)
+    for extracted in spdx_doc.extracted_licenses:
+        if extracted.license_id not in classifications.license_ids():
+            unclassified_licenses.append(extracted.license_id)
 
     if unclassified_licenses:
         error_details = []
