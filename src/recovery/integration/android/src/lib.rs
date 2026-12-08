@@ -16,6 +16,7 @@ use fidl_fuchsia_hardware_power_statecontrol::{
     AdminMarker, ShutdownAction, ShutdownOptions, ShutdownReason,
 };
 use fidl_fuchsia_hardware_usb_peripheral as fperipheral;
+use fidl_fuchsia_input as fkey_input;
 use fidl_fuchsia_input_report as finput;
 use fidl_fuchsia_io as fio;
 use fidl_fuchsia_recovery::{FactoryResetMarker, FactoryResetRequest, FactoryResetRequestStream};
@@ -41,6 +42,10 @@ use zerocopy::IntoBytes as _;
 
 const EXECUTOR_FLUSH_ROUNDS: usize = 4;
 const CONSECUTIVE_POWER_KEYS_FOR_REBOOT: usize = 7;
+const TOUCH_AXIS_MAX: i64 = 1000;
+const TOUCH_SWIPE_LOW: i64 = TOUCH_AXIS_MAX / 10;
+const TOUCH_SWIPE_MID: i64 = TOUCH_AXIS_MAX / 2;
+const TOUCH_SWIPE_HIGH: i64 = TOUCH_AXIS_MAX * 9 / 10;
 
 #[derive(Debug)]
 enum AdbEvent {
@@ -65,6 +70,7 @@ struct TestEnvBuilder {
     use_fake_clock: bool,
     hold_blob_mount: bool,
     unconfigured_usb: bool,
+    touch_screen_enabled: bool,
 }
 
 impl TestEnvBuilder {
@@ -74,6 +80,7 @@ impl TestEnvBuilder {
             use_fake_clock: false,
             hold_blob_mount: false,
             unconfigured_usb: false,
+            touch_screen_enabled: false,
         }
     }
 
@@ -94,6 +101,11 @@ impl TestEnvBuilder {
 
     fn unconfigured_usb(mut self) -> Self {
         self.unconfigured_usb = true;
+        self
+    }
+
+    fn touch_screen_enabled(mut self) -> Self {
+        self.touch_screen_enabled = true;
         self
     }
 
@@ -217,7 +229,7 @@ impl TestEnvBuilder {
                                 while let Some(Ok(request)) = stream.next().await {
                                     match request {
                                         finput::InputDeviceRequest::GetDescriptor { responder } => {
-                                            responder.send(&finput::DeviceDescriptor::default()).unwrap();
+                                            responder.send(&touch_device_descriptor()).unwrap();
                                         }
                                         finput::InputDeviceRequest::GetInputReportsReaderV2 {
                                             reader,
@@ -379,12 +391,32 @@ impl TestEnvBuilder {
                 Route::new()
                     .capability(Capability::configuration("fuchsia.recovery.DisplayRotation"))
                     .capability(Capability::configuration(
-                        "fuchsia.recovery.android.TouchScreenEnabled",
-                    ))
-                    .capability(Capability::configuration(
                         "fuchsia.recovery.android.VerticalMargin",
                     ))
                     .from(Ref::void())
+                    .to(&system_recovery),
+            )
+            .await
+            .unwrap();
+        let touch_config_source = if self.touch_screen_enabled {
+            builder
+                .add_capability(cm_rust::CapabilityDecl::Config(cm_rust::ConfigurationDecl {
+                    name: "fuchsia.recovery.android.TouchScreenEnabled".parse().unwrap(),
+                    value: true.into(),
+                }))
+                .await
+                .unwrap();
+            Ref::self_()
+        } else {
+            Ref::void()
+        };
+        builder
+            .add_route(
+                Route::new()
+                    .capability(Capability::configuration(
+                        "fuchsia.recovery.android.TouchScreenEnabled",
+                    ))
+                    .from(touch_config_source)
                     .to(&system_recovery),
             )
             .await
@@ -593,6 +625,68 @@ impl TestEnv {
             ..Default::default()
         };
         self.send_input_reports(vec![make_report(vec![button]), make_report(vec![])]).await;
+    }
+
+    async fn swipe(&mut self, from: (i64, i64), to: (i64, i64)) {
+        let make_contact = |x, y| finput::ContactInputReport {
+            contact_id: Some(1),
+            position_x: Some(x),
+            position_y: Some(y),
+            ..Default::default()
+        };
+        let make_report = |contacts| finput::InputReport {
+            event_time: Some(0),
+            touch: Some(finput::TouchInputReport {
+                contacts: Some(contacts),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        // Carnelian's `InputReportHandler` uses `self.raw_contacts.intersection(&raw_contacts)`,
+        // which yields the previous sample's coordinates for maintained contacts, so send `to`
+        // twice before releasing to deliver a `Moved(to)` event before `Up`.
+        self.send_input_reports(vec![
+            make_report(vec![make_contact(from.0, from.1)]),
+            make_report(vec![make_contact(to.0, to.1)]),
+            make_report(vec![make_contact(to.0, to.1)]),
+            make_report(vec![]),
+        ])
+        .await;
+    }
+
+    async fn swipe_down(&mut self) {
+        self.swipe((TOUCH_SWIPE_MID, TOUCH_SWIPE_LOW), (TOUCH_SWIPE_MID, TOUCH_SWIPE_HIGH)).await;
+    }
+
+    async fn swipe_up(&mut self) {
+        self.swipe((TOUCH_SWIPE_MID, TOUCH_SWIPE_HIGH), (TOUCH_SWIPE_MID, TOUCH_SWIPE_LOW)).await;
+    }
+
+    async fn swipe_right(&mut self) {
+        self.swipe((TOUCH_SWIPE_LOW, TOUCH_SWIPE_MID), (TOUCH_SWIPE_HIGH, TOUCH_SWIPE_MID)).await;
+    }
+}
+
+fn touch_device_descriptor() -> finput::DeviceDescriptor {
+    let axis = fkey_input::Axis {
+        range: fkey_input::Range { min: 0, max: TOUCH_AXIS_MAX },
+        unit: fkey_input::Unit { type_: fkey_input::UnitType::None, exponent: 0 },
+    };
+    finput::DeviceDescriptor {
+        touch: Some(finput::TouchDescriptor {
+            input: Some(finput::TouchInputDescriptor {
+                contacts: Some(vec![finput::ContactInputDescriptor {
+                    position_x: Some(axis),
+                    position_y: Some(axis),
+                    ..Default::default()
+                }]),
+                max_contacts: Some(1),
+                touch_type: Some(finput::TouchType::Touchscreen),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+        ..Default::default()
     }
 }
 
@@ -889,6 +983,37 @@ async fn test_power_button_count_resets_on_other_button() {
 }
 
 #[fuchsia::test]
+async fn test_power_button_count_resets_on_touch() {
+    let mut env = TestEnvBuilder::new()
+        .recovery_args("--sideload\n")
+        .use_fake_clock()
+        .touch_screen_enabled()
+        .build()
+        .await;
+
+    assert_eq!(env.wait_for_adb_system_type().await, fadb::SystemType::Sideload);
+
+    for _ in 0..(CONSECUTIVE_POWER_KEYS_FOR_REBOOT - 1) {
+        env.press_button(finput::ConsumerControlButton::Power).await;
+    }
+    env.swipe_down().await;
+    for _ in 0..(CONSECUTIVE_POWER_KEYS_FOR_REBOOT - 1) {
+        env.press_button(finput::ConsumerControlButton::Power).await;
+    }
+
+    // Time out the sideload wait to prove the sideload task was not cancelled by a premature
+    // reboot.
+    let fake_clock = env.fake_clock_control();
+    fast_forward_fake_clock(&fake_clock).await;
+    assert_eq!(env.wait_for_adb_system_type().await, fadb::SystemType::Recovery);
+    fake_clock.pause().await.expect("pause fake clock");
+    env.wait_for_adb_state_controller_closed().await;
+    env.flush_recovery_executor().await;
+    env.realm.destroy().await.unwrap();
+    assert!(env.reboot_receiver.try_recv().is_err());
+}
+
+#[fuchsia::test]
 async fn test_power_button_reboot_during_wipe_data() {
     let mut env = TestEnvBuilder::new().recovery_args("--wipe_data\n").build().await;
 
@@ -1012,4 +1137,34 @@ async fn test_unconfigured_usb_configures_standalone_adb() {
         env.wait_for_usb_event().await,
         UsbPeripheralEvent::SetConfiguration(vec![vec![ADB_FUNCTION_DESCRIPTOR]])
     );
+}
+
+#[fuchsia::test]
+async fn test_touch_menu_navigation() {
+    let mut env = TestEnvBuilder::new().touch_screen_enabled().build().await;
+
+    // Swipe down twice from "Reboot system now" (index 0) to "Enter fastboot" (index 2),
+    // swipe up once to "Reboot to bootloader" (index 1), then swipe horizontally to select.
+    env.swipe_down().await;
+    env.swipe_down().await;
+    env.swipe_up().await;
+    env.swipe_right().await;
+
+    let reboot_options = env.wait_for_reboot().await;
+    assert_eq!(reboot_options.action, Some(ShutdownAction::RebootToBootloader));
+}
+
+#[fuchsia::test]
+async fn test_touch_ignored_when_disabled() {
+    let mut env = TestEnvBuilder::new().build().await;
+
+    // Swipes should neither move the selection off "Reboot system now" nor select it.
+    env.swipe_down().await;
+    env.swipe_right().await;
+    env.flush_recovery_executor().await;
+    assert!(env.reboot_receiver.try_recv().is_err());
+
+    env.press_button(finput::ConsumerControlButton::Power).await;
+    let reboot_options = env.wait_for_reboot().await;
+    assert_eq!(reboot_options.action, Some(ShutdownAction::Reboot));
 }
