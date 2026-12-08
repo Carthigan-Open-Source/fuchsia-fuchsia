@@ -8,9 +8,9 @@ use fidl_fuchsia_hardware_usb_endpoint as fusb_endpoint;
 use fidl_fuchsia_hardware_usb_function as fusb_function;
 use fidl_fuchsia_hardware_usb_request as fusb_request;
 use fuchsia_async as fasync;
-use futures::channel::{mpsc, oneshot};
+use futures::channel::mpsc;
 use futures::future::join;
-use futures::{FutureExt, StreamExt, TryStreamExt};
+use futures::{FutureExt, SinkExt, StreamExt, TryStreamExt};
 use log::{debug, error, info, warn};
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -39,14 +39,6 @@ const USB_ZERO_OUT_VMO_ID: VmoId = VmoId::new(1);
 const USB_ZERO_IN_VMO_ID: VmoId = VmoId::new(100);
 
 const QUEUE_DEPTH: usize = 32;
-/// Bulk loopback pre-buffers `LOOPBACK_OUT_DEPTH` (16) OUT requests while reserving an equal
-/// number of spare slots for in-flight IN transfers, yielding a `LOOPBACK_POOL_DEPTH` (32 × 64 KiB
-/// = 2 MiB) shared pool. Keeping each endpoint at 2 MiB / 32 VMOs preserves 50% of
-/// `EndpointServer`'s 4 MiB / 64-VMO quota so full-batch deferred unpins across fast resets or
-/// reconfigurations never hit quota errors, while matching `SourceSink`'s per-endpoint pin/VMAR
-/// footprint.
-const LOOPBACK_OUT_DEPTH: usize = QUEUE_DEPTH / 2;
-const LOOPBACK_POOL_DEPTH: usize = LOOPBACK_OUT_DEPTH * 2;
 
 // Interrupt pipes carry at most one 512-byte packet per (micro)frame, so they use a much smaller
 // request pool than bulk pipes. 32 KiB still holds 64 High-Speed packets per request and leaves
@@ -148,21 +140,6 @@ impl PipeType {
         }
     }
 
-    /// Returns the number of shared VMOs registered across OUT and IN endpoints in Loopback mode.
-    fn loopback_pool_depth(self) -> usize {
-        match self {
-            Self::Bulk => LOOPBACK_POOL_DEPTH,
-            Self::Interrupt => INTERRUPT_QUEUE_DEPTH * 2,
-        }
-    }
-
-    fn loopback_out_depth(self) -> usize {
-        match self {
-            Self::Bulk => LOOPBACK_OUT_DEPTH,
-            Self::Interrupt => INTERRUPT_QUEUE_DEPTH,
-        }
-    }
-
     /// Returns the size of each request VMO registered on this pipe's endpoints.
     fn vmo_size(self) -> u64 {
         match self {
@@ -242,14 +219,7 @@ impl PipeType {
     }
 }
 
-enum EndpointTasks {
-    Loopback {
-        task: fasync::Task<()>,
-        requeue_rx: mpsc::UnboundedReceiver<usize>,
-        replenish_tx: mpsc::UnboundedSender<oneshot::Sender<()>>,
-    },
-    SourceSink(fasync::Task<()>, fasync::Task<()>),
-}
+type EndpointTaskPair = (fasync::Task<()>, fasync::Task<()>);
 
 struct EndpointPair {
     ep_in: fusb_endpoint::EndpointProxy,
@@ -265,7 +235,8 @@ struct PipeState {
     ep_out: fusb_endpoint::EndpointProxy,
     ep_out_addr: EndpointAddress,
     registered_vmo_count: usize,
-    tasks: Option<EndpointTasks>,
+    tasks: Option<EndpointTaskPair>,
+    requeue_rx: Option<mpsc::UnboundedReceiver<usize>>,
     sg_config: Rc<RefCell<ScatterGatherConfig>>,
 }
 
@@ -279,6 +250,7 @@ impl PipeState {
             ep_out_addr: eps.ep_out_addr,
             registered_vmo_count: 0,
             tasks: None,
+            requeue_rx: None,
             sg_config: Rc::new(RefCell::new(ScatterGatherConfig::default())),
         }
     }
@@ -696,17 +668,11 @@ impl UsbZeroFunctionDevice {
     async fn cleanup_endpoints(&mut self) -> Result<(), Status> {
         let mut had_tasks = false;
         for pipe in self.pipes_mut() {
-            match pipe.tasks.take() {
-                Some(EndpointTasks::Loopback { task, .. }) => {
-                    let _ = task.abort().await;
-                    had_tasks = true;
-                }
-                Some(EndpointTasks::SourceSink(read_task, write_task)) => {
-                    let _ = join(read_task.abort(), write_task.abort()).await;
-                    had_tasks = true;
-                }
-                None => {}
+            if let Some((read_task, write_task)) = pipe.tasks.take() {
+                let _ = join(read_task.abort(), write_task.abort()).await;
+                had_tasks = true;
             }
+            pipe.requeue_rx = None;
         }
         let was_active =
             self.is_configured || had_tasks || self.pipes().any(|p| p.registered_vmo_count > 0);
@@ -859,8 +825,8 @@ impl UsbZeroFunctionDevice {
                     pipe.pipe_type,
                 )
                 .await
-                .map(|(read_task, write_task)| {
-                    pipe.tasks = Some(EndpointTasks::SourceSink(read_task, write_task));
+                .map(|tasks| {
+                    pipe.tasks = Some(tasks);
                 }),
                 TestMode::Loopback => {
                     let transfer_size = u64::from(
@@ -875,9 +841,9 @@ impl UsbZeroFunctionDevice {
                         pipe.pipe_type,
                     )
                     .await
-                    .map(|(task, requeue_rx, replenish_tx)| {
-                        pipe.tasks =
-                            Some(EndpointTasks::Loopback { task, requeue_rx, replenish_tx });
+                    .map(|(read_task, write_task, requeue_rx)| {
+                        pipe.tasks = Some((read_task, write_task));
+                        pipe.requeue_rx = Some(requeue_rx);
                     })
                 }
             };
@@ -1087,41 +1053,29 @@ impl UsbZeroFunctionDevice {
                 };
 
                 if is_configured && mode == TestMode::Loopback {
-                    let Some(EndpointTasks::Loopback { requeue_rx, replenish_tx, .. }) =
-                        pipe.tasks.as_mut()
-                    else {
-                        return Err(Status::BAD_STATE);
-                    };
                     let expected_requeued = {
                         let mut sg = pipe.sg_config.borrow_mut();
                         let in_flight = sg.in_flight_out;
                         new_config.in_flight_out = in_flight;
-                        new_config.requeue_on_cancel = true;
+                        new_config.requeue_on_cancel = in_flight > 0;
                         *sg = new_config;
-                        while requeue_rx.try_recv().is_ok() {}
+                        if let Some(rx) = pipe.requeue_rx.as_mut() {
+                            while rx.try_recv().is_ok() {}
+                        }
                         in_flight
                     };
-                    // Cancel ep_out first and wait for every in-flight OUT request to be
-                    // re-queued under `new_config` before canceling ep_in; suppressing IN-driven
-                    // OUT replenishment while `requeue_on_cancel` is true prevents freed IN slots
-                    // from racing with `ep_out.cancel_all()` or satisfying `requeue_rx` early.
-                    let _ = pipe.ep_out.cancel_all().await;
-                    let mut requeued = 0;
-                    while requeued < expected_requeued {
-                        let Some(n) = requeue_rx.next().await else {
-                            pipe.sg_config.borrow_mut().requeue_on_cancel = false;
-                            return Err(Status::BAD_STATE);
-                        };
-                        requeued += n;
-                    }
                     let _ = pipe.ep_in.cancel_all().await;
-                    pipe.sg_config.borrow_mut().requeue_on_cancel = false;
-                    // Ask the loopback task to drain the canceled IN completions and replenish
-                    // ep_out back to full depth under `new_config` before returning to the host.
-                    let (done_tx, done_rx) = oneshot::channel();
-                    if replenish_tx.unbounded_send(done_tx).is_err() || done_rx.await.is_err() {
-                        return Err(Status::BAD_STATE);
+                    let _ = pipe.ep_out.cancel_all().await;
+                    if let Some(rx) = pipe.requeue_rx.as_mut() {
+                        let mut requeued = 0;
+                        while requeued < expected_requeued {
+                            let Some(n) = rx.next().await else {
+                                break;
+                            };
+                            requeued += n;
+                        }
                     }
+                    pipe.sg_config.borrow_mut().requeue_on_cancel = false;
                 } else {
                     *pipe.sg_config.borrow_mut() = new_config;
                 }
@@ -1362,24 +1316,6 @@ async fn register_vmos(
     register_vmo_infos(ep, vmo_infos).await
 }
 
-async fn register_shared_vmos(
-    ep: &fusb_endpoint::EndpointProxy,
-    base_id: VmoId,
-    source_vmos: &[zx::Vmo],
-) -> Result<Vec<zx::Vmo>, Status> {
-    let mut vmo_infos = Vec::with_capacity(source_vmos.len());
-    for (i, vmo) in source_vmos.iter().enumerate() {
-        let id = base_id.checked_add(i as u64).expect("VMO ID overflow");
-        let dup = vmo.duplicate_handle(zx::Rights::SAME_RIGHTS)?;
-        vmo_infos.push(fusb_endpoint::VmoInfo {
-            id: Some(id.get()),
-            vmo: Some(dup),
-            ..Default::default()
-        });
-    }
-    register_vmo_infos(ep, vmo_infos).await
-}
-
 fn make_request(
     vmo_id: VmoId,
     offset: u64,
@@ -1561,7 +1497,6 @@ impl MappedVmo {
         self.addr as *mut u8
     }
 
-    #[cfg(test)]
     pub fn size(&self) -> usize {
         self.size
     }
@@ -1675,43 +1610,6 @@ fn map_vmos(vmos: Vec<zx::Vmo>, size: u64, flags: zx::VmarFlags) -> Result<Vec<M
         .collect()
 }
 
-enum SharedVmoPool {
-    Unmapped(Vec<zx::Vmo>, u64),
-    Mapped(Vec<MappedVmo>),
-}
-
-impl SharedVmoPool {
-    fn len(&self) -> usize {
-        match self {
-            Self::Unmapped(vmos, _) => vmos.len(),
-            Self::Mapped(mapped) => mapped.len(),
-        }
-    }
-
-    /// Lazily maps the shared VMO pool into the driver's VMAR only when an asymmetric
-    /// scatter-gather layout (`out_regions != in_regions`) requires CPU byte reshaping.
-    /// In normal zero-copy loopback mode, VMOs are never mapped into `usb-zero-function`'s VMAR.
-    fn ensure_mapped(&mut self) -> Result<&[MappedVmo], Status> {
-        if let Self::Unmapped(vmos, vmo_size) = self {
-            let raw_vmos = std::mem::take(vmos);
-            // PERM_WRITE is also required on riscv64 for zx_cache_flush.
-            let mapped = map_vmos(
-                raw_vmos,
-                *vmo_size,
-                zx::VmarFlags::PERM_READ | zx::VmarFlags::PERM_WRITE,
-            )?;
-            *self = Self::Mapped(mapped);
-        }
-        match self {
-            Self::Mapped(mapped) => Ok(mapped),
-            Self::Unmapped(_, _) => unreachable!(),
-        }
-    }
-}
-
-type LoopbackResult =
-    (fasync::Task<()>, mpsc::UnboundedReceiver<usize>, mpsc::UnboundedSender<oneshot::Sender<()>>);
-
 async fn run_loopback(
     ep_in: fusb_endpoint::EndpointProxy,
     ep_out: fusb_endpoint::EndpointProxy,
@@ -1719,50 +1617,59 @@ async fn run_loopback(
     transfer_size: u64,
     sg_config: Rc<RefCell<ScatterGatherConfig>>,
     pipe_type: PipeType,
-) -> Result<LoopbackResult, Status> {
-    let pool_depth = pipe_type.loopback_pool_depth();
+) -> Result<(fasync::Task<()>, fasync::Task<()>, mpsc::UnboundedReceiver<usize>), Status> {
+    let depth = pipe_type.queue_depth();
     let vmo_size = pipe_type.vmo_size();
     if transfer_size > vmo_size {
         return Err(Status::INVALID_ARGS);
     }
-    info!("Starting zero-copy shared-VMO loopback loop ({:?})", pipe_type);
+    info!("Starting loopback loop ({:?})", pipe_type);
 
-    // Allocate `pool_depth` VMOs on `ep_out` and register duplicate handles to those
-    // exact same kernel VMOs on `ep_in` so completed OUT buffers can be queued directly onto
-    // `ep_in` without CPU copies or per-transfer cache maintenance.
-    let shared_vmos = register_vmos(&ep_out, USB_ZERO_OUT_VMO_ID, pool_depth, vmo_size).await?;
+    // Register and map OUT VMOs (PERM_WRITE is required on riscv64 for zx_cache_flush).
+    let vmos_out = register_vmos(&ep_out, USB_ZERO_OUT_VMO_ID, depth, vmo_size).await?;
+    let mapped_out =
+        match map_vmos(vmos_out, vmo_size, zx::VmarFlags::PERM_READ | zx::VmarFlags::PERM_WRITE) {
+            Ok(m) => m,
+            Err(e) => {
+                unregister_vmos(&ep_out, USB_ZERO_OUT_VMO_ID, depth).await;
+                return Err(e);
+            }
+        };
 
-    if let Err(e) = register_shared_vmos(&ep_in, USB_ZERO_IN_VMO_ID, &shared_vmos).await {
-        unregister_vmos(&ep_out, USB_ZERO_OUT_VMO_ID, pool_depth).await;
-        return Err(e);
-    }
-    *registered_vmo_count = pool_depth;
-
-    // Clean and invalidate any dirty CPU cache lines left over from initial kernel page zeroing
-    // once at registration time. Because the CPU never writes to these VMOs in the zero-copy fast
-    // path, no per-transfer cache maintenance is required between OUT DMA and IN DMA.
-    for vmo in &shared_vmos {
-        if let Err(e) = vmo.op_range(zx::VmoOp::CACHE_CLEAN_INVALIDATE, 0, vmo_size) {
-            warn!("VMO cache clean/invalidate failed: {:?}", e);
+    // Register and map IN VMOs
+    let vmos_in = match register_vmos(&ep_in, USB_ZERO_IN_VMO_ID, depth, vmo_size).await {
+        Ok(vmos) => vmos,
+        Err(e) => {
+            unregister_vmos(&ep_out, USB_ZERO_OUT_VMO_ID, depth).await;
+            return Err(e);
         }
-    }
+    };
+    let mapped_in =
+        match map_vmos(vmos_in, vmo_size, zx::VmarFlags::PERM_READ | zx::VmarFlags::PERM_WRITE) {
+            Ok(m) => m,
+            Err(e) => {
+                unregister_vmos(&ep_out, USB_ZERO_OUT_VMO_ID, depth).await;
+                unregister_vmos(&ep_in, USB_ZERO_IN_VMO_ID, depth).await;
+                return Err(e);
+            }
+        };
+    *registered_vmo_count = depth;
 
     let (requeue_tx, requeue_rx) = mpsc::unbounded();
-    let (replenish_tx, replenish_rx) = mpsc::unbounded();
-    let loopback_task = spawn_zero_copy_loopback(
+    let (read_task, write_task) = spawn_loopback_pair(
         ep_in,
         ep_out,
-        SharedVmoPool::Unmapped(shared_vmos, vmo_size),
+        mapped_in,
+        mapped_out,
         USB_ZERO_IN_VMO_ID,
         USB_ZERO_OUT_VMO_ID,
         transfer_size,
         sg_config,
         requeue_tx,
-        replenish_rx,
         pipe_type,
     );
 
-    Ok((loopback_task, requeue_rx, replenish_tx))
+    Ok((read_task, write_task, requeue_rx))
 }
 
 fn make_out_req(
@@ -1778,149 +1685,38 @@ fn make_out_req(
     }
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum SlotState {
-    Free,
-    InFlightOut,
-    InFlightIn,
-}
-
-#[inline]
-fn release_slot_to_free(
-    slot: usize,
-    expected_state: SlotState,
-    free_slots: &mut VecDeque<usize>,
-    slot_states: &mut [SlotState],
-) {
-    if let Some(state) = slot_states.get_mut(slot) {
-        if *state == expected_state {
-            *state = SlotState::Free;
-            free_slots.push_back(slot);
-        } else {
-            warn!(
-                "Ignoring out-of-state completion for loopback slot {} (state={:?}, expected={:?})",
-                slot, *state, expected_state
-            );
+fn flush_out_vmo(mapped: &MappedVmo, sg: &ScatterGatherConfig, buffer_size: u64) {
+    if sg.out_regions.is_empty() {
+        mapped.flush_invalidate_range(0, buffer_size as usize);
+    } else {
+        for r in &sg.out_regions {
+            mapped.flush_invalidate_range(r.offset as usize, r.size as usize);
         }
     }
-}
-
-#[inline]
-fn pop_free_slot(free_slots: &mut VecDeque<usize>, slot_states: &mut [SlotState]) -> Option<usize> {
-    let slot = free_slots.pop_front()?;
-    debug_assert_eq!(slot_states[slot], SlotState::Free);
-    slot_states[slot] = SlotState::InFlightOut;
-    Some(slot)
 }
 
 fn release_in_slot(
     c: &fusb_endpoint::Completion,
     base_in_id: VmoId,
-    pool_depth: usize,
+    count_in: usize,
     free_slots: &mut VecDeque<usize>,
-    slot_states: &mut [SlotState],
     zlp_slots: &mut VecDeque<usize>,
 ) {
     if let Some(vmo_id) = completion_vmo_id(c) {
         if let Some(slot) = vmo_id
             .checked_sub(base_in_id)
             .and_then(|diff| usize::try_from(diff).ok())
-            .filter(|&slot| slot < pool_depth)
+            .filter(|&slot| slot < count_in && !free_slots.contains(&slot))
         {
-            release_slot_to_free(slot, SlotState::InFlightIn, free_slots, slot_states);
+            free_slots.push_back(slot);
         }
-    } else if c.request.as_ref().is_some_and(|r| r.data.as_ref().is_none_or(|d| d.is_empty()))
-        && let Some(slot) = zlp_slots.pop_front()
-    {
-        release_slot_to_free(slot, SlotState::InFlightIn, free_slots, slot_states);
-    }
-}
-
-/// Processes a batch of `ep_in` completions, returning `false` if the endpoint disconnected.
-fn handle_in_completions(
-    completion: Vec<fusb_endpoint::Completion>,
-    base_in_id: VmoId,
-    pool_depth: usize,
-    pipe_type: PipeType,
-    free_slots: &mut VecDeque<usize>,
-    slot_states: &mut [SlotState],
-    zlp_slots: &mut VecDeque<usize>,
-) -> bool {
-    for c in completion {
-        if let Some(status) = c.status {
-            match status {
-                zx::sys::ZX_ERR_IO_NOT_PRESENT => {
-                    warn!(
-                        "Endpoint disconnected (IO_NOT_PRESENT), stopping {:?} loopback",
-                        pipe_type
-                    );
-                    return false;
-                }
-                zx::sys::ZX_OK | zx::sys::ZX_ERR_CANCELED | zx::sys::ZX_ERR_IO_REFUSED => {}
-                err => {
-                    warn!(
-                        "Endpoint {:?} write completed with non-OK status: {:?}",
-                        pipe_type,
-                        Status::err_from_raw(err)
-                    );
-                }
+    } else if c.request.as_ref().is_some_and(|r| r.data.as_ref().is_none_or(|d| d.is_empty())) {
+        if let Some(slot) = zlp_slots.pop_front() {
+            if !free_slots.contains(&slot) {
+                free_slots.push_back(slot);
             }
         }
-        release_in_slot(&c, base_in_id, pool_depth, free_slots, slot_states, zlp_slots);
     }
-    true
-}
-
-/// Queues `direct_requeue_slots` followed by enough slots popped from `free_slots` (unless
-/// `sg.requeue_on_cancel` is active) to bring `sg.in_flight_out` up to `target_out_depth`.
-/// Returns `Ok(requeued)` on success, or `Err(())` if `ep_out.queue_requests` fails.
-fn queue_out_replenishment(
-    ep_out: &fusb_endpoint::EndpointProxy,
-    base_out_id: VmoId,
-    sg: &mut ScatterGatherConfig,
-    buffer_size: u64,
-    pipe_type: PipeType,
-    target_out_depth: usize,
-    direct_requeue_slots: &[usize],
-    free_slots: &mut VecDeque<usize>,
-    slot_states: &mut [SlotState],
-) -> Result<usize, ()> {
-    let free_needed = if sg.requeue_on_cancel {
-        0
-    } else {
-        target_out_depth
-            .saturating_sub(sg.in_flight_out + direct_requeue_slots.len())
-            .min(free_slots.len())
-    };
-    let total = direct_requeue_slots.len() + free_needed;
-    if total == 0 {
-        return Ok(0);
-    }
-
-    let mut out_reqs = Vec::with_capacity(total);
-    for &slot in direct_requeue_slots {
-        out_reqs.push(make_out_req(
-            base_out_id.checked_add(slot as u64).expect("VMO ID overflow"),
-            sg,
-            buffer_size,
-            pipe_type,
-        ));
-    }
-    for _ in 0..free_needed {
-        let Some(slot) = pop_free_slot(free_slots, slot_states) else {
-            break;
-        };
-        out_reqs.push(make_out_req(
-            base_out_id.checked_add(slot as u64).expect("VMO ID overflow"),
-            sg,
-            buffer_size,
-            pipe_type,
-        ));
-    }
-    let requeued = out_reqs.len();
-    queue_requests_batch(ep_out, out_reqs).map_err(|_| ())?;
-    sg.in_flight_out += requeued;
-    Ok(requeued)
 }
 
 fn clamp_sg_regions(
@@ -1987,333 +1783,271 @@ fn compute_in_target_regions(
     clamp_sg_regions(sg.in_regions.iter().copied(), write_len, vmo_size, out);
 }
 
-fn spawn_zero_copy_loopback(
+fn spawn_loopback_pair(
     ep_in: fusb_endpoint::EndpointProxy,
     ep_out: fusb_endpoint::EndpointProxy,
-    mut vmo_pool: SharedVmoPool,
+    mapped_in: Vec<MappedVmo>,
+    mapped_out: Vec<MappedVmo>,
     base_in_id: VmoId,
     base_out_id: VmoId,
     buffer_size: u64,
     sg_config: Rc<RefCell<ScatterGatherConfig>>,
     requeue_tx: mpsc::UnboundedSender<usize>,
-    replenish_rx: mpsc::UnboundedReceiver<oneshot::Sender<()>>,
     pipe_type: PipeType,
-) -> fasync::Task<()> {
-    let pool_depth = vmo_pool.len();
-    let vmo_size = pipe_type.vmo_size();
-    let initial_out_depth = pipe_type.loopback_out_depth().min(pool_depth);
-    let mut out_stream = ep_out.take_event_stream().fuse();
-    let mut in_stream = ep_in.take_event_stream().fuse();
-    let mut replenish_rx = replenish_rx.fuse();
+) -> (fasync::Task<()>, fasync::Task<()>) {
+    let count_out = mapped_out.len();
+    let (mut tx, mut rx) = mpsc::channel::<Vec<u8>>(count_out);
+    let (mut ack_tx, mut ack_rx) = mpsc::channel::<Vec<u8>>(count_out);
 
-    // Queue initial `initial_out_depth` slots (`0..initial_out_depth`) on `ep_out` synchronously
-    // so `in_flight_out` is tracked immediately; reserve the remaining
-    // `pool_depth - initial_out_depth` slots in `free_slots` so completed OUT slots can transition
-    // immediately to `ep_in` without starving `ep_out`.
-    let initial_queued = {
-        let mut initial_sg = sg_config.borrow_mut();
-        let initial_reqs: Vec<_> = (0..initial_out_depth)
-            .map(|slot| {
-                let vmo_id = base_out_id.checked_add(slot as u64).expect("VMO ID overflow");
-                make_out_req(vmo_id, &initial_sg, buffer_size, pipe_type)
-            })
-            .collect();
-        let queued =
-            if queue_requests_batch(&ep_out, initial_reqs).is_ok() { initial_out_depth } else { 0 };
-        initial_sg.in_flight_out = queued;
-        debug!(
-            "loopback_task queued initial {} OUT requests of size {} (pool_depth={})",
-            queued, buffer_size, pool_depth
-        );
-        queued
-    };
+    let ep_out_clone = ep_out.clone();
+    let sg_config_read = sg_config.clone();
+    let mut event_stream = ep_out_clone.take_event_stream();
 
-    fasync::Task::local(async move {
-        if initial_queued == 0 {
-            return;
+    // Queue initial ring of OUT requests synchronously so in_flight_out is
+    // tracked immediately.
+    {
+        let mut initial_sg = sg_config_read.borrow_mut();
+        let mut initial_reqs = Vec::with_capacity(count_out);
+        for (i, mapped) in mapped_out.iter().enumerate() {
+            let vmo_id = base_out_id.checked_add(i as u64).expect("VMO ID overflow");
+            flush_out_vmo(mapped, &initial_sg, buffer_size);
+            initial_reqs.push(make_out_req(vmo_id, &initial_sg, buffer_size, pipe_type));
         }
-        let mut free_slots: VecDeque<usize> = (initial_out_depth..pool_depth).collect();
-        let mut slot_states: Vec<SlotState> =
-            (0..pool_depth)
-                .map(|slot| {
-                    if slot < initial_out_depth { SlotState::InFlightOut } else { SlotState::Free }
-                })
-                .collect();
-        let mut zlp_slots: VecDeque<usize> = VecDeque::new();
-        let mut target_out_depth: usize = initial_out_depth;
-        let mut scratch_buf: Vec<u8> = Vec::new();
+        initial_sg.in_flight_out =
+            if queue_requests_batch(&ep_out_clone, initial_reqs).is_ok() { count_out } else { 0 };
+        debug!("read_task queued initial {} OUT requests of size {}", count_out, buffer_size);
+    }
+
+    let read_task = fasync::Task::local(async move {
+        let mut recycled_bufs: Vec<Vec<u8>> = Vec::with_capacity(count_out);
         let mut out_actual: Vec<ScatterGatherRegion> = Vec::new();
-        let mut in_target: Vec<ScatterGatherRegion> = Vec::new();
-        let mut pending_replenish_ack: Option<oneshot::Sender<()>> = None;
 
-        enum LoopbackEvent {
-            Out(Option<Result<fusb_endpoint::EndpointEvent, fidl::Error>>),
-            In(Option<Result<fusb_endpoint::EndpointEvent, fidl::Error>>),
-            Replenish(oneshot::Sender<()>),
-        }
-
-        loop {
-            let (requeue_on_cancel, mut in_flight_out) = {
-                let sg = sg_config.borrow();
-                (sg.requeue_on_cancel, sg.in_flight_out)
-            };
-            // Only touch `in_stream` once all spare slots in `free_slots` have been consumed
-            // (or `ep_out` needs replenishment, or scatter-gather reconfiguration completed):
-            // drain all accumulated IN completions from the Zircon channel buffer in one burst,
-            // avoiding per-packet `zx_object_wait_async` port registrations on most transfers.
-            // Suppress IN-driven OUT replenishment while `requeue_on_cancel` is active so freed
-            // IN slots never race with `ep_out.cancel_all()`.
-            if !requeue_on_cancel
-                && (pending_replenish_ack.is_some()
-                    || free_slots.is_empty()
-                    || in_flight_out < target_out_depth)
-            {
-                while let Some(in_ev) = in_stream.next().now_or_never() {
-                    match in_ev {
-                        Some(Ok(fusb_endpoint::EndpointEvent::OnCompletion { completion })) => {
-                            if !handle_in_completions(
-                                completion,
-                                base_in_id,
-                                pool_depth,
-                                pipe_type,
-                                &mut free_slots,
-                                &mut slot_states,
-                                &mut zlp_slots,
-                            ) {
-                                return;
-                            }
-                        }
-                        Some(Err(_)) | None => return,
+        while let Ok(Some(event)) = event_stream.try_next().await {
+            match event {
+                fusb_endpoint::EndpointEvent::OnCompletion { completion } => {
+                    // Harvest any recycled buffers from write_task without blocking
+                    while let Ok(buf) = ack_rx.try_recv() {
+                        recycled_bufs.push(buf);
                     }
-                }
 
-                if !free_slots.is_empty() && in_flight_out < target_out_depth {
-                    let mut sg_guard = sg_config.borrow_mut();
-                    if queue_out_replenishment(
-                        &ep_out,
-                        base_out_id,
-                        &mut sg_guard,
-                        buffer_size,
-                        pipe_type,
-                        target_out_depth,
-                        &[],
-                        &mut free_slots,
-                        &mut slot_states,
-                    )
-                    .is_err()
-                    {
-                        return;
-                    }
-                    in_flight_out = sg_guard.in_flight_out;
-                }
-
-                if let Some(ack) = pending_replenish_ack.take() {
-                    let _ = ack.send(());
-                }
-            }
-
-            let next_event = if requeue_on_cancel
-                || (!free_slots.is_empty() && in_flight_out >= target_out_depth)
-            {
-                futures::select! {
-                    out_ev = out_stream.next() => LoopbackEvent::Out(out_ev),
-                    ack = replenish_rx.select_next_some() => LoopbackEvent::Replenish(ack),
-                }
-            } else {
-                futures::select! {
-                    out_ev = out_stream.next() => LoopbackEvent::Out(out_ev),
-                    in_ev = in_stream.next() => LoopbackEvent::In(in_ev),
-                    ack = replenish_rx.select_next_some() => LoopbackEvent::Replenish(ack),
-                }
-            };
-
-            match next_event {
-                LoopbackEvent::Out(out_event) => {
-                    let Some(Ok(fusb_endpoint::EndpointEvent::OnCompletion { completion })) =
-                        out_event
-                    else {
-                        return;
-                    };
-
-                    let mut out_completed = 0usize;
-                    let mut in_reqs: Vec<fusb_request::Request> =
-                        Vec::with_capacity(completion.len());
-                    let mut direct_requeue_slots: Vec<usize> = Vec::new();
-                    let mut canceled_slots: Vec<usize> = Vec::new();
-
-                    let mut sg_guard = sg_config.borrow_mut();
+                    let completed_count = completion.len();
+                    let mut requeue_slots = Vec::with_capacity(completed_count);
+                    let mut canceled_slots = Vec::new();
                     for c in completion {
-                        if c.status == Some(zx::sys::ZX_ERR_IO_NOT_PRESENT) {
-                            warn!(
-                                "Endpoint disconnected (IO_NOT_PRESENT), stopping {:?} loopback",
-                                pipe_type
-                            );
-                            return;
-                        }
-                        let Some(slot) = completion_vmo_id(&c).and_then(|id| {
+                        let vmo_slot = completion_vmo_id(&c).and_then(|id| {
                             id.checked_sub(base_out_id)
                                 .and_then(|diff| usize::try_from(diff).ok())
-                                .filter(|&slot| slot < pool_depth)
-                        }) else {
-                            out_completed += 1;
-                            if c.status.is_none_or(|s| s == zx::sys::ZX_OK) {
-                                warn!("Malformed OUT completion request data: missing VmoId");
-                            }
-                            continue;
-                        };
-                        if slot_states[slot] != SlotState::InFlightOut {
-                            warn!(
-                                "Ignoring out-of-state OUT completion for loopback slot {} (state={:?})",
-                                slot, slot_states[slot]
-                            );
-                            continue;
-                        }
-                        out_completed += 1;
-
+                                .filter(|&idx| idx < mapped_out.len())
+                                .map(|idx| (id, idx))
+                        });
                         if let Some(status) = c.status {
                             match status {
                                 zx::sys::ZX_ERR_IO_REFUSED => {
-                                    direct_requeue_slots.push(slot);
+                                    // Endpoint halted or transfer aborted; re-queue buffer to
+                                    // preserve ring depth without forwarding stale/partial data.
+                                    if let Some(slot) = vmo_slot {
+                                        requeue_slots.push(slot);
+                                    }
                                     continue;
                                 }
                                 zx::sys::ZX_ERR_CANCELED => {
-                                    canceled_slots.push(slot);
+                                    if let Some(slot) = vmo_slot {
+                                        canceled_slots.push(slot);
+                                    }
                                     continue;
+                                }
+                                zx::sys::ZX_ERR_IO_NOT_PRESENT => {
+                                    warn!(
+                                        "Endpoint disconnected (IO_NOT_PRESENT), stopping {:?} loopback read",
+                                        pipe_type
+                                    );
+                                    return;
                                 }
                                 zx::sys::ZX_OK => {}
                                 err => {
                                     warn!(
-                                        "Endpoint {:?} read completed with non-OK status: {:?}",
-                                        pipe_type,
+                                        "Endpoint read completed with non-OK status: {:?}",
                                         Status::err_from_raw(err)
                                     );
-                                    direct_requeue_slots.push(slot);
+                                    if let Some(slot) = vmo_slot {
+                                        requeue_slots.push(slot);
+                                    }
                                     continue;
                                 }
                             }
                         }
 
-                        if sg_guard.requeue_on_cancel {
-                            // Scatter-gather reconfiguration is flushing in-flight OUT requests:
-                            // re-queue this slot directly onto ep_out under the new config instead
-                            // of forwarding stale pre-reconfiguration data onto ep_in.
-                            direct_requeue_slots.push(slot);
-                            continue;
-                        }
+                        if let Some((id, idx)) = vmo_slot {
+                            let mut buf = recycled_bufs
+                                .pop()
+                                .unwrap_or_else(|| Vec::with_capacity(buffer_size as usize));
+                            buf.clear();
 
-                        let in_vmo_id =
-                            base_in_id.checked_add(slot as u64).expect("VMO ID overflow");
-                        let actual_bytes = c.transfer_size.unwrap_or(0);
-                        slot_states[slot] = SlotState::InFlightIn;
-
-                        compute_out_actual_regions(&c, actual_bytes, vmo_size, &mut out_actual);
-                        let payload_len: u64 = out_actual.iter().map(|r| r.size).sum();
-                        compute_in_target_regions(&sg_guard, payload_len, vmo_size, &mut in_target);
-                        if out_actual != in_target {
-                            // Asymmetric scatter-gather layout: lazily map the shared VMO
-                            // pool and reshape `out_actual` -> `in_target` within `slot`.
-                            let mapped_pool = match vmo_pool.ensure_mapped() {
-                                Ok(m) => m,
-                                Err(e) => {
-                                    error!(
-                                        "Failed to lazily map shared VMO pool for SG reshape: {:?}",
-                                        e
-                                    );
-                                    return;
-                                }
-                            };
-                            let mapped = &mapped_pool[slot];
-                            scratch_buf.clear();
-                            scratch_buf.reserve(payload_len as usize);
+                            compute_out_actual_regions(
+                                &c,
+                                c.transfer_size.unwrap_or(0),
+                                mapped_out[idx].size() as u64,
+                                &mut out_actual,
+                            );
                             for r in &out_actual {
-                                mapped.read_slice(
+                                mapped_out[idx].read_slice(
                                     r.offset as usize,
                                     r.size as usize,
-                                    &mut scratch_buf,
+                                    &mut buf,
                                 );
                             }
-                            let mut copied = 0usize;
-                            for r in &in_target {
-                                let chunk = r.size as usize;
-                                mapped.write_slice(
-                                    r.offset as usize,
-                                    &scratch_buf[copied..copied + chunk],
-                                );
-                                copied += chunk;
+
+                            // Exert backpressure if write_task is busy: awaits when tx channel is full
+                            if tx.send(buf).await.is_err() {
+                                return;
+                            }
+                            requeue_slots.push((id, idx));
+                        }
+                    }
+                    {
+                        let mut sg = sg_config_read.borrow_mut();
+                        sg.in_flight_out = sg.in_flight_out.saturating_sub(completed_count);
+                        if sg.requeue_on_cancel {
+                            requeue_slots.extend(canceled_slots);
+                        }
+                        let mut re_reqs = Vec::with_capacity(requeue_slots.len());
+                        for (id, idx) in requeue_slots {
+                            flush_out_vmo(&mapped_out[idx], &sg, buffer_size);
+                            re_reqs.push(make_out_req(id, &sg, buffer_size, pipe_type));
+                        }
+                        let requeued = re_reqs.len();
+                        if requeued > 0 && queue_requests_batch(&ep_out_clone, re_reqs).is_ok() {
+                            sg.in_flight_out += requeued;
+                            if sg.requeue_on_cancel {
+                                let _ = requeue_tx.unbounded_send(requeued);
                             }
                         }
-                        if in_target.is_empty() {
-                            zlp_slots.push_back(slot);
-                        }
-                        in_reqs.push(make_sg_request(
-                            in_vmo_id,
-                            &in_target,
-                            sg_guard.in_short_zlp,
-                            pipe_type,
-                        ));
                     }
-
-                    if !in_reqs.is_empty() && queue_requests_batch(&ep_in, in_reqs).is_err() {
-                        return;
-                    }
-
-                    sg_guard.in_flight_out = sg_guard.in_flight_out.saturating_sub(out_completed);
-                    if sg_guard.requeue_on_cancel {
-                        direct_requeue_slots.extend(canceled_slots);
-                    } else {
-                        target_out_depth = target_out_depth.saturating_sub(canceled_slots.len());
-                        for slot in canceled_slots {
-                            release_slot_to_free(
-                                slot,
-                                SlotState::InFlightOut,
-                                &mut free_slots,
-                                &mut slot_states,
-                            );
-                        }
-                    }
-
-                    let Ok(requeued) = queue_out_replenishment(
-                        &ep_out,
-                        base_out_id,
-                        &mut sg_guard,
-                        buffer_size,
-                        pipe_type,
-                        target_out_depth,
-                        &direct_requeue_slots,
-                        &mut free_slots,
-                        &mut slot_states,
-                    ) else {
-                        return;
-                    };
-                    if requeued > 0 && sg_guard.requeue_on_cancel {
-                        let _ = requeue_tx.unbounded_send(requeued);
-                    }
-                }
-                LoopbackEvent::In(in_event) => {
-                    let Some(Ok(fusb_endpoint::EndpointEvent::OnCompletion { completion })) =
-                        in_event
-                    else {
-                        return;
-                    };
-
-                    if !handle_in_completions(
-                        completion,
-                        base_in_id,
-                        pool_depth,
-                        pipe_type,
-                        &mut free_slots,
-                        &mut slot_states,
-                        &mut zlp_slots,
-                    ) {
-                        return;
-                    }
-                }
-                LoopbackEvent::Replenish(ack) => {
-                    pending_replenish_ack = Some(ack);
                 }
             }
         }
-    })
+    });
+
+    let ep_in_clone = ep_in.clone();
+    let count_in = mapped_in.len();
+    let sg_config_write = sg_config;
+    let write_task = fasync::Task::local(async move {
+        let mut event_stream = ep_in_clone.take_event_stream();
+        let mut free_slots: VecDeque<usize> = (0..count_in).collect();
+        let mut zlp_slots: VecDeque<usize> = VecDeque::new();
+        let mut in_target: Vec<ScatterGatherRegion> = Vec::new();
+
+        enum Action {
+            Data(Option<Vec<u8>>),
+            Event(Option<Result<fusb_endpoint::EndpointEvent, fidl::Error>>),
+        }
+
+        loop {
+            let action = if free_slots.is_empty() {
+                Action::Event(event_stream.next().await)
+            } else {
+                futures::select! {
+                    data = rx.next() => Action::Data(data),
+                    event = event_stream.next() => Action::Event(event),
+                }
+            };
+
+            match action {
+                Action::Data(Some(mut data)) => {
+                    let slot = free_slots.pop_front().expect("free_slots not empty");
+                    let mapped = &mapped_in[slot];
+                    let vmo_id = base_in_id.checked_add(slot as u64).expect("VMO ID overflow");
+                    let sg = sg_config_write.borrow();
+
+                    let is_zlp = data.is_empty();
+                    let req = if is_zlp {
+                        zlp_slots.push_back(slot);
+                        make_sg_request(vmo_id, &[], sg.in_short_zlp, pipe_type)
+                    } else {
+                        compute_in_target_regions(
+                            &sg,
+                            data.len() as u64,
+                            mapped.size() as u64,
+                            &mut in_target,
+                        );
+                        let mut copied = 0usize;
+                        for r in &in_target {
+                            let chunk = r.size as usize;
+                            mapped.write_slice(r.offset as usize, &data[copied..copied + chunk]);
+                            copied += chunk;
+                        }
+                        make_sg_request(vmo_id, &in_target, sg.in_short_zlp, pipe_type)
+                    };
+
+                    // Recycle data buffer back to read_task
+                    data.clear();
+                    let _ = ack_tx.try_send(data);
+
+                    match queue_requests_batch(&ep_in_clone, vec![req]) {
+                        Ok(()) => {}
+                        Err(e) => {
+                            error!("Failed to queue request on ep_in: {:?}", e);
+                            if is_zlp {
+                                let _ = zlp_slots.pop_back();
+                            }
+                            free_slots.push_front(slot);
+                            return;
+                        }
+                    }
+                }
+                Action::Data(None) => {
+                    while free_slots.len() < count_in {
+                        if let Some(Ok(fusb_endpoint::EndpointEvent::OnCompletion { completion })) =
+                            event_stream.next().await
+                        {
+                            for c in completion {
+                                release_in_slot(
+                                    &c,
+                                    base_in_id,
+                                    count_in,
+                                    &mut free_slots,
+                                    &mut zlp_slots,
+                                );
+                            }
+                        } else {
+                            return;
+                        }
+                    }
+                    return;
+                }
+                Action::Event(Some(Ok(fusb_endpoint::EndpointEvent::OnCompletion {
+                    completion,
+                }))) => {
+                    for c in completion {
+                        if let Some(status) = c.status {
+                            match status {
+                                zx::sys::ZX_ERR_IO_NOT_PRESENT => {
+                                    warn!(
+                                        "Endpoint disconnected (IO_NOT_PRESENT), stopping {:?} loopback write",
+                                        pipe_type
+                                    );
+                                    return;
+                                }
+                                zx::sys::ZX_OK
+                                | zx::sys::ZX_ERR_CANCELED
+                                | zx::sys::ZX_ERR_IO_REFUSED => {}
+                                err => {
+                                    warn!(
+                                        "Endpoint write completed with non-OK status: {:?}",
+                                        Status::err_from_raw(err)
+                                    );
+                                }
+                            }
+                        }
+                        release_in_slot(&c, base_in_id, count_in, &mut free_slots, &mut zlp_slots);
+                    }
+                }
+                Action::Event(Some(Err(_))) | Action::Event(None) => return,
+            }
+        }
+    });
+
+    (read_task, write_task)
 }
 
 #[cfg(test)]
