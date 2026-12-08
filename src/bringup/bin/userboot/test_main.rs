@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 use anyhow::{Error, anyhow};
-use bootfs::get_bootfs_vmo;
+use bootfs::{ZbiItemIterator, get_bootfs_vmo};
 use cmdline::{ProgramInfo, parse_cmdline};
 use fidl_next::fuchsia::create_channel;
 use fidl_next_fuchsia_boot as fuchsia_boot;
@@ -14,6 +14,7 @@ use process_builder::StartupHandle;
 use program::{SystemHandles, launch_program};
 use std::fmt::Write as _;
 use userboot::{Log, take_system_handles};
+use zbi::ZbiType;
 use zx::sys::{ZX_SYSTEM_POWERCTL_SHUTDOWN, zx_system_powerctl};
 use zx::{Rights, Signals, Vmo};
 
@@ -58,10 +59,11 @@ fn parse_option(key: &str, value: &str, opts: &mut Options) -> bool {
 
 fn get_options(zbi_vmo: &Vmo, log: &mut Log) -> Result<Options, Error> {
     let mut options = Options::default();
-    for item in &zbitl::View::new(zbi_vmo) {
+    for item in ZbiItemIterator::new(zbi_vmo)? {
         let item = item?;
-        if item.header.r#type == zbi::Type::CMDLINE {
-            let payload = zbi_vmo.read_to_vec::<u8>(item.payload, item.header.length.into())?;
+        if item.header.type_ == ZbiType::CmdLine as u32 {
+            let payload =
+                zbi_vmo.read_to_vec::<u8>(item.payload_offset, item.header.length.into())?;
             if let Ok(cmdline) = str::from_utf8(&payload) {
                 writeln!(log, "CMDLINE {}", cmdline)?;
                 parse_cmdline(cmdline, log, &mut options, parse_option)?;

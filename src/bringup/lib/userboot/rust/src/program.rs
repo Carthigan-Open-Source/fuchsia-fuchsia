@@ -7,6 +7,9 @@ use elf_parse::{Elf64Headers, SegmentType};
 use fidl_next::{Request, Responder, ServerDispatcher, ServerEnd};
 use fidl_next_fuchsia_boot::UserbootPostBootHandlesRequest;
 use fidl_next_fuchsia_ldsvc as fuchsia_ldsvc;
+use fuchsia_bootfs::{
+    BootfsParser, ZeroCopyBootfsEntry, zbi_bootfs_is_aligned, zbi_bootfs_page_align,
+};
 use fuchsia_ldsvc::loader::{Clone, Config, LoadObject};
 use fuchsia_ldsvc::{Loader, LoaderLoadObjectResponse, LoaderServerHandler};
 use fuchsia_runtime::{HandleInfo, HandleType};
@@ -15,16 +18,12 @@ use process_builder::{Message, MessageContents, StartupHandle, compute_initial_s
 use std::ffi::CString;
 use std::fmt::Write as _;
 use std::str;
-use zbitl::items::{BOOTFS_PAGE_SIZE, Bootfs, BootfsDir, BootfsFile};
 use zx::sys::{ZX_RSRC_SYSTEM_POWER_BASE, ZX_RSRC_SYSTEM_VMEX_BASE};
 use zx::{
     Channel, DebugLog, Job, Name, NullableHandle, ObjectType, Process, ProcessOptions, Resource,
     ResourceKind, Rights, Socket, Status, Vmar, VmarFlags, Vmo, VmoChildOptions,
 };
 use zx_libc::sanitizer::Log;
-
-/// The storage through which the BOOTFS VMO is accessed.
-type BootfsStorage = zbitl::MapOwnedVmo<'static>;
 
 // Defined locally here rather than imported from `fdio_sys` because userboot runs before the
 // FDIO/POSIX environment exists and does not depend on the fdio crate.
@@ -269,41 +268,43 @@ fn reserve_low_address_space(root_vmar: &Vmar) -> Result<Vmar, Error> {
 /// `bootfs_vmo` remains intact for subsequent program launches.
 fn create_bootfs_file_vmo(
     bootfs_vmo: &Vmo,
-    file: &BootfsFile<'_, BootfsStorage>,
+    offset: u64,
+    size: u64,
     vmex_resource: &Resource,
     name: &Name,
     bootfs_entries: Option<&mut Vec<(u32, Vmo)>>,
 ) -> Result<Vmo, Error> {
-    let (offset, size) = (file.offset, file.size);
     if let Some(entries) = bootfs_entries {
-        if let Some((_, existing_vmo)) = entries.iter().find(|(off, _)| *off == offset) {
+        let offset_u32 = u32::try_from(offset)?;
+        if !zbi_bootfs_is_aligned(offset_u32) {
+            bail!("BOOTFS entry at offset {:#x} is not page-aligned", offset_u32);
+        }
+        if let Some((_, existing_vmo)) = entries.iter().find(|(off, _)| *off == offset_u32) {
             return Ok(existing_vmo.duplicate_handle(Rights::SAME_RIGHTS)?);
         }
-        // BOOTFS iteration has already validated that `offset` is page-aligned and that the
-        // page-aligned extent of the file lies within the VMO.
-        let aligned_size = size.next_multiple_of(BOOTFS_PAGE_SIZE);
-        let vmo = Vmo::create(size.into())?;
+        let aligned_size = u64::from(zbi_bootfs_page_align(u32::try_from(size)?));
+        let vmo = Vmo::create(size)?;
         if aligned_size > 0 {
             vmo.transfer_data(
                 zx::TransferDataOptions::empty(),
                 0,
-                aligned_size.into(),
+                aligned_size,
                 bootfs_vmo,
-                offset.into(),
+                offset,
             )?;
         }
         vmo.set_name(name)?;
         let vmo = vmo
             .replace_handle(Rights::VMO_DEFAULT - Rights::WRITE)?
             .replace_as_executable(vmex_resource)?;
-        entries.push((offset, vmo.duplicate_handle(Rights::SAME_RIGHTS)?));
+        entries.push((offset_u32, vmo.duplicate_handle(Rights::SAME_RIGHTS)?));
         Ok(vmo)
     } else {
         let vmo = bootfs_vmo
             .create_child(
                 VmoChildOptions::SNAPSHOT_AT_LEAST_ON_WRITE | VmoChildOptions::NO_WRITE,
-                offset.into(),
-                size.into(),
+                offset,
+                size,
             )?
             .replace_as_executable(vmex_resource)?;
         vmo.set_name(name)?;
@@ -313,12 +314,12 @@ fn create_bootfs_file_vmo(
 
 /// Finds a BOOTFS entry whose path equals `parts` joined by `'/'` (or ends with `'/'` followed by
 /// `parts` joined by `'/'` when nested under a `userboot.root` prefix).
-fn find_bootfs_entry<'dir>(
-    bootfs: &'dir BootfsDir<'_, BootfsStorage>,
+fn find_bootfs_entry<'a>(
+    bootfs_parser: &'a BootfsParser,
     parts: &[&str],
-) -> Result<Option<BootfsFile<'dir, BootfsStorage>>, Error> {
-    find_bootfs_file(bootfs, |file| {
-        let mut rest = file.name;
+) -> Option<ZeroCopyBootfsEntry<'a>> {
+    bootfs_parser.zero_copy_iter().filter_map(Result::ok).find(|e| {
+        let mut rest = e.name;
         for (i, &part) in parts.iter().rev().enumerate() {
             if i > 0 {
                 let Some(r) = rest.strip_suffix('/') else {
@@ -333,21 +334,6 @@ fn find_bootfs_entry<'dir>(
         }
         rest.is_empty() || rest.ends_with('/')
     })
-}
-
-/// Finds the first BOOTFS entry satisfying `predicate`, failing on any error encountered while
-/// iterating the directory.
-fn find_bootfs_file<'dir>(
-    bootfs: &'dir BootfsDir<'_, BootfsStorage>,
-    predicate: impl Fn(&BootfsFile<'dir, BootfsStorage>) -> bool,
-) -> Result<Option<BootfsFile<'dir, BootfsStorage>>, Error> {
-    for file in bootfs {
-        let file = file?;
-        if predicate(&file) {
-            return Ok(Some(file));
-        }
-    }
-    Ok(None)
 }
 
 /// Loads and executes the target binary (and its ELF interpreter if dynamically linked)
@@ -380,22 +366,18 @@ pub async fn launch_program(
     let reserved_vmar = reserve_low_address_space(&child_vmar)?;
     let child_thread = child_process.create_thread(program_name.as_bytes())?;
 
-    // SAFETY: userboot holds the only handle to the BOOTFS VMO. The only
-    // mapping ever live from this storage is of the directory (held by
-    // `root` below); the VMO is otherwise only read, and the one mutation,
-    // `zx_vmo_transfer_data` in `create_bootfs_file_vmo`, moves page-aligned
-    // file data, which is disjoint from the directory's pages.
-    let bootfs = Bootfs::new(unsafe { zbitl::MapOwnedVmo::new(bootfs_vmo) })?;
-    // SAFETY: as above.
-    let bootfs_vmo = unsafe { bootfs.storage().vmo() };
-    let root = bootfs.root()?;
+    let bootfs_parser = BootfsParser::create_from_vmo(&bootfs_vmo)?;
 
-    let entry = find_bootfs_file(&root, |file| file.name == target_path)?
+    let entry = bootfs_parser
+        .zero_copy_iter()
+        .filter_map(Result::ok)
+        .find(|e| e.name == target_path)
         .ok_or_else(|| anyhow!("Program '{}' not found in bootfs", target_path))?;
 
     let program_vmo = create_bootfs_file_vmo(
-        bootfs_vmo,
-        &entry,
+        &bootfs_vmo,
+        entry.offset,
+        entry.size,
         &vmex_resource,
         &Name::new_lossy(program_name),
         bootfs_entries.as_deref_mut(),
@@ -415,12 +397,13 @@ pub async fn launch_program(
             str::from_utf8(&interp_bytes)?.trim_end_matches('\0').trim_start_matches('/');
         let interp_name = interp_str.strip_prefix("lib/").unwrap_or(interp_str);
 
-        let interp_entry = find_bootfs_entry(&root, &["lib", interp_name])?
+        let interp_entry = find_bootfs_entry(&bootfs_parser, &["lib", interp_name])
             .ok_or_else(|| anyhow!("Interpreter 'lib/{interp_name}' not found in bootfs"))?;
 
         let interp_vmo = create_bootfs_file_vmo(
-            bootfs_vmo,
-            &interp_entry,
+            &bootfs_vmo,
+            interp_entry.offset,
+            interp_entry.size,
             &vmex_resource,
             &Name::new_lossy(interp_entry.name),
             bootfs_entries.as_deref_mut(),
@@ -552,8 +535,13 @@ pub async fn launch_program(
 
     if let Some(ldsvc_server) = loader_server {
         writeln!(log, "Serving loader service for child process...")?;
-        let server =
-            UserbootLoaderServer::new(&root, bootfs_vmo, vmex_resource, bootfs_entries, log);
+        let server = UserbootLoaderServer::new(
+            bootfs_parser,
+            bootfs_vmo,
+            vmex_resource,
+            bootfs_entries,
+            log,
+        );
         let _ = ServerDispatcher::new(ServerEnd::<Loader, Channel>::from_untyped(ldsvc_server))
             .run(server)
             .await;
@@ -563,11 +551,11 @@ pub async fn launch_program(
 }
 
 /// Serves `fuchsia.ldsvc.Loader` for dynamic library loading during early boot.
-struct UserbootLoaderServer<'a, 'bootfs> {
-    /// The root BOOTFS directory, used to locate dynamic libraries.
-    bootfs: &'a BootfsDir<'bootfs, BootfsStorage>,
+struct UserbootLoaderServer<'a> {
+    /// Bootfs parser used to locate dynamic libraries in the BOOTFS image.
+    bootfs_parser: BootfsParser,
     /// VMO handle containing the BOOTFS filesystem image.
-    bootfs_vmo: &'a Vmo,
+    bootfs_vmo: Vmo,
     /// System VMEX resource handle required to mark dynamic library VMOs as executable.
     vmex_resource: Resource,
     /// Optional vector for collected BOOTFS file VMO entries loaded via loader service.
@@ -580,16 +568,16 @@ struct UserbootLoaderServer<'a, 'bootfs> {
     exclusive: bool,
 }
 
-impl<'a, 'bootfs> UserbootLoaderServer<'a, 'bootfs> {
+impl<'a> UserbootLoaderServer<'a> {
     fn new(
-        bootfs: &'a BootfsDir<'bootfs, BootfsStorage>,
-        bootfs_vmo: &'a Vmo,
+        bootfs_parser: BootfsParser,
+        bootfs_vmo: Vmo,
         vmex_resource: Resource,
         entries: Option<&'a mut Vec<(u32, Vmo)>>,
         log: &'a mut Log,
     ) -> Self {
         Self {
-            bootfs,
+            bootfs_parser,
             bootfs_vmo,
             vmex_resource,
             entries,
@@ -598,50 +586,9 @@ impl<'a, 'bootfs> UserbootLoaderServer<'a, 'bootfs> {
             exclusive: false,
         }
     }
-
-    /// Looks up `name` under `lib/` (and the configured subdirectory) and
-    /// creates a VMO for it, logging and returning `None` on failure.
-    fn load_bootfs_object(&mut self, name: &str) -> Option<Vmo> {
-        match self.find_bootfs_object(name) {
-            Ok(Some(entry)) => match create_bootfs_file_vmo(
-                self.bootfs_vmo,
-                &entry,
-                &self.vmex_resource,
-                &Name::new_lossy(name),
-                self.entries.as_deref_mut(),
-            ) {
-                Ok(vmo) => Some(vmo),
-                Err(e) => {
-                    let _ = writeln!(self.log, "Failed to load object '{name}': {e:?}");
-                    None
-                }
-            },
-            Ok(None) => None,
-            Err(e) => {
-                let _ = writeln!(self.log, "Failed to look up object '{name}': {e:?}");
-                None
-            }
-        }
-    }
-
-    /// Looks up `name` under `lib/<subdir>/`, then `lib/` unless exclusive.
-    fn find_bootfs_object(
-        &self,
-        name: &str,
-    ) -> Result<Option<BootfsFile<'a, BootfsStorage>>, Error> {
-        if !self.subdir.is_empty()
-            && let Some(entry) = find_bootfs_entry(self.bootfs, &["lib", &self.subdir, name])?
-        {
-            return Ok(Some(entry));
-        }
-        if !self.exclusive || self.subdir.is_empty() {
-            return find_bootfs_entry(self.bootfs, &["lib", name]);
-        }
-        Ok(None)
-    }
 }
 
-impl LoaderServerHandler<Channel> for UserbootLoaderServer<'_, '_> {
+impl LoaderServerHandler<Channel> for UserbootLoaderServer<'_> {
     /// Called when the loader client sends `Done`.
     async fn done(&mut self) {}
 
@@ -651,7 +598,32 @@ impl LoaderServerHandler<Channel> for UserbootLoaderServer<'_, '_> {
         request: Request<LoadObject, Channel>,
         responder: Responder<LoadObject, Channel>,
     ) {
-        let lib_vmo = self.load_bootfs_object(&request.payload().object_name);
+        let name = &request.payload().object_name;
+        let mut found = None;
+        if !self.subdir.is_empty() {
+            found = find_bootfs_entry(&self.bootfs_parser, &["lib", &self.subdir, name]);
+        }
+        if found.is_none() && (!self.exclusive || self.subdir.is_empty()) {
+            found = find_bootfs_entry(&self.bootfs_parser, &["lib", name]);
+        }
+
+        let lib_vmo = found.as_ref().and_then(|entry| {
+            match create_bootfs_file_vmo(
+                &self.bootfs_vmo,
+                entry.offset,
+                entry.size,
+                &self.vmex_resource,
+                &Name::new_lossy(name),
+                self.entries.as_deref_mut(),
+            ) {
+                Ok(vmo) => Some(vmo),
+                Err(e) => {
+                    let _ = writeln!(self.log, "Failed to load object '{name}': {e:?}");
+                    None
+                }
+            }
+        });
+
         let (rv, object) = lib_vmo.map_or((Err(Status::NOT_FOUND), None), |v| (Ok(()), Some(v)));
         let _ = responder.respond(LoaderLoadObjectResponse { rv, object }).await;
     }
@@ -687,12 +659,12 @@ mod tests {
         ElfVersion, NATIVE_ENCODING, SegmentFlags,
     };
     use fidl_fuchsia_kernel::{PowerResourceMarker, VmexResourceMarker};
+    use fuchsia_bootfs::bootfs::ZBI_BOOTFS_MAGIC;
     use fuchsia_component::client::connect_to_protocol;
     use fuchsia_runtime::{job_default, take_startup_handle};
     use std::mem::size_of;
     use std::sync::LazyLock;
-    use zbitl::items::BOOTFS_MAGIC;
-    use zerocopy::IntoBytes as _;
+    use zerocopy::IntoBytes;
 
     static VDSO_VMO: LazyLock<Vmo> = LazyLock::new(|| {
         take_startup_handle(HandleInfo::new(HandleType::VdsoVmo, 0))
@@ -741,7 +713,7 @@ mod tests {
         let mut vmo_bytes = vec![0u8; data_start_offset as usize];
 
         // Write header
-        vmo_bytes[0..4].copy_from_slice(&BOOTFS_MAGIC.to_le_bytes());
+        vmo_bytes[0..4].copy_from_slice(&ZBI_BOOTFS_MAGIC.to_le_bytes());
         vmo_bytes[4..8].copy_from_slice(&total_dirsize.to_le_bytes());
 
         let mut current_dir_off = 16usize;
@@ -774,9 +746,6 @@ mod tests {
             let page_aligned_data_len = ((data.len() + 4095) & !4095) as u64;
             current_data_off += page_aligned_data_len.max(4096);
         }
-        // Pad the final file out to its page-aligned extent, as the format
-        // requires.
-        vmo_bytes.resize(current_data_off as usize, 0);
 
         let vmo = Vmo::create(vmo_bytes.len() as u64).unwrap();
         vmo.write(&vmo_bytes, 0).unwrap();
@@ -1090,28 +1059,25 @@ mod tests {
             ("zbi-test/lib/asan/libfoo.so", b"prefixed_asan"),
             ("zbi-test/lib/libbar.so", b"prefixed_lib"),
         ]);
-        // SAFETY: the VMO is private to this test and only read.
-        let bootfs = Bootfs::new(unsafe { zbitl::MapOwnedVmo::new(bootfs) }).unwrap();
-        let root = bootfs.root().unwrap();
-        let find = |parts: &[&str]| find_bootfs_entry(&root, parts).unwrap();
+        let parser = BootfsParser::create_from_vmo(&bootfs).unwrap();
 
         // Exact matches at root of bootfs.
-        let entry = find(&["lib", "ld.so.1"]).unwrap();
+        let entry = find_bootfs_entry(&parser, &["lib", "ld.so.1"]).unwrap();
         assert_eq!(entry.name, "lib/ld.so.1");
 
-        let entry = find(&["lib", "asan", "libc.so"]).unwrap();
+        let entry = find_bootfs_entry(&parser, &["lib", "asan", "libc.so"]).unwrap();
         assert_eq!(entry.name, "lib/asan/libc.so");
 
         // Suffix matches under a prefix directory.
-        let entry = find(&["lib", "asan", "libfoo.so"]).unwrap();
+        let entry = find_bootfs_entry(&parser, &["lib", "asan", "libfoo.so"]).unwrap();
         assert_eq!(entry.name, "zbi-test/lib/asan/libfoo.so");
 
-        let entry = find(&["lib", "libbar.so"]).unwrap();
+        let entry = find_bootfs_entry(&parser, &["lib", "libbar.so"]).unwrap();
         assert_eq!(entry.name, "zbi-test/lib/libbar.so");
 
         // Non-matches: partial component prefix or missing directory component.
-        assert!(find(&["lib", "foo.so"]).is_none());
-        assert!(find(&["lib", "other", "libc.so"]).is_none());
-        assert!(find(&["other", "ld.so.1"]).is_none());
+        assert!(find_bootfs_entry(&parser, &["lib", "foo.so"]).is_none());
+        assert!(find_bootfs_entry(&parser, &["lib", "other", "libc.so"]).is_none());
+        assert!(find_bootfs_entry(&parser, &["other", "ld.so.1"]).is_none());
     }
 }

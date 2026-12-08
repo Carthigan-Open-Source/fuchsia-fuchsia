@@ -54,7 +54,7 @@ rustc_library("program") {
     "//src/lib/fidl/rust_next/fidl_next",
     "//src/lib/fuchsia-runtime",
     "//src/lib/process_builder",
-    "//src/lib/zbitl:zbitl-rs",
+    "//src/sys/lib/fuchsia-bootfs",
     "//third_party/rust_crates:anyhow",
   ]
   test_deps = [
@@ -78,17 +78,16 @@ rustc_library("bootfs") {
   sources = [ source_root ]
   deps = [
     "//sdk/lib/c/rust",
-    "//sdk/rust/zbi",
     "//sdk/rust/zx",
-    "//src/lib/zbitl:zbitl-rs",
+    "//src/firmware/lib/zbi-rs",
+    "//src/lib/mapped-vmo",
     "//third_party/rust_crates:anyhow",
-  ]
-  test_deps = [
-    "//src/lib/fuchsia",
+    "//third_party/rust_crates:crc32fast",
     "//third_party/rust_crates:zerocopy",
     "//third_party/rust_crates:zstd-safe",
     "//third_party/zstd",
   ]
+  test_deps = [ "//src/lib/fuchsia" ]
 }
 
 fuchsia_unittest_package("userboot-bootfs-tests") {
