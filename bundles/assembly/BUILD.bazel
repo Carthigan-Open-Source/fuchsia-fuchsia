@@ -3043,7 +3043,7 @@ assembly_input_bundle(
     drivers = [
         {
             "set": "base",
-            "package_target": "//bundles/assembly/bazel_inputs/src/firmware/drivers/usb-fastboot-function:pkg",
+            "package_target": "//src/firmware/drivers/usb-fastboot-function:pkg",
             "driver_components": ["meta/usb-fastboot-function.cm"],
         },
     ],
