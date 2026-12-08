@@ -21,6 +21,7 @@ fx_cc_library(
     name = "shared_lock",
     hdrs = ["public/locks.h"],
     visibility = [
+        "//src/connectivity/ethernet/drivers/dwmac:__pkg__",
         "//src/connectivity/ethernet/drivers/ethernet/netdevice-migration:__pkg__",
         "//src/connectivity/ethernet/drivers/third_party/igc:__pkg__",
         "//src/connectivity/ethernet/drivers/virtio:__pkg__",

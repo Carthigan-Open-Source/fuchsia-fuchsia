@@ -58,6 +58,7 @@ static_library("shared_lock") {
   public = [ "public/locks.h" ]
   visibility = [
     ":*",
+    "//src/connectivity/ethernet/drivers/dwmac:*",
     "//src/connectivity/ethernet/drivers/ethernet/netdevice-migration:*",
     "//src/connectivity/ethernet/drivers/third_party/igc:*",
     "//src/connectivity/ethernet/drivers/virtio:*",
