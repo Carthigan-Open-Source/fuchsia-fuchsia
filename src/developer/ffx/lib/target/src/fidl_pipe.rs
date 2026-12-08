@@ -36,16 +36,17 @@ pub struct FidlPipe {
 
 pub fn create_overnet_socket(
     node: Arc<overnet_core::Router>,
-) -> Result<fidl::AsyncSocket, io::Error> {
-    let (local_socket, remote_socket) = fidl::Socket::create_stream();
-    let local_socket = fidl::AsyncSocket::from_socket(local_socket);
+) -> Result<overnet_core::handle::AsyncSocket, io::Error> {
+    let (local_socket, remote_socket) = overnet_core::handle::Socket::create_stream();
+    let local_socket = overnet_core::handle::AsyncSocket::from_socket(local_socket);
     let (errors_sender, errors) = futures::channel::mpsc::unbounded();
     Task::spawn(
         futures::future::join(
             async move {
                 if let Err(e) = async move {
-                    let (mut rx, mut tx) =
-                        futures::AsyncReadExt::split(fidl::AsyncSocket::from_socket(remote_socket));
+                    let (mut rx, mut tx) = futures::AsyncReadExt::split(
+                        overnet_core::handle::AsyncSocket::from_socket(remote_socket),
+                    );
                     circuit::multi_stream::multi_stream_node_connection_to_async(
                         node.circuit_node(),
                         &mut rx,
@@ -253,9 +254,9 @@ mod test {
                 self.should_succeed = true;
                 return Err(TargetConnectionError::NonFatal(anyhow::anyhow!("test error")));
             }
-            let (sock1, sock2) = fidl::Socket::create_stream();
-            let sock1 = fidl::AsyncSocket::from_socket(sock1);
-            let sock2 = fidl::AsyncSocket::from_socket(sock2);
+            let (sock1, sock2) = overnet_core::handle::Socket::create_stream();
+            let sock1 = overnet_core::handle::AsyncSocket::from_socket(sock1);
+            let sock2 = overnet_core::handle::AsyncSocket::from_socket(sock2);
             let (_error_tx, error_rx) = async_channel::unbounded();
             let error_task = Task::local(async move {});
             let fdomain = FDomainConnection {
@@ -275,9 +276,9 @@ mod test {
     impl TransportConnector for AutoFailConnector {
         const CONNECTION_TYPE: &'static str = "fake";
         async fn connect(&mut self) -> Result<TargetConnection, TargetConnectionError> {
-            let (sock1, sock2) = fidl::Socket::create_stream();
-            let sock1 = fidl::AsyncSocket::from_socket(sock1);
-            let sock2 = fidl::AsyncSocket::from_socket(sock2);
+            let (sock1, sock2) = overnet_core::handle::Socket::create_stream();
+            let sock1 = overnet_core::handle::AsyncSocket::from_socket(sock1);
+            let sock2 = overnet_core::handle::AsyncSocket::from_socket(sock2);
             let (error_tx, error_rx) = async_channel::unbounded();
             let error_task = Task::local(async move {
                 let _ =
@@ -300,9 +301,9 @@ mod test {
     impl TransportConnector for DoNothingConnector {
         const CONNECTION_TYPE: &'static str = "fake";
         async fn connect(&mut self) -> Result<TargetConnection, TargetConnectionError> {
-            let (sock1, sock2) = fidl::Socket::create_stream();
-            let sock1 = fidl::AsyncSocket::from_socket(sock1);
-            let sock2 = fidl::AsyncSocket::from_socket(sock2);
+            let (sock1, sock2) = overnet_core::handle::Socket::create_stream();
+            let sock1 = overnet_core::handle::AsyncSocket::from_socket(sock1);
+            let sock2 = overnet_core::handle::AsyncSocket::from_socket(sock2);
             let (_error_tx, error_rx) = async_channel::unbounded();
             let error_task = Task::local(async move {});
             let fdomain = FDomainConnection {

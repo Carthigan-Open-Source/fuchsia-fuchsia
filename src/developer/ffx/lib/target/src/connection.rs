@@ -391,11 +391,13 @@ mod test {
     use futures::{FutureExt, StreamExt, TryStreamExt};
     use std::time::Duration;
 
-    fn create_overnet_circuit(router: Arc<overnet_core::Router>) -> fidl::AsyncSocket {
-        let (local_socket, remote_socket) = fidl::Socket::create_stream();
-        let local_socket = fidl::AsyncSocket::from_socket(local_socket);
+    fn create_overnet_circuit(
+        router: Arc<overnet_core::Router>,
+    ) -> overnet_core::handle::AsyncSocket {
+        let (local_socket, remote_socket) = overnet_core::handle::Socket::create_stream();
+        let local_socket = overnet_core::handle::AsyncSocket::from_socket(local_socket);
 
-        let socket = fidl::AsyncSocket::from_socket(remote_socket);
+        let socket = overnet_core::handle::AsyncSocket::from_socket(remote_socket);
         let (mut rx, mut tx) = futures::AsyncReadExt::split(socket);
         Task::spawn(async move {
             let (errors_sender, errors) = futures::channel::mpsc::unbounded();

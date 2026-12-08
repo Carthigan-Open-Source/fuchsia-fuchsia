@@ -4,7 +4,7 @@
 
 use errors::{FfxError, IntoExitCode};
 use ffx_config::{ConfigLevel, ConfigSource};
-use fidl_fuchsia_developer_ffx::{OpenTargetError, TargetConnectionError};
+use fidl_fuchsia_developer_ffx_common::{OpenTargetError, TargetConnectionError};
 use traceable_error::TraceableError;
 
 /// Describes the source of a target specifier.

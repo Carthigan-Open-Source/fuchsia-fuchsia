@@ -7,7 +7,7 @@ use discovery::{DiscoverySources, TargetHandle};
 use ffx_config::keys::TARGET_DEFAULT_KEY;
 
 use ffx_config::{ConfigLevel, EnvironmentContext};
-use fidl_fuchsia_developer_ffx as ffx;
+use fidl_fuchsia_developer_ffx_common as ffx;
 use fuchsia_async::Timer;
 use futures::Future;
 use futures::future::{Either, pending};

@@ -149,7 +149,7 @@ impl Into<ffx_command_error::Error> for FfxTargetCrateError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fidl_fuchsia_developer_ffx as ffx;
+    use fidl_fuchsia_developer_ffx_common as ffx;
 
     #[test]
     fn test_into_command_error_from_ffx_target_error() {

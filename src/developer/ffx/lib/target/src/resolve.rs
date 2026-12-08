@@ -11,7 +11,7 @@ use ffx_command_error::user_error;
 use ffx_config::{EnvironmentContext, TryFromEnvContext, keys};
 use ffx_diagnostics_analytics::ResultExt;
 use ffx_diagnostics_formatting::TargetInfoQueryExt;
-use fidl_fuchsia_developer_ffx::{self as ffx};
+use fidl_fuchsia_developer_ffx_common::{self as ffx};
 use fuchsia_async::TimeoutExt;
 use futures::future::{BoxFuture, LocalBoxFuture};
 use futures::{FutureExt, Stream, StreamExt, pin_mut};
