@@ -94,13 +94,6 @@
         },
         {
             "bug": "https://fxbug.dev/584376026",
-            "path": "src/graphics/display/testing/software-compositor/BUILD.bazel",
-            "targets": [
-                "software-compositor-tests-bin"
-            ]
-        },
-        {
-            "bug": "https://fxbug.dev/584376026",
             "path": "src/lib/assembly/config_schema/BUILD.bazel",
             "targets": [
                 "config_schema"
@@ -119,14 +112,6 @@
             "targets": [
                 "captive-thread-unittests",
                 "fake-step"
-            ]
-        },
-        {
-            "bug": "https://fxbug.dev/584376026",
-            "path": "src/lib/captive-thread/testing/BUILD.bazel",
-            "targets": [
-                "captive-thread-testing",
-                "headers"
             ]
         },
         {
@@ -254,14 +239,6 @@
             "path": "src/starnix/lib/syncio/BUILD.bazel",
             "targets": [
                 "syncio"
-            ]
-        },
-        {
-            "bug": "https://fxbug.dev/584376026",
-            "path": "src/starnix/modules/kgsl/BUILD.bazel",
-            "targets": [
-                "kgsl",
-                "kgsl_test"
             ]
         },
         {
