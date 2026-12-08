@@ -7,6 +7,7 @@ import os
 import tempfile
 import unittest
 
+import dataparse
 from test_list_file import Test, TestListEntry, TestListFile, TestListTagKV
 from tests_json_file import (
     DimensionsEntry,
@@ -37,6 +38,124 @@ class TestListFileParsingTest(unittest.TestCase):
             self.assertSetEqual(
                 set(entries.keys()), set(["my_test", "my_test2"])
             )
+
+    def test_from_file_execution_null_optional_fields(self) -> None:
+        """Test parsing test-list.json execution entries matching test_list_tool output.
+
+        tools/test_list_tool serializes Rust Option<bool> no_cases_equals_success
+        (and other optional fields) as explicit JSON null when unset.
+        """
+        contents = {
+            "schema_id": "experimental",
+            "data": [
+                {
+                    "name": "fuchsia-pkg://fuchsia.com/default-test#meta/default_test.cm",
+                    "labels": [
+                        "//src/sys:default_test(//build/toolchain/fuchsia:x64)"
+                    ],
+                    "tags": [],
+                    "execution": {
+                        "type": "fuchsia_component",
+                        "component_url": "fuchsia-pkg://fuchsia.com/default-test#meta/default_test.cm",
+                        "test_args": [],
+                        "timeout_seconds": None,
+                        "test_filters": None,
+                        "no_cases_equals_success": None,
+                        "also_run_disabled_tests": False,
+                        "parallel": None,
+                        "max_severity_logs": None,
+                        "min_severity_logs": None,
+                        "realm": None,
+                        "create_no_exception_channel": False,
+                    },
+                },
+                {
+                    "name": "fuchsia-pkg://fuchsia.com/true-test#meta/true_test.cm",
+                    "labels": [],
+                    "tags": [],
+                    "execution": {
+                        "type": "fuchsia_component",
+                        "component_url": "fuchsia-pkg://fuchsia.com/true-test#meta/true_test.cm",
+                        "test_filters": ["-disabled_case"],
+                        "no_cases_equals_success": True,
+                    },
+                },
+                {
+                    "name": "fuchsia-pkg://fuchsia.com/false-test#meta/false_test.cm",
+                    "labels": [],
+                    "tags": [],
+                    "execution": {
+                        "type": "fuchsia_component",
+                        "component_url": "fuchsia-pkg://fuchsia.com/false-test#meta/false_test.cm",
+                        "no_cases_equals_success": False,
+                    },
+                },
+                {
+                    "name": "fuchsia-pkg://fuchsia.com/omitted-test#meta/omitted_test.cm",
+                    "labels": [],
+                    "tags": [],
+                    "execution": {
+                        "type": "fuchsia_component",
+                        "component_url": "fuchsia-pkg://fuchsia.com/omitted-test#meta/omitted_test.cm",
+                    },
+                },
+            ],
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "test-list.json")
+            with open(path, "w") as f:
+                json.dump(contents, f)
+
+            entries = TestListFile.entries_from_file(path)
+
+            default_exec = entries[
+                "fuchsia-pkg://fuchsia.com/default-test#meta/default_test.cm"
+            ].execution
+            assert default_exec is not None
+            self.assertIsNone(default_exec.no_cases_equals_success)
+            self.assertIsNone(default_exec.realm)
+            self.assertIsNone(default_exec.test_filters)
+            self.assertIsNone(default_exec.max_severity_logs)
+            self.assertIsNone(default_exec.min_severity_logs)
+
+            true_exec = entries[
+                "fuchsia-pkg://fuchsia.com/true-test#meta/true_test.cm"
+            ].execution
+            assert true_exec is not None
+            self.assertIs(true_exec.no_cases_equals_success, True)
+
+            false_exec = entries[
+                "fuchsia-pkg://fuchsia.com/false-test#meta/false_test.cm"
+            ].execution
+            assert false_exec is not None
+            self.assertIs(false_exec.no_cases_equals_success, False)
+
+            omitted_exec = entries[
+                "fuchsia-pkg://fuchsia.com/omitted-test#meta/omitted_test.cm"
+            ].execution
+            assert omitted_exec is not None
+            self.assertIsNone(omitted_exec.no_cases_equals_success)
+
+            bad_path = os.path.join(tmp, "bad-test-list.json")
+            with open(bad_path, "w") as f:
+                json.dump(
+                    {
+                        "data": [
+                            {
+                                "name": "bad",
+                                "tags": [],
+                                "execution": {
+                                    "component_url": "fuchsia-pkg://fuchsia.com/bad#meta/bad.cm",
+                                    "no_cases_equals_success": "true",
+                                },
+                            }
+                        ]
+                    },
+                    f,
+                )
+            with self.assertRaises(dataparse.DataParseError):
+                TestListFile.entries_from_file(bad_path)
 
 
 class TestListFileJoiningTest(unittest.TestCase):

@@ -53,7 +53,7 @@ class TestListExecutionEntry:
 
     # If set, the test_filter selecting an empty set of cases to run is
     # treated as success rather than failure.
-    no_cases_equals_success: bool = False
+    no_cases_equals_success: bool | None = None
 
 
 @dataparse
