@@ -3,21 +3,20 @@
 # found in the LICENSE file.
 
 import asyncio
-from collections import defaultdict
-from dataclasses import dataclass
 import datetime
-from itertools import chain
 import os
 import re
 import time
 import typing
-
-import statusinfo
-import termout
+from collections import defaultdict
+from dataclasses import dataclass
+from itertools import chain
 
 import args
 import environment
 import event
+import statusinfo
+import termout
 
 
 @dataclass

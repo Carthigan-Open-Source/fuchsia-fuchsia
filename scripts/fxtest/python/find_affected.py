@@ -6,14 +6,13 @@ import dataclasses
 import os
 import tempfile
 
-import async_utils.command as command
-from fx_cmd.lib import FxCmd
-import statusinfo
-
 import args
+import async_utils.command as command
 import environment
 import event
 import execution
+import statusinfo
+from fx_cmd.lib import FxCmd
 
 
 async def get_diff_base(recorder: event.EventRecorder | None = None) -> str:

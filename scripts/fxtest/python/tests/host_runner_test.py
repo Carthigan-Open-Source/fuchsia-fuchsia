@@ -2,17 +2,16 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-from collections.abc import Sequence
 import pathlib
 import tempfile
 import unittest
 import zipfile
-
-from parameterized import parameterized
+from collections.abc import Sequence
 
 import host_runner
 import test_list_file
 import tests_json_file
+from parameterized import parameterized
 
 _OVERSIZED_MATCHED_CASES = tuple(
     f"OptSuite.Match_{i:04d}_{'a' * 1000}" for i in range(65)

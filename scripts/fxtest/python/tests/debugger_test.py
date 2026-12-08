@@ -13,8 +13,8 @@ import unittest
 import unittest.mock as mock
 
 import debugger
-from test_list_file import Test
 import tests_json_file
+from test_list_file import Test
 
 
 class TestDebuggerTest(unittest.IsolatedAsyncioTestCase):

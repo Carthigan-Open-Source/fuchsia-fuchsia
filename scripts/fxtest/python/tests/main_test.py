@@ -3,7 +3,6 @@
 # found in the LICENSE file.
 
 import asyncio
-from collections.abc import Sequence
 import contextlib
 import gzip
 import io
@@ -17,13 +16,11 @@ import tempfile
 import typing
 import unittest
 import unittest.mock as mock
+from collections.abc import Sequence
 
 import agents.agents as agents_lib
-import async_utils.command as command
-import package_server
-from parameterized import parameterized
-
 import args
+import async_utils.command as command
 import config
 import environment
 import event
@@ -31,11 +28,13 @@ import execution
 import find_affected
 import log
 import main
+import package_server
 import selection
 import selection_types
 import summary
 import test_list_file
 import tests_json_file
+from parameterized import parameterized
 
 WARNING_LEVEL = event.MessageLevel.WARNING
 

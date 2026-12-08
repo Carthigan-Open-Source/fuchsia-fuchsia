@@ -3,8 +3,6 @@
 # found in the LICENSE file.
 
 import collections
-from collections.abc import Iterator
-from dataclasses import dataclass
 import errno
 import fcntl
 import gzip
@@ -15,6 +13,8 @@ import statistics
 import sys
 import typing
 import zlib
+from collections.abc import Iterator
+from dataclasses import dataclass
 
 import environment
 import event

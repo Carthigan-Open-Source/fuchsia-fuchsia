@@ -5,10 +5,6 @@
 import argparse
 import asyncio
 import atexit
-from collections import defaultdict
-from collections.abc import Sequence
-from dataclasses import dataclass
-from dataclasses import field
 import enum
 import json
 import os
@@ -19,17 +15,16 @@ import tempfile
 import textwrap
 import time
 import typing
+from collections import defaultdict
+from collections.abc import Sequence
+from dataclasses import dataclass, field
 from typing import List
 
 import agents.agents as agents_lib
+import args
 import async_utils.command as command
 import async_utils.signals as signals
 import bazel_labels
-import package_server
-import statusinfo
-import termout
-
-import args
 import bazel_tests
 import config
 import console
@@ -40,9 +35,12 @@ import execution
 import find_affected
 import log
 import package_repository
+import package_server
 import selection
 import selection_types
+import statusinfo
 import summary
+import termout
 import test_list_file
 import tests_json_file
 

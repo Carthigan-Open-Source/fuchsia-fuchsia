@@ -5,7 +5,6 @@
 """Host test runner detection, case-list parsing, and `--test-filter` translation."""
 
 import abc
-from collections.abc import Sequence
 import dataclasses
 import fnmatch
 import mmap
@@ -14,6 +13,7 @@ import pathlib
 import re
 import shlex
 import zipfile
+from collections.abc import Sequence
 
 import test_list_file
 

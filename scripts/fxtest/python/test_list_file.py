@@ -13,13 +13,13 @@ test-list.json is typically stored at the root of the output directory
 for the Fuchsia build.
 """
 
-from dataclasses import dataclass
 import json
 import re
 import typing
+from dataclasses import dataclass
 
-from dataparse import dataparse
 import tests_json_file
+from dataparse import dataparse
 
 
 @dataparse

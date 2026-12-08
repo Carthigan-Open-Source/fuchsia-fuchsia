@@ -12,18 +12,17 @@ server, or any other operation that is desired.
 """
 
 import asyncio
-from dataclasses import dataclass
-from dataclasses import fields
 import datetime
 import enum
 import os
 import time
 import typing
+from dataclasses import dataclass, fields
 
-from dataparse import dataparse
 import environment
 import selection_types
 import tests_json_file
+from dataparse import dataparse
 
 # Events may have a unique Id, represented as a monotonically increasing integer.
 Id = typing.NewType("Id", int)

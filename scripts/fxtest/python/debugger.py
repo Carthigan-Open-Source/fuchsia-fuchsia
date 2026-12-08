@@ -4,19 +4,18 @@
 
 import asyncio
 import atexit
-from collections.abc import Awaitable
 import os
 import signal
 import subprocess
 import sys
 import tempfile
 import typing
+from collections.abc import Awaitable
 
-from daemon_manager import DaemonManager
 import portpicker
-
-from event import EventRecorder
 import test_list_file
+from daemon_manager import DaemonManager
+from event import EventRecorder
 
 
 async def _start_zxdb_daemon(

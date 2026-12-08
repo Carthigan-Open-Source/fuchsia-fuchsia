@@ -3,9 +3,6 @@
 # found in the LICENSE file.
 
 import argparse
-from dataclasses import dataclass
-from dataclasses import field
-from datetime import datetime
 import enum
 import json
 import os
@@ -13,11 +10,12 @@ import pathlib
 import re
 import sys
 import typing
+from dataclasses import dataclass, field
+from datetime import datetime
 
 import agents.agents as agents_lib
-import termout
-
 import selection_action
+import termout
 
 LOG_TO_STDOUT_OPTION = "-"
 DEPRECATED_FLAGS = {

@@ -4,17 +4,15 @@
 
 import asyncio
 import contextlib
-from dataclasses import dataclass
-from dataclasses import field
 import io
 import unittest
 import unittest.mock as mock
-
-from parameterized import parameterized
+from dataclasses import dataclass, field
 
 import args
 import console
 import event
+from parameterized import parameterized
 
 
 @dataclass

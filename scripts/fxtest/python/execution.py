@@ -3,7 +3,6 @@
 # found in the LICENSE file.
 
 import asyncio
-from collections.abc import Sequence
 import contextlib
 import dataclasses
 import ipaddress
@@ -12,15 +11,15 @@ import math
 import os
 import tempfile
 import typing
-
-import async_utils.command as command
-import statusinfo
+from collections.abc import Sequence
 
 import args
+import async_utils.command as command
 import environment
 import event
 import host_runner
 import package_repository
+import statusinfo
 import test_list_file
 
 # The timeout command-line argument can be used to specify a timeout for all tests that are run

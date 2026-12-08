@@ -3,7 +3,6 @@
 # found in the LICENSE file.
 
 import asyncio
-from collections.abc import Sequence
 import json
 import os
 import pathlib
@@ -11,16 +10,16 @@ import tempfile
 import typing
 import unittest
 import unittest.mock as mock
-
-import async_utils.command as command
-from parameterized import parameterized
+from collections.abc import Sequence
 
 import args
+import async_utils.command as command
 import environment
 import event
 import execution
 import test_list_file
 import tests_json_file
+from parameterized import parameterized
 
 
 def _make_exec_env(

@@ -7,9 +7,7 @@ import os
 import tempfile
 import unittest
 
-from tests_json_file import TestEntry
-from tests_json_file import TestFileError
-from tests_json_file import TestSection
+from tests_json_file import TestEntry, TestFileError, TestSection
 
 
 class TestFileTest(unittest.TestCase):

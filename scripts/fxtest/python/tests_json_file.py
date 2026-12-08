@@ -13,9 +13,9 @@ tests are available and how to rebuild them.
 
 """
 
-from dataclasses import dataclass
 import json
 import typing
+from dataclasses import dataclass
 
 from dataparse import dataparse
 

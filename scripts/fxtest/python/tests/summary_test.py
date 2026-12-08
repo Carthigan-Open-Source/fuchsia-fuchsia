@@ -7,11 +7,13 @@ import os
 import tempfile
 import unittest
 
-from summary import BuildResult
-from summary import parse_suggestions_from_output
-from summary import RunSummary
-from summary import Suggestion
-from summary import TestResult
+from summary import (
+    BuildResult,
+    RunSummary,
+    Suggestion,
+    TestResult,
+    parse_suggestions_from_output,
+)
 
 
 class TestSummary(unittest.TestCase):

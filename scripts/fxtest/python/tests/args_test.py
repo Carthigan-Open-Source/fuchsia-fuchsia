@@ -8,10 +8,9 @@ import tempfile
 import unittest
 import unittest.mock as mock
 
-from parameterized import parameterized
-
 import args
 import config
+from parameterized import parameterized
 
 # We need a place to create a temporary file that is used to ensure
 # output directory checking works correctly. Place it here and then

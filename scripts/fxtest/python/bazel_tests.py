@@ -4,9 +4,9 @@
 
 """Helpers for discovering Bazel tests that aren't in tests.json."""
 
-from collections.abc import Collection, Iterator, Sequence
 import os
 import re
+from collections.abc import Collection, Iterator, Sequence
 
 import bazel_labels
 

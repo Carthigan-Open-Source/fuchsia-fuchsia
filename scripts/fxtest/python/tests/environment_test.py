@@ -8,10 +8,9 @@ import tempfile
 import unittest
 import unittest.mock as mock
 
-from parameterized import parameterized
-
 import args
 import environment
+from parameterized import parameterized
 
 
 class TestExecutionEnvironment(unittest.TestCase):

@@ -3,11 +3,10 @@
 # found in the LICENSE file.
 
 import argparse
-from dataclasses import dataclass
-from dataclasses import field
 import os
 import re
 import shlex
+from dataclasses import dataclass, field
 
 import args
 

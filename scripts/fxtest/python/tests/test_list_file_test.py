@@ -7,14 +7,13 @@ import os
 import tempfile
 import unittest
 
-from test_list_file import Test
-from test_list_file import TestListEntry
-from test_list_file import TestListFile
-from test_list_file import TestListTagKV
-from tests_json_file import DimensionsEntry
-from tests_json_file import EnvironmentEntry
-from tests_json_file import TestEntry
-from tests_json_file import TestSection
+from test_list_file import Test, TestListEntry, TestListFile, TestListTagKV
+from tests_json_file import (
+    DimensionsEntry,
+    EnvironmentEntry,
+    TestEntry,
+    TestSection,
+)
 
 
 class TestListFileParsingTest(unittest.TestCase):

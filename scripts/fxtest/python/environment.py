@@ -2,12 +2,12 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-from dataclasses import dataclass
 import datetime
 import json
 import os
 import subprocess
 import typing
+from dataclasses import dataclass
 
 import args
 from dataparse import dataparse

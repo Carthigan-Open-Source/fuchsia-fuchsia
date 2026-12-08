@@ -10,19 +10,18 @@ wrappers for the outcomes of the selection process.
 """
 
 import asyncio
-from collections import defaultdict
-from collections.abc import Collection, Mapping
-from dataclasses import dataclass
-from enum import Enum
 import itertools
 import os
 import re
 import shutil
 import tempfile
 import typing
+from collections import defaultdict
+from collections.abc import Collection, Mapping
+from dataclasses import dataclass
+from enum import Enum
 
 import bazel_labels
-
 import environment
 import event
 import execution

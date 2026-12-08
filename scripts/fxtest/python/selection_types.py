@@ -8,10 +8,9 @@ This functionality is refactored to a separate module to avoid
 circular dependencies between events and selection logic.
 """
 
-from dataclasses import dataclass
-from dataclasses import field
 import random
 import typing
+from dataclasses import dataclass, field
 
 import args
 from test_list_file import Test

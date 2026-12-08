@@ -2,13 +2,12 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-from dataclasses import dataclass
 import enum
 import typing
 import unittest
+from dataclasses import dataclass
 
-from dataparse import dataparse
-from dataparse import DataParseError
+from dataparse import DataParseError, dataparse
 
 """The following classes are for test purposes.
 

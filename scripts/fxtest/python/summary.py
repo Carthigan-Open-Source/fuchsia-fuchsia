@@ -9,12 +9,11 @@ summary JSON of test execution (including both host and device tests),
 as well as tracking per-test and build log artifact paths.
 """
 
-from dataclasses import dataclass
-from dataclasses import field
 import json
 import os
 import re
 import typing
+from dataclasses import dataclass, field
 
 
 @dataclass
