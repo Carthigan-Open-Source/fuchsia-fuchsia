@@ -5,7 +5,8 @@
 use crate::BatteryInfoSource;
 use crate::battery_info_recorders::{BatteryInfoRecorders, FaultRecoveryEvent, RecorderConfig};
 use crate::cache::{
-    Cache, CachedStatus, Sample, SampleChange, StatusFields, Subscription, duplicate_lease,
+    Cache, CachedStatus, Overtaken, Sample, SampleChange, StatusFields, Subscription,
+    duplicate_lease,
 };
 use crate::polisher::{LevelChecker, Polisher};
 use anyhow::{Context as _, Error, anyhow};
@@ -140,6 +141,9 @@ pub(crate) enum DriverUpdate {
     /// `max_interval`, or for battery-manager's own sample interval. They are stored in `Cache`
     /// when the update is applied, in order with the drivers' pushes.
     Sampled(Sample),
+    /// The system resumed from suspend (`SuspendBlocker::AfterResume`), so the battery driver
+    /// should be sampled immediately before `wake_lease` is released.
+    Resumed { wake_lease: Option<zx::EventPair> },
 }
 
 struct OnDropUpdate(mpsc::UnboundedSender<DriverUpdate>, Option<DriverUpdate>);
@@ -253,26 +257,25 @@ fn battery_status_to_battery_info(battery: &fbattery::Status) -> fpower::Battery
 /// this level is reported as `NotCharging` instead.
 const FULL_CHARGE_MIN_LEVEL_PERCENT: f32 = 95.0;
 
-/// Interval at which the battery is sampled while not charging at low SOC, where the fuel
-/// gauge's 1% integer interrupt no longer fires before the 0.5% rounding threshold for 0%.
-pub(crate) const LOW_BATTERY_SAMPLE_INTERVAL: zx::BootDuration = zx::BootDuration::from_seconds(47);
+/// Interval at which the battery is sampled while the system is awake. The samples find changes
+/// that the battery driver does not push, such as a level that drifts down below 1%.
+pub(crate) const BATTERY_SAMPLE_INTERVAL: zx::BootDuration = zx::BootDuration::from_seconds(47);
 
-/// Polished or raw battery level at or below which [`LOW_BATTERY_SAMPLE_INTERVAL`] is armed until
-/// the polished level reaches 0% or charging starts.
-const LOW_BATTERY_SAMPLE_THRESHOLD_PERCENT: f32 = 1.0;
-
-/// Whether battery-manager should poll the battery driver at [`LOW_BATTERY_SAMPLE_INTERVAL`] to
-/// detect the transition to 0%.
-fn needs_low_battery_sampling(raw_level: Option<f32>, info: &fpower::BatteryInfo) -> bool {
+/// Whether battery-manager should poll the battery driver at [`BATTERY_SAMPLE_INTERVAL`] while
+/// awake.
+///
+/// Polling stays armed across `100% -> 0%` while the battery is present and either charging or
+/// above `0%` polished SOC, and disarms once discharging reaches `0%` SOC.
+fn needs_battery_sampling(info: &fpower::BatteryInfo) -> bool {
+    if info.status != Some(fpower::BatteryStatus::Ok) {
+        return false;
+    }
     let is_charging = matches!(
         info.charge_status,
         Some(fpower::ChargeStatus::Charging | fpower::ChargeStatus::Full)
     );
     let polished_above_zero = info.level_percent.is_some_and(|level| level > 0.0);
-    let at_or_below_threshold = raw_level
-        .is_some_and(|level| level <= LOW_BATTERY_SAMPLE_THRESHOLD_PERCENT)
-        || info.level_percent.is_some_and(|level| level <= LOW_BATTERY_SAMPLE_THRESHOLD_PERCENT);
-    !is_charging && polished_above_zero && at_or_below_threshold
+    is_charging || polished_above_zero
 }
 
 /// Whether `info` differs from `previous` in a field that `BatteryInfo` watchers act on, as opposed
@@ -760,6 +763,87 @@ impl BatteryManager {
         }
     }
 
+    /// Registers a `SuspendBlocker` with the System Activity Governor to pause internal battery
+    /// polling during suspend and immediately sample the battery on resume.
+    pub(crate) async fn run_suspend_blocker(
+        &self,
+        sag: fsystem::ActivityGovernorProxy,
+        updates: mpsc::UnboundedSender<DriverUpdate>,
+    ) {
+        let (client, mut stream) =
+            fidl::endpoints::create_request_stream::<fsystem::SuspendBlockerMarker>();
+        match sag
+            .register_suspend_blocker(fsystem::ActivityGovernorRegisterSuspendBlockerRequest {
+                suspend_blocker: Some(client),
+                name: Some("battery_manager".to_string()),
+                ..Default::default()
+            })
+            .await
+        {
+            Ok(Ok(lease_token)) => drop(lease_token),
+            Ok(Err(e)) => {
+                warn!("Failed to register suspend blocker with SAG: {e:?}");
+                return;
+            }
+            Err(e) => {
+                warn!("FIDL error registering suspend blocker with SAG: {e:?}");
+                return;
+            }
+        }
+
+        while let Some(request) = stream.next().await {
+            match request {
+                Ok(fsystem::SuspendBlockerRequest::BeforeSuspend { responder }) => {
+                    self.cache.before_suspend();
+                    let _ = responder.send();
+                }
+                Ok(fsystem::SuspendBlockerRequest::AfterResume { responder }) => {
+                    // With no battery driver there is nothing to poll, and no wake lease is
+                    // taken.
+                    if self.cache.battery_proxy().is_none() {
+                        self.cache.after_resume();
+                        let _ = responder.send();
+                        continue;
+                    }
+                    // Poll on every resume while holding a wake lease, so that a change made
+                    // while suspended reaches watchers before the system suspends again.
+                    // TODO(https://fxbug.dev/570774502): Consider skipping the poll when the
+                    // cached status is recent.
+                    let wake_lease = match sag.acquire_wake_lease("battery_manager_resume").await {
+                        Ok(Ok(token)) => Some(token),
+                        Ok(Err(e)) => {
+                            self.info_recorders.record_sag_lease_error();
+                            warn!("Failed to acquire wake lease on resume: {e:?}");
+                            None
+                        }
+                        Err(e) => {
+                            self.info_recorders.record_sag_lease_error();
+                            warn!("FIDL error acquiring wake lease on resume: {e:?}");
+                            None
+                        }
+                    };
+                    // The timer is un-paused here, where `BeforeSuspend` pauses it, rather than
+                    // when `Resumed` is applied. Without a wake lease the system can suspend
+                    // again first, and applying `Resumed` after that `BeforeSuspend` would
+                    // un-pause the timer while suspended.
+                    self.cache.after_resume();
+                    let _ = responder.send();
+                    let _ = updates.unbounded_send(DriverUpdate::Resumed { wake_lease });
+                }
+                Ok(fsystem::SuspendBlockerRequest::_UnknownMethod { ordinal, .. }) => {
+                    warn!("Unknown SuspendBlocker method: ordinal {ordinal}");
+                }
+                Err(e) => {
+                    warn!("SuspendBlocker stream error: {e:?}");
+                    break;
+                }
+            }
+        }
+        // No `AfterResume` can follow once the stream has ended. If it ended after a
+        // `BeforeSuspend`, un-pause the timer, or sampling would stay paused for good.
+        self.cache.after_resume();
+    }
+
     /// Applies one driver update. This is the only writer of the cached driver state and the only
     /// caller of `process_battery_info`.
     ///
@@ -769,7 +853,7 @@ impl BatteryManager {
         update: DriverUpdate,
         sag: Option<fsystem::ActivityGovernorProxy>,
     ) -> bool {
-        let sampled = matches!(update, DriverUpdate::Sampled(_));
+        let mut sampled = matches!(update, DriverUpdate::Sampled(_) | DriverUpdate::Resumed { .. });
         let wake_lease = match update {
             DriverUpdate::BatteryConnected { spec, subscription, proxy } => {
                 self.cache.battery_connected(spec, subscription, proxy);
@@ -777,10 +861,10 @@ impl BatteryManager {
                 return false;
             }
             DriverUpdate::BatteryStatus { status, sequence, wake_lease } => {
-                // The battery re-read for a charger update is applied ahead of the pushes that
-                // wait on the queue. One that arrived before the re-read was sent holds an older
-                // status, and what it would tell watchers has been processed with the re-read,
-                // under the push's wake lease if the charger update had none.
+                // The battery re-read for a charger update or a resume is applied ahead of the
+                // pushes that wait on the queue. One that arrived before the re-read was sent
+                // holds an older status, and watchers have been notified of the re-read in its
+                // place, under the push's wake lease if the re-read had none.
                 let overtaken = self.cache.take_battery_push(sequence);
                 // An overtaken push ends the wait for a sample's repeat too: it is the driver's
                 // first push after the sample, and a later push of the sampled status is a new
@@ -841,7 +925,7 @@ impl BatteryManager {
                 let mut overtaken_push_lease = None;
                 if !superseded && self.charger_update_needs_battery(&status) {
                     match self.refresh_battery_status(wake_lease.as_ref()).await {
-                        Ok(lease) => overtaken_push_lease = lease,
+                        Ok(overtaken) => overtaken_push_lease = overtaken.into_lease(),
                         Err(e) => {
                             self.info_recorders.record_battery_refresh_error();
                             warn!("Failed to refresh battery status on charger update: {e:?}");
@@ -881,17 +965,51 @@ impl BatteryManager {
                     SampleChange::InternalDue | SampleChange::StatusChanged => wake_lease,
                 }
             }
+            DriverUpdate::Resumed { wake_lease } => {
+                if self.cache.battery_proxy().is_none() {
+                    return false;
+                }
+                let polished = self.cache.with_cached(|cached| cached.battery.cloned());
+                // As on a charger update, the re-read overtakes the battery pushes that wait on
+                // the queue. If the resume has no wake lease and such a push has one, the push's
+                // lease is used: the push is dropped when its turn comes.
+                match self.refresh_battery_status(wake_lease.as_ref()).await {
+                    // The re-read stands in for the push it overtook, which is dropped when its
+                    // turn comes. A push notifies watchers whatever it changes, so the re-read
+                    // does too, as on a charger update.
+                    Ok(Overtaken::Push { lease }) => {
+                        sampled = false;
+                        wake_lease.or(lease)
+                    }
+                    Ok(Overtaken::Nothing) => {
+                        // A re-read that repeats the cached status finds it polished already, as
+                        // a sample taken for battery-manager's own sample interval does. It is
+                        // polished again only while the rate limiter holds the level short of
+                        // its target.
+                        let repeated =
+                            self.cache.with_cached(|cached| cached.battery == polished.as_ref());
+                        if repeated && !self.data_polisher.borrow().is_level_rate_limited() {
+                            return false;
+                        }
+                        wake_lease
+                    }
+                    Err(e) => {
+                        self.info_recorders.record_battery_refresh_error();
+                        warn!("Failed to refresh battery status on resume: {e:?}");
+                        return false;
+                    }
+                }
+            }
         };
 
         let raw_info = self.cache.with_cached(|cached| fpower::BatteryInfo::from(cached));
-        let raw_level = raw_info.level_percent;
         let info = self.process_battery_info(raw_info, sag).await;
-        let sample_interval =
-            needs_low_battery_sampling(raw_level, &info).then_some(LOW_BATTERY_SAMPLE_INTERVAL);
+        let sample_interval = needs_battery_sampling(&info).then_some(BATTERY_SAMPLE_INTERVAL);
         self.cache.set_battery_sample_interval(sample_interval);
-        // Samples are taken for governors or low-battery polling. Watchers are only sent those
-        // that change a field they act on, so that they are updated on driver events as without
-        // periodic sampling.
+        // Samples are taken for governors, periodic timer polling, or resume polling. Watchers
+        // are only sent those that change a field they act on, so that they are updated on
+        // driver events as without periodic sampling. A resume poll that overtook a battery push
+        // is not such a sample: it is sent to watchers in place of the push.
         if sampled && !has_user_visible_change(&self.cached_battery_info.borrow(), &info) {
             *self.cached_battery_info.borrow_mut() = info;
             return false;
@@ -935,14 +1053,15 @@ impl BatteryManager {
     /// they are applied. A push that arrives or a sample that is sent while the re-read is in
     /// flight is applied after it.
     ///
-    /// Returns the wake lease of a battery push that the re-read overtook, if `lease` is `None`
-    /// and the re-read was published under that lease instead.
+    /// Returns what the re-read overtook: whether a battery push that waits on the queue is
+    /// dropped in its favour, and the wake lease of such a push if `lease` is `None` and the
+    /// re-read was published under that lease instead.
     async fn refresh_battery_status(
         &self,
         lease: Option<&zx::EventPair>,
-    ) -> Result<Option<zx::EventPair>, Error> {
+    ) -> Result<Overtaken, Error> {
         let Some(proxy) = self.cache.battery_proxy() else {
-            return Ok(None);
+            return Ok(Overtaken::Nothing);
         };
         let sequence = self.cache.battery_reread_sent();
         let status = proxy
@@ -2631,6 +2750,205 @@ mod tests {
         assert!(is_released(&push_lease_peer));
     }
 
+    /// Verifies that the battery re-read on resume overtakes a battery push that waits on the
+    /// queue, and that when the resume has no wake lease, watchers are sent the re-read status
+    /// under the wake lease of that push.
+    #[fuchsia::test]
+    async fn test_resume_poll_without_lease_uses_lease_of_overtaken_push() {
+        let (_dir, battery_manager, mut battery_reads, cached_battery) =
+            manager_with_held_battery_driver();
+        let (watcher, mut watcher_stream) =
+            create_request_stream::<fpower::BatteryInfoWatcherMarker>();
+        battery_manager.add_watcher(watcher.into_proxy());
+
+        let older = fbattery::Status { level_percent: Some(79.0), ..cached_battery.clone() };
+        let (lease, lease_peer) = zx::EventPair::create();
+        let lease_koid = lease.koid().unwrap();
+        let queued_push = battery_push_with_lease(&battery_manager, older, lease);
+
+        let reread = fbattery::Status { level_percent: Some(78.0), ..cached_battery };
+        let during_read = async {
+            let responder = battery_reads.next().await;
+            responder.send(Ok(&reread)).unwrap();
+        };
+        let resumed = DriverUpdate::Resumed { wake_lease: None };
+        let (applied, ()) = join(battery_manager.apply_update(resumed, None), during_read).await;
+        assert!(applied);
+        battery_manager.cache.with_cached(|cached| assert_eq!(cached.battery, Some(&reread)));
+        let (info, wake_lease) = next_watcher_push(&mut watcher_stream).await;
+        assert_eq!(info.level_percent, Some(78.0));
+        let wake_lease = wake_lease.expect("the re-read carries the overtaken push's wake lease");
+        assert_eq!(wake_lease.koid().unwrap(), lease_koid);
+
+        // The push is dropped, and nothing but the watcher holds its lease any more.
+        assert!(!battery_manager.apply_update(queued_push, None).await);
+        assert!(!is_released(&lease_peer));
+        drop(wake_lease);
+        let _ =
+            fasync::OnSignals::new(&lease_peer, zx::Signals::EVENTPAIR_PEER_CLOSED).await.unwrap();
+    }
+
+    /// Returns a battery manager with `config` whose battery driver holds its `GetStatus`
+    /// replies and has pushed `pushes`, which have been polished, with a `BatteryInfo` watcher
+    /// that has been notified of each push.
+    async fn manager_with_polished_battery(
+        config: crate::BatteryManagerConfig,
+        pushes: &[fbattery::Status],
+    ) -> (TempDir, BatteryManager, HeldReads, fpower::BatteryInfoWatcherRequestStream) {
+        let (dir, battery_manager) = create_manager_with_config(config);
+        let (watcher, mut watcher_stream) =
+            create_request_stream::<fpower::BatteryInfoWatcherMarker>();
+        battery_manager.add_watcher(watcher.into_proxy());
+        let (battery_proxy, battery_reads) = held_battery_driver(Rc::default());
+        battery_manager.cache.battery_connected(
+            None,
+            Subscription::from_driver(None, None, None),
+            battery_proxy,
+        );
+        for status in pushes {
+            let push = battery_push(&battery_manager, status.clone());
+            assert!(battery_manager.apply_update(push, None).await);
+            let _ = next_watcher_push(&mut watcher_stream).await;
+        }
+        (dir, battery_manager, battery_reads, watcher_stream)
+    }
+
+    /// Configuration with which the reported level follows the raw level at once, so that the
+    /// rate limiter never holds the level short of its target.
+    fn unlimited_level_config() -> crate::BatteryManagerConfig {
+        crate::BatteryManagerConfig {
+            shutdown_offset_percent: 0.0,
+            rl_max_delta_soc: None,
+            rl_max_time_s: None,
+            ..Default::default()
+        }
+    }
+
+    /// Applies a resume poll with `wake_lease` whose battery re-read returns `reread`, and
+    /// returns whether watchers were updated.
+    async fn apply_resume_poll(
+        battery_manager: &BatteryManager,
+        battery_reads: &mut HeldReads,
+        reread: &fbattery::Status,
+        wake_lease: Option<zx::EventPair>,
+    ) -> bool {
+        let during_read = async {
+            let responder = battery_reads.next().await;
+            responder.send(Ok(reread)).unwrap();
+        };
+        let resumed = DriverUpdate::Resumed { wake_lease };
+        let (applied, ()) = join(battery_manager.apply_update(resumed, None), during_read).await;
+        applied
+    }
+
+    /// Verifies that a battery re-read on resume which repeats the status last polished is not
+    /// polished again and releases the resume's wake lease, and that one which changes the
+    /// status is polished.
+    #[fuchsia::test]
+    async fn test_resume_poll_of_polished_status_is_not_polished_again() {
+        let status = discharging_battery(50.0);
+        let (_dir, battery_manager, mut battery_reads, _watcher_stream) =
+            manager_with_polished_battery(unlimited_level_config(), &[status.clone()]).await;
+        assert!(!battery_manager.data_polisher.borrow().is_level_rate_limited());
+        mark_cached_info(&battery_manager);
+
+        let (lease, lease_peer) = zx::EventPair::create();
+        assert!(
+            !apply_resume_poll(&battery_manager, &mut battery_reads, &status, Some(lease)).await
+        );
+        assert!(is_released(&lease_peer));
+        assert!(is_cached_info_marked(&battery_manager));
+
+        // A re-read that changes the status is polished. Watchers act on no field that the
+        // voltage changes, so they are not updated.
+        let reread = fbattery::Status { voltage_uv: Some(3_800_000), ..status };
+        assert!(!apply_resume_poll(&battery_manager, &mut battery_reads, &reread, None).await);
+        assert!(!is_cached_info_marked(&battery_manager));
+    }
+
+    /// Verifies that a battery re-read on resume which repeats the status last polished is
+    /// polished again while the rate limiter holds the level short of its target.
+    #[fuchsia::test]
+    async fn test_resume_poll_of_polished_status_is_polished_again_while_rate_limited() {
+        // A drop from 5% to 1% is more than the rate limiter lets through at once.
+        let status = discharging_battery(0.99);
+        let (_dir, battery_manager, mut battery_reads, _watcher_stream) =
+            manager_with_polished_battery(
+                crate::BatteryManagerConfig {
+                    shutdown_offset_percent: 0.0,
+                    rl_max_delta_soc: Some(1.0),
+                    rl_max_time_s: Some(100.0),
+                    ..Default::default()
+                },
+                &[discharging_battery(5.0), status.clone()],
+            )
+            .await;
+        assert!(battery_manager.data_polisher.borrow().is_level_rate_limited());
+        mark_cached_info(&battery_manager);
+
+        let _ = apply_resume_poll(&battery_manager, &mut battery_reads, &status, None).await;
+        assert!(!is_cached_info_marked(&battery_manager));
+    }
+
+    /// Verifies that a resume poll which overtakes a battery push notifies watchers in its
+    /// place, under the resume's wake lease, though the re-read changes no field they act on,
+    /// and that the push is then dropped.
+    #[fuchsia::test]
+    async fn test_resume_poll_notifies_watchers_in_place_of_overtaken_push() {
+        let status = discharging_battery(50.0);
+        let (_dir, battery_manager, mut battery_reads, mut watcher_stream) =
+            manager_with_polished_battery(unlimited_level_config(), &[status.clone()]).await;
+
+        // A push that changes only the voltage waits on the queue, without a wake lease.
+        let pushed = fbattery::Status { voltage_uv: Some(3_800_000), ..status };
+        let queued_push = battery_push(&battery_manager, pushed.clone());
+
+        let (lease, lease_peer) = zx::EventPair::create();
+        assert!(
+            apply_resume_poll(&battery_manager, &mut battery_reads, &pushed, Some(lease)).await
+        );
+        let (info, wake_lease) = next_watcher_push(&mut watcher_stream).await;
+        assert_eq!(info.present_voltage_mv, Some(3_800));
+        assert_same_lease(
+            &wake_lease.expect("the notification carries the resume's lease"),
+            &lease_peer,
+        );
+
+        assert!(!battery_manager.apply_update(queued_push, None).await);
+    }
+
+    /// Verifies that a resume poll which repeats the cached status still notifies watchers if
+    /// it overtakes a battery push: here the push that carries a wake lease for a status which
+    /// a sample reported without one.
+    #[fuchsia::test]
+    async fn test_resume_poll_of_polished_status_notifies_watchers_in_place_of_overtaken_push() {
+        let (_dir, battery_manager, mut battery_reads, mut watcher_stream) =
+            manager_with_polished_battery(unlimited_level_config(), &[discharging_battery(50.0)])
+                .await;
+
+        // A sample without a wake lease reports a new level.
+        let sampled = discharging_battery(49.0);
+        let sample = battery_manager.cache.battery_sample(&sampled, None);
+        assert!(battery_manager.apply_update(DriverUpdate::Sampled(sample), None).await);
+        let (info, wake_lease) = next_watcher_push(&mut watcher_stream).await;
+        assert_eq!(info.level_percent, Some(49.0));
+        assert!(wake_lease.is_none());
+
+        // The driver's push of that level waits on the queue with a wake lease.
+        let (push_lease, push_lease_peer) = zx::EventPair::create();
+        let queued_push = battery_push_with_lease(&battery_manager, sampled.clone(), push_lease);
+
+        assert!(apply_resume_poll(&battery_manager, &mut battery_reads, &sampled, None).await);
+        let (info, wake_lease) = next_watcher_push(&mut watcher_stream).await;
+        assert_eq!(info.level_percent, Some(49.0));
+        assert_same_lease(
+            &wake_lease.expect("the notification carries the overtaken push's lease"),
+            &push_lease_peer,
+        );
+
+        assert!(!battery_manager.apply_update(queued_push, None).await);
+    }
+
     /// Verifies that when a battery push with a wake lease arrives while the battery is being
     /// re-read for a charger update without one, watchers are still sent the re-read status
     /// under the wake lease of the push that the re-read overtakes, and that the later push is
@@ -2993,12 +3311,12 @@ mod tests {
             fasync::OnSignals::new(&lease_peer, zx::Signals::EVENTPAIR_PEER_CLOSED).await.unwrap();
     }
 
-    /// Verifies that discharging at <= 1% arms `LOW_BATTERY_SAMPLE_INTERVAL`, suppresses
-    /// intermediate `< 1%` samples that still round to 1% (dropping their wake lease), disarms
-    /// when charging starts, and forwards the 0% update + wake lease before disarming once raw SOC
-    /// drops below 0.5%.
+    /// Verifies that battery-manager arms `BATTERY_SAMPLE_INTERVAL` (47s) across `100% -> 0%`,
+    /// suppresses intermediate `< 1%` samples that still round to 1% (dropping their wake lease),
+    /// forwards the 0% update + wake lease before disarming once raw SOC drops below 0.5%, and
+    /// re-arms when charging starts at 0%.
     #[fuchsia::test]
-    async fn test_low_battery_discharging_sampling_and_watcher_suppression() {
+    async fn test_battery_sampling_and_watcher_suppression() {
         let (_dir, battery_manager) = create_manager_with_config(crate::BatteryManagerConfig {
             shutdown_offset_percent: 0.0,
             ..Default::default()
@@ -3008,7 +3326,7 @@ mod tests {
         battery_manager.add_watcher(watcher.into_proxy());
         connect_unread_battery_driver(&battery_manager);
 
-        // 1. Discharging at 50%: no low-battery polling.
+        // 1. Discharging at 50%: arms 47s non-waking software timer.
         let discharging_50 = fbattery::Status {
             present: Some(true),
             level_percent: Some(50.0),
@@ -3022,9 +3340,9 @@ mod tests {
         );
         let (info, _) = next_watcher_push(&mut watcher_stream).await;
         assert_eq!(info.level_percent, Some(50.0));
-        assert_eq!(battery_manager.cache.battery_sample_interval(), None);
+        assert_eq!(battery_manager.cache.battery_sample_interval(), Some(BATTERY_SAMPLE_INTERVAL));
 
-        // 2. Last `dSOCi` interrupt at 0.99% (rounds to 1%): arms 47s low-battery polling.
+        // 2. Last `dSOCi` interrupt at 0.99% (rounds to 1%): keeps 47s polling armed.
         let discharging_0_99 = fbattery::Status { level_percent: Some(0.99), ..discharging_50 };
         assert!(
             battery_manager
@@ -3034,10 +3352,7 @@ mod tests {
         let (info, _) = next_watcher_push(&mut watcher_stream).await;
         assert_eq!(info.level_percent, Some(1.0));
         assert_eq!(info.level_status, Some(fpower::LevelStatus::Low));
-        assert_eq!(
-            battery_manager.cache.battery_sample_interval(),
-            Some(LOW_BATTERY_SAMPLE_INTERVAL)
-        );
+        assert_eq!(battery_manager.cache.battery_sample_interval(), Some(BATTERY_SAMPLE_INTERVAL));
 
         // 3. Intermediate sample at 0.80% (still rounds to 1%): watcher is NOT notified and wake
         //    lease is dropped immediately, while 47s polling stays armed.
@@ -3046,33 +3361,10 @@ mod tests {
         let sample = battery_manager.cache.battery_sample(&discharging_0_80, Some(lease));
         assert!(!battery_manager.apply_update(DriverUpdate::Sampled(sample), None).await);
         assert!(is_released(&lease_peer));
-        assert_eq!(
-            battery_manager.cache.battery_sample_interval(),
-            Some(LOW_BATTERY_SAMPLE_INTERVAL)
-        );
+        assert_eq!(battery_manager.cache.battery_sample_interval(), Some(BATTERY_SAMPLE_INTERVAL));
 
-        // 4. Plugging in charger at 0.80% disarms low-battery polling; unplugging re-arms it.
-        let charging_0_80 =
-            fbattery::Status { current_ua: Some(500_000), ..discharging_0_80.clone() };
-        assert!(
-            battery_manager.apply_update(battery_push(&battery_manager, charging_0_80), None).await
-        );
-        let _ = next_watcher_push(&mut watcher_stream).await;
-        assert_eq!(battery_manager.cache.battery_sample_interval(), None);
-
-        assert!(
-            battery_manager
-                .apply_update(battery_push(&battery_manager, discharging_0_80.clone()), None)
-                .await
-        );
-        let _ = next_watcher_push(&mut watcher_stream).await;
-        assert_eq!(
-            battery_manager.cache.battery_sample_interval(),
-            Some(LOW_BATTERY_SAMPLE_INTERVAL)
-        );
-
-        // 5. Sample at 0.49% (rounds to 0% / Critical): notifies watcher with wake lease and
-        //    disarms low-battery polling.
+        // 4. Sample at 0.49% (rounds to 0% / Critical): notifies watcher with wake lease and
+        //    disarms polling while discharging at 0%.
         let discharging_0_49 = fbattery::Status { level_percent: Some(0.49), ..discharging_0_80 };
         let (lease, lease_peer) = zx::EventPair::create();
         let sample = battery_manager.cache.battery_sample(&discharging_0_49, Some(lease));
@@ -3084,11 +3376,20 @@ mod tests {
         drop(wake_lease.expect("0% sample should forward wake lease"));
         let _ =
             fasync::OnSignals::new(&lease_peer, zx::Signals::EVENTPAIR_PEER_CLOSED).await.unwrap();
+
+        // 5. Plugging in charger at 0.49% re-arms 47s polling while charging.
+        let charging_0_49 =
+            fbattery::Status { current_ua: Some(500_000), ..discharging_0_49.clone() };
+        assert!(
+            battery_manager.apply_update(battery_push(&battery_manager, charging_0_49), None).await
+        );
+        let _ = next_watcher_push(&mut watcher_stream).await;
+        assert_eq!(battery_manager.cache.battery_sample_interval(), Some(BATTERY_SAMPLE_INTERVAL));
     }
 
     /// Advances the fake clock until battery-manager's own sample interval has elapsed.
     async fn advance_past_sample_interval() {
-        let interval = zx::MonotonicDuration::from_nanos(LOW_BATTERY_SAMPLE_INTERVAL.into_nanos());
+        let interval = zx::MonotonicDuration::from_nanos(BATTERY_SAMPLE_INTERVAL.into_nanos());
         fasync::TestExecutor::advance_to(fasync::MonotonicInstant::now() + interval).await;
     }
 
@@ -3121,14 +3422,11 @@ mod tests {
         });
         connect_unread_battery_driver(&battery_manager);
 
-        // Discharging at 1% arms battery-manager's own sample interval.
+        // The driver's first status arms battery-manager's own sample interval.
         let status = discharging_battery(0.99);
         let push = battery_push(&battery_manager, status.clone());
         assert!(battery_manager.apply_update(push, None).await);
-        assert_eq!(
-            battery_manager.cache.battery_sample_interval(),
-            Some(LOW_BATTERY_SAMPLE_INTERVAL)
-        );
+        assert_eq!(battery_manager.cache.battery_sample_interval(), Some(BATTERY_SAMPLE_INTERVAL));
         assert!(!battery_manager.data_polisher.borrow().is_level_rate_limited());
         mark_cached_info(&battery_manager);
 
@@ -3159,17 +3457,13 @@ mod tests {
         });
         connect_unread_battery_driver(&battery_manager);
 
-        // A drop from 5% to 1% is more than the rate limiter lets through at once, and the raw
-        // level of 1% arms battery-manager's own sample interval.
+        // A drop from 5% to 1% is more than the rate limiter lets through at once.
         let push = battery_push(&battery_manager, discharging_battery(5.0));
         assert!(battery_manager.apply_update(push, None).await);
         let status = discharging_battery(0.99);
         let push = battery_push(&battery_manager, status.clone());
         assert!(battery_manager.apply_update(push, None).await);
-        assert_eq!(
-            battery_manager.cache.battery_sample_interval(),
-            Some(LOW_BATTERY_SAMPLE_INTERVAL)
-        );
+        assert_eq!(battery_manager.cache.battery_sample_interval(), Some(BATTERY_SAMPLE_INTERVAL));
         assert!(battery_manager.data_polisher.borrow().is_level_rate_limited());
         mark_cached_info(&battery_manager);
 
@@ -3705,6 +3999,90 @@ mod tests {
         assert!(battery_manager.apply_update(charger_push(&sampled, None), None).await);
         let _ = next_watcher_push(&mut watcher_stream).await;
         battery_manager.cache.with_cached(|cached| assert_eq!(cached.charger, Some(&sampled)));
+    }
+
+    /// Verifies that the internal sample timer is un-paused when the `SuspendBlocker` channel
+    /// closes after `BeforeSuspend`, since no `AfterResume` can follow.
+    #[fuchsia::test]
+    async fn test_suspend_blocker_close_unpauses_sampling() {
+        let (_dir, battery_manager) = create_manager();
+        let (sag, mut sag_stream) =
+            fidl::endpoints::create_proxy_and_stream::<fsystem::ActivityGovernorMarker>();
+        let (updates, _updates_receiver) = mpsc::unbounded();
+
+        let system = async {
+            let Some(Ok(fsystem::ActivityGovernorRequest::RegisterSuspendBlocker {
+                payload,
+                responder,
+            })) = sag_stream.next().await
+            else {
+                panic!("Expected RegisterSuspendBlocker");
+            };
+            let (_token, token_for_blocker) = zx::EventPair::create();
+            responder.send(Ok(token_for_blocker)).unwrap();
+            let blocker = payload.suspend_blocker.expect("suspend blocker").into_proxy();
+
+            blocker.before_suspend().await.unwrap();
+            assert!(battery_manager.cache.is_battery_sampling_paused());
+            // The channel closes without an `AfterResume`.
+        };
+        let _ = join(battery_manager.run_suspend_blocker(sag, updates), system).await;
+
+        assert!(!battery_manager.cache.is_battery_sampling_paused());
+    }
+
+    /// Verifies that `AfterResume` takes a wake lease and has the battery polled only if a
+    /// battery driver is connected.
+    #[fuchsia::test]
+    async fn test_after_resume_polls_only_with_battery_driver() {
+        let (_dir, battery_manager) = create_manager();
+        let (sag, mut sag_stream) =
+            fidl::endpoints::create_proxy_and_stream::<fsystem::ActivityGovernorMarker>();
+        let (updates, mut updates_receiver) = mpsc::unbounded();
+
+        let system = async {
+            let Some(Ok(fsystem::ActivityGovernorRequest::RegisterSuspendBlocker {
+                payload,
+                responder,
+            })) = sag_stream.next().await
+            else {
+                panic!("Expected RegisterSuspendBlocker");
+            };
+            let (_token, token_for_blocker) = zx::EventPair::create();
+            responder.send(Ok(token_for_blocker)).unwrap();
+            let blocker = payload.suspend_blocker.expect("suspend blocker").into_proxy();
+
+            // Without a battery driver the resume is acknowledged, with no wake lease and no
+            // poll.
+            match select(pin!(blocker.after_resume()), sag_stream.next()).await {
+                Either::Left((resumed, _)) => resumed.unwrap(),
+                Either::Right(_) => panic!("Unexpected SAG request without a battery driver"),
+            }
+            assert!(updates_receiver.try_recv().is_err());
+
+            // With a battery driver a wake lease is taken, and the poll is sent with it.
+            connect_unread_battery_driver(&battery_manager);
+            let serve_lease = async {
+                let Some(Ok(fsystem::ActivityGovernorRequest::AcquireWakeLease {
+                    name,
+                    responder,
+                })) = sag_stream.next().await
+                else {
+                    panic!("Expected AcquireWakeLease");
+                };
+                assert_eq!(name, "battery_manager_resume");
+                let (lease, lease_peer) = zx::EventPair::create();
+                responder.send(Ok(lease)).unwrap();
+                lease_peer
+            };
+            let (resumed, lease_peer) = join(blocker.after_resume(), serve_lease).await;
+            resumed.unwrap();
+            let Some(DriverUpdate::Resumed { wake_lease }) = updates_receiver.next().await else {
+                panic!("Expected a resume poll");
+            };
+            assert_same_lease(&wake_lease.expect("the poll carries the wake lease"), &lease_peer);
+        };
+        let _ = join(battery_manager.run_suspend_blocker(sag, updates), system).await;
     }
 
     #[fuchsia::test]

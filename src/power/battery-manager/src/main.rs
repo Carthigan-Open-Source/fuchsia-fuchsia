@@ -362,6 +362,13 @@ async fn main() -> Result<(), Error> {
     let _update_task = fasync::Task::local(async move {
         battery_manager_for_updates.run_update_consumer(update_rx, sag_updates).await;
     });
+    let _suspend_blocker_task = sag.clone().map(|sag| {
+        let battery_manager = battery_manager.clone();
+        let updates = update_tx.clone();
+        fasync::Task::local(async move {
+            battery_manager.run_suspend_blocker(sag, updates).await;
+        })
+    });
     let _battery_task = fasync::Task::local(start_watching_battery_service(
         battery_manager.clone(),
         sag.clone(),

@@ -8,7 +8,7 @@ mod fake_telemetry_governor_votes;
 use anyhow::Result;
 use battery_manager_test_harness::{
     DEFAULT_CHARGER_MAX_CURRENT_UA, DEFAULT_CHARGER_MAX_VOLTAGE_UV, FakeCharger, FidlRouteMode,
-    LeaseEvent, WakeAlarmEvent, battery_manager_moniker, setup_realm, setup_realm_with_charger,
+    LeaseEvent, battery_manager_moniker, setup_realm, setup_realm_with_charger,
     setup_realm_with_config, setup_realm_with_wake_alarms, wait_for_battery_info,
     wait_for_inspect_match, wait_for_matching_battery_info,
 };
@@ -23,9 +23,7 @@ use fidl_fuchsia_hardware_power_charger as fcharger;
 use fidl_fuchsia_power_battery as fpower;
 use fidl_fuchsia_power_battery_test as spower;
 use fidl_fuchsia_testing as ftesting;
-use fidl_fuchsia_time_alarms as falarms;
 use fidl_test_hardwarepowercontrol as ftest_battery;
-use fuchsia_async as fasync;
 use futures::channel::mpsc;
 use futures::{Stream, StreamExt as _};
 use test_case::test_case;
@@ -530,22 +528,26 @@ async fn test_rate_limiter() -> Result<()> {
     )
     .await?;
 
-    // Step 3: Advance clock by 100 seconds to let it fully reach 60.0%.
-    update_and_check(
-        &control,
-        &fake_clock_control,
-        &mut watcher_stream,
-        zx::MonotonicDuration::from_seconds(100),
-        61.2,
-        60.0,
-    )
-    .await?;
+    // Step 3: Advance clock by 100 seconds without a driver update. The raw status does not
+    // change, but the level is still rate limited, so the periodic 47s sample alone lets it reach
+    // 60.0%.
+    fake_clock_control
+        .advance(&ftesting::Increment::Determined(
+            zx::MonotonicDuration::from_seconds(100).into_nanos(),
+        ))
+        .await?
+        .map_err(|e| anyhow::anyhow!("failed to advance fake clock: {e:?}"))?;
+    wait_for_matching_battery_info(&mut watcher_stream, |info| info.level_percent == Some(60.0))
+        .await?;
 
     Ok(())
 }
 
 /// Name of the wake lease battery-manager holds while it takes a timer sample.
 const SAMPLE_LEASE_NAME: &str = "battery_manager_sample";
+
+/// Name of the wake lease battery-manager holds while it polls the battery on resume.
+const RESUME_LEASE_NAME: &str = "battery_manager_resume";
 
 /// Whether `event` is for the wake lease of a timer sample.
 fn is_sample_lease_event(event: &LeaseEvent) -> bool {
@@ -556,10 +558,10 @@ fn is_sample_lease_event(event: &LeaseEvent) -> bool {
 
 /// Returns `lease_events` without the events of timer sample wake leases.
 ///
-/// battery-manager takes a wake lease for every sample that waits on a timer. When such a sample
-/// falls depends on the fake clock, which runs at the speed of real time until a test pauses it,
-/// so a test that reads lease events with the clock running would otherwise depend on how long
-/// it takes to run.
+/// battery-manager takes a sample, and with it a wake lease, whenever 47s pass on the fake clock
+/// without a battery update. The fake clock runs at the speed of real time until a test pauses
+/// it, so a test that reads lease events with the clock running would otherwise depend on how
+/// long it takes to run.
 fn without_sample_lease_events(
     lease_events: mpsc::UnboundedReceiver<LeaseEvent>,
 ) -> impl Stream<Item = LeaseEvent> + Unpin {
@@ -1748,7 +1750,7 @@ async fn test_governor_receives_periodic_samples() -> Result<()> {
             battery_sample_interval: {
                 result: MAX_INTERVAL_MILLIS,
                 overridden: false,
-                votes: {
+                votes: contains {
                     var FAKE_TELEMETRY_GOVERNOR_NAME: MAX_INTERVAL_MILLIS,
                 },
             },
@@ -1797,15 +1799,43 @@ async fn test_periodic_sample_holds_wake_lease() -> Result<()> {
     Ok(())
 }
 
-/// Verifies that battery-manager arms a 47-second `WakeAlarms` poll when discharging at `<= 1%`
-/// scaled SOC, suppresses unchanged periodic samples while re-arming the alarm, forwards changed
-/// periodic samples with the wake alarm's `wake_lease` to `BatteryInfoWatcher`, and cancels the
-/// alarm when charging starts or when `0%` SOC is reached.
+/// Expects the next two lease events to be a `"battery_manager_sample"` wake lease that
+/// battery-manager acquired for a software timer sample and released without handing it on.
+async fn expect_sample_lease_released(lease_events: &mut mpsc::UnboundedReceiver<LeaseEvent>) {
+    assert_eq!(
+        lease_events.next().await,
+        Some(LeaseEvent::Acquired(SAMPLE_LEASE_NAME.to_string()))
+    );
+    assert_eq!(lease_events.next().await, Some(LeaseEvent::Dropped(SAMPLE_LEASE_NAME.to_string())));
+}
+
+/// Verifies that battery-manager polls `Battery::GetStatus` with a 47-second non-waking software
+/// timer while awake, holding a `"battery_manager_sample"` wake lease for each poll. A poll that
+/// changes nothing user-visible updates cached telemetry and releases the lease, and one that
+/// does forwards it to `BatteryInfoWatcher`. Also verifies that battery-manager
+/// pauses the software timer across `SuspendBlocker::BeforeSuspend`, and immediately polls the
+/// battery on `SuspendBlocker::AfterResume` while holding a `"battery_manager_resume"` wake lease
+/// (dropping it when nothing user-visible changed and forwarding it to `BatteryInfoWatcher` when
+/// a user-visible field changed).
 #[fuchsia::test]
-async fn test_low_battery_waking_poll() -> Result<()> {
+async fn test_periodic_software_timer_and_resume_poll() -> Result<()> {
     let (alarm_tx, mut alarm_rx) = mpsc::unbounded();
-    let (realm, _lease_events) =
-        setup_realm_with_wake_alarms(FidlRouteMode::NewOnly, false, alarm_tx).await?;
+    let (suspend_blocker_tx, mut suspend_blocker_rx) = mpsc::unbounded();
+    let (realm, mut lease_events) = setup_realm_with_wake_alarms(
+        FidlRouteMode::NewOnly,
+        true,
+        alarm_tx,
+        Some(suspend_blocker_tx),
+    )
+    .await?;
+
+    // The fake clock runs at the speed of real time until it is paused, and battery-manager's
+    // 47s timer starts with the first battery status. The clock is paused before
+    // battery-manager starts, so that a slow start cannot let the timer take a sample, which
+    // would add the events of its wake lease to the ones expected below.
+    let fake_clock_control =
+        realm.root.connect_to_protocol_at_exposed_dir::<ftesting::FakeClockControlProxy>()?;
+    fake_clock_control.pause().await?;
 
     let battery_mgr: fpower::BatteryManagerProxy =
         realm.root.connect_to_protocol_at_exposed_dir()?;
@@ -1822,18 +1852,31 @@ async fn test_low_battery_waking_poll() -> Result<()> {
     let (info, mut watcher_stream) = wait_for_battery_info(watcher_stream).await?;
     assert_default_battery_info(&info);
 
-    let fake_clock_control =
-        realm.root.connect_to_protocol_at_exposed_dir::<ftesting::FakeClockControlProxy>()?;
-    fake_clock_control.pause().await?;
+    let suspend_blocker = suspend_blocker_rx
+        .next()
+        .await
+        .ok_or_else(|| anyhow::anyhow!("suspend_blocker_rx ended without registration"))?;
 
-    // 1. Discharging above 1% (raw 4.0% -> scaled 2.0% with 3.0% shutdown offset) does not arm
-    //    a wake alarm.
+    // Drain the initial startup lease events ("battery_manager" acquire/drop and
+    // "charging_block_suspension" acquire).
+    let startup_events = collect_lease_events(&mut lease_events, 3).await?;
+    assert!(startup_events.contains(&LeaseEvent::Acquired("battery_manager".to_string())));
+    assert!(startup_events.contains(&LeaseEvent::Dropped("battery_manager".to_string())));
+    assert!(
+        startup_events.contains(&LeaseEvent::Acquired("charging_block_suspension".to_string()))
+    );
+
+    // 1. Advance 1000s. The software timer is due and polls `Battery::GetStatus` under a
+    //    `"battery_manager_sample"` wake lease, which it releases since nothing changed. Then
+    //    transition to discharging at 2% (raw 4.0% -> scaled 2.0%) and drain the dropped charging
+    //    wake lease.
     fake_clock_control
         .advance(&ftesting::Increment::Determined(
             zx::MonotonicDuration::from_seconds(1000).into_nanos(),
         ))
         .await?
         .map_err(|e| anyhow::anyhow!("failed to advance fake clock: {e:?}"))?;
+    expect_sample_lease_released(&mut lease_events).await;
     control
         .set_battery_status(&fbattery::Status {
             level_percent: Some(4.0),
@@ -1847,45 +1890,15 @@ async fn test_low_battery_waking_poll() -> Result<()> {
     })
     .await?;
     assert_eq!(info_2pct.level_percent, Some(2.0));
-    assert!(alarm_rx.try_recv().is_err(), "No wake alarm should be armed above 1% SOC");
+    let drop_charging =
+        lease_events.next().await.ok_or_else(|| anyhow::anyhow!("lease_events ended"))?;
+    assert_eq!(drop_charging, LeaseEvent::Dropped("charging_block_suspension".to_string()));
+    assert!(alarm_rx.try_recv().is_err(), "Internal sampler must not arm WakeAlarms");
 
-    // 2. Discharging at 1% (raw 3.1% -> scaled 1.0%) arms the 47s `battery_manager_sample` wake
-    //    alarm.
-    fake_clock_control
-        .advance(&ftesting::Increment::Determined(
-            zx::MonotonicDuration::from_seconds(1000).into_nanos(),
-        ))
-        .await?
-        .map_err(|e| anyhow::anyhow!("failed to advance fake clock: {e:?}"))?;
-    control
-        .set_battery_status(&fbattery::Status {
-            level_percent: Some(3.1),
-            current_ua: Some(REFRESHED_DISCHARGING_CURRENT_UA),
-            ..Default::default()
-        })
-        .await?;
-    wait_for_matching_battery_info(&mut watcher_stream, |info| {
-        info.level_percent == Some(1.0)
-            && info.charge_status == Some(fpower::ChargeStatus::Discharging)
-    })
-    .await?;
-
-    let (deadline_1, responder_1) = match alarm_rx
-        .next()
-        .await
-        .ok_or_else(|| anyhow::anyhow!("alarm_rx ended waiting for initial SetAndWait"))?
-    {
-        WakeAlarmEvent::SetAndWait { alarm_id, deadline, responder } => {
-            assert_eq!(alarm_id, "battery_manager_sample");
-            (deadline, responder)
-        }
-        other => panic!("Expected SetAndWait at 1% SOC, got {other:?}"),
-    };
-
-    // 3. Update `voltage_uv` on the battery driver (which is not in `supported_options.interest`,
-    //    so `Battery::Watch` does not fire) and fire the 47s wake alarm. Because voltage alone is
-    //    not a user-visible change (`has_user_visible_change` is false), battery-manager drops the
-    //    wake lease without notifying `BatteryInfoWatcher` and re-arms the next 47s alarm.
+    // 2. Update `voltage_uv` on the battery driver (which is not in `supported_options.interest`,
+    //    so `Battery::Watch` does not fire) and advance 47s. The non-waking software timer polls
+    //    `Battery::GetStatus` under a `"battery_manager_sample"` wake lease, updates
+    //    `cached_battery_info` without notifying watchers, and releases the lease.
     const SAMPLED_VOLTAGE_MV: u32 = 3500;
     control
         .set_battery_status(&fbattery::Status {
@@ -1899,31 +1912,13 @@ async fn test_low_battery_waking_poll() -> Result<()> {
         ))
         .await?
         .map_err(|e| anyhow::anyhow!("failed to advance fake clock: {e:?}"))?;
-    let (lease_1, lease_1_peer) = zx::EventPair::create();
-    responder_1.send(Ok(lease_1))?;
-    fasync::OnSignals::new(&lease_1_peer, zx::Signals::EVENTPAIR_PEER_CLOSED).await?;
+    expect_sample_lease_released(&mut lease_events).await;
+    assert_eq!(battery_mgr.get_battery_info().await?.present_voltage_mv, Some(SAMPLED_VOLTAGE_MV));
 
-    let (deadline_2, responder_2) = match alarm_rx
-        .next()
-        .await
-        .ok_or_else(|| anyhow::anyhow!("alarm_rx ended waiting for re-armed SetAndWait"))?
-    {
-        WakeAlarmEvent::SetAndWait { alarm_id, deadline, responder } => {
-            assert_eq!(alarm_id, "battery_manager_sample");
-            (deadline, responder)
-        }
-        other => panic!("Expected re-armed SetAndWait after unchanged sample, got {other:?}"),
-    };
-    assert!(
-        deadline_2 >= deadline_1 + zx::BootDuration::from_seconds(47),
-        "Expected re-armed deadline {deadline_2:?} to be at least 47s after {deadline_1:?}"
-    );
-
-    // 4. Update `current_ua` to 0 on the battery driver (also not in `supported_options.interest`,
-    //    so `Battery::Watch` does not fire, while changing inferred `charge_status` to
-    //    `NotCharging`). When the next 47s wake alarm fires, battery-manager polls
-    //    `Battery::GetStatus` and forwards the updated `BatteryInfo` along with a duplicate of the
-    //    wake alarm's `wake_lease` to `BatteryInfoWatcher`.
+    // Update `current_ua` to 0 (also not in `supported_options.interest`, while changing inferred
+    // `charge_status` to `NotCharging`) and advance another 47s so the software timer notifies
+    // `BatteryInfoWatcher` with both the previously sampled voltage, the new charge status, and
+    // the sample's `"battery_manager_sample"` wake lease.
     control
         .set_battery_status(&fbattery::Status { current_ua: Some(0), ..Default::default() })
         .await?;
@@ -1933,104 +1928,83 @@ async fn test_low_battery_waking_poll() -> Result<()> {
         ))
         .await?
         .map_err(|e| anyhow::anyhow!("failed to advance fake clock: {e:?}"))?;
-    let (lease_2, lease_2_peer) = zx::EventPair::create();
-    let expected_koid = lease_2_peer.basic_info()?.koid;
-    responder_2.send(Ok(lease_2))?;
 
+    assert_eq!(
+        lease_events.next().await,
+        Some(LeaseEvent::Acquired(SAMPLE_LEASE_NAME.to_string()))
+    );
     let (sampled_info, sampled_wake_lease) =
         wait_for_matching_battery_info(&mut watcher_stream, |info| {
             info.charge_status == Some(fpower::ChargeStatus::NotCharging)
         })
         .await?;
-    assert_eq!(sampled_info.level_percent, Some(1.0));
+    assert_eq!(sampled_info.level_percent, Some(2.0));
     assert_eq!(sampled_info.present_voltage_mv, Some(SAMPLED_VOLTAGE_MV));
-    let sampled_wake_lease =
-        sampled_wake_lease.expect("Expected waking sample to forward wake_lease");
-    assert_eq!(sampled_wake_lease.basic_info()?.related_koid, expected_koid);
+    let sampled_wake_lease = sampled_wake_lease
+        .expect("Software timer sample with user-visible change must carry a wake lease");
+    drop(sampled_wake_lease);
+    assert_eq!(lease_events.next().await, Some(LeaseEvent::Dropped(SAMPLE_LEASE_NAME.to_string())));
 
-    // Because the battery is still not charging at 1%, a third wake alarm is armed.
-    let responder_3 = match alarm_rx
-        .next()
-        .await
-        .ok_or_else(|| anyhow::anyhow!("alarm_rx ended waiting for third SetAndWait"))?
-    {
-        WakeAlarmEvent::SetAndWait { alarm_id, responder, .. } => {
-            assert_eq!(alarm_id, "battery_manager_sample");
-            responder
-        }
-        other => panic!("Expected SetAndWait while still at 1% SOC, got {other:?}"),
-    };
-
-    // 5. Plugging in the charger cancels the low-battery wake alarm; unplugging at 1% re-arms it;
-    //    and reaching 0% scaled SOC (raw 3.0%) cancels it.
+    // 3. Suspend the system (`BeforeSuspend`). Advancing the clock by 100s (> 47s) while
+    //    suspended must NOT trigger a software timer poll.
+    suspend_blocker.before_suspend().await?;
+    const RESUMED_VOLTAGE_MV: u32 = 3400;
     control
         .set_battery_status(&fbattery::Status {
-            level_percent: Some(3.1),
-            current_ua: Some(REFRESHED_CHARGING_CURRENT_UA),
+            voltage_uv: Some(RESUMED_VOLTAGE_MV * 1000),
             ..Default::default()
         })
         .await?;
-    wait_for_matching_battery_info(&mut watcher_stream, |info| {
-        info.charge_status == Some(fpower::ChargeStatus::Charging)
-    })
-    .await?;
-    match alarm_rx
-        .next()
-        .await
-        .ok_or_else(|| anyhow::anyhow!("alarm_rx ended waiting for Cancel on charge"))?
-    {
-        WakeAlarmEvent::Cancel { alarm_id } => assert_eq!(alarm_id, "battery_manager_sample"),
-        other => panic!("Expected Cancel when charging starts, got {other:?}"),
-    }
-    let _ = responder_3.send(Err(falarms::WakeAlarmsError::Dropped));
-
-    control
-        .set_battery_status(&fbattery::Status {
-            level_percent: Some(3.1),
-            current_ua: Some(REFRESHED_DISCHARGING_CURRENT_UA),
-            ..Default::default()
-        })
-        .await?;
-    wait_for_matching_battery_info(&mut watcher_stream, |info| {
-        info.charge_status == Some(fpower::ChargeStatus::Discharging)
-    })
-    .await?;
-    let responder_4 = match alarm_rx
-        .next()
-        .await
-        .ok_or_else(|| anyhow::anyhow!("alarm_rx ended waiting for SetAndWait on unplug"))?
-    {
-        WakeAlarmEvent::SetAndWait { alarm_id, responder, .. } => {
-            assert_eq!(alarm_id, "battery_manager_sample");
-            responder
-        }
-        other => panic!("Expected SetAndWait when unplugged at 1%, got {other:?}"),
-    };
-
     fake_clock_control
         .advance(&ftesting::Increment::Determined(
-            zx::MonotonicDuration::from_seconds(1000).into_nanos(),
+            zx::MonotonicDuration::from_seconds(100).into_nanos(),
         ))
         .await?
         .map_err(|e| anyhow::anyhow!("failed to advance fake clock: {e:?}"))?;
+    assert_eq!(
+        battery_mgr.get_battery_info().await?.present_voltage_mv,
+        Some(SAMPLED_VOLTAGE_MV),
+        "Software timer must remain paused while suspended"
+    );
+
+    // 4. Resume the system (`AfterResume`) when only `voltage_uv` changed: battery-manager
+    //    acquires `"battery_manager_resume"`, polls `Battery::GetStatus`, updates cached
+    //    telemetry, and immediately drops the wake lease without notifying watchers.
+    suspend_blocker.after_resume().await?;
+    assert_eq!(
+        lease_events.next().await,
+        Some(LeaseEvent::Acquired(RESUME_LEASE_NAME.to_string()))
+    );
+    assert_eq!(lease_events.next().await, Some(LeaseEvent::Dropped(RESUME_LEASE_NAME.to_string())));
+    assert_eq!(battery_mgr.get_battery_info().await?.present_voltage_mv, Some(RESUMED_VOLTAGE_MV));
+
+    // 5. Suspend and resume again after a user-visible change (`current_ua` negative ->
+    //    `ChargeStatus::Discharging`): battery-manager polls on resume and forwards the
+    //    `"battery_manager_resume"` wake lease to `BatteryInfoWatcher`.
+    suspend_blocker.before_suspend().await?;
     control
         .set_battery_status(&fbattery::Status {
-            level_percent: Some(3.0),
             current_ua: Some(REFRESHED_DISCHARGING_CURRENT_UA),
             ..Default::default()
         })
         .await?;
-    wait_for_matching_battery_info(&mut watcher_stream, |info| info.level_percent == Some(0.0))
+    suspend_blocker.after_resume().await?;
+    assert_eq!(
+        lease_events.next().await,
+        Some(LeaseEvent::Acquired(RESUME_LEASE_NAME.to_string()))
+    );
+
+    let (resumed_info, resumed_wake_lease) =
+        wait_for_matching_battery_info(&mut watcher_stream, |info| {
+            info.charge_status == Some(fpower::ChargeStatus::Discharging)
+        })
         .await?;
-    match alarm_rx
-        .next()
-        .await
-        .ok_or_else(|| anyhow::anyhow!("alarm_rx ended waiting for Cancel at 0%"))?
-    {
-        WakeAlarmEvent::Cancel { alarm_id } => assert_eq!(alarm_id, "battery_manager_sample"),
-        other => panic!("Expected Cancel at 0% SOC, got {other:?}"),
-    }
-    let _ = responder_4.send(Err(falarms::WakeAlarmsError::Dropped));
+    assert_eq!(resumed_info.present_voltage_mv, Some(RESUMED_VOLTAGE_MV));
+    let resumed_wake_lease =
+        resumed_wake_lease.expect("Resume poll with user-visible change must forward wake lease");
+    drop(resumed_wake_lease);
+    assert_eq!(lease_events.next().await, Some(LeaseEvent::Dropped(RESUME_LEASE_NAME.to_string())));
+    assert!(alarm_rx.try_recv().is_err(), "Internal sampler must never arm WakeAlarms");
 
     Ok(())
 }

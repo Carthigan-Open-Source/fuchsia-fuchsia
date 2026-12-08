@@ -526,6 +526,32 @@ pub(crate) fn duplicate_lease(lease: Option<&zx::EventPair>) -> Option<zx::Event
     lease.and_then(|lease| lease.duplicate_handle(zx::Rights::SAME_RIGHTS).ok())
 }
 
+/// What a battery re-read overtook, see [`Cache::publish_battery_reread`].
+#[derive(Debug)]
+pub(crate) enum Overtaken {
+    /// No push that waits to be applied.
+    Nothing,
+    /// A push that waits to be applied, with or without a wake lease. The push is dropped when
+    /// its turn comes, so the re-read stands in for it: whoever the push would have notified is
+    /// to be notified of the re-read.
+    Push {
+        /// A duplicate of the wake lease of such a push, if the re-read had no wake lease of
+        /// its own and was published under this one instead.
+        lease: Option<zx::EventPair>,
+    },
+}
+
+impl Overtaken {
+    /// Returns the wake lease of an overtaken push that the re-read was published under, if
+    /// any.
+    pub(crate) fn into_lease(self) -> Option<zx::EventPair> {
+        match self {
+            Self::Nothing => None,
+            Self::Push { lease } => lease,
+        }
+    }
+}
+
 /// One governor connection to a cached protocol.
 struct Connection<P: Protocol> {
     /// Child name of the governor that opened the connection.
@@ -678,14 +704,16 @@ struct Topic<P: Protocol> {
     /// sent, or 0 if there was none. A push that arrived before that is not published, see
     /// [`Topic::take_push`].
     last_published_reread_sequence: u64,
-    /// A duplicate of the wake lease of each `Watch` push that arrived with one and still waits
-    /// to be applied, with the `status_sequence` it arrived at, in order of arrival. If a
+    /// Each `Watch` push that still waits to be applied, in order of arrival: the
+    /// `status_sequence` it arrived at, and a duplicate of its wake lease if it has one. If a
     /// re-read overtakes such a push, the push is dropped, and the re-read is published under
     /// its lease unless it has one of its own, see [`Topic::publish_reread`].
-    queued_push_leases: VecDeque<(u64, zx::EventPair)>,
+    queued_pushes: VecDeque<(u64, Option<zx::EventPair>)>,
     /// Start of [`INTERNAL_SAMPLE_VOTER`]'s current sample interval: when it was armed, or when
-    /// the last driver push or waking sample arrived.
+    /// the last driver push or sample arrived.
     internal_interval_start: Option<fasync::BootInstant>,
+    /// Whether the system is suspended, pausing [`INTERNAL_SAMPLE_VOTER`]'s non-waking timer.
+    suspended: bool,
     interval_votes: Arc<IntervalVotes>,
     sampling: Arc<SamplingState>,
     /// Notifies the sampler that sample deadlines may have changed.
@@ -706,8 +734,9 @@ impl<P: Protocol> Topic<P> {
             next_id: 0,
             status_sequence: 0,
             last_published_reread_sequence: 0,
-            queued_push_leases: VecDeque::new(),
+            queued_pushes: VecDeque::new(),
             internal_interval_start: None,
+            suspended: false,
             interval_votes,
             sampling,
             rearm,
@@ -730,15 +759,27 @@ impl<P: Protocol> Topic<P> {
         self.rearm();
     }
 
+    fn set_suspended(&mut self, suspended: bool) {
+        if self.suspended == suspended {
+            return;
+        }
+        self.suspended = suspended;
+        if !suspended && self.internal_sample_interval().is_some() {
+            self.internal_interval_start = Some(fasync::BootInstant::now());
+        }
+        self.rearm();
+    }
+
     fn internal_sample_deadline(&self) -> Option<fasync::BootInstant> {
+        if self.suspended {
+            return None;
+        }
         Some(self.internal_interval_start? + self.internal_sample_interval()?)
     }
 
-    fn is_internal_due(&self, now: fasync::BootInstant, include_waking: bool) -> bool {
-        include_waking
-            && self
-                .internal_sample_deadline()
-                .is_some_and(|deadline| deadline <= now + SAMPLE_COALESCE_WINDOW)
+    fn is_internal_due(&self, now: fasync::BootInstant) -> bool {
+        self.internal_sample_deadline()
+            .is_some_and(|deadline| deadline <= now + SAMPLE_COALESCE_WINDOW)
     }
 
     fn rearm(&mut self) {
@@ -763,9 +804,7 @@ impl<P: Protocol> Topic<P> {
     /// until then.
     fn push_arrived(&mut self, lease: Option<&zx::EventPair>) -> u64 {
         let sequence = self.advance_status_sequence();
-        if let Some(lease) = duplicate_lease(lease) {
-            self.queued_push_leases.push_back((sequence, lease));
-        }
+        self.queued_pushes.push_back((sequence, duplicate_lease(lease)));
         sequence
     }
 
@@ -777,39 +816,45 @@ impl<P: Protocol> Topic<P> {
     /// after it had sent the push.
     fn take_push(&mut self, sequence: u64) -> bool {
         // Pushes are taken off the queue in the order they arrived.
-        while self.queued_push_leases.front().is_some_and(|&(queued, _)| queued <= sequence) {
-            let _ = self.queued_push_leases.pop_front();
+        while self.queued_pushes.front().is_some_and(|&(queued, _)| queued <= sequence) {
+            let _ = self.queued_pushes.pop_front();
         }
         sequence < self.last_published_reread_sequence
     }
 
-    /// Publishes the status from a re-read that was sent at `sequence`.
+    /// Publishes the status from a re-read that was sent at `sequence`, and returns what the
+    /// re-read overtook.
     ///
     /// A push that arrived before the re-read was sent and still waits to be applied is dropped
-    /// when its turn comes. If such a push has a wake lease and `lease` is `None`, the re-read is
-    /// published under the push's lease instead, and a duplicate of it is returned for the
-    /// caller to notify its own watchers with. A push that arrived after the re-read was sent
-    /// is applied with its own lease, which is left alone. So is the lease of a push that an
-    /// earlier published re-read overtook: what that push had to tell went out with that
-    /// re-read, under the push's lease or the re-read's own.
+    /// when its turn comes, so the re-read stands in for it. If such a push has a wake lease and
+    /// `lease` is `None`, the re-read is published under the push's lease instead, and a
+    /// duplicate of it is returned for the caller to notify its own watchers with. A push that
+    /// arrived after the re-read was sent is applied with its own lease, which is left alone,
+    /// and is not reported. Nor is a push that an earlier published re-read overtook: what that
+    /// push had to tell went out with that re-read, under the push's lease or the re-read's
+    /// own.
     fn publish_reread(
         &mut self,
         status: &P::Status,
         sequence: u64,
         lease: Option<&zx::EventPair>,
-    ) -> Option<zx::EventPair> {
+    ) -> Overtaken {
         let last_reread = mem::replace(&mut self.last_published_reread_sequence, sequence);
+        let mut overtaken_pushes = self
+            .queued_pushes
+            .iter()
+            .rev()
+            .filter(|&&(queued, _)| last_reread < queued && queued < sequence)
+            .peekable();
+        let push = overtaken_pushes.peek().is_some();
         let overtaken_push_lease = match lease {
             Some(_) => None,
-            None => self
-                .queued_push_leases
-                .iter()
-                .rev()
-                .find(|&&(queued, _)| last_reread < queued && queued < sequence)
-                .and_then(|(_, push_lease)| duplicate_lease(Some(push_lease))),
+            None => {
+                overtaken_pushes.find_map(|(_, push_lease)| duplicate_lease(push_lease.as_ref()))
+            }
         };
         self.publish(status, lease.or(overtaken_push_lease.as_ref()));
-        overtaken_push_lease
+        if push { Overtaken::Push { lease: overtaken_push_lease } } else { Overtaken::Nothing }
     }
 
     /// Casts `owner`'s vote: the shortest `max_interval` among its connections.
@@ -917,7 +962,7 @@ impl<P: Protocol> Topic<P> {
         if self.driver.is_none() {
             return SampleDeadlines::default();
         }
-        let initial = SampleDeadlines { wake: self.internal_sample_deadline(), timer: None };
+        let initial = SampleDeadlines { wake: None, timer: self.internal_sample_deadline() };
         self.connections.values().fold(initial, |deadlines, connection| {
             let deadline = connection.sample_deadline();
             let next = if connection.wake_on_max_interval {
@@ -937,7 +982,7 @@ impl<P: Protocol> Topic<P> {
         include_waking: bool,
     ) -> Option<(P::Proxy, u64)> {
         let proxy = &self.driver.as_ref()?.proxy;
-        (self.is_internal_due(now, include_waking)
+        (self.is_internal_due(now)
             || self.connections.values().any(|connection| connection.is_due(now, include_waking)))
         .then(|| (proxy.clone(), self.status_sequence))
     }
@@ -967,7 +1012,7 @@ impl<P: Protocol> Topic<P> {
             return None;
         }
         let now = fasync::BootInstant::now();
-        let internal_due = self.is_internal_due(now, include_waking);
+        let internal_due = self.is_internal_due(now);
         let Some(driver) = &mut self.driver else {
             return Some(SampleChange::Unchanged);
         };
@@ -1308,21 +1353,38 @@ impl Cache {
     /// Publishes the battery status from a re-read that was sent at `sequence`. A battery push
     /// that arrived before the re-read was sent is older, and is not published after it.
     ///
-    /// If such a push waits to be applied with a wake lease, no earlier re-read has overtaken
-    /// it, and `lease` is `None`, the re-read is published under the push's lease, and a
-    /// duplicate of it is returned.
+    /// Returns whether such a push waits to be applied and no earlier re-read has overtaken it.
+    /// If one of them has a wake lease and `lease` is `None`, the re-read is published under the
+    /// push's lease, and a duplicate of it is returned.
     pub(crate) fn publish_battery_reread(
         &self,
         status: &fbattery::Status,
         sequence: u64,
         lease: Option<&zx::EventPair>,
-    ) -> Option<zx::EventPair> {
+    ) -> Overtaken {
         self.battery.borrow_mut().publish_reread(status, sequence, lease)
     }
 
-    /// Sets or clears battery-manager's own waking sample interval on the battery driver.
+    /// Sets or clears battery-manager's own non-waking sample interval on the battery driver.
     pub(crate) fn set_battery_sample_interval(&self, interval: Option<zx::BootDuration>) {
         self.battery.borrow_mut().set_internal_sample_interval(interval);
+    }
+
+    /// Pauses battery-manager's internal sample timer while the system is suspended. Only the
+    /// battery topic has one.
+    pub(crate) fn before_suspend(&self) {
+        self.battery.borrow_mut().set_suspended(true);
+    }
+
+    /// Resumes battery-manager's internal sample timer after the system resumes.
+    pub(crate) fn after_resume(&self) {
+        self.battery.borrow_mut().set_suspended(false);
+    }
+
+    /// Whether battery-manager's internal battery sample timer is paused for suspend.
+    #[cfg(test)]
+    pub(crate) fn is_battery_sampling_paused(&self) -> bool {
+        self.battery.borrow().suspended
     }
 
     #[cfg(test)]
@@ -2002,7 +2064,8 @@ mod tests {
         let push_sequence = cache.battery_push_arrived(Some(&lease));
         let reread_sequence = cache.battery_reread_sent();
         let reread = battery_status(NEW_LEVEL_PERCENT, VOLTAGE_UV);
-        let reread_lease = cache.publish_battery_reread(&reread, reread_sequence, None);
+        let reread_lease =
+            cache.publish_battery_reread(&reread, reread_sequence, None).into_lease();
         let (status, wake_lease) = watch.await.unwrap().unwrap();
         assert_eq!(status, reread);
 
@@ -2033,9 +2096,8 @@ mod tests {
         let (reread_lease, reread_lease_peer) = zx::EventPair::create();
         let reread_sequence = cache.battery_reread_sent();
         let reread = battery_status(NEW_LEVEL_PERCENT, VOLTAGE_UV);
-        assert!(
-            cache.publish_battery_reread(&reread, reread_sequence, Some(&reread_lease)).is_none()
-        );
+        let overtaken = cache.publish_battery_reread(&reread, reread_sequence, Some(&reread_lease));
+        assert_matches!(overtaken, Overtaken::Push { lease: None });
         let (_, wake_lease) = watch.await.unwrap().unwrap();
 
         assert!(cache.take_battery_push(push_sequence));
@@ -2063,7 +2125,8 @@ mod tests {
         let (lease, lease_peer) = zx::EventPair::create();
         let push_sequence = cache.battery_push_arrived(Some(&lease));
         let reread = battery_status(NEW_LEVEL_PERCENT, VOLTAGE_UV);
-        assert!(cache.publish_battery_reread(&reread, reread_sequence, None).is_none());
+        let overtaken = cache.publish_battery_reread(&reread, reread_sequence, None);
+        assert_matches!(overtaken, Overtaken::Nothing);
         let (_, wake_lease) = watch.await.unwrap().unwrap();
         assert!(wake_lease.is_none());
 
@@ -2094,6 +2157,7 @@ mod tests {
         let reread = battery_status(NEW_LEVEL_PERCENT, VOLTAGE_UV);
         let reread_lease = cache
             .publish_battery_reread(&reread, reread_sequence, None)
+            .into_lease()
             .expect("the overtaken push's wake lease is returned");
         assert_eq!(reread_lease.koid().unwrap(), first_lease.koid().unwrap());
         let (_, wake_lease) = watch.await.unwrap().unwrap();
@@ -2130,6 +2194,7 @@ mod tests {
         let reread = battery_status(NEW_LEVEL_PERCENT, VOLTAGE_UV);
         let reread_lease = cache
             .publish_battery_reread(&reread, reread_sequence, None)
+            .into_lease()
             .expect("the overtaken push's wake lease is returned");
         assert_eq!(reread_lease.koid().unwrap(), second_lease.koid().unwrap());
 
@@ -2151,11 +2216,15 @@ mod tests {
         let first = battery_status(NEW_LEVEL_PERCENT, VOLTAGE_UV);
         let first_lease = cache
             .publish_battery_reread(&first, first_sequence, None)
+            .into_lease()
             .expect("the overtaken push's wake lease is returned");
 
         let second_sequence = cache.battery_reread_sent();
         let second = battery_status(NEW_LEVEL_PERCENT, NEW_VOLTAGE_UV);
-        assert!(cache.publish_battery_reread(&second, second_sequence, None).is_none());
+        assert_matches!(
+            cache.publish_battery_reread(&second, second_sequence, None),
+            Overtaken::Nothing
+        );
 
         assert!(cache.take_battery_push(push_sequence));
         drop((lease, first_lease));
@@ -2174,12 +2243,70 @@ mod tests {
         let (first_lease, _first_lease_peer) = zx::EventPair::create();
         let first_sequence = cache.battery_reread_sent();
         let first = battery_status(NEW_LEVEL_PERCENT, VOLTAGE_UV);
-        assert!(cache.publish_battery_reread(&first, first_sequence, Some(&first_lease)).is_none());
+        let overtaken = cache.publish_battery_reread(&first, first_sequence, Some(&first_lease));
+        assert_matches!(overtaken, Overtaken::Push { lease: None });
 
         let second_sequence = cache.battery_reread_sent();
         let second = battery_status(NEW_LEVEL_PERCENT, NEW_VOLTAGE_UV);
-        assert!(cache.publish_battery_reread(&second, second_sequence, None).is_none());
+        assert_matches!(
+            cache.publish_battery_reread(&second, second_sequence, None),
+            Overtaken::Nothing
+        );
         assert!(cache.take_battery_push(push_sequence));
+    }
+
+    /// Verifies that a re-read reports that it overtook a push which waits to be applied, with
+    /// or without a wake lease, and reports no push that an earlier re-read overtook or that
+    /// arrived after the re-read was sent. If it overtook a push without a wake lease and an
+    /// older one with a wake lease, it is published under the older push's lease.
+    #[fuchsia::test(allow_stalls = false)]
+    async fn test_reread_reports_overtaken_push() {
+        let cache = connected_cache();
+        cache.publish_battery(&battery_status(LEVEL_PERCENT, VOLTAGE_UV), None);
+        let reread = battery_status(NEW_LEVEL_PERCENT, VOLTAGE_UV);
+
+        // No push waits to be applied.
+        let sequence = cache.battery_reread_sent();
+        assert_matches!(cache.publish_battery_reread(&reread, sequence, None), Overtaken::Nothing);
+
+        // A push without a wake lease arrived before the re-read was sent.
+        let push_sequence = cache.battery_push_arrived(None);
+        let sequence = cache.battery_reread_sent();
+        assert_matches!(
+            cache.publish_battery_reread(&reread, sequence, None),
+            Overtaken::Push { lease: None }
+        );
+
+        // The push still waits, and the earlier re-read stood in for it.
+        let sequence = cache.battery_reread_sent();
+        assert_matches!(cache.publish_battery_reread(&reread, sequence, None), Overtaken::Nothing);
+        assert!(cache.take_battery_push(push_sequence));
+
+        // A push arrives after the re-read was sent, and is applied.
+        let sequence = cache.battery_reread_sent();
+        let push_sequence = cache.battery_push_arrived(None);
+        assert_matches!(cache.publish_battery_reread(&reread, sequence, None), Overtaken::Nothing);
+        assert!(!cache.take_battery_push(push_sequence));
+
+        // A push that has been applied no longer waits.
+        let sequence = cache.battery_reread_sent();
+        assert_matches!(cache.publish_battery_reread(&reread, sequence, None), Overtaken::Nothing);
+
+        // An older push with a wake lease and a newer one without: the re-read overtakes both,
+        // and is published under the older push's lease.
+        let (lease, lease_peer) = zx::EventPair::create();
+        let leased_sequence = cache.battery_push_arrived(Some(&lease));
+        let unleased_sequence = cache.battery_push_arrived(None);
+        let sequence = cache.battery_reread_sent();
+        let reread_lease = cache
+            .publish_battery_reread(&reread, sequence, None)
+            .into_lease()
+            .expect("the older push's wake lease is returned");
+        assert_eq!(reread_lease.koid().unwrap(), lease.koid().unwrap());
+        assert!(cache.take_battery_push(leased_sequence));
+        assert!(cache.take_battery_push(unleased_sequence));
+        drop((lease, reread_lease));
+        assert!(is_released(&lease_peer));
     }
 
     /// Verifies that a re-read of one driver does not make the cache drop the first push of the
@@ -3387,11 +3514,11 @@ mod tests {
         assert_eq!(harness.fired_alarms.borrow().len(), 1);
     }
 
-    /// Verifies that `set_battery_sample_interval` schedules waking samples independent of
-    /// governor connections, resets the deadline on pushed battery updates, and cancels the wake
-    /// alarm when cleared.
+    /// Verifies that `set_battery_sample_interval` schedules non-waking timer samples independent
+    /// of governor connections, calls `on_sampled` for each of them, resets the deadline on pushed
+    /// battery updates, pauses while suspended, and stops when cleared.
     #[fuchsia::test(allow_stalls = false)]
-    async fn test_internal_battery_sample_interval_polls_with_wake_alarms() {
+    async fn test_internal_battery_sample_interval_polls_with_timers_and_pauses_on_suspend() {
         let harness = Harness::new(Alarms::Working);
         let interval = zx::BootDuration::from_nanos(SAMPLE_INTERVAL.into_nanos());
         harness.cache.set_battery_sample_interval(Some(interval));
@@ -3404,13 +3531,14 @@ mod tests {
         let _: Poll<()> = TestExecutor::poll_until_stalled(std::future::pending()).await;
         assert_eq!(harness.reads.get(), 0);
 
-        // First internal waking sample fires at `SAMPLE_INTERVAL` and is for battery-manager to
-        // process.
+        // First internal timer sample fires at `SAMPLE_INTERVAL` without arming `WakeAlarms`. It
+        // is for battery-manager to process although the status has not changed, so that it can
+        // polish a level that changes with time.
         advance(BEFORE_DEADLINE).await;
         let _: Poll<()> = TestExecutor::poll_until_stalled(std::future::pending()).await;
         assert_eq!(harness.reads.get(), 1);
         assert_eq!(harness.changed_notifications.get(), 1);
-        assert_eq!(harness.fired_alarms.borrow().len(), 1);
+        assert!(harness.fired_alarms.borrow().is_empty());
 
         // A pushed battery update restarts the internal interval.
         advance(HALF_INTERVAL).await;
@@ -3419,18 +3547,35 @@ mod tests {
         let _: Poll<()> = TestExecutor::poll_until_stalled(std::future::pending()).await;
         assert_eq!(harness.reads.get(), 1);
 
-        // Next sample fires `SAMPLE_INTERVAL` after the pushed update.
+        // Next sample fires `SAMPLE_INTERVAL` after the pushed update and notifies `on_sampled`.
+        *harness.driver_status.borrow_mut() = battery_status(NEW_LEVEL_PERCENT, NEW_VOLTAGE_UV);
         advance(HALF_INTERVAL).await;
         let _: Poll<()> = TestExecutor::poll_until_stalled(std::future::pending()).await;
         assert_eq!(harness.reads.get(), 2);
         assert_eq!(harness.changed_notifications.get(), 2);
-        assert_eq!(harness.fired_alarms.borrow().len(), 2);
+        assert!(harness.fired_alarms.borrow().is_empty());
 
-        // Clearing the interval withdraws the vote and cancels the armed wake alarm.
+        // `before_suspend` pauses internal sampling across suspend, and `after_resume` restarts
+        // the interval from resume time.
+        harness.cache.before_suspend();
+        advance(LONG_INTERVAL).await;
+        let _: Poll<()> = TestExecutor::poll_until_stalled(std::future::pending()).await;
+        assert_eq!(harness.reads.get(), 2);
+
+        harness.cache.after_resume();
+        advance(SAMPLE_INTERVAL - BEFORE_DEADLINE).await;
+        let _: Poll<()> = TestExecutor::poll_until_stalled(std::future::pending()).await;
+        assert_eq!(harness.reads.get(), 2);
+        advance(BEFORE_DEADLINE).await;
+        let _: Poll<()> = TestExecutor::poll_until_stalled(std::future::pending()).await;
+        assert_eq!(harness.reads.get(), 3);
+
+        // Clearing the interval withdraws the vote and stops timer polling.
         harness.cache.set_battery_sample_interval(None);
         assert_eq!(harness.cache.sampling.battery_interval_votes.vote(INTERNAL_SAMPLE_VOTER), None);
+        advance(LONG_INTERVAL).await;
         let _: Poll<()> = TestExecutor::poll_until_stalled(std::future::pending()).await;
-        assert_eq!(harness.canceled_alarms.get(), 1);
+        assert_eq!(harness.reads.get(), 3);
     }
 
     /// Verifies that a push which waits to be applied does not hold samples back: a sample whose

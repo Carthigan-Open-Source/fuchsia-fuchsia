@@ -85,16 +85,18 @@ pub async fn setup_realm_with_config(
     fake_charger: Option<FakeCharger>,
     config_json: Option<String>,
 ) -> Result<(RealmInstance, mpsc::UnboundedReceiver<LeaseEvent>)> {
-    setup_realm_full(mode, suspend_enabled, fake_charger, config_json, None).await
+    setup_realm_full(mode, suspend_enabled, fake_charger, config_json, None, None).await
 }
 
-/// Builds the test realm with a fake `WakeAlarms` implementation routed to battery-manager.
+/// Builds the test realm with a fake `WakeAlarms` implementation and optional `SuspendBlocker`
+/// listener routed to battery-manager.
 pub async fn setup_realm_with_wake_alarms(
     mode: FidlRouteMode,
     suspend_enabled: bool,
     wake_alarms: mpsc::UnboundedSender<WakeAlarmEvent>,
+    suspend_blockers: Option<mpsc::UnboundedSender<fsystem::SuspendBlockerProxy>>,
 ) -> Result<(RealmInstance, mpsc::UnboundedReceiver<LeaseEvent>)> {
-    setup_realm_full(mode, suspend_enabled, None, None, Some(wake_alarms)).await
+    setup_realm_full(mode, suspend_enabled, None, None, Some(wake_alarms), suspend_blockers).await
 }
 
 async fn setup_realm_full(
@@ -103,6 +105,7 @@ async fn setup_realm_full(
     fake_charger: Option<FakeCharger>,
     config_json: Option<String>,
     wake_alarms: Option<mpsc::UnboundedSender<WakeAlarmEvent>>,
+    suspend_blockers: Option<mpsc::UnboundedSender<fsystem::SuspendBlockerProxy>>,
 ) -> Result<(RealmInstance, mpsc::UnboundedReceiver<LeaseEvent>)> {
     let builder = RealmBuilder::new().await?;
     builder.driver_test_realm_setup().await?;
@@ -113,7 +116,9 @@ async fn setup_realm_full(
     let fake_sag = builder
         .add_local_child(
             "fake_sag",
-            move |handles| run_fake_sag(handles, lease_events.clone()).boxed(),
+            move |handles| {
+                run_fake_sag(handles, lease_events.clone(), suspend_blockers.clone()).boxed()
+            },
             ChildOptions::new(),
         )
         .await?;
