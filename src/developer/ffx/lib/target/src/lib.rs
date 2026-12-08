@@ -402,7 +402,7 @@ async fn wait_for_device_inner(
                     anyhow::anyhow!("Timeout awaiting target {target_str} shutdown.").into()
                 } else if ever_found.load(std::sync::atomic::Ordering::Relaxed) {
                     let msg = match target_spec {
-                        Some(spec) if !spec.is_empty() => format!("Timeout waiting for device to shut down. Device \"{spec}\" was found but never responsive."),
+                        Some(spec) if !spec.is_empty() => format!("Timeout waiting for device to shut down. Device {target_str} was found but never responsive."),
                         _ => "Timeout waiting for device to shut down. The device was found but never responsive.".to_string(),
                     };
                     anyhow::anyhow!(msg).into()
@@ -415,7 +415,7 @@ async fn wait_for_device_inner(
                         anyhow::anyhow!("Timeout waiting for device to shut down. The specified timeout ({}ms) was too short to allow discovery to complete (discovery timeout is {}ms).", wait_timeout_ms, discovery_timeout_ms).into()
                     } else {
                         let msg = match target_spec {
-                            Some(spec) if !spec.is_empty() => format!("Timeout waiting for device to shut down. Device \"{spec}\" was never found."),
+                            Some(spec) if !spec.is_empty() => format!("Timeout waiting for device to shut down. Device {target_str} was never found."),
                             _ => "Timeout waiting for device to shut down. The device was never found.".to_string(),
                         };
                         anyhow::anyhow!(msg).into()

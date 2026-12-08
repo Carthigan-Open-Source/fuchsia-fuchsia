@@ -30,7 +30,9 @@ pub enum TargetResolutionError {
     ConnectionTerminated,
 
     #[error(
-        "Target identity mismatch for '{expected_query}' at {target_spec}: target reported nodename {}, serial {} (a cached or registered target address may be stale)",
+        "Target identity mismatch for '{}' at {}: target reported nodename {}, serial {} (a cached or registered target address may be stale)",
+        safe_string::TermSafe::from_str_escaped(.expected_query),
+        safe_string::TermSafe::from_str_escaped(.target_spec),
         format_identity_field(.actual_nodename),
         format_identity_field(.actual_serial),
     )]

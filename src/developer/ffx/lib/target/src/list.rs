@@ -13,6 +13,7 @@ use anyhow::Result;
 use ffx_config::EnvironmentContext;
 use fuchsia_async::TimeoutExt;
 use futures::StreamExt;
+use safe_string::TermSafe;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
@@ -214,15 +215,18 @@ fn merge_serial_targets(
                 continue;
             } else if matches.len() > 1 {
                 let boot_ids = matches.iter().map(|x| x.boot_id).collect::<Vec<_>>();
-                log::warn!(
-                    "Multiple targets discovered with the same serial number {} but different boot IDs ({:?}). Ambiguous serial target will not be merged.",
-                    serial,
-                    boot_ids
-                );
+                log::warn!("{}", format_ambiguous_serial_warning(serial, &boot_ids));
             }
         }
         result.push(t);
     }
+}
+
+fn format_ambiguous_serial_warning(serial: &str, boot_ids: &[impl std::fmt::Debug]) -> String {
+    format!(
+        "Multiple targets discovered with the same serial number '{}' but different boot IDs ({boot_ids:?}). Ambiguous serial target will not be merged.",
+        TermSafe::from_str_escaped(serial),
+    )
 }
 
 fn merge_infos(a: &mut TargetInfo, b: TargetInfo) {
@@ -596,5 +600,17 @@ mod test {
         let targets = handles_to_infos(stream, &env.context, true).await.unwrap();
 
         assert_eq!(targets.len(), 2, "Expected 2 targets");
+    }
+
+    #[fuchsia::test]
+    fn test_format_ambiguous_serial_warning_escapes_and_quotes_serial() {
+        let msg = format_ambiguous_serial_warning(
+            "ser\x1b[31m\nfake\u{009b}H",
+            &[Some(1u64), Some(2u64)],
+        );
+        assert_eq!(
+            msg,
+            "Multiple targets discovered with the same serial number 'ser\\u{1b}[31m\\nfake\\u{9b}H' but different boot IDs ([Some(1), Some(2)]). Ambiguous serial target will not be merged."
+        );
     }
 }

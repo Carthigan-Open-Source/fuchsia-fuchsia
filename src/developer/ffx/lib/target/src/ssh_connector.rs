@@ -22,12 +22,13 @@ use nix::sys::signal::Signal::SIGKILL;
 use nix::sys::signal::kill;
 use nix::sys::wait::waitpid;
 use nix::unistd::Pid;
+use safe_string::TermSafe;
 use std::fmt::Debug;
 use std::net::SocketAddr;
 use std::process::Stdio;
 use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader, ErrorKind};
-use tokio::process::{Child, ChildStderr};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, BufReader, ErrorKind};
+use tokio::process::Child;
 
 impl From<SshError> for TargetConnectionError {
     fn from(ssh_err: SshError) -> Self {
@@ -124,10 +125,10 @@ impl SshConnector {
     }
 }
 
-type StderrLineReader = tokio::io::Lines<BufReader<ChildStderr>>;
-
-async fn read_stderr(
-    mut stderr: StderrLineReader,
+/// Reads SSH stderr lines, appends them to `ssh.log`, and forwards non-debug errors.
+/// Generic over `R` to allow in-memory buffering in unit tests.
+async fn read_stderr<R: AsyncBufRead + Unpin>(
+    mut stderr: tokio::io::Lines<R>,
     error_sender: Sender<ConnectionStreamError>,
     ctx: &EnvironmentContext,
 ) {
@@ -137,15 +138,16 @@ async fn read_stderr(
             ffx_ssh::parse::write_ssh_log("E", &line, file);
         }
         // This abandons the structured error as this output is intended to provide debugging after
-        // an ssh connection has failed. The error sender is only here to show the verbatim error
-        // so that it can be drained in the event of the SshConnector disconnecting.
+        // an ssh connection has failed. Escape control characters because `anyhow::Error`'s Debug
+        // impl delegates directly to Display.
         if ffx_ssh::parse::ssh_stderr_to_pipe_error(&line).is_some() {
-            match error_sender
-                .send(ConnectionStreamError::Forwarded(anyhow::anyhow!("SSH stderr: {line}")))
+            let safe_line = TermSafe::from_str_escaped(&line);
+            if error_sender
+                .send(ConnectionStreamError::Forwarded(anyhow::anyhow!("SSH stderr: {safe_line}")))
                 .await
+                .is_err()
             {
-                Err(_e) => break,
-                Ok(_) => {}
+                break;
             }
         }
     }
@@ -860,5 +862,25 @@ esac
             let res = connector.connect_via_fdomain().await;
             assert!(matches!(res, Err(TargetConnectionError::NonFatal(_))), "Got {:?}", res);
         }
+    }
+
+    #[fuchsia::test]
+    async fn test_read_stderr_escapes_control_characters() {
+        let test_env = ffx_config::test_init().expect("test env");
+        let (tx, rx) = async_channel::unbounded();
+        let input = b"remote banner\x1b[31m\x07\r\xc2\x9b2J\x7f\n";
+        let reader = BufReader::new(&input[..]).lines();
+        read_stderr(reader, tx, &test_env.context).await;
+
+        let err = rx.recv().await.expect("expected forwarded stderr error");
+        assert!(rx.try_recv().is_err(), "expected no additional forwarded errors");
+        let display = err.to_string();
+        assert_eq!(display, "SSH stderr: remote banner\\u{1b}[31m\\u{7}\\r\\u{9b}2J\\u{7f}");
+        let rendered = format!("{err:?}");
+        assert!(
+            !rendered.chars().any(|c| c.is_control() && c != '\n'),
+            "unexpected control character in Debug output: {rendered:?}"
+        );
+        assert!(rendered.contains(&display), "unexpected Debug output: {rendered:?}");
     }
 }
