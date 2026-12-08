@@ -32,8 +32,8 @@ using RequestVariant = std::variant<Request, usb::FidlRequest>;
 class UsbVirtualEp;
 class UsbEpServer : public fidl::Server<fuchsia_hardware_usb_endpoint::Endpoint> {
  public:
-  UsbEpServer(UsbVirtualEp* ep, bool is_host) : ep_(ep), is_host_(is_host) {}
-  ~UsbEpServer() { ZX_ASSERT(pending_reqs_.empty() && halted_reqs_.empty()); }
+  explicit UsbEpServer(UsbVirtualEp* ep) : ep_(ep) {}
+  ~UsbEpServer() { ZX_ASSERT(pending_reqs_.empty()); }
 
   fbl::Mutex& lock() __TA_RETURN_CAPABILITY(lock_) { return lock_; }
 
@@ -46,9 +46,7 @@ class UsbEpServer : public fidl::Server<fuchsia_hardware_usb_endpoint::Endpoint>
   }
 
   void QueueRequest(RequestVariant req);
-  void CommonCancelAll(zx_status_t status);
-  void HoldPreHaltRequests();
-  void AbortPreHaltRequests(zx_status_t status);
+  void CommonCancelAll();
 
   void RequestComplete(zx_status_t status, size_t actual, RequestVariant& request);
   zx::result<void*> GetBuffer(RequestVariant& req, size_t min_size = 0) __TA_REQUIRES(lock_);
@@ -102,13 +100,8 @@ class UsbEpServer : public fidl::Server<fuchsia_hardware_usb_endpoint::Endpoint>
       std::optional<uint64_t> expected_generation);
 
   UsbVirtualEp* ep_;
-  const bool is_host_;
   std::shared_ptr<fidl::ServerBinding<fuchsia_hardware_usb_endpoint::Endpoint>> binding_
       __TA_GUARDED(lock_);
-
-  // halted_reqs_: Pre-halt device requests held while the endpoint is stalled and aborted with
-  // ZX_ERR_IO_REFUSED when the stall is cleared.
-  std::vector<RequestVariant> halted_reqs_ __TA_GUARDED(lock_);
 
   // completions_: Holds on to request completions that are completed, but have not been replied
   // to due to  defer_completion == true.
@@ -133,32 +126,20 @@ class UsbVirtualEp {
 
   void ProcessRequests();
   void HandleControl(RequestVariant req);
-  void SetStall(bool stall);
-  void Disable(zx_status_t status);
-  void Disconnect(zx_status_t status);
-  void PostProcessRequests();
+  zx::result<> SetStall(bool stall);
 
   bool is_control() const { return index_ == 0; }
   bool is_out() const { return index_ > 0 && index_ < IN_EP_START; }
   bool is_in() const { return !is_control() && !is_out(); }
-  bool is_stalled() const { return stalled_; }
 
-  UsbVirtualBus* bus() const { return bus_; }
-  uint8_t index() const { return index_; }
-  uint16_t max_packet_size() const { return max_packet_size_; }
-  void set_max_packet_size(uint16_t max_packet_size) { max_packet_size_ = max_packet_size; }
-  UsbEpServer& host() { return host_; }
-  UsbEpServer& device() { return device_; }
-
- private:
-  UsbVirtualBus* bus_ = nullptr;
-  uint8_t index_ = 0;
+  UsbVirtualBus* bus_;
+  uint8_t index_;
 
   uint16_t max_packet_size_ = 0;
   bool stalled_ = false;
 
-  UsbEpServer host_{this, /*is_host=*/true};
-  UsbEpServer device_{this, /*is_host=*/false};
+  UsbEpServer host_{this};
+  UsbEpServer device_{this};
 
   async::TaskClosureMethod<UsbVirtualEp, &UsbVirtualEp::ProcessRequests> process_requests_{this};
 };

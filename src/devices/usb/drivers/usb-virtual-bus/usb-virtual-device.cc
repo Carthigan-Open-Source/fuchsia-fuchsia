@@ -4,27 +4,11 @@
 
 #include "src/devices/usb/drivers/usb-virtual-bus/usb-virtual-device.h"
 
-#include <optional>
-
 #include "src/devices/usb/drivers/usb-virtual-bus/usb-virtual-bus.h"
 
 namespace fdescriptor = fuchsia_hardware_usb_descriptor;
 
 namespace usb_virtual_bus {
-namespace {
-
-std::optional<uint8_t> ParseUserEpIndex(uint8_t ep_address) {
-  if ((ep_address & ~0x8Fu) != 0) {
-    return std::nullopt;
-  }
-  uint8_t index = EpAddressToIndex(ep_address);
-  if (index == 0 || index == 16 || index >= USB_MAX_EPS) {
-    return std::nullopt;
-  }
-  return index;
-}
-
-}  // namespace
 
 void UsbVirtualDevice::on_fidl_error(fidl::UnbindInfo error) {
   bus_->FinishRemove<UsbVirtualDevice>();
@@ -44,19 +28,23 @@ void UsbVirtualDevice::ConnectToEndpoint(ConnectToEndpointRequest& request,
     return;
   }
 
-  zx_status_t status = bus_->ep(index).device().Connect(std::move(request.ep()));
+  zx_status_t status = bus_->ep(index).device_.Connect(std::move(request.ep()));
   completer.Reply(zx::make_result(status));
 }
 
 void UsbVirtualDevice::DisconnectEndpoint(DisconnectEndpointRequest& request,
                                           DisconnectEndpointCompleter::Sync& completer) {
-  std::optional<uint8_t> index = ParseUserEpIndex(request.ep_address());
-  if (!index.has_value()) {
+  if ((request.ep_address() & ~0x8Fu) != 0) {
+    completer.Reply(zx::error(ZX_ERR_INVALID_ARGS));
+    return;
+  }
+  uint8_t index = EpAddressToIndex(request.ep_address());
+  if (index == 0 || index == 16 || index >= USB_MAX_EPS) {
     completer.Reply(zx::error(ZX_ERR_INVALID_ARGS));
     return;
   }
 
-  bus_->ep(*index).device().Disconnect();
+  bus_->ep(index).device_.Disconnect();
   completer.Reply(zx::ok());
 }
 
@@ -90,57 +78,58 @@ void UsbVirtualDevice::StopController(StopControllerCompleter::Sync& completer) 
 
 void UsbVirtualDevice::ConfigureEndpoint(ConfigureEndpointRequest& request,
                                          ConfigureEndpointCompleter::Sync& completer) {
-  std::optional<uint8_t> index = ParseUserEpIndex(request.ep_descriptor().b_endpoint_address());
-  if (!index.has_value()) {
+  uint8_t index = EpAddressToIndex(request.ep_descriptor().b_endpoint_address());
+  if (index >= USB_MAX_EPS) {
     completer.Reply(zx::error(ZX_ERR_INVALID_ARGS));
     return;
   }
-  bus_->ep(*index).set_max_packet_size(usb_ep_max_packet(request.ep_descriptor()));
-  bus_->ep(*index).SetStall(false);
+  bus_->ep(index).max_packet_size_ = usb_ep_max_packet(request.ep_descriptor());
   completer.Reply(zx::ok());
 }
 
 void UsbVirtualDevice::DisableEndpoint(DisableEndpointRequest& request,
                                        DisableEndpointCompleter::Sync& completer) {
-  std::optional<uint8_t> index = ParseUserEpIndex(request.ep_address());
-  if (!index.has_value()) {
-    completer.Reply(zx::error(ZX_ERR_INVALID_ARGS));
-    return;
-  }
-  bus_->ep(*index).Disable(ZX_ERR_IO_NOT_PRESENT);
   completer.Reply(zx::ok());
 }
 
 void UsbVirtualDevice::EndpointSetStall(EndpointSetStallRequest& request,
                                         EndpointSetStallCompleter::Sync& completer) {
-  std::optional<uint8_t> index = ParseUserEpIndex(request.ep_address());
-  if (!index.has_value()) {
+  uint8_t index = EpAddressToIndex(request.ep_address());
+  if (index >= USB_MAX_EPS) {
     completer.Reply(zx::error(ZX_ERR_INVALID_ARGS));
     return;
   }
-  bus_->ep(*index).SetStall(true);
+  zx_status_t status = bus_->ep(index).SetStall(true).status_value();
+  if (status != ZX_OK) {
+    completer.Reply(zx::error(status));
+    return;
+  }
   completer.Reply(zx::ok());
 }
 
 void UsbVirtualDevice::EndpointClearStall(EndpointClearStallRequest& request,
                                           EndpointClearStallCompleter::Sync& completer) {
-  std::optional<uint8_t> index = ParseUserEpIndex(request.ep_address());
-  if (!index.has_value()) {
+  uint8_t index = EpAddressToIndex(request.ep_address());
+  if (index >= USB_MAX_EPS) {
     completer.Reply(zx::error(ZX_ERR_INVALID_ARGS));
     return;
   }
-  bus_->ep(*index).SetStall(false);
+  zx_status_t status = bus_->ep(index).SetStall(false).status_value();
+  if (status != ZX_OK) {
+    completer.Reply(zx::error(status));
+    return;
+  }
   completer.Reply(zx::ok());
 }
 
 void UsbVirtualDevice::CancelAll(CancelAllRequest& request, CancelAllCompleter::Sync& completer) {
-  std::optional<uint8_t> index = ParseUserEpIndex(request.ep_address());
-  if (!index.has_value()) {
+  uint8_t index = EpAddressToIndex(request.ep_address());
+  if (index >= USB_MAX_EPS) {
     completer.Reply(zx::error(ZX_ERR_INVALID_ARGS));
     return;
   }
 
-  bus_->ep(*index).device().CommonCancelAll(ZX_ERR_IO_REFUSED);
+  bus_->ep(index).device_.CommonCancelAll();
   completer.Reply(zx::ok());
 }
 

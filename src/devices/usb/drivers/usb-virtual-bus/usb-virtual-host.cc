@@ -39,7 +39,7 @@ void UsbVirtualHost::UsbHciRequestQueue(usb_request_t* req,
   }
 
   async::PostTask(bus_->async_dispatcher(), [this, index, request = std::move(request)]() mutable {
-    bus_->ep(index).host().QueueRequest(std::move(request));
+    bus_->ep(index).host_.QueueRequest(std::move(request));
   });
 }
 
@@ -151,7 +151,7 @@ zx_status_t UsbVirtualHost::UsbHciCancelAll(uint32_t device_id, uint8_t ep_addre
     return ZX_ERR_INVALID_ARGS;
   }
 
-  bus_->ep(index).host().CommonCancelAll(ZX_ERR_CANCELED);
+  bus_->ep(index).host_.CommonCancelAll();
   return ZX_OK;
 }
 
@@ -167,7 +167,7 @@ void UsbVirtualHost::ConnectToEndpoint(ConnectToEndpointRequest& request,
     return;
   }
 
-  zx_status_t status = bus_->ep(index).host().Connect(std::move(request.ep()));
+  zx_status_t status = bus_->ep(index).host_.Connect(std::move(request.ep()));
   completer.Reply(zx::make_result(status));
 }
 

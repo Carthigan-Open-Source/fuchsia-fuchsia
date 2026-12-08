@@ -22,7 +22,6 @@ pub enum MockEvent {
     Deconfigure,
     ConfigureEndpoint { ep_addr: u8 },
     DisableEndpoint { ep_addr: u8 },
-    EndpointSetStall { ep_addr: u8 },
     EndpointClearStall { ep_addr: u8 },
     DisconnectEndpoint { ep_addr: u8 },
     SetConfiguredSend { configured: bool },
@@ -38,8 +37,6 @@ pub enum MockEvent {
 #[derive(Debug)]
 pub struct MockEndpointState {
     pub requests: Vec<fusb_request::Request>,
-    pub halted_requests: Vec<fusb_request::Request>,
-    pub stalled: bool,
     pub vmos: HashMap<u64, Vmo>,
     pub vmo_sizes: HashMap<u64, u64>,
     pub queue_requests_calls: usize,
@@ -155,8 +152,6 @@ impl MockEndpoint {
             direction,
             state: Arc::new(Mutex::new(MockEndpointState {
                 requests: Vec::new(),
-                halted_requests: Vec::new(),
-                stalled: false,
                 vmos: HashMap::new(),
                 vmo_sizes: HashMap::new(),
                 queue_requests_calls: 0,
@@ -185,16 +180,10 @@ impl MockEndpoint {
         // and drops its ControlHandle clone.
         let ch = control_handle.clone();
         let _ = self.scope.spawn(async move {
-            let max = fusb_endpoint::MAX_COMPLETIONS_PER_EVENT as usize;
-            while let Some(mut completion) = completion_rx.next().await {
-                while !completion.is_empty() {
-                    let rest =
-                        if completion.len() > max { completion.split_off(max) } else { Vec::new() };
-                    if let Err(e) = ch.send_on_completion(completion) {
-                        log::error!("Failed to send completion: {:?}", e);
-                        return;
-                    }
-                    completion = rest;
+            while let Some(completion) = completion_rx.next().await {
+                if let Err(e) = ch.send_on_completion(completion) {
+                    log::error!("Failed to send completion: {:?}", e);
+                    break;
                 }
             }
         });
@@ -253,11 +242,16 @@ impl MockEndpoint {
 
                         if !is_configured {
                             // Endpoint is disabled! Return with IO_NOT_PRESENT to prevent re-queuing
-                            send_status_completions(
-                                &completion_tx_clone,
-                                req,
-                                Status::IO_NOT_PRESENT,
-                            );
+                            let completions: Vec<fusb_endpoint::Completion> = req
+                                .into_iter()
+                                .map(|r| fusb_endpoint::Completion {
+                                    request: Some(r),
+                                    status: Some(zx::Status::IO_NOT_PRESENT.into_raw()),
+                                    transfer_size: Some(0),
+                                    ..Default::default()
+                                })
+                                .collect();
+                            let _ = completion_tx_clone.unbounded_send(completions);
                         } else {
                             // Store in-flight requests for manual completion or cancellation
                             let mut state_lock = state.lock();
@@ -291,13 +285,20 @@ impl MockEndpoint {
                             continue;
                         };
 
-                        let requests = {
-                            let mut state_lock = state.lock();
-                            let mut requests = std::mem::take(&mut state_lock.halted_requests);
-                            requests.extend(std::mem::take(&mut state_lock.requests));
-                            requests
-                        };
-                        send_status_completions(&completion_tx_clone, requests, Status::CANCELED);
+                        let mut state_lock = state.lock();
+                        let requests = std::mem::take(&mut state_lock.requests);
+                        let completions: Vec<fusb_endpoint::Completion> = requests
+                            .into_iter()
+                            .map(|req| fusb_endpoint::Completion {
+                                request: Some(req),
+                                status: Some(zx::Status::CANCELED.into_raw()),
+                                transfer_size: Some(0),
+                                ..Default::default()
+                            })
+                            .collect();
+                        if !completions.is_empty() {
+                            let _ = completion_tx_clone.unbounded_send(completions);
+                        }
                         if let Some(status) = fail_status {
                             let _ = responder.send(Err(status.into_raw()));
                         } else {
@@ -313,7 +314,7 @@ impl MockEndpoint {
     pub fn complete_next(&self, status: Result<(), Status>, transfer_size: u64) -> Option<u64> {
         let req = {
             let mut state_lock = self.state.lock();
-            if state_lock.stalled || state_lock.requests.is_empty() {
+            if state_lock.requests.is_empty() {
                 return None;
             }
             state_lock.requests.remove(0)
@@ -337,9 +338,6 @@ impl MockEndpoint {
         let mut buf_sizes = Vec::with_capacity(items.len());
         {
             let mut state_lock = self.state.lock();
-            if state_lock.stalled {
-                return Vec::new();
-            }
             for &(status, transfer_size) in items {
                 if state_lock.requests.is_empty() {
                     break;
@@ -373,37 +371,10 @@ impl MockEndpoint {
         self.complete_all_with_status(status);
     }
 
-    fn set_stall(&self) {
-        let mut state_lock = self.state.lock();
-        if !state_lock.stalled {
-            state_lock.stalled = true;
-            let pre_halt = std::mem::take(&mut state_lock.requests);
-            state_lock.halted_requests.extend(pre_halt);
-        }
-    }
-
-    fn reset_stall(&self) {
-        self.state.lock().stalled = false;
-    }
-
-    fn clear_stall(&self) {
-        let halted_requests = {
-            let mut state_lock = self.state.lock();
-            if !state_lock.stalled {
-                return;
-            }
-            state_lock.stalled = false;
-            std::mem::take(&mut state_lock.halted_requests)
-        };
-        send_status_completions(&self.completion_tx, halted_requests, Status::IO_REFUSED);
-    }
-
-    fn disconnect(&self) {
+    pub fn disconnect(&self) {
         {
             let mut state_lock = self.state.lock();
-            state_lock.halted_requests.clear();
             state_lock.requests.clear();
-            state_lock.stalled = false;
             state_lock.vmos.clear();
             state_lock.vmo_sizes.clear();
             state_lock.queue_requests_notifiers.clear();
@@ -414,32 +385,20 @@ impl MockEndpoint {
     }
 
     fn complete_all_with_status(&self, status: Status) {
-        let requests = {
-            let mut state_lock = self.state.lock();
-            let mut requests = std::mem::take(&mut state_lock.halted_requests);
-            requests.extend(std::mem::take(&mut state_lock.requests));
-            requests
-        };
-        send_status_completions(&self.completion_tx, requests, status);
-    }
-}
-
-fn send_status_completions(
-    completion_tx: &mpsc::UnboundedSender<Vec<fusb_endpoint::Completion>>,
-    requests: Vec<fusb_request::Request>,
-    status: Status,
-) {
-    let completions: Vec<fusb_endpoint::Completion> = requests
-        .into_iter()
-        .map(|req| fusb_endpoint::Completion {
-            request: Some(req),
-            status: Some(status.into_raw()),
-            transfer_size: Some(0),
-            ..Default::default()
-        })
-        .collect();
-    if !completions.is_empty() {
-        let _ = completion_tx.unbounded_send(completions);
+        let mut state_lock = self.state.lock();
+        let requests = std::mem::take(&mut state_lock.requests);
+        let completions: Vec<fusb_endpoint::Completion> = requests
+            .into_iter()
+            .map(|req| fusb_endpoint::Completion {
+                request: Some(req),
+                status: Some(status.into_raw()),
+                transfer_size: Some(0),
+                ..Default::default()
+            })
+            .collect();
+        if !completions.is_empty() {
+            let _ = self.completion_tx.unbounded_send(completions);
+        }
     }
 }
 
@@ -833,8 +792,7 @@ impl MockUsbFunction {
                         state_lock.interface_client = None;
                         state_lock.configured_endpoints.clear();
                         for ep in state_lock.endpoints.values() {
-                            ep.reset_stall();
-                            ep.fail_all(Status::IO_NOT_PRESENT);
+                            ep.cancel_all();
                         }
                         state_lock.events.push(MockEvent::Deconfigure);
                         let _ = responder.send(Ok(()));
@@ -857,9 +815,6 @@ impl MockUsbFunction {
                         state_lock
                             .configured_endpoints
                             .insert(endpoint_address, endpoint_configuration);
-                        if let Some(ep) = state_lock.endpoints.get(&endpoint_address) {
-                            ep.clear_stall();
-                        }
                         state_lock
                             .events
                             .push(MockEvent::ConfigureEndpoint { ep_addr: endpoint_address });
@@ -874,10 +829,9 @@ impl MockUsbFunction {
                     } => {
                         let mut state_lock = state.lock();
                         state_lock.configured_endpoints.remove(&endpoint_address);
-                        if let Some(ep) = state_lock.endpoints.get(&endpoint_address) {
-                            ep.reset_stall();
-                            if !state_lock.hold_cancel_all {
-                                ep.fail_all(Status::IO_NOT_PRESENT);
+                        if !state_lock.hold_cancel_all {
+                            if let Some(ep) = state_lock.endpoints.get(&endpoint_address) {
+                                ep.cancel_all();
                             }
                         }
                         state_lock
@@ -893,24 +847,18 @@ impl MockUsbFunction {
                         endpoint_address,
                         responder,
                     } => {
-                        let mut state_lock = state.lock();
+                        let state_lock = state.lock();
                         if let Some(ep) = state_lock.endpoints.get(&endpoint_address) {
-                            ep.set_stall();
+                            ep.fail_all(Status::IO_REFUSED);
                         }
-                        state_lock
-                            .events
-                            .push(MockEvent::EndpointSetStall { ep_addr: endpoint_address });
                         let _ = responder.send(Ok(()));
                     }
                     fusb_function::UsbFunctionRequest::EndpointClearStall {
                         endpoint_address,
                         responder,
                     } => {
-                        let mut state_lock = state.lock();
-                        if let Some(ep) = state_lock.endpoints.get(&endpoint_address) {
-                            ep.clear_stall();
-                        }
-                        state_lock
+                        state
+                            .lock()
                             .events
                             .push(MockEvent::EndpointClearStall { ep_addr: endpoint_address });
                         let _ = responder.send(Ok(()));
@@ -1178,230 +1126,5 @@ mod tests {
             .await
             .expect("connect3 FIDL")
             .expect("connect3 ok");
-    }
-
-    #[fuchsia::test]
-    async fn test_mock_stall_holds_pre_halt_and_aborts_on_clear_stall() {
-        const USB_ENDPOINT_BULK: u8 = 0x02;
-        const BULK_MAX_PACKET_SIZE: u16 = 512;
-
-        let mock = MockUsbFunction::new();
-        let (proxy, server_end) = create_proxy::<fusb_function::UsbFunctionMarker>();
-        mock.start(server_end);
-
-        let (ep_proxy, ep_server) = create_proxy::<fusb_endpoint::EndpointMarker>();
-        let (_intfs, ep_addrs, _strs) = proxy
-            .alloc_resources(
-                1,
-                vec![fusb_function::EndpointResource {
-                    direction: fusb_descriptor::EndpointDirection::Out,
-                    endpoint: Some(ep_server),
-                    ep_info: fusb_endpoint::EndpointInfo::Bulk(fusb_endpoint::BulkEndpointInfo {
-                        ..Default::default()
-                    }),
-                    max_packet_size: u32::from(BULK_MAX_PACKET_SIZE),
-                }],
-                &[],
-            )
-            .await
-            .expect("alloc_resources FIDL")
-            .expect("alloc_resources ok");
-        let ep_addr = ep_addrs[0];
-
-        let ep_config = fusb_function::EndpointConfiguration {
-            descriptor: Some(fusb_function::EndpointDescriptor {
-                bm_attributes: USB_ENDPOINT_BULK,
-                w_max_packet_size: BULK_MAX_PACKET_SIZE,
-                b_interval: 0,
-            }),
-            ..Default::default()
-        };
-        proxy
-            .configure_endpoint(ep_addr, &ep_config)
-            .await
-            .expect("configure_endpoint FIDL")
-            .expect("configure_endpoint ok");
-
-        let mut events = ep_proxy.take_event_stream();
-        let make_req = |vmo_id: u64| fusb_request::Request {
-            information: Some(fusb_request::RequestInfo::Bulk(
-                fusb_request::BulkRequestInfo::default(),
-            )),
-            data: Some(vec![fusb_request::BufferRegion {
-                buffer: Some(fusb_request::Buffer::VmoId(vmo_id)),
-                offset: Some(0),
-                size: Some(u64::from(BULK_MAX_PACKET_SIZE)),
-                ..Default::default()
-            }]),
-            ..Default::default()
-        };
-        fn completion_buffer(c: &fusb_endpoint::Completion) -> Option<&fusb_request::Buffer> {
-            c.request.as_ref().expect("completion request").data.as_ref().expect("completion data")
-                [0]
-            .buffer
-            .as_ref()
-        }
-
-        // Queue pre-halt request 1 and fence until it lands in MockEndpoint.
-        ep_proxy.queue_requests(vec![make_req(1)]).expect("queue pre-halt");
-        mock.wait_for_endpoint_non_empty_queue(ep_addr).await;
-        let ep_state =
-            mock.state.lock().endpoints.get(&ep_addr).expect("allocated endpoint").state.clone();
-
-        // EndpointClearStall when not stalled is a no-op and preserves queued request 1.
-        proxy.endpoint_clear_stall(ep_addr).await.expect("clear1 FIDL").expect("clear1 ok");
-        assert_eq!(ep_state.lock().requests.len(), 1);
-
-        // EndpointSetStall holds pre-halt request 1 without sending completion.
-        proxy.endpoint_set_stall(ep_addr).await.expect("stall1 FIDL").expect("stall1 ok");
-        assert!(ep_state.lock().stalled);
-        assert_eq!(ep_state.lock().halted_requests.len(), 1);
-        assert_eq!(ep_state.lock().requests.len(), 0);
-
-        // Queue request 2 while stalled (parked); verify complete_next/complete_batch refuse to
-        // complete parked requests while stalled, and duplicate EndpointSetStall preserves them.
-        ep_proxy.queue_requests(vec![make_req(2)]).expect("queue parked");
-        mock.wait_for_endpoint_non_empty_queue(ep_addr).await;
-        {
-            let state = mock.state.lock();
-            let ep = state.endpoints.get(&ep_addr).expect("allocated endpoint");
-            assert_eq!(ep.complete_next(Ok(()), 0), None);
-            assert!(ep.complete_batch(&[(Ok(()), 0)]).is_empty());
-        }
-        proxy.endpoint_set_stall(ep_addr).await.expect("stall2 FIDL").expect("stall2 ok");
-        assert_eq!(ep_state.lock().halted_requests.len(), 1);
-        assert_eq!(ep_state.lock().requests.len(), 1);
-
-        // EndpointClearStall aborts ONLY pre-halt request 1 with IO_REFUSED, preserving request 2.
-        proxy.endpoint_clear_stall(ep_addr).await.expect("clear2 FIDL").expect("clear2 ok");
-        assert!(!ep_state.lock().stalled);
-        assert_eq!(ep_state.lock().halted_requests.len(), 0);
-        assert_eq!(ep_state.lock().requests.len(), 1);
-        let fusb_endpoint::EndpointEvent::OnCompletion { completion } =
-            events.next().await.expect("event").expect("event ok");
-        assert_eq!(completion.len(), 1);
-        assert_eq!(completion[0].status, Some(Status::IO_REFUSED.into_raw()));
-        assert_eq!(completion_buffer(&completion[0]), Some(&fusb_request::Buffer::VmoId(1)));
-
-        // Re-stall with request 2 held, queue parked request 3, and verify Endpoint.CancelAll
-        // drains both in FIFO order with CANCELED.
-        proxy.endpoint_set_stall(ep_addr).await.expect("stall3 FIDL").expect("stall3 ok");
-        ep_proxy.queue_requests(vec![make_req(3)]).expect("queue parked 3");
-        mock.wait_for_endpoint_non_empty_queue(ep_addr).await;
-        ep_proxy.cancel_all().await.expect("cancel_all FIDL").expect("cancel_all ok");
-        let fusb_endpoint::EndpointEvent::OnCompletion { completion } =
-            events.next().await.expect("cancel event").expect("cancel event ok");
-        assert_eq!(completion.len(), 2);
-        assert_eq!(completion[0].status, Some(Status::CANCELED.into_raw()));
-        assert_eq!(completion_buffer(&completion[0]), Some(&fusb_request::Buffer::VmoId(2)));
-        assert_eq!(completion[1].status, Some(Status::CANCELED.into_raw()));
-        assert_eq!(completion_buffer(&completion[1]), Some(&fusb_request::Buffer::VmoId(3)));
-
-        // Endpoint.CancelAll leaves the endpoint stalled with no held requests; clear the stall
-        // before queueing request 4 as a pre-halt request.
-        proxy.endpoint_clear_stall(ep_addr).await.expect("clear3 FIDL").expect("clear3 ok");
-        assert!(!ep_state.lock().stalled);
-
-        // Reconfiguring a stalled endpoint clears stall, aborts pre-halt request 4 with
-        // IO_REFUSED, and preserves parked request 5 so it can complete normally afterward.
-        ep_proxy.queue_requests(vec![make_req(4)]).expect("queue pre-reconfig");
-        mock.wait_for_endpoint_non_empty_queue(ep_addr).await;
-        proxy.endpoint_set_stall(ep_addr).await.expect("stall4 FIDL").expect("stall4 ok");
-        ep_proxy.queue_requests(vec![make_req(5)]).expect("queue parked across reconfig");
-        mock.wait_for_endpoint_non_empty_queue(ep_addr).await;
-        proxy
-            .configure_endpoint(ep_addr, &ep_config)
-            .await
-            .expect("reconfigure_endpoint FIDL")
-            .expect("reconfigure_endpoint ok");
-        assert!(!ep_state.lock().stalled);
-        assert_eq!(ep_state.lock().halted_requests.len(), 0);
-        assert_eq!(ep_state.lock().requests.len(), 1);
-        let fusb_endpoint::EndpointEvent::OnCompletion { completion } =
-            events.next().await.expect("reconfig event").expect("reconfig event ok");
-        assert_eq!(completion.len(), 1);
-        assert_eq!(completion[0].status, Some(Status::IO_REFUSED.into_raw()));
-        assert_eq!(completion_buffer(&completion[0]), Some(&fusb_request::Buffer::VmoId(4)));
-        {
-            let state = mock.state.lock();
-            let ep = state.endpoints.get(&ep_addr).expect("allocated endpoint");
-            assert_eq!(ep.complete_next(Ok(()), 64), Some(u64::from(BULK_MAX_PACKET_SIZE)));
-        }
-        let fusb_endpoint::EndpointEvent::OnCompletion { completion } =
-            events.next().await.expect("post-reconfig ok event").expect("post-reconfig ok");
-        assert_eq!(completion.len(), 1);
-        assert_eq!(completion[0].status, Some(zx::sys::ZX_OK));
-        assert_eq!(completion_buffer(&completion[0]), Some(&fusb_request::Buffer::VmoId(5)));
-
-        // DisableEndpoint while stalled drains both pre-halt and parked requests in FIFO order
-        // with IO_NOT_PRESENT and clears stalled.
-        ep_proxy.queue_requests(vec![make_req(6)]).expect("queue pre-disable");
-        mock.wait_for_endpoint_non_empty_queue(ep_addr).await;
-        proxy.endpoint_set_stall(ep_addr).await.expect("stall5 FIDL").expect("stall5 ok");
-        ep_proxy.queue_requests(vec![make_req(7)]).expect("queue parked pre-disable");
-        mock.wait_for_endpoint_non_empty_queue(ep_addr).await;
-        proxy.disable_endpoint(ep_addr).await.expect("disable FIDL").expect("disable ok");
-        assert!(!ep_state.lock().stalled);
-        assert_eq!(ep_state.lock().halted_requests.len(), 0);
-        assert_eq!(ep_state.lock().requests.len(), 0);
-        let fusb_endpoint::EndpointEvent::OnCompletion { completion } =
-            events.next().await.expect("disable event").expect("disable event ok");
-        assert_eq!(completion.len(), 2);
-        assert_eq!(completion[0].status, Some(Status::IO_NOT_PRESENT.into_raw()));
-        assert_eq!(completion_buffer(&completion[0]), Some(&fusb_request::Buffer::VmoId(6)));
-        assert_eq!(completion[1].status, Some(Status::IO_NOT_PRESENT.into_raw()));
-        assert_eq!(completion_buffer(&completion[1]), Some(&fusb_request::Buffer::VmoId(7)));
-
-        // Deconfigure while stalled drains both pre-halt and parked requests in FIFO order with
-        // IO_NOT_PRESENT and clears stalled.
-        proxy
-            .configure_endpoint(ep_addr, &ep_config)
-            .await
-            .expect("re-enable for deconfigure FIDL")
-            .expect("re-enable for deconfigure ok");
-        ep_proxy.queue_requests(vec![make_req(8)]).expect("queue pre-deconfigure");
-        mock.wait_for_endpoint_non_empty_queue(ep_addr).await;
-        proxy.endpoint_set_stall(ep_addr).await.expect("stall6 FIDL").expect("stall6 ok");
-        ep_proxy.queue_requests(vec![make_req(9)]).expect("queue parked pre-deconfigure");
-        mock.wait_for_endpoint_non_empty_queue(ep_addr).await;
-        proxy.deconfigure().await.expect("deconfigure FIDL").expect("deconfigure ok");
-        assert!(!ep_state.lock().stalled);
-        assert_eq!(ep_state.lock().halted_requests.len(), 0);
-        assert_eq!(ep_state.lock().requests.len(), 0);
-        let fusb_endpoint::EndpointEvent::OnCompletion { completion } =
-            events.next().await.expect("deconfigure event").expect("deconfigure event ok");
-        assert_eq!(completion.len(), 2);
-        assert_eq!(completion[0].status, Some(Status::IO_NOT_PRESENT.into_raw()));
-        assert_eq!(completion_buffer(&completion[0]), Some(&fusb_request::Buffer::VmoId(8)));
-        assert_eq!(completion[1].status, Some(Status::IO_NOT_PRESENT.into_raw()));
-        assert_eq!(completion_buffer(&completion[1]), Some(&fusb_request::Buffer::VmoId(9)));
-
-        // DisconnectEndpoint while stalled clears held/parked queues and stalled state and closes
-        // the endpoint channel with ZX_ERR_CANCELED.
-        proxy
-            .configure_endpoint(ep_addr, &ep_config)
-            .await
-            .expect("re-enable for disconnect FIDL")
-            .expect("re-enable for disconnect ok");
-        ep_proxy.queue_requests(vec![make_req(10)]).expect("queue pre-disconnect");
-        mock.wait_for_endpoint_non_empty_queue(ep_addr).await;
-        proxy.endpoint_set_stall(ep_addr).await.expect("stall7 FIDL").expect("stall7 ok");
-        ep_proxy.queue_requests(vec![make_req(11)]).expect("queue parked pre-disconnect");
-        mock.wait_for_endpoint_non_empty_queue(ep_addr).await;
-        proxy
-            .disconnect_endpoint(ep_addr)
-            .await
-            .expect("disconnect_endpoint FIDL")
-            .expect("disconnect_endpoint ok");
-        assert!(!ep_state.lock().stalled);
-        assert_eq!(ep_state.lock().halted_requests.len(), 0);
-        assert_eq!(ep_state.lock().requests.len(), 0);
-        match events.next().await {
-            Some(Err(fidl::Error::ClientChannelClosed {
-                epitaph: fidl::Epitaph::Explicit(Err(Status::CANCELED)),
-                ..
-            })) => {}
-            other => panic!("expected ClientChannelClosed(CANCELED), got {:?}", other),
-        }
     }
 }

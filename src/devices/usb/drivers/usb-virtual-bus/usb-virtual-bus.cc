@@ -300,7 +300,8 @@ void UsbVirtualBus::StartNextPendingOp() {
     }
     SetConnectedState(ConnectedState::kDisconnecting);
     for (auto& ep : eps_) {
-      ep.Disconnect(ZX_ERR_IO_NOT_PRESENT);
+      ep.host_.CommonCancelAll();
+      ep.device_.CommonCancelAll();
     }
     HciSetDisconnected();
     return;
@@ -587,7 +588,8 @@ void UsbVirtualBus::Disable(fit::callback<void(zx_status_t)> callback) {
   // We want to perform hardware cleanup after the bus has fully disconnected.
   DisconnectInternal([this](zx_status_t status) {
     for (auto& ep : eps_) {
-      ep.Disconnect(ZX_ERR_IO_NOT_PRESENT);
+      ep.host_.CommonCancelAll();
+      ep.device_.CommonCancelAll();
     }
     hci_intf_ = {};
     dci_intf_ = {};
