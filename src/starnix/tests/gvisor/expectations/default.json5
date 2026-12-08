@@ -177,6 +177,8 @@
             type: "expect_failure",
             matchers: [
                 // affinity_test
+                // TODO(https://fxbug.dev/322874659): Implement sched_getaffinity.
+                // TODO(https://fxbug.dev/322874889): Implement sched_setaffinity.
                 "AffinityTest.LargeCpuMask",
                 "AffinityTest.NewThread",
                 "AffinityTest.Sanity",
@@ -186,6 +188,10 @@
                 "AIOTest.BasicWrite",
 
                 // cgroup_test
+                "Cgroup.SubcontainersHaveIndependentState",
+                "JobCgroup.ReadWriteRead",
+
+                // TODO(https://fxbug.dev/401298305): Complete cgroup v1 controllers, per-thread tasks, lifecycle, and /proc/cgroups support.
                 "CPUAcctCgroup.CPUAcctStat",
                 "CPUAcctCgroup.CPUAcctUsage",
                 "CPUAcctCgroup.HierarchicalAccounting",
@@ -195,29 +201,16 @@
                 "Cgroup.AllControllersImplicit",
                 "Cgroup.CantRenameControlFile",
                 "Cgroup.CgroupsCannotMountTwice",
-                "Cgroup.Create",
                 "Cgroup.CrossDirRenameNotAllowed",
-                "Cgroup.DuplicateUnlinkOnDirFD",
-                "Cgroup.MigrateInvalidPID",
-                "Cgroup.MigrateToSubcontainer",
                 "Cgroup.MigrateToSubcontainerThread",
-                "Cgroup.MkdirWithPermissions",
                 "Cgroup.MoptAllMustBeExclusive",
                 "Cgroup.MountsForAllControllers",
                 "Cgroup.OnlyContainsControllerSpecificFiles",
-                "Cgroup.PIDZeroMovesSelf",
-
-                // TODO(b/532713679): Starnix mounts cgroup2 by default, violating test assumption.
-                "Cgroup.ProcSelfCgroupNoV2LineIfUnmounted",
                 "Cgroup.ProcsAndTasks",
                 "Cgroup.Rename",
                 "Cgroup.RenameNameCollision",
                 "Cgroup.Statfs",
-                "Cgroup.StatfsCgroupDir",
-                "Cgroup.SubcontainerInitiallyEmpty",
-                "Cgroup.SubcontainersHaveIndependentState",
                 "Cgroup.TIDZeroMovesSelf",
-                "Cgroup.UnmountRepeated",
                 "CpusetCgroup.Defaults",
                 "CpusetCgroup.SetEmptyMask",
                 "CpusetCgroup.SetMask",
@@ -226,7 +219,6 @@
                 "DevicesCgroup.DenyAll",
                 "DevicesCgroup.IgnorePartialMatchRule",
                 "DevicesCgroup.RemoveDeviceRule",
-                "JobCgroup.ReadWriteRead",
                 "MemoryCgroup.MemoryUsageInBytes",
                 "PIDsCgroup.CanLowerLimitBelowCurrentCharge",
                 "PIDsCgroup.ChargeMigration",
@@ -237,10 +229,25 @@
                 "ProcCgroup.PIDCgroupMatchesCgroups",
                 "ProcCgroups.Empty",
                 "ProcCgroups.ProcCgroupsEntries",
-                "ProcDevices.ExpectedLines",
                 "ProcPIDCgroup.Entries",
 
+                // TODO(https://fxbug.dev/532713679): Starnix mounts cgroup2 by default, violating test assumptions.
+                "Cgroup.Create",
+                "Cgroup.DuplicateUnlinkOnDirFD",
+                "Cgroup.MigrateToSubcontainer",
+                "Cgroup.MkdirWithPermissions",
+                "Cgroup.PIDZeroMovesSelf",
+                "Cgroup.ProcSelfCgroupNoV2LineIfUnmounted",
+                "Cgroup.StatfsCgroupDir",
+                "Cgroup.SubcontainerInitiallyEmpty",
+                "Cgroup.UnmountRepeated",
+
+                // TODO(https://fxbug.dev/532713679): Starnix mounts cgroup2 by default, violating test assumptions.
+                // TODO(https://fxbug.dev/401298305): Reject invalid/negative PIDs in cgroup.procs and tasks with EINVAL instead of ESRCH.
+                "Cgroup.MigrateInvalidPID",
+
                 // clock_nanosleep_test
+                // TODO(https://fxbug.dev/322874886): Support CLOCK_PROCESS_CPUTIME_ID in clock_nanosleep.
                 "ClockNanosleepProcessTest.SleepFiveSeconds",
 
                 // epoll_test
@@ -319,6 +326,7 @@
                 "TaggedAddressesTest.MemoryFault",
 
                 // fcntl_test
+                // See https://fxbug.dev/437972675: Starnix does not support fcntl F_SETSIG/F_GETSIG or O_ASYNC signal delivery.
                 "FcntlTest.RegularFileOAsync",
                 "FcntlTest.SetSig",
                 "FcntlTest.SetSigDefaultsToZero",
@@ -340,6 +348,8 @@
                 "FcntlSignalTest.SetSigDupBothRegisteredAfterDup",
                 "FcntlSignalTest.SetSigDupUnregisterOld",
                 "FcntlSignalTest.SetSigDupUnregisterNew",
+
+                // TODO(https://fxbug.dev/519607444): CLONE_NEWPID not supported.
                 "FcntlLockTest.GetLockRespectsPIDNamespace",
 
                 // fifo_test
@@ -347,10 +357,15 @@
                 "FifoTest.HangupDependsOnWhenReaderOpened",
 
                 // fork_test
+                "CloneTest.NonCanonicalTLS",
+
+                // TODO(https://fxbug.dev/322874659): Implement sched_getaffinity.
+                // TODO(https://fxbug.dev/322874889): Implement sched_setaffinity.
                 "ForkTest.Affinity",
+
+                // TODO(https://fxbug.dev/528473076): Requires CLONE_NEWUSER.
                 "CloneTest.NewUserMountNamespace",
                 "CloneTest.NewUserNamespacePermitsAllOtherNamespaces",
-                "CloneTest.NonCanonicalTLS",
 
                 // TODO(https://fxbug.dev/519607444): CLONE_NEWPID not supported.
                 "CloneTest.CloneParentOrThreadWithExitSignalFails",
@@ -382,6 +397,7 @@
                 "ReaddirTest.RootContainsBasicDirectories",
 
                 // getrusage_test
+                // TODO(https://fxbug.dev/297370242): Implement ru_maxrss accounting in getrusage/wait4 (for both RUSAGE_SELF and RUSAGE_CHILDREN).
                 "GetrusageTest.Grandchild",
                 "GetrusageTest.BasicFork",
                 "GetrusageTest.Wait4",
@@ -389,10 +405,12 @@
                 "GetrusageTest.IgnoreZombie",
 
                 // inotify_test
+                "Inotify.Exec",
+
+                // TODO(https://fxbug.dev/507795191): Defer IN_DELETE_SELF until the last open FD closes.
                 "Inotify.ExcludeUnlinkDirectory",
                 "Inotify.ExcludeUnlink",
                 "Inotify.IncludeUnlinkedFile",
-                "Inotify.Exec",
 
                 // TODO(https://fxbug.dev/568843853): Emit IN_ATTRIB inotify events on setxattr and removexattr.
                 "Inotify.Xattr",
@@ -415,6 +433,7 @@
                 "IoctlTest/IoctlTestSIOCGIFCONF.ValidateNoArrayGetsLength/*",
 
                 // iouring_test
+                // Tests gVisor's rejection (EFAULT) of non-null sigset pointers in io_uring_enter.
                 "IOUringTest.NonNullSigsetTest",
 
                 // Assumes the gVisor layout for the ring, which doesn't match Linux.
@@ -464,6 +483,7 @@
                 "IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.TestMultipleJoinsOnSingleSocket/3",
 
                 // itimer_test
+                // TODO(https://fxbug.dev/322874521): Support setitimer(ITIMER_PROF).
                 "ItimerTest.DeliversSIGPROFToThreadsRoughlyFairlyActive",
 
                 // lseek_test
@@ -479,6 +499,7 @@
                 "LinkTest.LinkAtWithEmptyPathNeedsCapDacReadSearch",
 
                 // madvise_test
+                // TODO(https://fxbug.dev/322874496): Support MADV_DONTNEED on private file-backed mappings.
                 "MadviseDontneedTest.CleansPrivateFilePage",
 
                 // memory_accounting_test
@@ -496,6 +517,7 @@
                 "MempolicyTest.GetMempolicyNextInterleaveNode",
 
                 // mincore_test
+                // TODO(https://fxbug.dev/297372240): Implement mincore.
                 "MincoreTest.DirtyAnonPagesAreResident",
                 "MincoreTest.UnalignedAddressFails",
                 "MincoreTest.UnalignedLengthSucceedsAndIsRoundedUp",
@@ -503,14 +525,20 @@
                 "MincoreTest.InvalidLengthFails",
 
                 // mlock_test
+                // TODO(https://fxbug.dev/406377606): Support MAP_LOCKED and locked mremap.
                 "MapLockedTest.Basic",
-                "MapLockedTest.RlimitMemlockZero",
-                "MlockallTest.Future",
-                "MunlockallTest.Basic",
                 "MapLockedTest.RlimitMemlockInsufficient",
+                "MapLockedTest.RlimitMemlockZero",
                 "MremapLockedTest.Basic",
-                "MremapLockedTest.RlimitMemlockZero",
                 "MremapLockedTest.RlimitMemlockInsufficient",
+                "MremapLockedTest.RlimitMemlockZero",
+
+                // TODO(https://fxbug.dev/297292097): Implement mlockall and munlockall.
+                "MlockallTest.Future",
+
+                // TODO(https://fxbug.dev/406377606): Support MAP_LOCKED.
+                // TODO(https://fxbug.dev/297292097): Implement mlockall and munlockall.
+                "MunlockallTest.Basic",
 
                 // mmap_test
                 "MMapDeathTest.TruncateAfterCOWBreak",
@@ -520,18 +548,29 @@
                 "MMapFileTest.MapSecondToLastNegativePage",
 
                 // mount_test
-                "MountTest.BindSlaveToShared",
-                "MountTest.ChangeMountFlagsOfLockedMount",
-                "MountTest.LargeTreePropagationEvent",
-                "MountTest.LockedMountFlagsAreInheritedByBind",
-                "MountTest.LockedMountStopsNonRecBind",
-                "MountTest.MaxRecursiveBind",
-                "MountTest.MountNamespaceSlavesNewUserNamespace",
-                "MountTest.MountTmpfsMagicValIgnored",
                 "MountTest.MountWithStrictAtime",
                 "MountTest.PropagateChildUmountEvent",
                 "MountTest.ReuseGroupIDs",
                 "MountTest.SlaveMaster",
+
+                // TODO(https://fxbug.dev/592790081): Preserve one-way propagation hierarchy for propagated submounts.
+                "MountTest.BindSlaveToShared",
+                "MountTest.LargeTreePropagationEvent",
+
+                // TODO(https://fxbug.dev/528473076): Requires CLONE_NEWUSER.
+                "MountTest.ChangeMountFlagsOfLockedMount",
+                "MountTest.LockedMountFlagsAreInheritedByBind",
+                "MountTest.LockedMountStopsNonRecBind",
+                "MountTest.MountNamespaceSlavesNewUserNamespace",
+                "MountTest.UmountPropagatedSubtreeFromPrivilegedNS",
+
+                // TODO(https://fxbug.dev/556076762): Enforce /proc/sys/fs/mount-max limit.
+                "MountTest.MaxRecursiveBind",
+
+                // TODO(https://fxbug.dev/322875327): Ignore MS_MGC_VAL in mount flags.
+                "MountTest.MountTmpfsMagicValIgnored",
+
+                // TODO(https://fxbug.dev/534918239): Enforce tmpfs size= mount option quota.
                 "MountTest.TmpfsDirectoryAllocCheck",
                 "MountTest.TmpfsHardLinkAllocCheck",
                 "MountTest.TmpfsSizeAllocationMultiplePages",
@@ -542,7 +581,6 @@
                 "MountTest.TmpfsSizeRoundUpSinglePageSize",
                 "MountTest.TmpfsSymlinkAllocCheck",
                 "MountTest.TmpfsSymlinkUnallocCheck",
-                "MountTest.UmountPropagatedSubtreeFromPrivilegedNS",
 
                 // TODO(https://fxbug.dev/537045317): Starnix doesn't seem to support POLLPRI, at
                 // least not for pseudofilesystem nodes such as /proc/self/mounts.
@@ -561,7 +599,7 @@
                 "MountTest.BindMountNamespaceFileInTree",
 
                 // msgqueue_test
-                // TODO(https://fxbug.dev/529448634): Requires SysV message queues.
+                // See https://fxbug.dev/529448634: Requires SysV message queues.
                 "MsgqueueTest.InterruptRecv",
                 "MsgqueueTest.InterruptSend",
                 "MsgqueueTest.MsgCtlIpcInfo",
@@ -595,11 +633,10 @@
                 "MsgqueueTest.MsgSndRmWhileBlocking",
 
                 // network_namespace_test
+                // TODO(https://fxbug.dev/468074994): Support network namespaces.
                 "NetworkNamespaceTest.BindMount",
                 "NetworkNamespaceTest.LoopbackExists",
                 "NetworkNamespaceTest.Setns",
-
-                // TODO(https://fxbug.dev/468074994): Support network namespaces.
                 "NetworkNamespaceTest.LoopbackStartsDown",
                 "NetworkNamespaceTest.LoopbackAddressesAddedOnUp",
                 "NetworkNamespaceTest.IPv6FlushedOnDown",
@@ -627,13 +664,16 @@
                 "AllInetTests/CookedPacketTest.Send/*",
 
                 // tcp_socket_test
+                // TODO(https://fxbug.dev/42095226): Implement IP_MTU_DISCOVER.
                 "AllInetTests/TcpSocketTest.SetPMTUD/*",
                 "AllInetTests/SimpleTcpSocketTest.SetUnsupportedPMTUDISC/*",
 
                 // packet_socket_test
+                // TODO(https://fxbug.dev/528473076): Requires CLONE_NEWUSER.
                 "PacketSocketNoCapTest.CreationFailsWithEPERM",
 
                 // partial_bad_buffer_test
+                // TODO(https://fxbug.dev/297370529): Allow partial reads on partially invalid buffers.
                 "PartialBadBufferTest.PreadBig",
                 "PartialBadBufferTest.PreadSmall",
                 "PartialBadBufferTest.PreadvBig",
@@ -648,25 +688,31 @@
                 "PingSocket.ReceiveTOS",
                 "PingSocket.ReceiveTClass",
                 "PingSocket.ReceiveTTL",
-                "PingSocket.ReceiveHopLimit",
                 "PingSockets/Fixture.Bind/ICMP_socket_V4Multicast",
                 "PingSockets/Fixture.Bind/ICMP_socket_V4MulticastAllHosts",
                 "PingSockets/Fixture.Bind/ICMPv6_socket_V6Multicast",
                 "PingSockets/Fixture.Bind/ICMPv6_socket_V6MulticastInterfaceLocalAllNodes",
 
+                // TODO(https://fxbug.dev/326102020): Support SOL_IPV6 IPV6_RECVHOPLIMIT in Netstack3.
+                "PingSocket.ReceiveHopLimit",
+
                 // pivot_root_test
+                // TODO(https://fxbug.dev/528473076): Requires CLONE_NEWUSER.
                 "PivotRootTest.LockedNewRootFails",
                 "PivotRootTest.OldRootUnlocked",
 
                 // prctl_setuid_test
+                // TODO(https://fxbug.dev/528473076): Requires CLONE_NEWUSER.
                 "PrctlKeepCapsSetuidTest.NoKeepCapsAfterNewUserNamespace",
 
                 // prctl_test
-                "PrctlTest.InvalidPrSetMM",
                 "PrctlTest.PDeathSig",
                 "PrctlTest.OrphansReparentedToSubreaper",
 
-                // Failing new tests from gvisor.
+                // TODO(https://fxbug.dev/322874733): Support prctl(PR_SET_MM).
+                "PrctlTest.InvalidPrSetMM",
+
+                // TODO(https://fxbug.dev/408554469): Support prctl(PR_SET_TAGGED_ADDR_CTRL / PR_GET_TAGGED_ADDR_CTRL).
                 "PrctlTest.TaggedAddrCtrl",
 
                 // priority_test
@@ -678,13 +724,21 @@
                 "IoprioTest.ValidWho",
 
                 // processes_test
+                // TODO(https://fxbug.dev/519607444): Support CLONE_NEWPID.
+                // TODO(https://fxbug.dev/297440106): Retain zombie task state for setpgid.
                 "Processes.SetPGIDOfZombie",
 
                 // proc_test
                 "ProcCpuinfo.RequiredFieldsArePresent",
                 "ProcSentryMeminfo.ContainsFieldsAndEndsWithNewline",
                 "ProcStat.ContainsBasicFields",
+                "ProcTask.VerifyTaskChildren",
+
+                // TODO(https://fxbug.dev/582346862): Support /proc/[pid]/{uid_map,gid_map,coredump_filter}.
                 "ProcPidFile.SubprocessRunning",
+
+                // TODO(https://fxbug.dev/297440106): Retain /proc/[pid] entries for zombie/exited tasks.
+                // TODO(https://fxbug.dev/582346862): Support /proc/[pid]/{uid_map,gid_map,coredump_filter}.
                 "ProcPidFile.SubprocessZombie",
                 "ProcPidFile.SubprocessExited",
 
@@ -734,13 +788,26 @@
                 // TODO(https://fxbug.dev/564605906)
                 "ProcSelfAuxv.EntryPresence",
                 "ProcSelfAuxv.Platform",
-                "ProcTask.VerifyTaskChildren",
+
+                // TODO(https://fxbug.dev/322873202): Implement /proc/sys/kernel/randomize_va_space.
                 "ProcSysKernel.RandomizeVaSpace",
+
+                // TODO(https://fxbug.dev/322873462): Implement /proc/sys/kernel/hostname.
                 "ProcSysKernelHostname.MatchesUname",
+
+                // TODO(https://fxbug.dev/322873722): Implement /proc/sys/kernel/domainname.
                 "ProcSysKernelDomainname.MatchesUname",
+
+                // TODO(https://fxbug.dev/322874684): Implement /proc/sys/vm/max_map_count.
                 "ProcSysVmMaxmapCount.HasNumericValue",
+
+                // TODO(https://fxbug.dev/322874159): Implement /proc/sys/vm/overcommit_memory.
                 "ProcSysVmOvercommitMemory.HasNumericValue",
+
+                // TODO(https://fxbug.dev/297434895): Support multithreaded execve.
                 "Proc.PidReuse",
+
+                // TODO(https://fxbug.dev/322874250): Implement /proc/[pid]/task/[tid]/io accounting.
                 "Proc.PidTidIOAccounting",
 
                 // TODO(https://fxbug.dev/396221597): Track committed bytes
@@ -751,22 +818,29 @@
                 // /proc/[pid]/status for exited zombie leader.
                 "ProcPidStatusTest.ExitedLeaderOmitsVmLines",
 
+                // TODO(https://fxbug.dev/366113399): Complete /proc/devices entries.
+                "ProcDevices.ExpectedLines",
+
                 // proc_isolated_test
                 "ProcDefaults.PresenceOfSem",
                 "ProcDefaults.PresenceOfShmMaxMniAll",
+
+                // See https://fxbug.dev/529448634: Starnix does not support SysV message queues (/proc/sys/kernel/msg{mni,max,mnb}).
                 "ProcDefaults.PresenceOfMsgMniMaxMnb",
 
                 // proc_net_tcp_test
-                "ProcNetTCP.Exists",
-                "ProcNetTCP6.Exists",
-                "ProcNetTCP6.State",
-                "ProcNetTCP.State",
-                "ProcNetTCP.EntryUID",
-                "ProcNetTCP6.EntryUID",
-                "ProcNetTCP.InodeReasonable",
                 "ProcNetTCP6.BindAcceptConnect",
-                "ProcNetTCP.BindAcceptConnect",
+                "ProcNetTCP6.EntryUID",
+                "ProcNetTCP6.Exists",
                 "ProcNetTCP6.InodeReasonable",
+                "ProcNetTCP6.State",
+
+                // TODO(https://fxbug.dev/330182925): Implement /proc/net/tcp.
+                "ProcNetTCP.BindAcceptConnect",
+                "ProcNetTCP.EntryUID",
+                "ProcNetTCP.Exists",
+                "ProcNetTCP.InodeReasonable",
+                "ProcNetTCP.State",
 
                 // proc_net_test
                 // TODO(https://fxbug.dev/582346617): Support CLONE_NEWPID and /proc/sys/net/ipv4/{tcp_sack,ip_local_port_range}.
@@ -819,12 +893,15 @@
                 "ProcNetUnix.DgramSocketStateConnectingOnConnect",
 
                 // proc_pid_smaps_test
+                // TODO(https://fxbug.dev/297444691): Support optional /proc/[pid]/smaps fields.
                 "ProcPidSmapsTest.GvisorFields",
 
                 // TODO(https://fxbug.dev/588451878): Track MADV_DONTDUMP and report dd in /proc/[pid]/smaps VmFlags.
                 "ProcPidSmapsTest.DontDump",
 
                 // proc_pid_uid_gid_map_test
+                // TODO(https://fxbug.dev/528473076): Requires CLONE_NEWUSER.
+                // TODO(https://fxbug.dev/582346862): Support /proc/[pid]/{uid_map,gid_map}.
                 "All/ProcSelfUidGidMapTest.TrailingNewlineAndNULIgnored/UID",
                 "All/ProcSelfUidGidMapTest.IsInitiallyEmpty/UID",
                 "All/ProcSelfUidGidMapTest.MapOtherID/UID",
@@ -853,6 +930,8 @@
 
                 // ptrace tests
                 "PtraceTest.ChangeRegSetInOptSyscall",
+
+                // See https://fxbug.dev/322874463: Starnix does not support PTRACE_SYSEMU.
                 "PtraceTest.Sysemu_PokeUser",
 
                 // rlimits_test
@@ -930,12 +1009,15 @@
                 "BindToDeviceTest/BindToDeviceSequenceTest.BindWithReuse/*",
                 "BindToDeviceTest/BindToDeviceSequenceTest.BindAndReleaseDifferentDevice/*",
                 "BindToDeviceTest/BindToDeviceSequenceTest.CannotBindTo0AfterMixingReuseAddrAndNotReuseAddr/*",
+                "BindToDeviceTest/BindToDeviceSequenceTest.BindReuseAddrThenReuseAddrReusePortThenReuseAddr/0",
+
+                // TODO(https://fxbug.dev/411702408): Support SO_REUSEPORT on TCP sockets in Netstack3.
                 "BindToDeviceTest/BindToDeviceSequenceTest.BindDoubleReuseAddrReusePortThenReuseAddr/1",
                 "BindToDeviceTest/BindToDeviceSequenceTest.BindDoubleReuseAddrReusePortThenReusePort/1",
                 "BindToDeviceTest/BindToDeviceSequenceTest.BindReuseAddrReusePortThenReuseAddr/1",
                 "BindToDeviceTest/BindToDeviceSequenceTest.BindReuseAddrReusePortThenReusePort/1",
                 "BindToDeviceTest/BindToDeviceSequenceTest.BindReuseAddrThenReuseAddr/1",
-                "BindToDeviceTest/BindToDeviceSequenceTest.BindReuseAddrThenReuseAddrReusePortThenReuseAddr/*",
+                "BindToDeviceTest/BindToDeviceSequenceTest.BindReuseAddrThenReuseAddrReusePortThenReuseAddr/1",
                 "BindToDeviceTest/BindToDeviceSequenceTest.BindReusePortThenReuseAddrReusePort/1",
 
                 // socket_bind_to_device_test
@@ -949,9 +1031,8 @@
                 "BindToDeviceTest/BindToDeviceTest.SetsockoptValidThenInvalid/*",
 
                 // socket_filesystem_test
-                "FilesystemUnixSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/*",
-
                 // TODO(https://fxbug.dev/582346929): Support CLONE_NEWUSER and SO_RCVBUFFORCE on Unix and inet sockets.
+                "FilesystemUnixSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/*",
                 "FilesystemUnixSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/*",
                 "FilesystemUnixSockets/AllSocketPairTest.GetSocketOutOfBandInlineOption/*",
                 "FilesystemUnixSockets/AllSocketPairTest.GetSetSocketRcvlowatOption/*",
@@ -981,16 +1062,14 @@
                 "SocketInetLoopback.WildcardBoundPortReleasedOnClose",
 
                 // socket_ip_tcp_loopback_test
-                "AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/*",
-
                 // TODO(https://fxbug.dev/582346929): Support CLONE_NEWUSER and SO_RCVBUFFORCE on Unix and inet sockets.
+                "AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/*",
                 "AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/*",
                 "AllUnixDomainSockets/AllSocketPairTest.GetSetSocketRcvlowatOption/*",
 
                 // socket_ip_udp_loopback_test
-                "AllUDPSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/*",
-
                 // TODO(https://fxbug.dev/582346929): Support CLONE_NEWUSER and SO_RCVBUFFORCE on Unix and inet sockets.
+                "AllUDPSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/*",
                 "AllUDPSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/*",
                 "AllUDPSockets/NonStreamSocketPairTest.RecvmsgMsghdrFlagMsgTrunc/*",
                 "AllUDPSockets/UDPSocketPairTest.PayloadTooBig/0",
@@ -1083,6 +1162,7 @@
                 "NetlinkUeventTest.DetachNoFilter",
 
                 // socket_stress_test
+                // TODO(https://fxbug.dev/582346617): Support /proc/sys/net/ipv4/ip_local_port_range.
                 "AllConnectedSockets/ConnectStressTest.TooManyOpen/*",
                 "AllConnectedSockets/PersistentListenerConnectStressTest.Close/*",
                 "AllConnectedSockets/ConnectStressTest.Reset/*",
@@ -1104,6 +1184,8 @@
 
                 // socket_unix_unbound_stream_test
                 "AllUnixDomainSockets/UnixStreamSocketPairTest.SinglePeek/*",
+
+                // TODO(https://fxbug.dev/594650411): Discard SCM_RIGHTS FDs on zero-length AF_UNIX stream sends.
                 "AllUnixDomainSockets/UnixStreamSocketPairTest.ZeroLengthMessageFDDiscarded/*",
 
                 // stat_test
@@ -1132,6 +1214,7 @@
                 "AddressFamily/SendFileTest.Shutdown/1",
 
                 // tcp_socket_test
+                // TODO(https://fxbug.dev/588509211): Support SO_ATTACH_FILTER and SO_DETACH_FILTER on IP sockets.
                 "AllInetTests/SimpleTcpSocketTest.SetSocketAttachDetachFilter/*",
 
                 // TODO(https://fxbug.dev/568843305): Support SO_ACCEPTCONN after shutdown and SO_DETACH_FILTER errno.
@@ -1151,14 +1234,13 @@
                 "AllTCPSockets/TCPSocketPairTest.CloseWithLingerOptionInFinWait2/*",
 
                 // socket_ip_tcp_loopback_test
+                // TODO(https://fxbug.dev/582346929): Support CLONE_NEWUSER and SO_RCVBUFFORCE on Unix and inet sockets.
                 "AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/0",
                 "AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/1",
                 "AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/2",
                 "AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/3",
                 "AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/4",
                 "AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/5",
-
-                // TODO(https://fxbug.dev/582346929): Support CLONE_NEWUSER and SO_RCVBUFFORCE on Unix and inet sockets.
                 "AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/*",
 
                 // socket_ip_unbound_netlink_test
@@ -1170,9 +1252,14 @@
                 "IPv6UnboundSockets/IPv6UnboundSocketTest.ZeroHopLimit/1",
 
                 // udp_socket_test
+                // TODO(https://fxbug.dev/333060595): Support IP_RECVERR / IPV6_RECVERR and MSG_ERRQUEUE.
                 "AllInetTests/UdpSocketTest.RecvErrorConnRefused/*",
                 "AllInetTests/UdpSocketTest.RecvErrorConnRefusedOtherAFSockOpt/*",
+
+                // TODO(https://fxbug.dev/588509211): Support SO_ATTACH_FILTER and SO_DETACH_FILTER on IP sockets.
                 "AllInetTests/UdpSocketTest.SetSocketDetachFilter/*",
+
+                // TODO(https://fxbug.dev/42095226): Implement IP_MTU_DISCOVER.
                 "AllInetTests/UdpSocketTest.SetPMTUD/*",
 
                 // TODO(https://fxbug.dev/568843305): Fix UDP SO_DETACH_FILTER, IP_TOS/IPV6_TCLASS cmsgs, and IPv6-connected sendto errno.
@@ -1182,6 +1269,7 @@
                 "UdpBindTest/SendtoTest.Sendto/11",
 
                 // packet_socket_raw_test
+                // TODO(https://fxbug.dev/307595538): Netstack3 does not double SO_RCVBUF on getsockopt.
                 "AllInetTests/RawPacketTest.SetSocketRecvBuf/0",
                 "AllInetTests/RawPacketTest.SetSocketRecvBuf/1",
 
@@ -1197,6 +1285,7 @@
                 "Waiters/WaitAnyChildTest.IgnoredChildRusage/*",
                 "Waiters/WaitSpecificChildTest.SiblingChildrenWNOTHREAD/0",
 
+                // TODO(https://fxbug.dev/297434895): Destroy sibling threads on multithreaded execve.
                 // The test runs as foll
                 // 1. P0T0 forks itself creating P1T0.
                 // 2. P0T0 waits for P1 to exit normally.
@@ -1210,6 +1299,7 @@
                 "Waiters/WaitSpecificChildTest.AfterChildExecve/*",
 
                 // write_test
+                // TODO(https://fxbug.dev/535288097): Enforce RLIMIT_FSIZE on remote writes and populate SIGXFSZ siginfo.
                 "WriteTest.WriteExceedsRLimit",
 
                 // truncate_test
@@ -1217,7 +1307,7 @@
                 "TruncateTest.TruncateNonWriteable",
 
                 // uidgid_test
-                // Failing new tests from gvisor.
+                // TODO(https://fxbug.dev/528473076): Requires CLONE_NEWUSER and /proc/[pid]/setgroups.
                 "ProcSelfSetgroupsTest.AllowAfterDenyFails",
                 "ProcSelfSetgroupsTest.BadValueReturnsEINVAL",
                 "ProcSelfSetgroupsTest.ChildUserNamespaceInheritsDeny",
@@ -1243,12 +1333,15 @@
                 "FuseTest.OverlayLowerRootGetattrFails",
 
                 // partial usercopy
+                // TODO(https://fxbug.dev/297370529): Allow partial writes on partially invalid buffers.
                 "WriteTest.PartialWriteSIGSEGV",
                 "WriteTest.PartialWriteSIGBUS",
 
                 // raw_socket_test
-                "RawSocketNoCapTest.CreationFailsWithEPERM",
                 "RawSocketTest.SolIPSetSockOptOnRawV6SocketFails",
+
+                // TODO(https://fxbug.dev/528473076): Requires CLONE_NEWUSER.
+                "RawSocketNoCapTest.CreationFailsWithEPERM",
 
                 // TODO(https://fxbug.dev/507795191): Blocked on a refactor of how Starnix handles
                 // tracking file references and emitting inotify events, specifically with regards
