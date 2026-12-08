@@ -13,6 +13,7 @@
 #include <chrono>
 #include <thread>
 
+#include "src/firmware/lib/storage/test/test_gpt_disk.h"
 #include "test/test_data/test_images.h"
 
 #define ASSERT(cond)                                                     \

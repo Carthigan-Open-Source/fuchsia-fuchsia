@@ -7,7 +7,7 @@
 
 #include <gtest/gtest.h>
 
-#include "src/firmware/lib/zircon_boot/test/test_data/test_images.h"
+#include "test_gpt_disk.h"
 #include "test_utils.h"
 
 namespace {
@@ -37,8 +37,7 @@ TEST(FuchsiaFirmwareStorageGptUtilsTest, FuchsiaFirmwareStorageSyncGptBackup) {
   ASSERT_EQ(memcmp(test_storage.buffer().data(), kTestGptDisk, sizeof(kTestGptDisk)), 0);
 }
 
-// See src/firmware/lib/zircon_boot/test/test_data/generate_test_data.py for how kTestGptDisk is
-// generated.
+// See src/firmware/lib/storage/test/generate_test_gpt_disk.py for how kTestGptDisk is generated.
 constexpr size_t kTestGptZirconAOffset = 34 * kBlockSize;
 constexpr size_t kTestGptZirconSize = 4 * kBlockSize;
 constexpr size_t kTestGptZirconBOffset = 38 * kBlockSize;

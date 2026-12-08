@@ -4,6 +4,14 @@
 
 import("//build/test.gni")
 
+source_set("test_gpt_disk") {
+  public = [ "test_gpt_disk.h" ]
+  visibility = [
+    ":*",
+    "//src/firmware/lib/zircon_boot:*",
+  ]
+}
+
 group("test") {
   testonly = true
   deps = [ ":firmware_storage_test($host_toolchain)" ]
@@ -16,6 +24,7 @@ test("firmware_storage_test") {
     "storage.cc",
   ]
   deps = [
+    ":test_gpt_disk",
     "//sdk/lib/fit",
     "//src/firmware/lib/storage",
     "//src/lib/fxl/test:gtest_main",

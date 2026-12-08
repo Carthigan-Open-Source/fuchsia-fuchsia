@@ -16,7 +16,7 @@
 
 #include <gtest/gtest.h>
 
-#include "src/firmware/lib/zircon_boot/test/test_data/test_images.h"
+#include "test_gpt_disk.h"
 #include "test_utils.h"
 
 // In the generated gpt data, the block size is 512

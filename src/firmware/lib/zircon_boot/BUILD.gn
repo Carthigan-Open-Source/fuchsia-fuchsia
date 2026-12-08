@@ -87,6 +87,7 @@ source_set("gpt_boot_demo_lib") {
   deps = [
     ":in_tree",
     "//src/firmware/lib/storage",
+    "//src/firmware/lib/storage/test:test_gpt_disk",
     "//third_party/android/platform/external/avb:sysdeps-posix",
   ]
 }
