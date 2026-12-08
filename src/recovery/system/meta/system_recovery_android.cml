@@ -39,6 +39,7 @@
     use: [
         {
             protocol: [
+                "fuchsia.diagnostics.ArchiveAccessor.logs",
                 "fuchsia.hardware.adb.StateController",
                 "fuchsia.hardware.power.statecontrol.Admin",
                 "fuchsia.paver.Paver",

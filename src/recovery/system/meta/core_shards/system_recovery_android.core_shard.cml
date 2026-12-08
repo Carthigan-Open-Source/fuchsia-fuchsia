@@ -20,6 +20,15 @@
             to: "#system_recovery",
         },
         {
+            // Displays current-session recovery logs on-screen in the recovery UI
+            // (https://fxbug.dev/585253525). Restricted by security policy in
+            // //src/security/policy/component_manager_policy_userdebug.json5 and
+            // //src/security/policy/component_manager_policy_eng.json5.
+            protocol: "fuchsia.diagnostics.ArchiveAccessor.logs",
+            from: "parent",
+            to: "#system_recovery",
+        },
+        {
             protocol: [
                 "fuchsia.hardware.power.statecontrol.Admin",
                 "fuchsia.sysinfo.SysInfo",

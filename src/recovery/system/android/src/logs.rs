@@ -2,7 +2,48 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+use anyhow::{Context as _, Error};
 use carnelian::drawing::{FontFace, linebreak_text};
+use diagnostics_data::{
+    LogTextColor, LogTextDisplayOptions, LogTextPresenter, LogTimeDisplayFormat,
+};
+use diagnostics_reader::{ArchiveReader, RetryConfig};
+use fidl_fuchsia_diagnostics::{ArchiveAccessorMarker, ArchiveAccessorProxy};
+
+const LOGS_ARCHIVE_ACCESSOR_PATH: &str = "/svc/fuchsia.diagnostics.ArchiveAccessor.logs";
+
+const LOG_TEXT_DISPLAY_OPTIONS: LogTextDisplayOptions = LogTextDisplayOptions {
+    show_moniker: true,
+    show_full_moniker: false,
+    prefer_url_component_name: false,
+    show_metadata: false,
+    show_tags: true,
+    show_file: false,
+    color: LogTextColor::None,
+    time_format: LogTimeDisplayFormat::Original,
+    highlight_timestamp: false,
+};
+
+pub async fn read_recovery_logs() -> Result<Vec<String>, Error> {
+    let archive = fuchsia_component::client::connect_to_protocol_at_path::<ArchiveAccessorMarker>(
+        LOGS_ARCHIVE_ACCESSOR_PATH,
+    )
+    .context("connecting to ArchiveAccessor.logs")?;
+    read_recovery_logs_from_archive(archive).await
+}
+
+async fn read_recovery_logs_from_archive(
+    archive: ArchiveAccessorProxy,
+) -> Result<Vec<String>, Error> {
+    let mut reader = ArchiveReader::logs();
+    reader.with_archive(archive).retry(RetryConfig::never());
+    let mut logs = reader.snapshot().await.context("reading log snapshot")?;
+    logs.sort();
+    Ok(logs
+        .iter()
+        .map(|entry| LogTextPresenter::new(entry, LOG_TEXT_DISPLAY_OPTIONS).to_string())
+        .collect())
+}
 
 #[derive(Clone, Copy)]
 pub enum ScrollDirection {
@@ -41,6 +82,11 @@ pub struct VisibleLogWindow {
 }
 
 impl LogView {
+    /// Creates a `LogView` initialized with `entries`, auto-tailing the newest lines.
+    pub fn new(entries: Vec<String>) -> Self {
+        Self { entries, ..Self::default() }
+    }
+
     /// Returns `true` if no log entries have been added.
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
@@ -229,6 +275,121 @@ fn lines_before<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use diagnostics_data::{BuilderArgs, Data, Logs, LogsDataBuilder, Severity};
+    use fidl::endpoints::create_proxy_and_stream;
+    use fidl_fuchsia_diagnostics::{
+        ArchiveAccessorRequest, BatchIteratorRequest, ClientSelectorConfiguration, DataType,
+        Format, FormattedContent, ReaderError, StreamMode,
+    };
+    use fidl_fuchsia_mem as fmem;
+    use fuchsia_async as fasync;
+    use futures::StreamExt as _;
+
+    fn make_log_entry(timestamp_nanos: i64, moniker: &str, tag: &str, message: &str) -> Data<Logs> {
+        LogsDataBuilder::new(BuilderArgs {
+            timestamp: zx::BootInstant::from_nanos(timestamp_nanos),
+            component_url: Some("fuchsia-pkg://fuchsia.com/test#meta/test.cm".into()),
+            moniker: moniker.try_into().unwrap(),
+            severity: Severity::Info,
+        })
+        .set_pid(123)
+        .set_tid(456)
+        .set_file("src/main.rs")
+        .set_line(42)
+        .add_tag(tag)
+        .set_message(message)
+        .build()
+    }
+
+    #[fuchsia::test]
+    async fn test_read_recovery_logs_sorts_and_formats() {
+        let entries = vec![
+            make_log_entry(2_000_000_000, "core/b", "tag_b", "second"),
+            make_log_entry(1_000_000_000, "core/a", "tag_a", "first"),
+        ];
+        let payload = serde_json::to_vec(&entries).unwrap();
+
+        let (proxy, mut stream) = create_proxy_and_stream::<ArchiveAccessorMarker>();
+        let server = fasync::Task::local(async move {
+            let Some(Ok(ArchiveAccessorRequest::StreamDiagnostics {
+                stream_parameters,
+                result_stream,
+                ..
+            })) = stream.next().await
+            else {
+                panic!("expected StreamDiagnostics request");
+            };
+            assert_eq!(stream_parameters.stream_mode, Some(StreamMode::Snapshot));
+            assert_eq!(stream_parameters.data_type, Some(DataType::Logs));
+            assert_eq!(stream_parameters.format, Some(Format::Fxt));
+            assert_eq!(
+                stream_parameters.client_selector_configuration,
+                Some(ClientSelectorConfiguration::SelectAll(true))
+            );
+
+            let mut iter_stream = result_stream.into_stream();
+            if let Some(Ok(BatchIteratorRequest::GetNext { responder })) = iter_stream.next().await
+            {
+                let vmo = zx::Vmo::create(payload.len() as u64).unwrap();
+                vmo.write(&payload, 0).unwrap();
+                let content =
+                    FormattedContent::Json(fmem::Buffer { vmo, size: payload.len() as u64 });
+                responder.send(Ok(vec![content])).unwrap();
+            }
+            if let Some(Ok(BatchIteratorRequest::GetNext { responder })) = iter_stream.next().await
+            {
+                responder.send(Ok(vec![])).unwrap();
+            }
+        });
+
+        let formatted = read_recovery_logs_from_archive(proxy).await.unwrap();
+        server.await;
+        assert_eq!(
+            formatted,
+            vec!["[00001.000000][a][tag_a] INFO: first", "[00002.000000][b][tag_b] INFO: second",]
+        );
+    }
+
+    #[fuchsia::test]
+    async fn test_read_recovery_logs_empty_does_not_retry() {
+        let (proxy, mut stream) = create_proxy_and_stream::<ArchiveAccessorMarker>();
+        let server = fasync::Task::local(async move {
+            let Some(Ok(ArchiveAccessorRequest::StreamDiagnostics { result_stream, .. })) =
+                stream.next().await
+            else {
+                panic!("expected StreamDiagnostics request");
+            };
+            let mut iter_stream = result_stream.into_stream();
+            if let Some(Ok(BatchIteratorRequest::GetNext { responder })) = iter_stream.next().await
+            {
+                responder.send(Ok(vec![])).unwrap();
+            }
+            assert!(stream.next().await.is_none(), "archive reader should not retry on empty logs");
+        });
+
+        let formatted = read_recovery_logs_from_archive(proxy).await.unwrap();
+        server.await;
+        assert!(formatted.is_empty());
+    }
+
+    #[fuchsia::test]
+    async fn test_read_recovery_logs_propagates_error() {
+        let (proxy, mut stream) = create_proxy_and_stream::<ArchiveAccessorMarker>();
+        let server = fasync::Task::local(async move {
+            let Some(Ok(ArchiveAccessorRequest::StreamDiagnostics { result_stream, .. })) =
+                stream.next().await
+            else {
+                panic!("expected StreamDiagnostics request");
+            };
+            let mut iter_stream = result_stream.into_stream();
+            if let Some(Ok(BatchIteratorRequest::GetNext { responder })) = iter_stream.next().await
+            {
+                responder.send(Err(ReaderError::Io)).unwrap();
+            }
+        });
+        assert!(read_recovery_logs_from_archive(proxy).await.is_err());
+        server.await;
+    }
 
     #[fuchsia::test]
     fn test_log_view_fits_without_scrolling() {

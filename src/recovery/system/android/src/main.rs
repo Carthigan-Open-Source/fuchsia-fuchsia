@@ -77,6 +77,8 @@ enum Screen {
     Menu(Menu),
     /// Full-screen status log output for an active operation (sideload, wipe, or shutdown).
     Logs,
+    /// Full-screen recovery log snapshot viewer, dismissible back to the main menu.
+    LogViewer(LogView),
     /// Full-screen centered status message with input disabled (for example, "Erasing").
     Message(&'static str),
 }
@@ -389,6 +391,25 @@ impl RecoveryViewAssistant {
                     "Wipe all user data?\n  THIS CAN NOT BE UNDONE!",
                 )));
             }
+            menu::MenuItem::ViewLogs => {
+                self.set_screen(Screen::LogViewer(LogView::new(vec![
+                    "Loading recovery logs...".to_string(),
+                ])));
+                self.spawn_task(async move {
+                    let entries = match logs::read_recovery_logs().await {
+                        Ok(entries) if entries.is_empty() => {
+                            log::warn!("ArchiveAccessor.logs returned no recovery logs");
+                            vec!["No recovery logs available.".to_string()]
+                        }
+                        Ok(entries) => entries,
+                        Err(e) => {
+                            log::error!("Failed to read recovery logs: {e:#}");
+                            vec![format!("Failed to read recovery logs: {e:#}")]
+                        }
+                    };
+                    Some(RecoveryMessages::SetLogs(entries))
+                });
+            }
             menu::MenuItem::WipeDataCancel => {
                 self.restore_main_menu();
             }
@@ -428,6 +449,12 @@ impl RecoveryViewAssistant {
             RecoveryMessages::ReplaceLastLog(log) => {
                 self.logs.replace_last(log);
                 self.request_render();
+            }
+            RecoveryMessages::SetLogs(entries) => {
+                if let Screen::LogViewer(view) = &mut self.screen {
+                    *view = LogView::new(entries);
+                    self.request_render();
+                }
             }
             RecoveryMessages::TaskResult { id, message } => {
                 if self.active_task.as_ref().is_some_and(|(active_id, _)| *active_id == id) {
@@ -529,7 +556,11 @@ impl RecoveryViewAssistant {
 
     fn scroll_logs(&mut self, view_context: &ViewAssistantContext, direction: ScrollDirection) {
         let layout = self.log_layout(view_context);
-        if self.logs.scroll(
+        let log_view = match &mut self.screen {
+            Screen::LogViewer(view) => view,
+            _ => &mut self.logs,
+        };
+        if log_view.scroll(
             &self.font_face,
             layout.text_size,
             layout.max_width,
@@ -868,6 +899,7 @@ impl ViewAssistant for RecoveryViewAssistant {
             let scene = match &self.screen {
                 Screen::Menu(menu) => self.build_menu_scene(view_context, menu),
                 Screen::Logs => self.build_log_scene(view_context, &self.logs),
+                Screen::LogViewer(view) => self.build_log_scene(view_context, view),
                 Screen::Message(message) => self.build_message_scene(view_context, message),
             };
             self.scene = Some(scene);
@@ -896,7 +928,9 @@ impl ViewAssistant for RecoveryViewAssistant {
                         menu.move_up();
                         self.request_render();
                     }
-                    Screen::Logs => self.scroll_logs(context, ScrollDirection::Up),
+                    Screen::Logs | Screen::LogViewer(_) => {
+                        self.scroll_logs(context, ScrollDirection::Up);
+                    }
                     Screen::Message(_) => {}
                 }
             } else if self.wheel_diff < -80 {
@@ -906,7 +940,9 @@ impl ViewAssistant for RecoveryViewAssistant {
                         menu.move_down();
                         self.request_render();
                     }
-                    Screen::Logs => self.scroll_logs(context, ScrollDirection::Down),
+                    Screen::Logs | Screen::LogViewer(_) => {
+                        self.scroll_logs(context, ScrollDirection::Down);
+                    }
                     Screen::Message(_) => {}
                 }
             }
@@ -973,7 +1009,7 @@ impl ViewAssistant for RecoveryViewAssistant {
                                 }
                                 self.request_render();
                             }
-                            Screen::Logs => {
+                            Screen::Logs | Screen::LogViewer(_) => {
                                 let direction = if delta.y > 0 {
                                     ScrollDirection::Up
                                 } else {
@@ -984,9 +1020,13 @@ impl ViewAssistant for RecoveryViewAssistant {
                             Screen::Message(_) => {}
                         }
                     } else if x > context.size.width * 0.4 && x > y * 2.0 {
-                        if let Screen::Menu(menu) = &mut self.screen {
-                            menu.set_active(true);
-                            self.on_menu_select();
+                        match &mut self.screen {
+                            Screen::Menu(menu) => {
+                                menu.set_active(true);
+                                self.on_menu_select();
+                            }
+                            Screen::LogViewer(_) => self.restore_main_menu(),
+                            Screen::Logs | Screen::Message(_) => {}
                         }
                     }
                 }
@@ -1036,6 +1076,21 @@ impl ViewAssistant for RecoveryViewAssistant {
                     button: ConsumerControlButton::VolumeUp,
                     phase: input::consumer_control::Phase::Up,
                 } => self.scroll_logs(context, ScrollDirection::Up),
+                _ => {}
+            },
+            Screen::LogViewer(_) => match consumer_control_event {
+                input::consumer_control::Event {
+                    button: ConsumerControlButton::Function | ConsumerControlButton::VolumeDown,
+                    phase: input::consumer_control::Phase::Up,
+                } => self.scroll_logs(context, ScrollDirection::Down),
+                input::consumer_control::Event {
+                    button: ConsumerControlButton::VolumeUp,
+                    phase: input::consumer_control::Phase::Up,
+                } => self.scroll_logs(context, ScrollDirection::Up),
+                input::consumer_control::Event {
+                    button: ConsumerControlButton::Power,
+                    phase: input::consumer_control::Phase::Up,
+                } => self.restore_main_menu(),
                 _ => {}
             },
             Screen::Menu(menu) => match consumer_control_event {
@@ -1127,6 +1182,7 @@ impl RecoveryActionHandler for RecoveryViewAssistant {
 enum RecoveryMessages {
     Log(String),
     ReplaceLastLog(String),
+    SetLogs(Vec<String>),
     TaskResult { id: u64, message: Box<RecoveryMessages> },
     TaskDone,
     SideloadDone { update_succeeded: Option<bool> },

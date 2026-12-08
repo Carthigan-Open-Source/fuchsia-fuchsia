@@ -8,6 +8,7 @@ pub const MAIN_MENU: &[MenuItem] = &[
     MenuItem::EnterFastboot,
     MenuItem::Sideload,
     MenuItem::WipeData,
+    MenuItem::ViewLogs,
     MenuItem::PowerOff,
 ];
 
@@ -26,6 +27,7 @@ pub enum MenuItem {
     EnterRecovery,
     Sideload,
     WipeData,
+    ViewLogs,
     PowerOff,
     WipeDataConfirm,
     WipeDataCancel,
@@ -40,6 +42,7 @@ impl MenuItem {
             MenuItem::EnterRecovery => "Enter recovery",
             MenuItem::Sideload => "Apply update from ADB",
             MenuItem::WipeData => "Wipe data/factory reset",
+            MenuItem::ViewLogs => "View recovery logs",
             MenuItem::PowerOff => "Power off",
             MenuItem::WipeDataConfirm => "Factory data reset",
             MenuItem::WipeDataCancel => "Cancel",

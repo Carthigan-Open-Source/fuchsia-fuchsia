@@ -25,6 +25,7 @@ rustc_binary(
     edition = "2024",
     visibility = ["//src/recovery/system:__pkg__"],
     deps = [
+        "//sdk/fidl/fuchsia.diagnostics:fuchsia.diagnostics_rust",
         "//sdk/fidl/fuchsia.fshost:fuchsia.fshost_rust",
         "//sdk/fidl/fuchsia.hardware.adb:fuchsia.hardware.adb_rust",
         "//sdk/fidl/fuchsia.hardware.power.statecontrol:fuchsia.hardware.power.statecontrol_rust",
@@ -39,6 +40,8 @@ rustc_binary(
         "//sdk/rust/zx",
         "//src/devices/usb/lib/usb-peripheral-descriptors",
         "//src/graphics/lib/compute/rive-rs",
+        "//src/lib/diagnostics/data/rust",
+        "//src/lib/diagnostics/reader/rust",
         "//src/lib/fidl/rust/fidl",
         "//src/lib/fuchsia",
         "//src/lib/fuchsia-async",
@@ -71,7 +74,9 @@ rustc_test(
     tags = ["manual"],
     target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
+        "//sdk/fidl/fuchsia.mem:fuchsia.mem_rust",
         "//src/storage/lib/block_server/vmo_backed:test_vmo_backed_block_server",
+        "//third_party/rust_crates/vendor:serde_json",
     ],
 )
 
@@ -94,6 +99,7 @@ rustc_binary(
     link_deps = ["//src/lib/fake-clock/lib"],
     visibility = ["//src/recovery/integration/android:__pkg__"],
     deps = [
+        "//sdk/fidl/fuchsia.diagnostics:fuchsia.diagnostics_rust",
         "//sdk/fidl/fuchsia.fshost:fuchsia.fshost_rust",
         "//sdk/fidl/fuchsia.hardware.adb:fuchsia.hardware.adb_rust",
         "//sdk/fidl/fuchsia.hardware.power.statecontrol:fuchsia.hardware.power.statecontrol_rust",
@@ -108,6 +114,8 @@ rustc_binary(
         "//sdk/rust/zx",
         "//src/devices/usb/lib/usb-peripheral-descriptors",
         "//src/graphics/lib/compute/rive-rs",
+        "//src/lib/diagnostics/data/rust",
+        "//src/lib/diagnostics/reader/rust",
         "//src/lib/fidl/rust/fidl",
         "//src/lib/fuchsia",
         "//src/lib/fuchsia-async",

@@ -5,8 +5,10 @@
 #![cfg(test)]
 
 use bootloader_message::{BootloaderMessage, BootloaderMessageRaw};
+use diagnostics_data::{BuilderArgs, Data, Logs, LogsDataBuilder, Severity};
 use fidl::endpoints::{DiscoverableProtocolMarker as _, RequestStream as _, ServiceMarker as _};
 use fidl_fuchsia_data as fdata;
+use fidl_fuchsia_diagnostics as fdiagnostics;
 use fidl_fuchsia_fshost::{
     RecoveryMarker, RecoveryMountSystemBlobVolumeResponder, RecoveryRequest, RecoveryRequestStream,
 };
@@ -19,6 +21,7 @@ use fidl_fuchsia_hardware_usb_peripheral as fperipheral;
 use fidl_fuchsia_input as fkey_input;
 use fidl_fuchsia_input_report as finput;
 use fidl_fuchsia_io as fio;
+use fidl_fuchsia_mem as fmem;
 use fidl_fuchsia_recovery::{FactoryResetMarker, FactoryResetRequest, FactoryResetRequestStream};
 use fidl_fuchsia_recovery_android as frecovery_android;
 use fidl_fuchsia_storage_block as fstorage_block;
@@ -42,6 +45,7 @@ use zerocopy::IntoBytes as _;
 
 const EXECUTOR_FLUSH_ROUNDS: usize = 4;
 const CONSECUTIVE_POWER_KEYS_FOR_REBOOT: usize = 7;
+const LOGS_ARCHIVE_ACCESSOR_PROTOCOL_NAME: &str = "fuchsia.diagnostics.ArchiveAccessor.logs";
 const TOUCH_AXIS_MAX: i64 = 1000;
 const TOUCH_SWIPE_LOW: i64 = TOUCH_AXIS_MAX / 10;
 const TOUCH_SWIPE_MID: i64 = TOUCH_AXIS_MAX / 2;
@@ -65,12 +69,24 @@ enum FactoryResetEvent {
     Closed,
 }
 
+#[derive(Debug)]
+enum ArchiveEvent {
+    StreamRequested {
+        stream_mode: Option<fdiagnostics::StreamMode>,
+        data_type: Option<fdiagnostics::DataType>,
+        format: Option<fdiagnostics::Format>,
+        client_selector_configuration: Option<fdiagnostics::ClientSelectorConfiguration>,
+    },
+    Closed,
+}
+
 struct TestEnvBuilder {
     recovery_args: String,
     use_fake_clock: bool,
     hold_blob_mount: bool,
     unconfigured_usb: bool,
     touch_screen_enabled: bool,
+    archive_logs: Vec<Data<Logs>>,
 }
 
 impl TestEnvBuilder {
@@ -81,6 +97,7 @@ impl TestEnvBuilder {
             hold_blob_mount: false,
             unconfigured_usb: false,
             touch_screen_enabled: false,
+            archive_logs: Vec::new(),
         }
     }
 
@@ -109,6 +126,11 @@ impl TestEnvBuilder {
         self
     }
 
+    fn archive_logs(mut self, logs: Vec<Data<Logs>>) -> Self {
+        self.archive_logs = logs;
+        self
+    }
+
     async fn build(self) -> TestEnv {
         let builder = RealmBuilder::new().await.unwrap();
         let system_recovery = builder
@@ -129,9 +151,12 @@ impl TestEnvBuilder {
         let (factory_reset_sender, factory_reset_receiver) = mpsc::unbounded();
         let (adb_event_sender, adb_event_receiver) = mpsc::unbounded();
         let (usb_event_sender, usb_event_receiver) = mpsc::unbounded();
+        let (archive_event_sender, archive_event_receiver) = mpsc::unbounded();
         let (input_reader_sender, input_reader_receiver) = mpsc::unbounded();
         let (blob_mount_sender, blob_mount_receiver) = mpsc::unbounded();
         let hold_blob_mount = self.hold_blob_mount;
+        let archive_logs_json = (!self.archive_logs.is_empty())
+            .then(|| Arc::new(serde_json::to_vec(&self.archive_logs).unwrap()));
 
         let msg: BootloaderMessageRaw =
             BootloaderMessage::with_args(&self.recovery_args).try_into().unwrap();
@@ -221,6 +246,59 @@ impl TestEnvBuilder {
                         }
                     }
                 }),
+                LOGS_ARCHIVE_ACCESSOR_PROTOCOL_NAME => vfs::service::host(
+                    move |mut stream: fdiagnostics::ArchiveAccessorRequestStream| {
+                        let archive_event_sender = archive_event_sender.clone();
+                        let archive_logs_json = archive_logs_json.clone();
+                        async move {
+                            while let Some(Ok(request)) = stream.next().await {
+                                if let fdiagnostics::ArchiveAccessorRequest::StreamDiagnostics {
+                                    stream_parameters,
+                                    result_stream,
+                                    ..
+                                } = request
+                                {
+                                    let _ = archive_event_sender.unbounded_send(
+                                        ArchiveEvent::StreamRequested {
+                                            stream_mode: stream_parameters.stream_mode,
+                                            data_type: stream_parameters.data_type,
+                                            format: stream_parameters.format,
+                                            client_selector_configuration: stream_parameters
+                                                .client_selector_configuration,
+                                        },
+                                    );
+                                    let mut iter_stream = result_stream.into_stream();
+                                    let mut sent_payload = false;
+                                    while let Some(Ok(iter_request)) = iter_stream.next().await {
+                                        if let fdiagnostics::BatchIteratorRequest::GetNext {
+                                            responder,
+                                        } = iter_request
+                                        {
+                                            if !sent_payload
+                                                && let Some(payload) = &archive_logs_json
+                                            {
+                                                sent_payload = true;
+                                                let vmo =
+                                                    zx::Vmo::create(payload.len() as u64).unwrap();
+                                                vmo.write(payload, 0).unwrap();
+                                                let content = fdiagnostics::FormattedContent::Json(
+                                                    fmem::Buffer {
+                                                        vmo,
+                                                        size: payload.len() as u64,
+                                                    },
+                                                );
+                                                responder.send(Ok(vec![content])).unwrap();
+                                            } else {
+                                                responder.send(Ok(vec![])).unwrap();
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            let _ = archive_event_sender.unbounded_send(ArchiveEvent::Closed);
+                        }
+                    },
+                ),
                 finput::ServiceMarker::SERVICE_NAME => vfs::pseudo_directory! {
                     "default" => vfs::pseudo_directory! {
                         "input_device" => vfs::service::host(move |mut stream: finput::InputDeviceRequestStream| {
@@ -345,6 +423,7 @@ impl TestEnvBuilder {
                     .capability(Capability::protocol::<fsysinfo::SysInfoMarker>())
                     .capability(Capability::protocol::<RecoveryMarker>())
                     .capability(Capability::protocol::<fadb::StateControllerMarker>())
+                    .capability(Capability::protocol_by_name(LOGS_ARCHIVE_ACCESSOR_PROTOCOL_NAME))
                     .capability(Capability::service::<finput::ServiceMarker>())
                     .capability(Capability::service::<fperipheral::ServiceMarker>())
                     .from(&service_reflector)
@@ -494,6 +573,7 @@ impl TestEnvBuilder {
             factory_reset_receiver,
             adb_event_receiver,
             usb_event_receiver,
+            archive_event_receiver,
             blob_mount_receiver,
             input_reader_receiver,
             input_reader_stream: None,
@@ -509,6 +589,7 @@ struct TestEnv {
     factory_reset_receiver: mpsc::UnboundedReceiver<FactoryResetEvent>,
     adb_event_receiver: mpsc::UnboundedReceiver<AdbEvent>,
     usb_event_receiver: mpsc::UnboundedReceiver<UsbPeripheralEvent>,
+    archive_event_receiver: mpsc::UnboundedReceiver<ArchiveEvent>,
     blob_mount_receiver: mpsc::UnboundedReceiver<RecoveryMountSystemBlobVolumeResponder>,
     input_reader_receiver: mpsc::UnboundedReceiver<finput::InputReportsReaderV2RequestStream>,
     input_reader_stream: Option<finput::InputReportsReaderV2RequestStream>,
@@ -613,6 +694,33 @@ impl TestEnv {
             ..Default::default()
         }])
         .await;
+    }
+
+    async fn wait_for_archive_snapshot(&mut self) {
+        match self.archive_event_receiver.next().await.expect("wait for archive request") {
+            ArchiveEvent::StreamRequested {
+                stream_mode,
+                data_type,
+                format,
+                client_selector_configuration,
+            } => {
+                assert_eq!(stream_mode, Some(fdiagnostics::StreamMode::Snapshot));
+                assert_eq!(data_type, Some(fdiagnostics::DataType::Logs));
+                assert_eq!(format, Some(fdiagnostics::Format::Fxt));
+                assert_eq!(
+                    client_selector_configuration,
+                    Some(fdiagnostics::ClientSelectorConfiguration::SelectAll(true))
+                );
+            }
+            ArchiveEvent::Closed => panic!("archive accessor closed before StreamDiagnostics"),
+        }
+        // Wait for `system_recovery` to close `ArchiveAccessor` after `read_recovery_logs()`.
+        // There is no `.await` between dropping the proxy and queueing `RecoveryMessages::SetLogs`,
+        // so any input report sent afterwards runs after `SetLogs`.
+        match self.archive_event_receiver.next().await.expect("wait for archive close") {
+            ArchiveEvent::Closed => {}
+            other => panic!("expected archive accessor close, got {other:?}"),
+        }
     }
 
     async fn press_button(&mut self, button: finput::ConsumerControlButton) {
@@ -1167,4 +1275,112 @@ async fn test_touch_ignored_when_disabled() {
     env.press_button(finput::ConsumerControlButton::Power).await;
     let reboot_options = env.wait_for_reboot().await;
     assert_eq!(reboot_options.action, Some(ShutdownAction::Reboot));
+}
+
+fn make_log_entry(index: usize) -> Data<Logs> {
+    LogsDataBuilder::new(BuilderArgs {
+        timestamp: zx::BootInstant::from_nanos((index as i64 + 1) * 1_000_000_000),
+        component_url: Some("fuchsia-pkg://fuchsia.com/test#meta/test.cm".into()),
+        moniker: "core/system_recovery".try_into().unwrap(),
+        severity: Severity::Info,
+    })
+    .set_message(format!("recovery log entry {index}"))
+    .build()
+}
+
+#[fuchsia::test]
+async fn test_view_recovery_logs() {
+    let logs = (0..50).map(make_log_entry).collect();
+    let mut env = TestEnvBuilder::new().archive_logs(logs).build().await;
+
+    // Navigate from "Reboot system now" (index 0) to "View recovery logs" (index 5) and select it.
+    for _ in 0..5 {
+        env.press_button(finput::ConsumerControlButton::VolumeDown).await;
+    }
+    env.press_button(finput::ConsumerControlButton::Power).await;
+    env.wait_for_archive_snapshot().await;
+    env.flush_recovery_executor().await;
+
+    // Volume buttons scroll up from the bottom and back down without exiting to the main menu.
+    env.press_button(finput::ConsumerControlButton::VolumeUp).await;
+    env.press_button(finput::ConsumerControlButton::VolumeUp).await;
+    env.press_button(finput::ConsumerControlButton::VolumeUp).await;
+    env.press_button(finput::ConsumerControlButton::VolumeDown).await;
+    env.flush_recovery_executor().await;
+    assert!(env.reboot_receiver.try_recv().is_err());
+
+    // Power dismisses the log view back to the main menu with cursor still on
+    // "View recovery logs", so an accidental extra Power press re-opens the viewer instead of
+    // rebooting.
+    env.press_button(finput::ConsumerControlButton::Power).await;
+    env.flush_recovery_executor().await;
+    assert!(env.reboot_receiver.try_recv().is_err());
+
+    env.press_button(finput::ConsumerControlButton::Power).await;
+    env.wait_for_archive_snapshot().await;
+    env.flush_recovery_executor().await;
+    assert!(env.reboot_receiver.try_recv().is_err());
+
+    // Dismiss again, wrap from "View recovery logs" (index 5) to "Reboot system now" (index 0),
+    // and select it.
+    env.press_button(finput::ConsumerControlButton::Power).await;
+    env.press_button(finput::ConsumerControlButton::VolumeDown).await;
+    env.press_button(finput::ConsumerControlButton::VolumeDown).await;
+    env.press_button(finput::ConsumerControlButton::Power).await;
+    let reboot_options = env.wait_for_reboot().await;
+    assert_eq!(reboot_options.action, Some(ShutdownAction::Reboot));
+    assert_eq!(reboot_options.reasons, Some(vec![ShutdownReason::DeveloperRequest]));
+}
+
+#[fuchsia::test]
+async fn test_view_recovery_logs_empty() {
+    let mut env = TestEnvBuilder::new().build().await;
+
+    for _ in 0..5 {
+        env.press_button(finput::ConsumerControlButton::VolumeDown).await;
+    }
+    env.press_button(finput::ConsumerControlButton::Power).await;
+    env.wait_for_archive_snapshot().await;
+    env.flush_recovery_executor().await;
+
+    // Dismiss back to "View recovery logs", then wrap to "Reboot system now".
+    env.press_button(finput::ConsumerControlButton::Power).await;
+    env.press_button(finput::ConsumerControlButton::VolumeDown).await;
+    env.press_button(finput::ConsumerControlButton::VolumeDown).await;
+    env.press_button(finput::ConsumerControlButton::Power).await;
+    let reboot_options = env.wait_for_reboot().await;
+    assert_eq!(reboot_options.action, Some(ShutdownAction::Reboot));
+}
+
+#[fuchsia::test]
+async fn test_view_recovery_logs_touch_swipe() {
+    let logs = (0..50).map(make_log_entry).collect();
+    let mut env = TestEnvBuilder::new().archive_logs(logs).touch_screen_enabled().build().await;
+
+    for _ in 0..5 {
+        env.press_button(finput::ConsumerControlButton::VolumeDown).await;
+    }
+    env.press_button(finput::ConsumerControlButton::Power).await;
+    env.wait_for_archive_snapshot().await;
+    env.flush_recovery_executor().await;
+
+    // Swipe vertically to scroll without leaving the log view.
+    env.swipe_down().await;
+    env.swipe_down().await;
+    env.swipe_up().await;
+    env.flush_recovery_executor().await;
+    assert!(env.reboot_receiver.try_recv().is_err());
+
+    // Swipe horizontally to return to the main menu at "View recovery logs", then wrap to
+    // "Reboot system now".
+    env.swipe_right().await;
+    env.flush_recovery_executor().await;
+    assert!(env.reboot_receiver.try_recv().is_err());
+
+    env.press_button(finput::ConsumerControlButton::VolumeDown).await;
+    env.press_button(finput::ConsumerControlButton::VolumeDown).await;
+    env.press_button(finput::ConsumerControlButton::Power).await;
+    let reboot_options = env.wait_for_reboot().await;
+    assert_eq!(reboot_options.action, Some(ShutdownAction::Reboot));
+    assert_eq!(reboot_options.reasons, Some(vec![ShutdownReason::DeveloperRequest]));
 }

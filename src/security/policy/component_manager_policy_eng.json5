@@ -626,6 +626,21 @@
                     "/toolbox",
                 ],
             },
+            {
+                // Exposes unredacted system logs prior to redaction by Feedback.
+                source_moniker: "/bootstrap/archivist",
+                source: "component",
+                source_name: "fuchsia.diagnostics.ArchiveAccessor.logs",
+                capability: "protocol",
+                target_monikers: [
+                    // TODO(https://fxbug.dev/585237066): Complete a Fuchsia Privacy review before
+                    // moving this entry to component_manager_policy_base.json5 for user builds.
+                    // Moniker shared across recovery variants, though only recovery-android uses
+                    // this protocol to display current-session logs on-screen
+                    // (https://fxbug.dev/585253525).
+                    "/core/system_recovery",
+                ],
+            },
         ],
         debug_registration_policy: [
             {

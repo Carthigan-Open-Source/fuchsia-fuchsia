@@ -46,6 +46,7 @@ rustc_binary("bin") {
     "//src/recovery/system:*",
   ]
   deps = [
+    "//sdk/fidl/fuchsia.diagnostics:fuchsia.diagnostics_rust",
     "//sdk/fidl/fuchsia.fshost:fuchsia.fshost_rust",
     "//sdk/fidl/fuchsia.hardware.adb:fuchsia.hardware.adb_rust",
     "//sdk/fidl/fuchsia.hardware.power.statecontrol:fuchsia.hardware.power.statecontrol_rust",
@@ -60,6 +61,8 @@ rustc_binary("bin") {
     "//sdk/rust/zx",
     "//src/devices/usb/lib/usb-peripheral-descriptors",
     "//src/graphics/lib/compute/rive-rs",
+    "//src/lib/diagnostics/data/rust",
+    "//src/lib/diagnostics/reader/rust",
     "//src/lib/fidl/rust/fidl",
     "//src/lib/fuchsia",
     "//src/lib/fuchsia-async",
@@ -98,6 +101,7 @@ if (is_fuchsia) {
     ]
     edition = "2024"
     deps = [
+             "//sdk/fidl/fuchsia.diagnostics:fuchsia.diagnostics_rust",
              "//sdk/fidl/fuchsia.fshost:fuchsia.fshost_rust",
              "//sdk/fidl/fuchsia.hardware.adb:fuchsia.hardware.adb_rust",
              "//sdk/fidl/fuchsia.hardware.power.statecontrol:fuchsia.hardware.power.statecontrol_rust",
@@ -112,6 +116,8 @@ if (is_fuchsia) {
              "//sdk/rust/zx",
              "//src/devices/usb/lib/usb-peripheral-descriptors",
              "//src/graphics/lib/compute/rive-rs",
+             "//src/lib/diagnostics/data/rust",
+             "//src/lib/diagnostics/reader/rust",
              "//src/lib/fidl/rust/fidl",
              "//src/lib/fuchsia",
              "//src/lib/fuchsia-async",
@@ -133,7 +139,11 @@ if (is_fuchsia) {
              "//third_party/rust_crates:futures",
              "//third_party/rust_crates:log",
              "//third_party/rust_crates:zerocopy",
-           ] + [ "//src/storage/lib/block_server/vmo_backed:test_vmo_backed_block_server" ]
+           ] + [
+             "//sdk/fidl/fuchsia.mem:fuchsia.mem_rust",
+             "//src/storage/lib/block_server/vmo_backed:test_vmo_backed_block_server",
+             "//third_party/rust_crates:serde_json",
+           ]
     source_root = "src/main.rs"
     output_name = "system_recovery_android_bin_test"
   }
@@ -160,6 +170,7 @@ rustc_binary("bin_with_fake_time") {
     "//src/recovery/integration/android:*",
   ]
   deps = [
+    "//sdk/fidl/fuchsia.diagnostics:fuchsia.diagnostics_rust",
     "//sdk/fidl/fuchsia.fshost:fuchsia.fshost_rust",
     "//sdk/fidl/fuchsia.hardware.adb:fuchsia.hardware.adb_rust",
     "//sdk/fidl/fuchsia.hardware.power.statecontrol:fuchsia.hardware.power.statecontrol_rust",
@@ -174,6 +185,8 @@ rustc_binary("bin_with_fake_time") {
     "//sdk/rust/zx",
     "//src/devices/usb/lib/usb-peripheral-descriptors",
     "//src/graphics/lib/compute/rive-rs",
+    "//src/lib/diagnostics/data/rust",
+    "//src/lib/diagnostics/reader/rust",
     "//src/lib/fidl/rust/fidl",
     "//src/lib/fuchsia",
     "//src/lib/fuchsia-async",

@@ -16,6 +16,7 @@ rustc_test("bin") {
 
   deps = [
     "//sdk/fidl/fuchsia.data:fuchsia.data_rust",
+    "//sdk/fidl/fuchsia.diagnostics:fuchsia.diagnostics_rust",
     "//sdk/fidl/fuchsia.fshost:fuchsia.fshost_rust",
     "//sdk/fidl/fuchsia.hardware.adb:fuchsia.hardware.adb_rust",
     "//sdk/fidl/fuchsia.hardware.display:fuchsia.hardware.display_rust",
@@ -24,6 +25,7 @@ rustc_test("bin") {
     "//sdk/fidl/fuchsia.input:fuchsia.input_rust",
     "//sdk/fidl/fuchsia.input.report:fuchsia.input.report_rust",
     "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
+    "//sdk/fidl/fuchsia.mem:fuchsia.mem_rust",
     "//sdk/fidl/fuchsia.recovery:fuchsia.recovery_rust",
     "//sdk/fidl/fuchsia.recovery.android:fuchsia.recovery.android_rust",
     "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_rust",
@@ -31,6 +33,7 @@ rustc_test("bin") {
     "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_rust",
     "//sdk/rust/zx",
     "//src/devices/usb/lib/usb-peripheral-descriptors",
+    "//src/lib/diagnostics/data/rust",
     "//src/lib/fake-clock/fidl:fidl_rust",
     "//src/lib/fidl/rust/fidl",
     "//src/lib/fuchsia",
@@ -42,6 +45,7 @@ rustc_test("bin") {
     "//src/sys/lib/cm_rust",
     "//src/sys/pkg/testing/mock-reboot",
     "//third_party/rust_crates:futures",
+    "//third_party/rust_crates:serde_json",
     "//third_party/rust_crates:zerocopy",
   ]
 
