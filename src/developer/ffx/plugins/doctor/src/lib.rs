@@ -71,7 +71,7 @@ impl ShowTargetRunner for ShowToolWrapper {
         let buffers = ffx_writer::TestBuffers::default();
         match tool.main(VerifiedMachineWriter::new_test(None, &buffers)).await {
             Ok(_) => Ok(buffers.into_strings()),
-            Err(e) => Err(fho::user_error!("{}\n\tstderr: {}", e, buffers.into_stderr_str())),
+            Err(e) => Err(fho::user_error!("{}\nstderr: {}", e, buffers.into_stderr_str())),
         }
     }
 }

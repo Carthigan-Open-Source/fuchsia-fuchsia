@@ -8,19 +8,52 @@ use anyhow::Result;
 use discovery::{TargetHandle, TargetState};
 use ffx_config::EnvironmentContext;
 use ffx_target::TargetInfoQuery;
+use safe_string::TermSafe;
+use std::fmt::Write as _;
 use std::io::Write;
 use std::time::Duration;
 use timeout::timeout;
 
+/// Runs `ffx target show` against a discovered target during doctor checks.
 #[allow(async_fn_in_trait)]
 #[mockall::automock]
 pub trait ShowTargetRunner {
+    /// Allocates proxies for the given raw (unescaped) target specifier.
     async fn allocate(&mut self, target_spec: Option<String>) -> fho::Result<()>;
+
+    /// Executes `ffx target show` and returns `(stdout, stderr)`.
+    ///
+    /// Contract: `stdout` is produced by `ffx_target_show`, which escapes target-controlled values
+    /// via `ShowValue`'s `Debug` formatting while emitting static green `termion` highlight codes
+    /// (see `src/developer/ffx/plugins/target/show/src/show.rs`). `stderr` and returned errors are
+    /// treated as untrusted and escaped by [`show_target`].
     async fn run(&mut self) -> fho::Result<(String, String)>;
 }
 
-pub fn target_name(target: &TargetHandle) -> String {
-    target.node_name.clone().unwrap_or_else(|| ffx_target::UNKNOWN_TARGET_NAME.to_string())
+/// Returns `target.node_name` escaped for display via [`TermSafe::from_str_escaped`] (or
+/// [`ffx_target::UNKNOWN_TARGET_NAME`] when absent). Returns [`TermSafe`] so callers cannot
+/// accidentally pass it to raw target matching or connection APIs.
+fn target_name(target: &TargetHandle) -> TermSafe {
+    TermSafe::from_str_escaped(
+        target.node_name.as_deref().unwrap_or(ffx_target::UNKNOWN_TARGET_NAME),
+    )
+}
+
+/// Escapes all terminal control characters other than `'\n'` in a single pass, replacing each
+/// `'\n'` with `newline_sep` (e.g., `"\n\t"` so continuation lines remain indented inside ledger
+/// output and cannot forge column-0 status markers).
+fn escape_lines_with_sep(s: &str, newline_sep: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if c == '\n' {
+            out.push_str(newline_sep);
+        } else if safe_string::is_control_character(c) {
+            let _ = write!(out, "{}", c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 pub async fn check_single_target_locally<W: Write>(
@@ -62,7 +95,13 @@ pub async fn check_identify_host<W: Write>(
         Ok(r) => r,
         Err(e) => {
             ledger
-                .add_node(&format!("Error while communicating with RCS: {e}"), LedgerMode::Verbose)
+                .add_node(
+                    &format!(
+                        "Error while communicating with RCS: {}",
+                        TermSafe::from_str_escaped(e.to_string())
+                    ),
+                    LedgerMode::Verbose,
+                )
                 .set_outcome(LedgerOutcome::Failure);
             return true;
         }
@@ -77,7 +116,13 @@ pub async fn check_identify_host<W: Write>(
         }
         Ok(Err(e)) => {
             ledger
-                .add_node(&format!("Error while communicating with RCS: {e}"), LedgerMode::Verbose)
+                .add_node(
+                    &format!(
+                        "Error while communicating with RCS: {}",
+                        TermSafe::from_str_escaped(e.to_string())
+                    ),
+                    LedgerMode::Verbose,
+                )
                 .set_outcome(LedgerOutcome::Failure);
             true
         }
@@ -115,7 +160,10 @@ pub async fn run_target_diagnostics<W: Write>(
             let error_msg = format!("{e:#}");
             ledger
                 .add_node(
-                    &format!("Error encountered in diagnostics: {error_msg}"),
+                    &format!(
+                        "Error encountered in diagnostics: {}",
+                        escape_lines_with_sep(&error_msg, "\n\t")
+                    ),
                     LedgerMode::Automatic,
                 )
                 .set_outcome(LedgerOutcome::Failure);
@@ -147,14 +195,17 @@ pub async fn show_target<W: Write>(
                         LedgerMode::Verbose,
                     ))
                     .set_outcome(LedgerOutcome::Success);
+                    // `ffx target show` escapes target values via `ShowValue`'s Debug formatting
+                    // and emits its own static green highlight ANSI codes, so preserve `stdout`
+                    // escapes verbatim while sanitizing untrusted `stderr`.
                     node.add(LedgerNode::new(
-                        format!("stdout:\n\t{}", stdout.replace("\n", "\n\t"),),
+                        format!("stdout:\n\t{}", stdout.replace("\n", "\n\t")),
                         LedgerMode::Verbose,
                     ))
                     .set_outcome(LedgerOutcome::Info);
                     if !stderr.is_empty() {
                         node.add(LedgerNode::new(
-                            format!("stderr:\n\t{}", stderr.replace("\n", "\n\t")),
+                            format!("stderr:\n\t{}", escape_lines_with_sep(&stderr, "\n\t")),
                             LedgerMode::Verbose,
                         ))
                         .set_outcome(LedgerOutcome::Info);
@@ -162,7 +213,10 @@ pub async fn show_target<W: Write>(
                 }
                 Err(e) => {
                     node.add_node(
-                        &format!("Error executing `target show`: {:?}", e),
+                        &format!(
+                            "Error executing `target show`: {}",
+                            escape_lines_with_sep(&format!("{e:?}"), "\n\t")
+                        ),
                         LedgerMode::Verbose,
                     )
                     .set_outcome(LedgerOutcome::Failure);
@@ -171,7 +225,10 @@ pub async fn show_target<W: Write>(
         }
         Err(e) => {
             node.add_node(
-                &format!("Error while setting up `target show`: {:?}", e),
+                &format!(
+                    "Error while setting up `target show`: {}",
+                    escape_lines_with_sep(&format!("{e:?}"), "\n\t")
+                ),
                 LedgerMode::Normal,
             )
             .set_outcome(LedgerOutcome::Failure);
@@ -189,7 +246,10 @@ pub fn check_product_state<W: Write>(
         TargetState::Fastboot(fts) => {
             ledger
                 .add_node(
-                    &format!("Target found in fastboot mode: {}", fts.serial_number),
+                    &format!(
+                        "Target found in fastboot mode: {}",
+                        TermSafe::from_str_escaped(&fts.serial_number)
+                    ),
                     LedgerMode::Automatic,
                 )
                 .set_outcome(LedgerOutcome::Success);
@@ -214,8 +274,14 @@ pub async fn check_targets_locally<W: Write>(
     mut show_tool: impl ShowTargetRunner,
     retry_delay: Duration,
 ) -> Result<()> {
-    let query =
-        if !target_str.is_empty() { Some(TargetInfoQuery::try_from(target_str)?) } else { None };
+    let query = if !target_str.is_empty() {
+        Some(
+            TargetInfoQuery::try_from(target_str)
+                .map_err(|e| anyhow::anyhow!("{}", TermSafe::from_str_escaped(e.to_string())))?,
+        )
+    } else {
+        None
+    };
 
     let targets = {
         let mut discovery_node = ledger.add_node("Searching for targets", LedgerMode::Automatic);
@@ -254,7 +320,10 @@ async fn check_discovered_targets<W: Write>(
         if matching.is_empty() {
             ledger
                 .add_node(
-                    &format!("Specified target '{target_str}' was not found in discovered targets"),
+                    &format!(
+                        "Specified target '{}' was not found in discovered targets",
+                        TermSafe::from_str_escaped(target_str)
+                    ),
                     LedgerMode::Normal,
                 )
                 .set_outcome(LedgerOutcome::Failure);
@@ -296,7 +365,13 @@ pub fn check_target_discovery<W: Write>(
         }
         Err(e) => {
             ledger
-                .add_node(&format!("Error getting targets: {e}"), LedgerMode::Normal)
+                .add_node(
+                    &format!(
+                        "Error getting targets: {}",
+                        TermSafe::from_str_escaped(e.to_string())
+                    ),
+                    LedgerMode::Normal,
+                )
                 .set_outcome(LedgerOutcome::Failure);
             vec![]
         }
@@ -317,19 +392,20 @@ pub fn report_non_matching_targets<W: Write>(
         Ok((Some(spec), source)) if spec == target_str => source,
         _ => None,
     };
+    let safe_target_str = TermSafe::from_str_escaped(target_str);
     let message = match target_source {
         Some(src) if !src.is_explicit() => format!(
-            "Default target '{target_str}' was not found ({}), but other targets were discovered: {names}. {}",
+            "Default target '{safe_target_str}' was not found ({}), but other targets were discovered: {names}. {}",
             src.source_description(),
             src.remediation_hint(),
         ),
         Some(src) => format!(
-            "Target specification '{target_str}' was not found ({}), but other targets were discovered: {names}. {}",
+            "Target specification '{safe_target_str}' was not found ({}), but other targets were discovered: {names}. {}",
             src.source_description(),
             src.remediation_hint(),
         ),
         None => format!(
-            "Target specification '{target_str}' was not found, but other targets were discovered: {names}. \
+            "Target specification '{safe_target_str}' was not found, but other targets were discovered: {names}. \
              Use `ffx target list` to list known targets, and use a different target query."
         ),
     };
@@ -815,5 +891,165 @@ mod tests {
         assert!(output.contains("[✗] Error executing `target show`:"), "output: {output}");
         assert!(output.contains("failed to run target show"), "output: {output}");
         assert!(!output.contains("[✓] Executing `ffx target show`"), "output: {output}");
+    }
+
+    #[fuchsia::test]
+    fn test_doctor_escapes_untrusted_target_strings() {
+        let fastboot_target = make_fastboot_target("node\x1b[31m\nfake", "ser\x1b[2J\u{009b}H");
+        assert_eq!(target_name(&fastboot_target).as_str(), "node\\u{1b}[31m\\nfake");
+
+        let zedboot_target = TargetHandle {
+            node_name: Some("zed\x1b[31m\nfake".to_string()),
+            state: TargetState::Zedboot,
+            manual: false,
+        };
+
+        let mut buf = Vec::new();
+        {
+            let mut ledger = DoctorLedger::new(
+                &mut buf,
+                Box::new(RecordLedgerView::new()),
+                LedgerViewMode::Verbose,
+            );
+            let mut root = ledger.root_guard();
+            assert!(check_product_state(&mut root, &fastboot_target));
+            assert!(check_product_state(&mut root, &zedboot_target));
+            let empty =
+                check_target_discovery(&mut root, Err(anyhow::anyhow!("disc err\x1b[31m\nforged")));
+            assert!(empty.is_empty());
+        }
+        let output = String::from_utf8(buf).unwrap();
+        assert!(
+            !output.chars().any(|c| c.is_control() && c != '\n' && c != '\t'),
+            "unexpected control character in output: {output:?}"
+        );
+        assert!(output.contains("Target found in fastboot mode: ser\\u{1b}[2J\\u{9b}H"));
+        assert!(output.contains("Skipping target in zedboot: zed\\u{1b}[31m\\nfake"));
+        assert!(output.contains("Error getting targets: disc err\\u{1b}[31m\\nforged"));
+
+        assert_eq!(
+            escape_lines_with_sep("line1\x1b[31m\nline2\r\x07", "\n\t"),
+            "line1\\u{1b}[31m\n\tline2\\r\\u{7}"
+        );
+    }
+
+    #[fuchsia::test]
+    async fn test_show_target_escapes_stderr_and_errors() {
+        let target = make_fastboot_target("node\x1b[31m", "ser");
+        let mut mock_err = MockShowTargetRunner::new();
+        mock_err
+            .expect_allocate()
+            .times(1)
+            .returning(|_| Err(fho::user_error!("alloc\x1b[2J\u{009b}H")));
+
+        let mut buf = Vec::new();
+        {
+            let mut ledger = DoctorLedger::new(
+                &mut buf,
+                Box::new(RecordLedgerView::new()),
+                LedgerViewMode::Verbose,
+            );
+            show_target(&mut ledger.root_guard(), &target, &mut mock_err).await;
+        }
+        let alloc_out = String::from_utf8(buf).unwrap();
+        assert!(!alloc_out.contains('\x1b'));
+        assert!(!alloc_out.contains('\u{009b}'));
+        assert!(alloc_out.contains("alloc\\u{1b}[2J\\u{9b}H"));
+
+        let mut mock_run_err = MockShowTargetRunner::new();
+        mock_run_err.expect_allocate().times(1).returning(|_| Ok(()));
+        mock_run_err
+            .expect_run()
+            .times(1)
+            .returning(|| Err(fho::user_error!("boom\x1b[31m\nstderr: raw\x07\n[✓] forged")));
+
+        let mut run_buf = Vec::new();
+        {
+            let mut ledger = DoctorLedger::new(
+                &mut run_buf,
+                Box::new(RecordLedgerView::new()),
+                LedgerViewMode::Verbose,
+            );
+            show_target(&mut ledger.root_guard(), &target, &mut mock_run_err).await;
+        }
+        let run_out = String::from_utf8(run_buf).unwrap();
+        assert!(!run_out.contains('\x1b'));
+        assert!(!run_out.contains('\x07'));
+        assert!(
+            run_out.contains("boom\\u{1b}[31m\n\tstderr: raw\\u{7}\n\t[✓] forged"),
+            "unexpected run_out: {run_out:?}"
+        );
+
+        let mut mock_ok = MockShowTargetRunner::new();
+        mock_ok.expect_allocate().times(1).returning(|_| Ok(()));
+        mock_ok.expect_run().times(1).returning(|| {
+            Ok(("\x1b[38;5;2m\"ok\"\x1b[m".to_string(), "warn\x1b[31m\r\nline2\x07".to_string()))
+        });
+        let mut ok_buf = Vec::new();
+        {
+            let mut ledger = DoctorLedger::new(
+                &mut ok_buf,
+                Box::new(RecordLedgerView::new()),
+                LedgerViewMode::Verbose,
+            );
+            show_target(&mut ledger.root_guard(), &target, &mut mock_ok).await;
+        }
+        let ok_out = String::from_utf8(ok_buf).unwrap();
+        // target show's own highlight ANSI sequences in stdout stay intact.
+        assert!(ok_out.contains("\x1b[38;5;2m\"ok\"\x1b[m"));
+        assert!(ok_out.contains("stderr:\n\twarn\\u{1b}[31m\\r\n\tline2\\u{7}"));
+    }
+
+    #[fuchsia::test]
+    async fn test_check_discovered_targets_escapes_spec_and_names() {
+        let env = ffx_config::test_init().expect("test env");
+        let target = make_fastboot_target("other\x1b[31m\nfake", "ser\x07");
+        let query = TargetInfoQuery::try_from("want\x1b[2J").expect("valid query");
+        let mut mock_show = unused_mock_show_target_runner();
+        let mut buf = Vec::new();
+        {
+            let mut ledger = DoctorLedger::new(
+                &mut buf,
+                Box::new(RecordLedgerView::new()),
+                LedgerViewMode::Normal,
+            );
+            check_discovered_targets(
+                &mut ledger.root_guard(),
+                vec![target],
+                "want\x1b[2J",
+                Some(&query),
+                &env.context,
+                &mut mock_show,
+                Duration::from_millis(10),
+            )
+            .await
+            .unwrap();
+        }
+        let output = String::from_utf8(buf).unwrap();
+        assert!(!output.contains('\x1b'));
+        assert!(!output.contains('\x07'));
+        assert!(output.contains("Specified target 'want\\u{1b}[2J' was not found"));
+        assert!(output.contains("other\\u{1b}[31m\\nfake"));
+
+        let mut scope_buf = Vec::new();
+        let mut scope_ledger = DoctorLedger::new(
+            &mut scope_buf,
+            Box::new(RecordLedgerView::new()),
+            LedgerViewMode::Normal,
+        );
+        let scope_err = Box::pin(check_targets_locally(
+            &mut scope_ledger.root_guard(),
+            "fe80::1%\x1b[31mFAKE",
+            &env.context,
+            unused_mock_show_target_runner(),
+            Duration::from_millis(10),
+        ))
+        .await
+        .unwrap_err();
+        let scope_msg = scope_err.to_string();
+        assert!(
+            !scope_msg.chars().any(char::is_control),
+            "unexpected control char in invalid scope error: {scope_msg:?}"
+        );
     }
 }
