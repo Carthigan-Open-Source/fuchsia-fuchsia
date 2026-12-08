@@ -31,6 +31,7 @@ fx_cc_library(
     visibility = [
         "//src/lib/captive-thread/testing:__pkg__",
         "//zircon/system/ulib/zx/test:__pkg__",
+        "//zircon/system/utest/core/pager:__pkg__",
         "//zircon/system/utest/core/threads:__pkg__",
     ],
     deps = [

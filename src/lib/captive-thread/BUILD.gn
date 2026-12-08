@@ -53,6 +53,7 @@ static_library("captive-thread") {
     ":*",
     "//src/lib/captive-thread/testing:*",
     "//zircon/system/ulib/zx/test:*",
+    "//zircon/system/utest/core/pager:*",
     "//zircon/system/utest/core/threads:*",
   ]
   public_deps = [

@@ -621,4 +621,14 @@ zx::result<std::unique_ptr<CaptiveThread>> CaptiveThread::StartRaw(  //
   return zx::ok(std::move(thread));
 }
 
+zx::result<zx_koid_t> CaptiveThread::GetThreadKoid() const {
+  zx_info_handle_basic_t info;
+  zx_status_t status =
+      thread_handle_.get_info(ZX_INFO_HANDLE_BASIC, &info, sizeof(info), nullptr, nullptr);
+  if (status != ZX_OK) {
+    return zx::error{status};
+  }
+  return zx::ok(info.koid);
+}
+
 }  // namespace captive_thread

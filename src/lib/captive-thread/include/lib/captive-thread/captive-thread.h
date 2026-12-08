@@ -141,6 +141,9 @@ class CaptiveThread {
   // the CaptiveThread object, even after the actual thread dies.
   zx::unowned_thread thread_handle() const { return thread_handle_.borrow(); }
 
+  // This is a convenient wrapper for a get_info call on thread_handle().
+  zx::result<zx_koid_t> GetThreadKoid() const;
+
   // Borrow the handle for the current exception.  This handle is only valid
   // while InException() is true, until ResolveException() is called.
   zx::unowned_exception exception() const { return exception_.borrow(); }

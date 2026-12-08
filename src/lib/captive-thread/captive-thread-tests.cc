@@ -91,6 +91,25 @@ TEST(CaptiveThreadTests, BlockUntilSuccess) {
   EXPECT_TRUE(ran);
 }
 
+TEST(CaptiveThreadTests, GetThreadKoid) {
+  zx_koid_t self_koid = ZX_KOID_INVALID;
+  captive_thread::CaptiveThread thread([&self_koid] {
+    zx_info_handle_basic_t info;
+    if (zx::thread::self()->get_info(ZX_INFO_HANDLE_BASIC, &info, sizeof(info), nullptr, nullptr) ==
+        ZX_OK) {
+      self_koid = info.koid;
+    }
+  });
+  zx::result koid = thread.GetThreadKoid();
+  thread.BlockUntilSuccess();
+  ASSERT_TRUE(koid.is_ok()) << koid.status_string();
+  EXPECT_NE(*koid, ZX_KOID_INVALID);
+  EXPECT_EQ(*koid, self_koid);
+
+  // After joining, the thread handle is gone.
+  EXPECT_EQ(thread.GetThreadKoid().status_value(), ZX_ERR_BAD_HANDLE);
+}
+
 TEST(CaptiveThreadTests, CrashAndJoin) {
   captive_thread::CaptiveThread thread{Crash};
   thread.ForceJoin();
