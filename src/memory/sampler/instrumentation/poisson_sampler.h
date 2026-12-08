@@ -7,9 +7,9 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <memory>
 #include <optional>
-#include <utility>
+#include <random>
+#include <type_traits>
 
 namespace memory_sampler {
 // Helper class to implement a Poisson point process.
@@ -40,20 +40,19 @@ namespace memory_sampler {
 //   rather straightforward to implement.
 class PoissonSampler {
  public:
-  class SampleIntervalGenerator {
-   public:
-    // Compute a suitable interval of seen bytes between samples.
-    virtual size_t GetNextSampleInterval(uint64_t mean_interval) = 0;
-    virtual ~SampleIntervalGenerator() = default;
-  };
-
-  // Constructs a sampler with a custom sample-interval generator.
-  explicit PoissonSampler(std::unique_ptr<SampleIntervalGenerator> sample_interval_generator)
-      : sample_interval_generator_(std::move(sample_interval_generator)) {}
+  // Computes a positive (>= 1) interval of seen bytes between samples for a
+  // given mean interval. Used by tests to override the default exponential
+  // distribution.
+  using SampleIntervalGenerator = size_t (*)(uint64_t mean_interval);
 
   // Constructs a sampler with the default exponential sample-interval
   // generator.
-  PoissonSampler();
+  constexpr PoissonSampler() = default;
+
+  // Constructs a sampler with a custom deterministic sample-interval generator
+  // for testing.
+  constexpr explicit PoissonSampler(SampleIntervalGenerator custom_interval_generator)
+      : custom_interval_generator_(custom_interval_generator) {}
 
   // Given the size of an allocation, and the current state of the sampler,
   // decide whether to capture a sample. `get_mean_interval` provides the
@@ -83,8 +82,7 @@ class PoissonSampler {
     if (!sampling_interval_initialized_) {
       sampling_interval_initialized_ = true;
       interval_used_for_next_sample_ = get_mean_interval();
-      bytes_before_next_sample_ =
-          sample_interval_generator_->GetNextSampleInterval(interval_used_for_next_sample_);
+      bytes_before_next_sample_ = GetNextSampleInterval(interval_used_for_next_sample_);
     }
 
     if (bytes_before_next_sample_ > size) {
@@ -98,7 +96,7 @@ class PoissonSampler {
     uint64_t current_mean = get_mean_interval();
     interval_used_for_next_sample_ = current_mean;
     do {
-      new_interval += sample_interval_generator_->GetNextSampleInterval(current_mean);
+      new_interval += GetNextSampleInterval(current_mean);
     } while (new_interval < spillover_bytes);
 
     bytes_before_next_sample_ = new_interval - spillover_bytes;
@@ -106,11 +104,20 @@ class PoissonSampler {
   }
 
  private:
+  size_t GetNextSampleInterval(uint64_t mean_interval);
+
   size_t bytes_before_next_sample_ = 0;
   bool sampling_interval_initialized_ = false;
   uint64_t interval_used_for_next_sample_ = 0;
-  std::unique_ptr<SampleIntervalGenerator> sample_interval_generator_;
+  SampleIntervalGenerator custom_interval_generator_ = nullptr;
+  // Lazily seeded on first sample evaluation so `PoissonSampler` is
+  // `constexpr`-constructible and trivially destructible for
+  // `constinit thread_local` storage.
+  std::optional<std::default_random_engine> generator_;
 };
+
+static_assert(std::is_trivially_destructible_v<PoissonSampler>);
+
 }  // namespace memory_sampler
 
 #endif  // SRC_MEMORY_SAMPLER_INSTRUMENTATION_POISSON_SAMPLER_H_

@@ -52,8 +52,8 @@ struct RecorderTestPeer {
 
   static ScopedInPlaceRecorder InitInPlace(
       void* storage, zx::result<fidl::ClientEnd<fuchsia_memory_sampler::Sampler>> client_end,
-      PoissonSampler sampler) {
-    Recorder::SetPoissonSamplerForTesting(std::move(sampler));
+      PoissonSampler::SampleIntervalGenerator sample_interval_generator) {
+    Recorder::SetPoissonSamplerForTesting(sample_interval_generator);
     return ScopedInPlaceRecorder{Recorder::InitInPlace(storage, std::move(client_end))};
   }
 };
@@ -129,23 +129,10 @@ void VerifyDeallocationDatagram(const std::vector<uint8_t>& datagram, void* expe
 }
 #endif
 
-PoissonSampler GetSamplerThatAlwaysSamples() {
-  class SampleIntervalGenerator : public PoissonSampler::SampleIntervalGenerator {
-   public:
-    size_t GetNextSampleInterval(uint64_t) override { return 1; }
-  };
-
-  return PoissonSampler{std::make_unique<SampleIntervalGenerator>()};
-}
+size_t AlwaysSample(uint64_t) { return 1; }
 
 #if FUCHSIA_API_LEVEL_AT_LEAST(NEXT)
-PoissonSampler GetSamplerThatNeverSamples() {
-  class SamplerIntervalGenerator : public PoissonSampler::SampleIntervalGenerator {
-   public:
-    size_t GetNextSampleInterval(uint64_t) override { return std::numeric_limits<size_t>::max(); }
-  };
-  return PoissonSampler{std::make_unique<SamplerIntervalGenerator>()};
-}
+size_t NeverSample(uint64_t) { return std::numeric_limits<size_t>::max(); }
 
 TEST(RecorderTest, MaybeRecordAllocation) {
   async::Loop loop(&kAsyncLoopConfigNeverAttachToThread);
@@ -154,7 +141,7 @@ TEST(RecorderTest, MaybeRecordAllocation) {
   SamplerImpl sampler{dispatcher, std::move(endpoints->server)};
 
   auto recorder = memory_sampler::Recorder::CreateRecorderForTesting(
-      fidl::SyncClient{std::move(endpoints->client)}, GetSamplerThatAlwaysSamples());
+      fidl::SyncClient{std::move(endpoints->client)}, AlwaysSample);
   recorder.MaybeRecordAllocation(kTestAddress, kTestSize);
 
   loop.RunUntilIdle();
@@ -171,7 +158,7 @@ TEST(RecorderTest, ForgetAllocation) {
   SamplerImpl sampler{dispatcher, std::move(endpoints->server)};
 
   auto recorder = memory_sampler::Recorder::CreateRecorderForTesting(
-      fidl::SyncClient{std::move(endpoints->client)}, GetSamplerThatAlwaysSamples());
+      fidl::SyncClient{std::move(endpoints->client)}, AlwaysSample);
   recorder.MaybeRecordAllocation(kTestAddress, kTestSize);
   recorder.MaybeForgetAllocation(kTestAddress);
 
@@ -218,7 +205,7 @@ TEST(RecorderTest, SetModulesInfo) {
       EXPECT_NE(0U, segment.relative_address());
       EXPECT_NE(0U, segment.size());
 
-      const auto self_code_addr = reinterpret_cast<uintptr_t>(&GetSamplerThatAlwaysSamples);
+      const auto self_code_addr = reinterpret_cast<uintptr_t>(&AlwaysSample);
       bool found_self_segment = false;
       for (const auto& mod : request->module_map()) {
         EXPECT_LT(0U, mod.build_id().size());
@@ -243,8 +230,8 @@ TEST(RecorderTest, SetModulesInfo) {
   Sampler sampler{dispatcher, std::move(endpoints->server)};
 
   alignas(Recorder) std::byte storage[sizeof(Recorder)];
-  auto recorder = RecorderTestPeer::InitInPlace(storage, zx::ok(std::move(endpoints->client)),
-                                                GetSamplerThatAlwaysSamples());
+  auto recorder =
+      RecorderTestPeer::InitInPlace(storage, zx::ok(std::move(endpoints->client)), AlwaysSample);
   ASSERT_NE(recorder, nullptr);
 
   loop.RunUntilIdle();
@@ -258,7 +245,7 @@ TEST(RecorderTest, SampledAllocationCausesSampledDeallocation) {
   SamplerImpl sampler{dispatcher, std::move(endpoints->server)};
 
   auto recorder = memory_sampler::Recorder::CreateRecorderForTesting(
-      fidl::SyncClient{std::move(endpoints->client)}, GetSamplerThatAlwaysSamples());
+      fidl::SyncClient{std::move(endpoints->client)}, AlwaysSample);
 
   recorder.MaybeRecordAllocation(kTestAddress, kTestSize);
   recorder.MaybeForgetAllocation(kTestAddress);
@@ -279,7 +266,7 @@ TEST(RecorderTest, MaybeForgetAllocationIsNoOpIfAllocationWasNotSampled) {
   SamplerImpl sampler{dispatcher, std::move(endpoints->server)};
 
   auto recorder = memory_sampler::Recorder::CreateRecorderForTesting(
-      fidl::SyncClient{std::move(endpoints->client)}, GetSamplerThatNeverSamples());
+      fidl::SyncClient{std::move(endpoints->client)}, NeverSample);
 
   // Initial forget while having never recorded.
   recorder.MaybeForgetAllocation(kTestAddress);
@@ -331,7 +318,7 @@ TEST(RecorderTest, MaybeRecordAllocationFidlFallback) {
   Sampler sampler{dispatcher, std::move(endpoints->server)};
 
   auto recorder = memory_sampler::Recorder::CreateRecorderForTesting(
-      fidl::SyncClient{std::move(endpoints->client)}, GetSamplerThatAlwaysSamples(),
+      fidl::SyncClient{std::move(endpoints->client)}, AlwaysSample,
       /*use_socket=*/false);
   recorder.MaybeRecordAllocation(kTestAddress, kTestSize);
 
@@ -376,7 +363,7 @@ TEST(RecorderTest, ForgetAllocationFidlFallback) {
   Sampler sampler{dispatcher, std::move(endpoints->server)};
 
   auto recorder = memory_sampler::Recorder::CreateRecorderForTesting(
-      fidl::SyncClient{std::move(endpoints->client)}, GetSamplerThatAlwaysSamples(),
+      fidl::SyncClient{std::move(endpoints->client)}, AlwaysSample,
       /*use_socket=*/false);
   recorder.MaybeRecordAllocation(kTestAddress, kTestSize);
   recorder.MaybeForgetAllocation(kTestAddress);
@@ -392,7 +379,7 @@ TEST(RecorderTest, DisconnectsOnSocketPeerClosed) {
   SamplerImpl sampler{dispatcher, std::move(endpoints->server)};
 
   auto recorder = memory_sampler::Recorder::CreateRecorderForTesting(
-      fidl::SyncClient{std::move(endpoints->client)}, GetSamplerThatAlwaysSamples());
+      fidl::SyncClient{std::move(endpoints->client)}, AlwaysSample);
 
   loop.RunUntilIdle();
   ASSERT_TRUE(sampler.socket().is_valid());
@@ -418,7 +405,7 @@ TEST(RecorderTest, SignalsPeerAndDropsAllocationOnBufferFull) {
   SamplerImpl sampler{dispatcher, std::move(endpoints->server)};
 
   auto recorder = memory_sampler::Recorder::CreateRecorderForTesting(
-      fidl::SyncClient{std::move(endpoints->client)}, GetSamplerThatAlwaysSamples());
+      fidl::SyncClient{std::move(endpoints->client)}, AlwaysSample);
 
   loop.RunUntilIdle();
   ASSERT_TRUE(sampler.socket().is_valid());
@@ -457,7 +444,7 @@ TEST(RecorderTest, SignalsPeerOnDeallocationBufferFull) {
   SamplerImpl sampler{dispatcher, std::move(endpoints->server)};
 
   auto recorder = memory_sampler::Recorder::CreateRecorderForTesting(
-      fidl::SyncClient{std::move(endpoints->client)}, GetSamplerThatAlwaysSamples());
+      fidl::SyncClient{std::move(endpoints->client)}, AlwaysSample);
 
   loop.RunUntilIdle();
   ASSERT_TRUE(sampler.socket().is_valid());
@@ -518,7 +505,7 @@ TEST(RecorderTest, DisconnectsOnFidlPeerClosed) {
   endpoints->server.reset();
 
   auto recorder = memory_sampler::Recorder::CreateRecorderForTesting(
-      fidl::SyncClient{std::move(endpoints->client)}, GetSamplerThatAlwaysSamples(),
+      fidl::SyncClient{std::move(endpoints->client)}, AlwaysSample,
       /*use_socket=*/false);
 
   EXPECT_FALSE(recorder.is_disabled());
@@ -536,8 +523,7 @@ TEST(RecorderTest, DisconnectsOnFidlPeerClosed) {
 
 TEST(RecorderTest, InitFailsGracefullyOnConnectError) {
   alignas(Recorder) std::byte storage[sizeof(Recorder)];
-  auto recorder = RecorderTestPeer::InitInPlace(storage, zx::error(ZX_ERR_NOT_FOUND),
-                                                GetSamplerThatAlwaysSamples());
+  auto recorder = RecorderTestPeer::InitInPlace(storage, zx::error(ZX_ERR_NOT_FOUND), AlwaysSample);
   EXPECT_EQ(recorder, nullptr);
 }
 
@@ -546,14 +532,14 @@ TEST(RecorderTest, InitFailsGracefullyWhenPeerClosedOnStartup) {
   endpoints->server.reset();
 
   alignas(Recorder) std::byte storage[sizeof(Recorder)];
-  auto recorder = RecorderTestPeer::InitInPlace(storage, zx::ok(std::move(endpoints->client)),
-                                                GetSamplerThatAlwaysSamples());
+  auto recorder =
+      RecorderTestPeer::InitInPlace(storage, zx::ok(std::move(endpoints->client)), AlwaysSample);
   EXPECT_EQ(recorder, nullptr);
 
   auto closed_endpoints = fidl::CreateEndpoints<fuchsia_memory_sampler::Sampler>();
   closed_endpoints->server.reset();
   auto test_recorder = memory_sampler::Recorder::CreateRecorderForTesting(
-      fidl::SyncClient{std::move(closed_endpoints->client)}, GetSamplerThatAlwaysSamples());
+      fidl::SyncClient{std::move(closed_endpoints->client)}, AlwaysSample);
 #if FUCHSIA_API_LEVEL_AT_LEAST(NEXT)
   EXPECT_TRUE(test_recorder.is_disabled());
 #endif
@@ -581,8 +567,8 @@ TEST(RecorderTest, InitSucceedsAndSendsModulesInfo) {
   Sampler sampler{loop.dispatcher(), std::move(endpoints->server)};
 
   alignas(Recorder) std::byte storage[sizeof(Recorder)];
-  auto recorder = RecorderTestPeer::InitInPlace(storage, zx::ok(std::move(endpoints->client)),
-                                                GetSamplerThatAlwaysSamples());
+  auto recorder =
+      RecorderTestPeer::InitInPlace(storage, zx::ok(std::move(endpoints->client)), AlwaysSample);
   ASSERT_NE(recorder, nullptr);
   EXPECT_FALSE(recorder->is_disabled());
 
@@ -605,8 +591,8 @@ TEST(RecorderTest, InitFailsGracefullyOnChannelWriteError) {
   fidl::ClientEnd<fuchsia_memory_sampler::Sampler> read_only_client{std::move(read_only_channel)};
 
   alignas(Recorder) std::byte storage[sizeof(Recorder)];
-  auto recorder = RecorderTestPeer::InitInPlace(storage, zx::ok(std::move(read_only_client)),
-                                                GetSamplerThatAlwaysSamples());
+  auto recorder =
+      RecorderTestPeer::InitInPlace(storage, zx::ok(std::move(read_only_client)), AlwaysSample);
   EXPECT_EQ(recorder, nullptr);
 }
 
@@ -691,7 +677,7 @@ TEST(RecorderTest, DynamicBackpressureAdaptsToSocketOccupancy) {
   SamplerImpl sampler{dispatcher, std::move(endpoints->server)};
 
   auto recorder = memory_sampler::Recorder::CreateRecorderForTesting(
-      fidl::SyncClient{std::move(endpoints->client)}, GetSamplerThatAlwaysSamples());
+      fidl::SyncClient{std::move(endpoints->client)}, AlwaysSample);
 
   loop.RunUntilIdle();
   ASSERT_TRUE(sampler.socket().is_valid());

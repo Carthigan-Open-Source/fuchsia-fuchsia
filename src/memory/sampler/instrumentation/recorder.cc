@@ -170,13 +170,10 @@ fit::result<fidl::OneWayError> SetModulesInfo(
   return client->SetProcessInfo({{.process_name = name, .module_map = std::move(modules)}});
 }
 
-// Note: this implementation currently relies on `thread_local` to
-// track the allocated bytes and thresholds, which means that each
-// thread implements a different Poisson process.
-memory_sampler::PoissonSampler& GetPoissonSampler() {
-  thread_local memory_sampler::PoissonSampler sampler;
-  return sampler;
-}
+// Note: this implementation relies on `thread_local` to track the
+// allocated bytes and thresholds, which means that each thread implements
+// a different Poisson process.
+constinit thread_local memory_sampler::PoissonSampler poisson_sampler;
 }  // namespace
 
 namespace memory_sampler {
@@ -253,11 +250,10 @@ void Recorder::MaybeRecordAllocation(void* address, size_t size) {
     return;
   }
 
-  std::optional<uint64_t> sampling_interval =
-      GetPoissonSampler().ShouldSampleAllocation(size, [this] {
-        ApplyBackpressure();
-        return GetSamplingIntervalBytes();
-      });
+  std::optional<uint64_t> sampling_interval = poisson_sampler.ShouldSampleAllocation(size, [this] {
+    ApplyBackpressure();
+    return GetSamplingIntervalBytes();
+  });
   if (!sampling_interval.has_value()) {
     return;
   }
@@ -523,14 +519,16 @@ Recorder::Recorder(fidl::SyncClient<fuchsia_memory_sampler::Sampler> client, zx:
                    bool is_disabled)
     : client_(std::move(client)), socket_(std::move(socket)), is_disabled_(is_disabled) {}
 
-void Recorder::SetPoissonSamplerForTesting(PoissonSampler sampler) {
-  GetPoissonSampler() = std::move(sampler);
+void Recorder::SetPoissonSamplerForTesting(
+    PoissonSampler::SampleIntervalGenerator sample_interval_generator) {
+  poisson_sampler = PoissonSampler{sample_interval_generator};
 }
 
 Recorder Recorder::CreateRecorderForTesting(
-    fidl::SyncClient<fuchsia_memory_sampler::Sampler> client, PoissonSampler sampler,
+    fidl::SyncClient<fuchsia_memory_sampler::Sampler> client,
+    PoissonSampler::SampleIntervalGenerator sample_interval_generator,
     [[maybe_unused]] bool use_socket) {
-  SetPoissonSamplerForTesting(std::move(sampler));
+  SetPoissonSamplerForTesting(sample_interval_generator);
 #if FUCHSIA_API_LEVEL_AT_LEAST(NEXT)
   if (use_socket) {
     zx::socket client_socket, server_socket;

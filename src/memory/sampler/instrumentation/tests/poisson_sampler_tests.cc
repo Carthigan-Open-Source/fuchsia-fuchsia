@@ -17,13 +17,8 @@ constexpr size_t kLargeAllocation = 1000;
 constexpr size_t kMediumAllocation = 100;
 
 TEST(PoissonSamplerTest, SampleLargeAllocation) {
-  class TestSampleIntervalGenerator : public PoissonSampler::SampleIntervalGenerator {
-   public:
-    size_t GetNextSampleInterval(uint64_t) override { return kHighSamplingRateInterval; }
-  };
-
   // Create a sampler with a high sampling rate.
-  PoissonSampler sampler{std::make_unique<TestSampleIntervalGenerator>()};
+  PoissonSampler sampler{[](uint64_t) -> size_t { return kHighSamplingRateInterval; }};
 
   // Query the sampler with a large allocation.
   EXPECT_TRUE(sampler
@@ -33,12 +28,8 @@ TEST(PoissonSamplerTest, SampleLargeAllocation) {
 }
 
 TEST(PoissonSamplerTest, DontSampleSmallAllocation) {
-  class TestSampleIntervalGenerator : public PoissonSampler::SampleIntervalGenerator {
-   public:
-    size_t GetNextSampleInterval(uint64_t) override { return kLowSamplingRateInterval; }
-  };
   // Create a sampler with a low sampling rate.
-  PoissonSampler sampler{std::make_unique<TestSampleIntervalGenerator>()};
+  PoissonSampler sampler{[](uint64_t) -> size_t { return kLowSamplingRateInterval; }};
 
   // Query the sampler with a small allocation.
   EXPECT_FALSE(sampler
@@ -48,12 +39,8 @@ TEST(PoissonSamplerTest, DontSampleSmallAllocation) {
 }
 
 TEST(PoissonSamplerTest, SampleProbabilityIncreases) {
-  class TestSampleIntervalGenerator : public PoissonSampler::SampleIntervalGenerator {
-   public:
-    size_t GetNextSampleInterval(uint64_t) override { return kLowSamplingRateInterval; }
-  };
   // Create a sampler with a low sampling rate.
-  PoissonSampler sampler{std::make_unique<TestSampleIntervalGenerator>()};
+  PoissonSampler sampler{[](uint64_t) -> size_t { return kLowSamplingRateInterval; }};
   auto get_mean_interval = [] -> uint64_t { return kLowSamplingRateInterval; };
 
   // Query the sampler with small allocations until it samples.
@@ -67,14 +54,9 @@ TEST(PoissonSamplerTest, SampleProbabilityIncreases) {
 }
 
 TEST(PoissonSamplerTest, ReturnActualMeanIntervalUsed) {
-  class TestSampleIntervalGenerator : public PoissonSampler::SampleIntervalGenerator {
-   public:
-    size_t GetNextSampleInterval(uint64_t interval) override { return interval; }
-  };
-
   uint64_t dynamic_interval = 500;
   auto get_mean_interval = [&] -> uint64_t { return dynamic_interval; };
-  PoissonSampler sampler{std::make_unique<TestSampleIntervalGenerator>()};
+  PoissonSampler sampler{[](uint64_t interval) -> size_t { return interval; }};
 
   // Initialize sampler with dynamic_interval = 500.
   // 500 - 100 = 400 bytes remaining.
@@ -98,6 +80,28 @@ TEST(PoissonSamplerTest, ReturnActualMeanIntervalUsed) {
   result = sampler.ShouldSampleAllocation(1000, get_mean_interval);
   ASSERT_TRUE(result.has_value());
   EXPECT_EQ(result.value(), 1000u);
+}
+
+TEST(PoissonSamplerTest, ConstinitDefaultGeneratorRespectsBounds) {
+  constinit thread_local PoissonSampler tls_sampler;
+  struct ResetSampler {
+    ~ResetSampler() { tls_sampler = PoissonSampler{}; }
+  } reset_sampler;
+
+  // A mean interval of 0 clamps the generated interval to 1 byte, so a 0-byte
+  // allocation is skipped while any non-zero allocation is sampled.
+  EXPECT_FALSE(tls_sampler.ShouldSampleAllocation(0, [] -> uint64_t { return 0; }).has_value());
+  auto zero_mean_sample =
+      tls_sampler.ShouldSampleAllocation(1, [] -> uint64_t { return kLowSamplingRateInterval; });
+  ASSERT_TRUE(zero_mean_sample.has_value());
+  EXPECT_EQ(*zero_mean_sample, 0u);
+
+  // Generated intervals are clamped to at most `20 * mean_interval`, so an
+  // allocation of `20 * kLowSamplingRateInterval` is guaranteed to trigger.
+  auto bounded_sample = tls_sampler.ShouldSampleAllocation(
+      kLowSamplingRateInterval * 20, [] -> uint64_t { return kLowSamplingRateInterval; });
+  ASSERT_TRUE(bounded_sample.has_value());
+  EXPECT_EQ(*bounded_sample, kLowSamplingRateInterval);
 }
 }  // namespace
 }  // namespace memory_sampler

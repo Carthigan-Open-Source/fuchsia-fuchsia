@@ -51,11 +51,13 @@ class Recorder {
 
   // Convenience factory method for use in tests. This eschews the
   // singleton interface, supports providing a custom FIDL client, and
-  // resets the calling thread's `PoissonSampler` with `sampler`. It
-  // does not perform any of the initialisations handled by the
-  // singleton interface. This should not be used outside of tests.
-  static Recorder CreateRecorderForTesting(fidl::SyncClient<fuchsia_memory_sampler::Sampler> client,
-                                           PoissonSampler sampler, bool use_socket = true);
+  // resets the calling thread's `PoissonSampler` with
+  // `sample_interval_generator`. It does not perform any of the
+  // initialisations handled by the singleton interface. This should not be
+  // used outside of tests.
+  static Recorder CreateRecorderForTesting(
+      fidl::SyncClient<fuchsia_memory_sampler::Sampler> client,
+      PoissonSampler::SampleIntervalGenerator sample_interval_generator, bool use_socket = true);
 
   // The average count of bytes allocated between two samples.
   static constexpr uint64_t kDefaultSamplingIntervalBytes = static_cast<uint64_t>(128 * 1024);
@@ -89,7 +91,8 @@ class Recorder {
   // returning nullptr if connecting or initial setup fails.
   static Recorder *InitInPlace(
       void *storage, zx::result<fidl::ClientEnd<fuchsia_memory_sampler::Sampler>> client_end);
-  static void SetPoissonSamplerForTesting(PoissonSampler sampler);
+  static void SetPoissonSamplerForTesting(
+      PoissonSampler::SampleIntervalGenerator sample_interval_generator);
   // Initializes the singleton into statically-allocated storage.
   static void InitSingletonOnce();
   fbl::Mutex lock_;
