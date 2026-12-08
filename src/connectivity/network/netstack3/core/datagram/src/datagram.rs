@@ -4582,10 +4582,62 @@ where
                     *device = new_device.map(|d| d.downgrade());
                     Ok(())
                 }
-                SocketStateInner::Bound(BoundSocketState {
-                    socket_type,
-                    original_bound_addr: _,
-                }) => {
+                SocketStateInner::Bound(bound_state) => {
+                    // Don't allow changing the device if the original bound
+                    // address requires a zone, since disconnecting restores it
+                    // with the socket's current device.
+                    if let Some(original_bound_addr) = &bound_state.original_bound_addr {
+                        fn check_listener_addr_device_update<
+                            A: IpAddress,
+                            LI,
+                            D: WeakDeviceIdentifier,
+                        >(
+                            ListenerIpAddr { addr, identifier: _ }: &ListenerIpAddr<A, LI>,
+                            old_device: Option<&D>,
+                            new_device: Option<&D::Strong>,
+                        ) -> Result<(), SocketDeviceUpdateNotAllowedError> {
+                            SocketDeviceUpdate {
+                                local_ip: addr.as_ref().map(AsRef::<SpecifiedAddr<A>>::as_ref),
+                                remote_ip: None,
+                                old_device,
+                            }
+                            .check_update(new_device)
+                        }
+
+                        let old_device = bound_state.get_device(core_ctx).as_ref();
+                        let check_result = match core_ctx.dual_stack_context() {
+                            MaybeDualStack::DualStack(ds) => {
+                                match ds.ds_converter().convert(original_bound_addr) {
+                                    DualStackListenerIpAddr::ThisStack(ip) => {
+                                        check_listener_addr_device_update(
+                                            ip, old_device, new_device,
+                                        )
+                                    }
+                                    DualStackListenerIpAddr::OtherStack(ip) => {
+                                        check_listener_addr_device_update(
+                                            ip, old_device, new_device,
+                                        )
+                                    }
+                                    DualStackListenerIpAddr::BothStacks(_) => Ok(()),
+                                }
+                            }
+                            MaybeDualStack::NotDualStack(nds) => check_listener_addr_device_update(
+                                nds.nds_converter().convert(original_bound_addr),
+                                old_device,
+                                new_device,
+                            ),
+                        };
+                        match check_result {
+                            Ok(()) => (),
+                            Err(SocketDeviceUpdateNotAllowedError) => {
+                                return Err(SocketError::Local(LocalAddressError::Zone(
+                                    ZonedAddressError::DeviceZoneMismatch,
+                                )));
+                            }
+                        }
+                    }
+
+                    let BoundSocketState { socket_type, original_bound_addr: _ } = bound_state;
                     // Information about the set-device operation for the given
                     // socket.
                     enum Operation<
@@ -5140,15 +5192,15 @@ mod test {
     use derivative::Derivative;
     use ip_test_macro::ip_test;
     use net_declare::{net_ip_v4, net_ip_v6};
-    use net_types::Witness;
     use net_types::ip::{IpVersionMarker, Ipv4Addr, Ipv6Addr};
+    use net_types::{AddrAndZone, Witness};
     use netstack3_base::socket::{
         AddrVec, Bound, IncompatibleError, ListenerAddrInfo, RemoveResult, SocketMapAddrStateSpec,
     };
     use netstack3_base::socketmap::SocketMap;
     use netstack3_base::testutil::{
         FakeDeviceId, FakeReferencyDeviceId, FakeSendToken, FakeStrongDeviceId, FakeWeakDeviceId,
-        MultipleDevicesId, TestIpExt,
+        MultipleDevicesId, TestAddrs, TestIpExt,
     };
     use netstack3_base::{ContextProvider, CtxPair, UninstantiableWrapper};
     use netstack3_ip::DEFAULT_HOP_LIMITS;
@@ -6414,5 +6466,65 @@ mod test {
         api.close(socket2, |_: ReferenceState<_, _, _>| ()).into_removed();
         api.set_device(&socket1, None).expect("set device should succeed");
         assert_eq!(api.get_bound_device(&socket1), None,);
+    }
+
+    // Regression test for https://fxbug.dev/587977526: setting or clearing the
+    // bound device while connected must still respect the zone requirement of
+    // the original bound address so disconnecting cannot leave a zoned listener
+    // without a device.
+    #[test_case(None => Err(SocketError::Local(LocalAddressError::Zone(
+        ZonedAddressError::DeviceZoneMismatch
+    ))); "clear_device")]
+    #[test_case(Some(MultipleDevicesId::B) => Err(SocketError::Local(LocalAddressError::Zone(
+        ZonedAddressError::DeviceZoneMismatch
+    ))); "change_device")]
+    #[test_case(Some(MultipleDevicesId::A) => Ok(()); "same_device")]
+    fn set_device_connected_with_zoned_original_bound_addr(
+        new_device: Option<MultipleDevicesId>,
+    ) -> Result<(), SocketError> {
+        const DEVICE_ID1: MultipleDevicesId = MultipleDevicesId::A;
+        const DEVICE_ID2: MultipleDevicesId = MultipleDevicesId::B;
+        const LOCAL_PORT: NonZeroU16 = NonZeroU16::new(10).unwrap();
+        const REMOTE_PORT: u16 = 1234;
+
+        let TestAddrs { local_ip, remote_ip, local_mac: _, remote_mac: _, subnet: _ } =
+            Ipv6::TEST_ADDRS;
+        let mut ctx = testutil::setup_fake_ctx_with_dualstack_conn_addrs::<_, FakeBindingsCtx, _>(
+            local_ip.get().to_ip_addr(),
+            remote_ip.into(),
+            [DEVICE_ID1, DEVICE_ID2],
+            |device_configs| {
+                FakeCoreCtx::<Ipv6, _>::new_with_ip_socket_ctx(FakeDualStackIpSocketCtx::new(
+                    device_configs,
+                ))
+            },
+        );
+
+        let mut api = ctx.datagram_api::<Ipv6>();
+        let socket = api.create_default();
+
+        let multicast_addr = Ipv6::ALL_NODES_LINK_LOCAL_MULTICAST_ADDRESS.into_specified();
+        let zoned_multicast = AddrAndZone::new(multicast_addr, DEVICE_ID1)
+            .expect("link-local multicast requires a zone");
+        api.listen(&socket, Some(ZonedAddr::Zoned(zoned_multicast)), Some(LOCAL_PORT))
+            .expect("listen should succeed");
+
+        api.connect(&socket, Some(ZonedAddr::Unzoned(remote_ip)), REMOTE_PORT, Default::default())
+            .expect("connect should succeed");
+
+        let result = api.set_device(&socket, new_device.as_ref());
+
+        api.disconnect_connected(&socket).expect("disconnect should succeed");
+        let info = api.get_info(&socket);
+        assert_eq!(
+            info,
+            SocketInfo::Listener(ListenerInfo {
+                local_ip: Some(StrictlyZonedAddr::new_with_zone(multicast_addr, || {
+                    FakeWeakDeviceId(DEVICE_ID1)
+                })),
+                local_identifier: LOCAL_PORT,
+            })
+        );
+        result
     }
 }
