@@ -30,7 +30,6 @@ group("tests") {
     ":bazel_tests",
     "archivist:build-only",
     "archivist:tests",
-    "config:tests",
     "detect:tests",
     "iquery:tests",
     "lib:tests",

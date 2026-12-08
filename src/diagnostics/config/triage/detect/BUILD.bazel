@@ -18,5 +18,8 @@ exports_files(
         "mali-detect.triage",
         "driver_health_detect.triage",
     ],
-    visibility = ["//bundles/assembly:__subpackages__"],
+    visibility = [
+        "//bundles/assembly:__subpackages__",
+        "//src/diagnostics/config/triage:__pkg__",
+    ],
 )
