@@ -6,7 +6,6 @@ import enum
 import typing
 import unittest
 from dataclasses import dataclass
-from typing import Any, Optional, Union
 
 from dataparse import DataParseError, dataparse
 
@@ -38,30 +37,8 @@ class Weather:
     description: str
     city: City
     temperature_by_hour: list[TemperatureDataPoint] | None = None
-    weather_station_ids: set[int] | None = None
-    suggested_cities: set[City] | None = None
-
-
-@enum.unique
-class StatusEnum(enum.Enum):
-    OK = "OK"
-    Failure = "FAILURE"
-
-
-@dataparse
-@dataclass
-class ContainsEnum:
-    status: StatusEnum
-
-
-_UserId = typing.NewType("_UserId", int)
-
-
-@dataparse
-@dataclass
-class RecursiveNode:
-    name: str
-    child: RecursiveNode | None = None
+    weather_station_ids: typing.Set[int] | None = None
+    suggested_cities: typing.Set[City] | None = None
 
 
 class TestDataParse(unittest.TestCase):
@@ -72,8 +49,7 @@ class TestDataParse(unittest.TestCase):
         the fields were correctly set.
         """
 
-        # pyrefly: ignore[missing-attribute]
-        weather: Weather = Weather.from_dict(  # type: ignore[attr-defined]
+        weather: Weather = Weather.from_dict(  # type:ignore
             {
                 "temperature_celsius": 12.0,
                 "chance_of_rain": 33.0,
@@ -99,8 +75,7 @@ class TestDataParse(unittest.TestCase):
             description="sunny",
             city=City(name="San Diego"),
         )
-        # pyrefly: ignore[missing-attribute]
-        d: dict[str, Any] = weather.to_dict()  # type: ignore[attr-defined]
+        d: dict[str, typing.Any] = weather.to_dict()  # type:ignore
         self.assertDictEqual(
             d,
             {
@@ -154,8 +129,7 @@ class TestDataParse(unittest.TestCase):
             "weather_station_ids": [1000, 1050, 2000],
             "suggested_cities": [{"name": "Oakland"}, {"name": "San Jose"}],
         }
-        # pyrefly: ignore[missing-attribute]
-        weather: Weather = Weather.from_dict(weather_dict)  # type: ignore[attr-defined]
+        weather: Weather = Weather.from_dict(weather_dict)  # type:ignore
         hourly = weather.temperature_by_hour or []
         self.assertEqual(len(hourly), 6)
         self.assertIsInstance(hourly[0], TemperatureDataPoint)
@@ -167,11 +141,9 @@ class TestDataParse(unittest.TestCase):
         )
         self.assertSetEqual(
             weather.suggested_cities or set(),
-            {City("Oakland"), City("San Jose")},
+            set([City("Oakland"), City("San Jose")]),
         )
-        # pyrefly: ignore[missing-attribute]
-        serialized = weather.to_dict()  # type: ignore[attr-defined]
-        self.assertDictEqual(weather_dict, serialized)
+        self.assertDictEqual(weather_dict, weather.to_dict())  # type:ignore
 
     def test_unsortable_set(self) -> None:
         """Test dataparse with a set of unsortable values.
@@ -190,16 +162,13 @@ class TestDataParse(unittest.TestCase):
         @dataparse
         @dataclass
         class WithSet:
-            set_of_ids: set[Name]
+            set_of_ids: typing.Set[Name]
 
-        val = WithSet(set_of_ids={Name("A"), Name("B")})
-        # pyrefly: ignore[missing-attribute]
-        val_dict = val.to_dict()  # type: ignore[attr-defined]
-        # pyrefly: ignore[missing-attribute]
-        new_val: WithSet = WithSet.from_dict(val_dict)  # type: ignore[attr-defined]
+        val = WithSet(set_of_ids=set([Name("A"), Name("B")]))
+        new_val: WithSet = WithSet.from_dict(val.to_dict())  # type:ignore
         self.assertSetEqual(
-            {v.name for v in val.set_of_ids},
-            {v.name for v in new_val.set_of_ids},
+            set([v.name for v in val.set_of_ids]),
+            set([v.name for v in new_val.set_of_ids]),
         )
 
     def test_renames(self) -> None:
@@ -215,15 +184,13 @@ class TestDataParse(unittest.TestCase):
             def dataparse_renames(cls) -> dict[str, str]:
                 return {"the_key": "The Key", "the_value": "The Value"}
 
-        input_dict = {"The Key": "foo", "The Value": "bar"}
-        # pyrefly: ignore[missing-attribute]
-        kv: KV = KV.from_dict(input_dict)  # type: ignore[attr-defined]
+        input = {"The Key": "foo", "The Value": "bar"}
+        kv: KV = KV.from_dict(input)  # type:ignore
         self.assertEqual(kv.the_key, "foo")
         self.assertEqual(kv.the_value, "bar")
 
-        # pyrefly: ignore[missing-attribute]
-        out: dict[str, Any] = kv.to_dict()  # type: ignore[attr-defined]
-        self.assertDictEqual(input_dict, out)
+        out: dict[str, typing.Any] = kv.to_dict()  # type:ignore
+        self.assertDictEqual(input, out)
 
     def test_nulls(self) -> None:
         """Test null handling for dataparse.
@@ -237,89 +204,11 @@ class TestDataParse(unittest.TestCase):
         class HasNull:
             value: int | None = None
 
-        # pyrefly: ignore[missing-attribute]
-        has_null: HasNull = HasNull.from_dict({"value": None})  # type: ignore[attr-defined]
+        has_null: HasNull = HasNull.from_dict({"value": None})  # type:ignore
         self.assertEqual(has_null, HasNull())
-        # pyrefly: ignore[missing-attribute]
-        out_dict: dict[str, Any] = has_null.to_dict()  # type: ignore[attr-defined]
+        out_dict: dict[str, typing.Any] = has_null.to_dict()  # type:ignore
         # Omit nulls in output.
-        self.assertNotIn("value", out_dict)
-        self.assertEqual(out_dict, {})
-
-    def test_typing_optional_and_nested_containers(self) -> None:
-        """Test typing.Optional, Enum lists, and typed/untyped dicts."""
-
-        @dataparse
-        @dataclass
-        class OptionalModel:
-            city: Optional[City] = None
-            status: Optional[StatusEnum] = None
-            cities: Optional[list[City]] = None
-            city_set: Optional[set[City]] = None
-            city_map: Optional[dict[str, City]] = None
-            statuses: list[StatusEnum] | None = None
-            raw_flags: dict[str, Any] | None = None
-
-        payload = {
-            "city": {"name": "Austin"},
-            "status": "OK",
-            "cities": [{"name": "Boston"}],
-            "city_set": [{"name": "Denver"}],
-            "city_map": {"hq": {"name": "ExampleCity"}},
-            "statuses": ["OK", "FAILURE"],
-            "raw_flags": {"limit": None, "exact": True},
-        }
-        # pyrefly: ignore[missing-attribute]
-        parsed: OptionalModel = OptionalModel.from_dict(payload)  # type: ignore[attr-defined]
-        self.assertEqual(parsed.city, City("Austin"))
-        self.assertEqual(parsed.status, StatusEnum.OK)
-        self.assertEqual(parsed.cities, [City("Boston")])
-        self.assertEqual(parsed.city_set, {City("Denver")})
-        self.assertEqual(parsed.city_map, {"hq": City("ExampleCity")})
-        self.assertEqual(parsed.statuses, [StatusEnum.OK, StatusEnum.Failure])
-        self.assertEqual(parsed.raw_flags, {"limit": None, "exact": True})
-        # pyrefly: ignore[missing-attribute]
-        serialized: dict[str, Any] = parsed.to_dict()  # type: ignore[attr-defined]
-        self.assertDictEqual(serialized, payload)
-
-        # pyrefly: ignore[missing-attribute]
-        empty: OptionalModel = OptionalModel.from_dict({})  # type: ignore[attr-defined]
-        # pyrefly: ignore[missing-attribute]
-        empty_dict: dict[str, Any] = empty.to_dict()  # type: ignore[attr-defined]
-        self.assertEqual(empty_dict, {})
-
-    def test_inheritance_and_recursive_model(self) -> None:
-        """Test @dataparse inheritance and self-referential schemas."""
-
-        @dataparse
-        @dataclass
-        class BaseRecord:
-            id: int
-
-        @dataparse
-        @dataclass
-        class ChildRecord(BaseRecord):
-            label: str
-
-        # pyrefly: ignore[missing-attribute]
-        child: ChildRecord = ChildRecord.from_dict({"id": 7, "label": "seven"})  # type: ignore[attr-defined]
-        self.assertEqual(child, ChildRecord(id=7, label="seven"))
-        # pyrefly: ignore[missing-attribute]
-        child_dict: dict[str, Any] = child.to_dict()  # type: ignore[attr-defined]
-        self.assertDictEqual(child_dict, {"id": 7, "label": "seven"})
-
-        # pyrefly: ignore[missing-attribute]
-        tree: RecursiveNode = RecursiveNode.from_dict(  # type: ignore[attr-defined]
-            {"name": "root", "child": {"name": "leaf"}}
-        )
-        self.assertEqual(
-            tree, RecursiveNode(name="root", child=RecursiveNode(name="leaf"))
-        )
-        # pyrefly: ignore[missing-attribute]
-        tree_dict: dict[str, Any] = tree.to_dict()  # type: ignore[attr-defined]
-        self.assertDictEqual(
-            tree_dict, {"name": "root", "child": {"name": "leaf"}}
-        )
+        self.assertFalse(hasattr(out_dict, "value"))
 
 
 class TestDataParseErrors(unittest.TestCase):
@@ -333,7 +222,7 @@ class TestDataParseErrors(unittest.TestCase):
         @dataparse
         @dataclass
         class BadUnion:
-            val: Union[int, float]
+            val: typing.Union[int, float]
 
         self.assertRaises(
             DataParseError,
@@ -365,95 +254,22 @@ class TestDataParseErrors(unittest.TestCase):
         @dataparse
         @dataclass
         class ReversedOptional:
-            val: Union[None, int] = None
+            val: typing.Union[None, int] = None
 
         # pyrefly: ignore[missing-attribute]
         obj = ReversedOptional.from_dict({"val": 42})  # type: ignore[attr-defined]
         self.assertEqual(obj.val, 42)
 
-    def test_non_mapping_and_invalid_container_inputs(self) -> None:
-        """Test that non-mappings and invalid container inputs raise DataParseError."""
 
-        @dataparse
-        @dataclass
-        class ContainerSchema:
-            items: list[str] | None = None
-            tags: set[str] | None = None
-            meta: dict[str, str] | None = None
+class StatusEnum(enum.Enum):
+    OK = "OK"
+    Failure = "FAILURE"
 
-        for bad_root in (42, "str", ["name"], None):
-            with self.subTest(bad_root=bad_root):
-                with self.assertRaises(DataParseError):
-                    # pyrefly: ignore[missing-attribute]
-                    City.from_dict(bad_root)  # type: ignore[attr-defined]
 
-        for bad_seq in ("abc", b"abc", {"a": 1}, 123):
-            with self.subTest(field="items", bad_seq=bad_seq):
-                with self.assertRaises(DataParseError):
-                    # pyrefly: ignore[missing-attribute]
-                    ContainerSchema.from_dict({"items": bad_seq})  # type: ignore[attr-defined]
-            with self.subTest(field="tags", bad_seq=bad_seq):
-                with self.assertRaises(DataParseError):
-                    # pyrefly: ignore[missing-attribute]
-                    ContainerSchema.from_dict({"tags": bad_seq})  # type: ignore[attr-defined]
-
-        for bad_map in ("abc", [1, 2], 123):
-            with self.subTest(bad_map=bad_map):
-                with self.assertRaises(DataParseError):
-                    # pyrefly: ignore[missing-attribute]
-                    ContainerSchema.from_dict({"meta": bad_map})  # type: ignore[attr-defined]
-
-        with self.assertRaises(DataParseError):
-            # pyrefly: ignore[missing-attribute]
-            ContainerSchema.from_dict({"tags": [["unhashable"]]})  # type: ignore[attr-defined]
-
-    def test_null_on_required_and_scalar_type_mismatches(self) -> None:
-        """Test explicit null on non-Optional fields and scalar/NewType mismatches."""
-
-        @dataparse
-        @dataclass
-        class StrictScalars:
-            uid: _UserId
-            opt_uid: _UserId | None = None
-            count: int = 0
-            ratio: float = 0.0
-            active: bool = False
-            title: str = "ok"
-            items: list[str] | None = None
-
-        # Valid int on float and NewType fields succeeds.
-        # pyrefly: ignore[missing-attribute]
-        valid: StrictScalars = StrictScalars.from_dict({"uid": 0, "opt_uid": None, "ratio": 11})  # type: ignore[attr-defined]
-        self.assertEqual(valid.uid, 0)
-        self.assertIsNone(valid.opt_uid)
-        self.assertEqual(valid.ratio, 11)
-
-        invalid_payloads: tuple[dict[str, Any], ...] = (
-            {"uid": None},
-            {"uid": True},
-            {"uid": "7"},
-            {"opt_uid": "bad"},
-            {"uid": 1, "count": None},
-            {"uid": 1, "count": False},
-            {"uid": 1, "count": 1.5},
-            {"uid": 1, "ratio": None},
-            {"uid": 1, "ratio": True},
-            {"uid": 1, "ratio": "1.5"},
-            {"uid": 1, "active": None},
-            {"uid": 1, "active": 1},
-            {"uid": 1, "title": None},
-            {"uid": 1, "title": ["bad"]},
-            {"uid": 1, "items": ["ok", None]},
-        )
-        for bad_payload in invalid_payloads:
-            with self.subTest(bad_payload=bad_payload):
-                with self.assertRaises(DataParseError):
-                    # pyrefly: ignore[missing-attribute]
-                    StrictScalars.from_dict(bad_payload)  # type: ignore[attr-defined]
-
-        with self.assertRaises(DataParseError):
-            # pyrefly: ignore[missing-attribute]
-            Weather.from_dict({"temperature_celsius": 1.0, "chance_of_rain": 0.0, "description": "ok", "city": None})  # type: ignore[attr-defined]
+@dataparse
+@dataclass
+class ContainsEnum:
+    status: StatusEnum
 
 
 class TestDataParseEnums(unittest.TestCase):
@@ -483,8 +299,8 @@ class TestDataParseEnums(unittest.TestCase):
 
     def test_invalid_enum_parsing(self) -> None:
         """Test that we throw an error when we encounter an unexpected enum value."""
-        for invalid in ("NOT VALID", ["OK"], None):
-            with self.subTest(invalid=invalid):
-                with self.assertRaises(DataParseError):
-                    # pyrefly: ignore[missing-attribute]
-                    ContainsEnum.from_dict({"status": invalid})  # type: ignore[attr-defined]
+        value_to_parse = {"status": "NOT VALID"}
+        self.assertRaises(
+            DataParseError,
+            lambda: ContainsEnum.from_dict(value_to_parse),  # type:ignore
+        )

@@ -5,6 +5,6 @@
 from .dataparse import DataParseError, dataparse
 
 __all__ = [
-    "DataParseError",
     "dataparse",
+    "DataParseError",
 ]
