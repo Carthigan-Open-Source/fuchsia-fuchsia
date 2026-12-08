@@ -50,6 +50,27 @@ fn into_media_element_item(
     }
 }
 
+/// RAII handle representing a controller client's `TRACK_POS` notification interval subscription.
+/// Dropping the handle automatically unregisters the client from the remote peer.
+#[derive(Debug)]
+pub struct PositionChangeSubscription {
+    peer: RemotePeerHandle,
+    id: u64,
+}
+
+impl PositionChangeSubscription {
+    /// Updates the client's requested playback position change interval in seconds.
+    pub fn set_interval(&mut self, interval_secs: u32) {
+        self.peer.update_position_change_subscription(self.id, interval_secs);
+    }
+}
+
+impl Drop for PositionChangeSubscription {
+    fn drop(&mut self) {
+        self.peer.remove_position_change_subscription(self.id);
+    }
+}
+
 /// Controller interface for a remote peer returned by the PeerManager using the
 /// ControllerRequest stream for a given ControllerRequest.
 #[derive(Debug)]
@@ -506,6 +527,18 @@ impl Controller {
         let (sender, receiver) = mpsc::channel(512);
         self.peer.add_control_listener(sender);
         receiver
+    }
+
+    /// Subscribes to playback position change notifications with the requested interval in seconds.
+    /// The subscription remains active until the returned [`PositionChangeSubscription`] is dropped.
+    pub fn subscribe_position_change(&self, interval_secs: u32) -> PositionChangeSubscription {
+        let id = self.peer.subscribe_position_change(interval_secs);
+        PositionChangeSubscription { peer: self.peer.clone(), id }
+    }
+
+    /// Returns the most recently cached playback position for this peer, if any.
+    pub fn cached_playback_position(&self) -> Option<u32> {
+        self.peer.cached_playback_position()
     }
 }
 
