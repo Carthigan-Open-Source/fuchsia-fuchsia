@@ -71,7 +71,6 @@ fx_package(
     name = "fdomain-example-next",
     testonly = True,
     test_components = [":fdomain-example-next-component"],
-    visibility = ["//src/lib/fdomain:__pkg__"],
 )
 
 fx_test(

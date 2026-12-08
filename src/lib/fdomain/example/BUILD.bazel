@@ -70,7 +70,6 @@ fx_package(
     name = "fdomain-example",
     testonly = True,
     test_components = [":fdomain-example-component"],
-    visibility = ["//src/lib/fdomain:__pkg__"],
 )
 
 fx_test(
