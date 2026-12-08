@@ -34,6 +34,9 @@ import("//build/tools/bazel2gn/bazel_migration.gni")
 
 rustc_library("container") {
   sources = [
+    "src/emulated_handle/channel.rs",
+    "src/emulated_handle/mod.rs",
+    "src/emulated_handle/socket.rs",
     "src/handles.rs",
     "src/lib.rs",
     "src/test.rs",
@@ -43,6 +46,7 @@ rustc_library("container") {
   edition = "2024"
   visibility = [
     ":*",
+    "//src/connectivity/overnet/lib/core:*",
     "//src/developer/remote-control:*",
     "//src/lib/fdomain/client:*",
     "//src/lib/fdomain/example:*",
@@ -52,6 +56,7 @@ rustc_library("container") {
   deps = []
   deps += [
     "//sdk/fidl/fuchsia.fdomain:fuchsia.fdomain_rust_common",
+    "//sdk/rust/zx",
     "//src/lib/fidl/rust/fidl",
     "//src/lib/fidl/rust/fidl_message",
     "//src/lib/replace-with",
@@ -62,14 +67,22 @@ rustc_library("container") {
   if (is_fuchsia) {
     deps += [
       "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
-      "//sdk/rust/zx",
       "//src/lib/fuchsia-async",
+    ]
+  } else {
+    deps += [
+      "//src/lib/fuchsia-sync",
+      "//third_party/rust_crates:bitflags",
+      "//third_party/rust_crates:tokio",
     ]
   }
 }
 if (is_fuchsia) {
   rustc_test("container_test") {
     sources = [
+      "src/emulated_handle/channel.rs",
+      "src/emulated_handle/mod.rs",
+      "src/emulated_handle/socket.rs",
       "src/handles.rs",
       "src/lib.rs",
       "src/test.rs",
@@ -79,6 +92,7 @@ if (is_fuchsia) {
     deps = []
     deps += [
       "//sdk/fidl/fuchsia.fdomain:fuchsia.fdomain_rust_common",
+      "//sdk/rust/zx",
       "//src/lib/fidl/rust/fidl",
       "//src/lib/fidl/rust/fidl_message",
       "//src/lib/replace-with",
@@ -89,8 +103,13 @@ if (is_fuchsia) {
     if (is_fuchsia) {
       deps += [
         "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
-        "//sdk/rust/zx",
         "//src/lib/fuchsia-async",
+      ]
+    } else {
+      deps += [
+        "//src/lib/fuchsia-sync",
+        "//third_party/rust_crates:bitflags",
+        "//third_party/rust_crates:tokio",
       ]
     }
     deps += [ "//src/lib/fuchsia" ]

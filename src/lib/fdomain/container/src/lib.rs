@@ -2,7 +2,6 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use fidl::AsHandleRef;
 #[cfg(target_os = "fuchsia")]
 use fidl::endpoints::ClientEnd;
 use fidl_fuchsia_fdomain_common as proto;
@@ -20,6 +19,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::task::{Context, Poll, Waker};
 
+#[cfg(not(target_os = "fuchsia"))]
+pub mod emulated_handle;
 mod handles;
 pub mod wire;
 
@@ -29,6 +30,7 @@ mod test;
 pub type Result<T, E = proto::Error> = std::result::Result<T, E>;
 
 pub use handles::handle::Channel as RawChannel;
+use handles::handle::{self, AsHandleRef};
 use handles::{AnyHandle, HandleType as _, IsDatagramSocket};
 
 /// A queue. Wraps a `VecDeque` but insures we are waking a waker when we push
@@ -110,12 +112,12 @@ pub enum FDomainEvent {
 }
 
 /// An [`FDomainEvent`] that needs a bit more processing before it can be sent.
-/// I.e. it still contains `fidl::NullableHandle` objects that need to be replaced with
+/// I.e. it still contains `handle::NullableHandle` objects that need to be replaced with
 /// FDomain IDs.
 enum UnprocessedFDomainEvent {
     Ready(FDomainEvent),
-    ChannelData(NonZeroU32, fidl::MessageBufEtc),
-    ChannelStreamingData(proto::HandleId, fidl::MessageBufEtc),
+    ChannelData(NonZeroU32, handle::MessageBufEtc),
+    ChannelStreamingData(proto::HandleId, handle::MessageBufEtc),
 }
 
 impl From<FDomainEvent> for UnprocessedFDomainEvent {
@@ -198,7 +200,7 @@ impl ShuttingDownHandle {
                             ReadOp::Channel(tid) => {
                                 let err = state
                                     .handle
-                                    .expected_type(fidl::ObjectType::CHANNEL)
+                                    .expected_type(zx::ObjectType::CHANNEL)
                                     .err()
                                     .unwrap_or(proto::Error::ClosedDuringRead(
                                         proto::ClosedDuringRead,
@@ -209,7 +211,7 @@ impl ShuttingDownHandle {
                             ReadOp::Socket(tid, _max_bytes) => {
                                 let err = state
                                     .handle
-                                    .expected_type(fidl::ObjectType::SOCKET)
+                                    .expected_type(zx::ObjectType::SOCKET)
                                     .err()
                                     .unwrap_or(proto::Error::ClosedDuringRead(
                                         proto::ClosedDuringRead,
@@ -268,11 +270,11 @@ impl ShuttingDownHandle {
 }
 
 /// A vector of [`ShuttingDownHandle`] paired with rights for the new handles, which
-/// can transition into being a vector of [`fidl::HandleDisposition`] when all the
+/// can transition into being a vector of [`handle::HandleDisposition`] when all the
 /// handles are ready.
 enum HandlesToWrite {
-    SomeInUse(Vec<(ShuttingDownHandle, fidl::Rights)>),
-    AllReady(Vec<fidl::HandleDisposition<'static>>),
+    SomeInUse(Vec<(ShuttingDownHandle, zx::Rights)>),
+    AllReady(Vec<handle::HandleDisposition<'static>>),
 }
 
 impl HandlesToWrite {
@@ -280,7 +282,7 @@ impl HandlesToWrite {
         &mut self,
         event_queue: &mut VecDeque<UnprocessedFDomainEvent>,
         ctx: &mut Context<'_>,
-    ) -> Poll<&mut Vec<fidl::HandleDisposition<'static>>> {
+    ) -> Poll<&mut Vec<handle::HandleDisposition<'static>>> {
         match self {
             HandlesToWrite::AllReady(s) => Poll::Ready(s),
             HandlesToWrite::SomeInUse(handles) => {
@@ -299,9 +301,9 @@ impl HandlesToWrite {
                         .map(|(handle, rights)| {
                             let ShuttingDownHandle::Ready(handle) = handle else { unreachable!() };
 
-                            fidl::HandleDisposition::new(
-                                fidl::HandleOp::Move(handle.into()),
-                                fidl::ObjectType::NONE,
+                            handle::HandleDisposition::new(
+                                handle::HandleOp::Move(handle.into()),
+                                zx::ObjectType::NONE,
                                 rights,
                                 Ok(()),
                             )
@@ -318,8 +320,8 @@ impl HandlesToWrite {
 
 struct AnyHandleRef(Arc<AnyHandle>);
 
-impl AsHandleRef for AnyHandleRef {
-    fn as_handle_ref(&self) -> fidl::HandleRef<'_> {
+impl handle::AsHandleRef for AnyHandleRef {
+    fn as_handle_ref(&self) -> handle::HandleRef<'_> {
         self.0.as_handle_ref()
     }
 }
@@ -328,7 +330,7 @@ impl AsHandleRef for AnyHandleRef {
 type OnSignals = fasync::OnSignals<'static, AnyHandleRef>;
 
 #[cfg(not(target_os = "fuchsia"))]
-type OnSignals = fidl::OnSignalsRef<'static>;
+type OnSignals = emulated_handle::on_signals::OnSignalsRef<'static>;
 
 /// Represents a `WaitForSignals` transaction from a client. When the contained
 /// `OnSignals` polls to completion we can reply to the transaction.
@@ -448,12 +450,15 @@ impl HandleState {
                 }
             }
 
-            let subscribed_signals =
-                if self.async_read_in_progress || !self.read_queue.is_empty() {
-                    read_signals
-                } else {
-                    fidl::Signals::NONE
-                } | if !self.write_queue.is_empty() { write_signals } else { fidl::Signals::NONE };
+            let subscribed_signals = if self.async_read_in_progress || !self.read_queue.is_empty() {
+                read_signals
+            } else {
+                handle::Signals::NONE
+            } | if !self.write_queue.is_empty() {
+                write_signals
+            } else {
+                handle::Signals::NONE
+            };
 
             if !subscribed_signals.is_empty() {
                 self.io_waiter = Some(Box::pin(OnSignals::new(
@@ -802,7 +807,7 @@ impl ClosingHandle {
 /// period ends.
 enum CloseAction {
     Close { tid: NonZeroU32, count: AtomicU32, result: Result<()> },
-    Replace { tid: NonZeroU32, new_hid: proto::NewHandleId, rights: fidl::Rights },
+    Replace { tid: NonZeroU32, new_hid: proto::NewHandleId, rights: zx::Rights },
 }
 
 impl CloseAction {
@@ -827,7 +832,7 @@ impl CloseAction {
 
 enum Namespace {
     #[cfg(target_os = "fuchsia")]
-    Native(Box<dyn Fn() -> Result<ClientEnd<fio::DirectoryMarker>, fidl::Status> + Send>),
+    Native(Box<dyn Fn() -> Result<ClientEnd<fio::DirectoryMarker>, zx::Status> + Send>),
     RawChannel(Box<dyn Fn(RawChannel) + Send>),
     Channel(Box<dyn Fn(proto::HandleId) + Send>),
     Empty,
@@ -862,7 +867,7 @@ impl FDomain {
     /// Create a new FDomain populated with the given namespace entries.
     #[cfg(target_os = "fuchsia")]
     pub fn new(
-        namespace: impl Fn() -> Result<ClientEnd<fio::DirectoryMarker>, fidl::Status> + Send + 'static,
+        namespace: impl Fn() -> Result<ClientEnd<fio::DirectoryMarker>, zx::Status> + Send + 'static,
     ) -> Self {
         FDomain {
             namespace: Namespace::Native(Box::new(namespace)),
@@ -910,12 +915,12 @@ impl FDomain {
         self.waker.wake_by_ref();
     }
 
-    /// Given a [`fidl::MessageBufEtc`], load all of the handles from it into this
+    /// Given a [`handle::MessageBufEtc`], load all of the handles from it into this
     /// FDomain and return a [`ReadChannelPayload`](proto::ReadChannelPayload)
     /// with the same data and the IDs for the handles.
     fn process_message(
         &mut self,
-        message: fidl::MessageBufEtc,
+        message: handle::MessageBufEtc,
     ) -> Result<proto::ChannelMessage, proto::Error> {
         let (data, handles) = message.split();
         let handles = handles
@@ -924,15 +929,15 @@ impl FDomain {
                 let type_ = info.object_type;
 
                 let handle = match info.object_type {
-                    fidl::ObjectType::CHANNEL => {
-                        AnyHandle::Channel(fidl::Channel::from(info.handle))
+                    zx::ObjectType::CHANNEL => {
+                        AnyHandle::Channel(handle::Channel::from(info.handle))
                     }
-                    fidl::ObjectType::SOCKET => AnyHandle::Socket(fidl::Socket::from(info.handle)),
-                    fidl::ObjectType::EVENTPAIR => {
-                        AnyHandle::EventPair(fidl::EventPair::from(info.handle))
+                    zx::ObjectType::SOCKET => AnyHandle::Socket(handle::Socket::from(info.handle)),
+                    zx::ObjectType::EVENTPAIR => {
+                        AnyHandle::EventPair(handle::EventPair::from(info.handle))
                     }
-                    fidl::ObjectType::EVENT => AnyHandle::Event(fidl::Event::from(info.handle)),
-                    fidl::ObjectType::VMO => AnyHandle::Vmo(fidl::Vmo::from(info.handle)),
+                    zx::ObjectType::EVENT => AnyHandle::Event(handle::Event::from(info.handle)),
+                    zx::ObjectType::VMO => AnyHandle::Vmo(handle::Vmo::from(info.handle)),
                     _ => AnyHandle::Unknown(handles::Unknown(info.handle, info.object_type)),
                 };
 
@@ -1055,7 +1060,7 @@ impl FDomain {
                 Ok(())
             }
             Namespace::Channel(_) => {
-                let (client_chan, server_chan) = fidl::Channel::create();
+                let (client_chan, server_chan) = handle::Channel::create();
                 self.alloc_client_handles([request.new_handle], [AnyHandle::Channel(client_chan)])?;
                 let server_hid = self.alloc_fdomain_handle(AnyHandle::Channel(server_chan))?;
                 if let Namespace::Channel(callback) = &self.namespace {
@@ -1063,19 +1068,19 @@ impl FDomain {
                 }
                 Ok(())
             }
-            Namespace::Empty => Err(proto::Error::TargetError(fidl::Status::NOT_FOUND.into_raw())),
+            Namespace::Empty => Err(proto::Error::TargetError(zx::Status::NOT_FOUND.into_raw())),
         }
     }
 
     pub fn create_channel(&mut self, request: proto::ChannelCreateChannelRequest) -> Result<()> {
-        let (a, b) = fidl::Channel::create();
+        let (a, b) = handle::Channel::create();
         self.alloc_client_handles(request.handles, [AnyHandle::Channel(a), AnyHandle::Channel(b)])
     }
 
     pub fn create_socket(&mut self, request: proto::SocketCreateSocketRequest) -> Result<()> {
         let (a, b) = match request.options {
-            proto::SocketType::Stream => fidl::Socket::create_stream(),
-            proto::SocketType::Datagram => fidl::Socket::create_datagram(),
+            proto::SocketType::Stream => handle::Socket::create_stream(),
+            proto::SocketType::Datagram => handle::Socket::create_datagram(),
             type_ => {
                 return Err(proto::Error::SocketTypeUnknown(proto::SocketTypeUnknown { type_ }));
             }
@@ -1088,7 +1093,7 @@ impl FDomain {
         &mut self,
         request: proto::EventPairCreateEventPairRequest,
     ) -> Result<()> {
-        let (a, b) = fidl::EventPair::create();
+        let (a, b) = handle::EventPair::create();
         self.alloc_client_handles(
             request.handles,
             [AnyHandle::EventPair(a), AnyHandle::EventPair(b)],
@@ -1096,7 +1101,7 @@ impl FDomain {
     }
 
     pub fn create_event(&mut self, request: proto::EventCreateEventRequest) -> Result<()> {
-        let a = fidl::Event::create();
+        let a = handle::Event::create();
         self.alloc_client_handles([request.handle], [AnyHandle::Event(a)])
     }
 
@@ -1110,7 +1115,7 @@ impl FDomain {
 
     #[cfg(not(target_os = "fuchsia"))]
     pub fn create_vmo(&mut self, _request: proto::VmoCreateVmoRequest) -> Result<()> {
-        Err(proto::Error::TargetError(fidl::Status::NOT_SUPPORTED.into_raw()))
+        Err(proto::Error::TargetError(zx::Status::NOT_SUPPORTED.into_raw()))
     }
 
     pub fn read_vmo(
@@ -1233,13 +1238,13 @@ impl FDomain {
         // of the FDomain in order to send it) and the rights the requester
         // would like the handle to have upon arrival at the other end of the
         // channel.
-        let handles: Vec<Result<(ShuttingDownHandle, fidl::Rights)>> = match request.handles {
+        let handles: Vec<Result<(ShuttingDownHandle, zx::Rights)>> = match request.handles {
             proto::Handles::Handles(h) => h
                 .into_iter()
                 .map(|h| {
                     if h != request.handle {
                         self.take_handle(h).map(|handle_state| {
-                            (ShuttingDownHandle::InUse(h, handle_state), fidl::Rights::SAME_RIGHTS)
+                            (ShuttingDownHandle::InUse(h, handle_state), zx::Rights::SAME_RIGHTS)
                         })
                     } else {
                         Err(proto::Error::WroteToSelf(proto::WroteToSelf))
@@ -1265,7 +1270,7 @@ impl FDomain {
                                 // reference to the handle, and we get lifetime
                                 // hell.
                                 self.using_handle(h, |h, _| {
-                                    h.handle.duplicate(fidl::Rights::SAME_RIGHTS)
+                                    h.handle.duplicate(zx::Rights::SAME_RIGHTS)
                                 })
                                 .map(ShuttingDownHandle::Ready)
                             } else {
@@ -1311,7 +1316,7 @@ impl FDomain {
         request: proto::FDomainWaitForSignalsRequest,
     ) {
         let result = self.using_handle(request.handle, |h, _| {
-            let signals = fidl::Signals::from_bits_retain(request.signals);
+            let signals = handle::Signals::from_bits_retain(request.signals);
             h.signal_waiters.push(SignalWaiter {
                 tid,
                 waiter: Box::pin(OnSignals::new(AnyHandleRef(Arc::clone(&h.handle)), signals)),
@@ -1386,15 +1391,15 @@ impl FDomain {
     }
 
     pub fn signal(&mut self, request: proto::FDomainSignalRequest) -> Result<()> {
-        let set = fidl::Signals::from_bits_retain(request.set);
-        let clear = fidl::Signals::from_bits_retain(request.clear);
+        let set = handle::Signals::from_bits_retain(request.set);
+        let clear = handle::Signals::from_bits_retain(request.clear);
 
         self.using_handle(request.handle, |h, _| h.handle.signal(clear, set))
     }
 
     pub fn signal_peer(&mut self, request: proto::FDomainSignalPeerRequest) -> Result<()> {
-        let set = fidl::Signals::from_bits_retain(request.set);
-        let clear = fidl::Signals::from_bits_retain(request.clear);
+        let set = handle::Signals::from_bits_retain(request.set);
+        let clear = handle::Signals::from_bits_retain(request.clear);
 
         self.using_handle(request.handle, |h, _| h.handle.signal_peer(clear, set))
     }
@@ -1418,7 +1423,7 @@ impl FDomain {
         request: proto::ChannelReadChannelStreamingStartRequest,
     ) {
         if let Err(err) = self.using_handle(request.handle, |h, waker| {
-            h.handle.expected_type(fidl::ObjectType::CHANNEL)?;
+            h.handle.expected_type(zx::ObjectType::CHANNEL)?;
             h.read_queue.push_back(ReadOp::StreamingChannel(tid, true), waker);
             Ok(())
         }) {
@@ -1432,7 +1437,7 @@ impl FDomain {
         request: proto::ChannelReadChannelStreamingStopRequest,
     ) {
         if let Err(err) = self.using_handle(request.handle, |h, waker| {
-            h.handle.expected_type(fidl::ObjectType::CHANNEL)?;
+            h.handle.expected_type(zx::ObjectType::CHANNEL)?;
             h.read_queue.push_back(ReadOp::StreamingChannel(tid, false), waker);
             Ok(())
         }) {
@@ -1446,7 +1451,7 @@ impl FDomain {
         request: proto::SocketReadSocketStreamingStartRequest,
     ) {
         if let Err(err) = self.using_handle(request.handle, |h, waker| {
-            h.handle.expected_type(fidl::ObjectType::SOCKET)?;
+            h.handle.expected_type(zx::ObjectType::SOCKET)?;
             h.read_queue.push_back(ReadOp::StreamingSocket(tid, true), waker);
             Ok(())
         }) {
@@ -1460,7 +1465,7 @@ impl FDomain {
         request: proto::SocketReadSocketStreamingStopRequest,
     ) {
         if let Err(err) = self.using_handle(request.handle, |h, waker| {
-            h.handle.expected_type(fidl::ObjectType::SOCKET)?;
+            h.handle.expected_type(zx::ObjectType::SOCKET)?;
             h.read_queue.push_back(ReadOp::StreamingSocket(tid, false), waker);
             Ok(())
         }) {

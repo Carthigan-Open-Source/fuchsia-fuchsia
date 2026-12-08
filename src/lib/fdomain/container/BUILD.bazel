@@ -11,6 +11,9 @@ package(default_applicable_licenses = ["//:license"])
 rustc_library(
     name = "container",
     srcs = [
+        "src/emulated_handle/channel.rs",
+        "src/emulated_handle/mod.rs",
+        "src/emulated_handle/socket.rs",
         "src/handles.rs",
         "src/lib.rs",
         "src/test.rs",
@@ -19,6 +22,7 @@ rustc_library(
     crate_name = "fdomain_container",
     edition = "2024",
     visibility = [
+        "//src/connectivity/overnet/lib/core:__pkg__",
         "//src/developer/remote-control:__pkg__",
         "//src/lib/fdomain/client:__pkg__",
         "//src/lib/fdomain/example:__pkg__",
@@ -27,6 +31,7 @@ rustc_library(
     ],
     deps = [
         "//sdk/fidl/fuchsia.fdomain:fuchsia.fdomain_rust_common",
+        "//sdk/rust/zx",
         "//src/lib/fidl/rust/fidl",
         "//src/lib/fidl/rust/fidl_message",
         "//src/lib/replace-with",
@@ -36,10 +41,13 @@ rustc_library(
     ] + select({
         "@platforms//os:fuchsia": [
             "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
-            "//sdk/rust/zx",
             "//src/lib/fuchsia-async",
         ],
-        "//conditions:default": [],
+        "//conditions:default": [
+            "//src/lib/fuchsia-sync",
+            "//third_party/rust_crates/vendor:bitflags",
+            "//third_party/rust_crates/vendor:tokio",
+        ],
     }),
 )
 

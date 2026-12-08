@@ -16,7 +16,6 @@ rustc_library(
     ],
     edition = "2024",
     visibility = [
-        "//src/connectivity/overnet/lib/core:__pkg__",
         "//src/developer/ffx/command:__pkg__",
         "//src/lib/fidl/rust/fidl:__pkg__",
     ],

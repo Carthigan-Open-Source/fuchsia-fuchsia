@@ -64,7 +64,7 @@ rustc_library(
     ] + select({
         "@platforms//os:fuchsia": [],
         "//conditions:default": [
-            "//src/lib/fuchsia-emulated-handle",
+            "//src/lib/fdomain/container",
         ],
     }),
 )

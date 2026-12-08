@@ -2,22 +2,27 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-pub use fidl as handle;
-use fidl::{AsHandleRef, Peered, SocketOpts};
-use fidl_fuchsia_fdomain_common as proto;
+#[cfg(target_os = "fuchsia")]
+pub use zx as handle;
 
-/// This is implemented on the `fidl::*` objects for every type of handle FDomain
+#[cfg(not(target_os = "fuchsia"))]
+pub use crate::emulated_handle as handle;
+
+use fidl_fuchsia_fdomain_common as proto;
+use handle::{AsHandleRef, Peered, SocketOpts};
+
+/// This is implemented on the handle objects for every type of handle FDomain
 /// supports. It essentially makes the handle object a responder to a stream of
 /// [`HandleOperation`]s.
 pub trait HandleType:
-    Sync + Sized + Into<fidl::NullableHandle> + fidl::AsHandleRef + 'static
+    Sync + Sized + Into<handle::NullableHandle> + handle::AsHandleRef + 'static
 {
     /// This should be the handle type corresponding to the implementing handle.
     /// We use this to generalize some of the error reporting in this trait.
-    fn object_type(&self) -> fidl::ObjectType;
+    fn object_type(&self) -> zx::ObjectType;
 
     /// Returns `Ok` if this handle is the given type, `Err` otherwise.
-    fn expected_type(&self, expected_type: fidl::ObjectType) -> Result<(), proto::Error> {
+    fn expected_type(&self, expected_type: zx::ObjectType) -> Result<(), proto::Error> {
         if expected_type == self.object_type() {
             Ok(())
         } else {
@@ -34,69 +39,69 @@ pub trait HandleType:
         _disposition: proto::SocketDisposition,
         _disposition_peer: proto::SocketDisposition,
     ) -> Result<(), proto::Error> {
-        self.expected_type(fidl::ObjectType::SOCKET)
+        self.expected_type(zx::ObjectType::SOCKET)
     }
 
     /// Implements [`HandleOperation::ReadSocket`].
     fn read_socket(&self, _max_bytes: u64) -> Result<Option<Vec<u8>>, proto::Error> {
-        Err(self.expected_type(fidl::ObjectType::SOCKET).unwrap_err())
+        Err(self.expected_type(zx::ObjectType::SOCKET).unwrap_err())
     }
 
     /// Implements [`HandleOperation::ReadChannel`].
-    fn read_channel(&self) -> Result<Option<fidl::MessageBufEtc>, proto::Error> {
-        Err(self.expected_type(fidl::ObjectType::CHANNEL).unwrap_err())
+    fn read_channel(&self) -> Result<Option<handle::MessageBufEtc>, proto::Error> {
+        Err(self.expected_type(zx::ObjectType::CHANNEL).unwrap_err())
     }
 
     /// Implements [`HandleOperation::WriteSocket`].
     fn write_socket(&self, _data: &[u8]) -> Result<usize, proto::Error> {
-        Err(self.expected_type(fidl::ObjectType::SOCKET).unwrap_err())
+        Err(self.expected_type(zx::ObjectType::SOCKET).unwrap_err())
     }
 
     /// Implements [`HandleOperation::WriteChannel`].
     fn write_channel(
         &self,
         _data: &[u8],
-        _handles: &mut Vec<fidl::HandleDisposition<'static>>,
+        _handles: &mut Vec<handle::HandleDisposition<'static>>,
     ) -> Option<Result<(), proto::WriteChannelError>> {
         Some(Err(proto::WriteChannelError::Error(
-            self.expected_type(fidl::ObjectType::CHANNEL).unwrap_err(),
+            self.expected_type(zx::ObjectType::CHANNEL).unwrap_err(),
         )))
     }
 
     /// Implements reading from a VMO.
     fn read_vmo(&self, _offset: u64, _size: u64) -> Result<Vec<u8>, proto::Error> {
-        Err(self.expected_type(fidl::ObjectType::VMO).unwrap_err())
+        Err(self.expected_type(zx::ObjectType::VMO).unwrap_err())
     }
 
     /// Implements writing to a VMO.
     fn write_vmo(&self, _offset: u64, _data: &[u8]) -> Result<(), proto::Error> {
-        self.expected_type(fidl::ObjectType::VMO)
+        self.expected_type(zx::ObjectType::VMO)
     }
 
     /// Implements getting the size of a VMO.
     fn get_vmo_size(&self) -> Result<u64, proto::Error> {
-        Err(self.expected_type(fidl::ObjectType::VMO).unwrap_err())
+        Err(self.expected_type(zx::ObjectType::VMO).unwrap_err())
     }
 
     /// Implements setting the size of a VMO.
     fn set_vmo_size(&self, _size: u64) -> Result<(), proto::Error> {
-        self.expected_type(fidl::ObjectType::VMO)
+        self.expected_type(zx::ObjectType::VMO)
     }
 
     /// Implements getting the stream size of a VMO.
     fn get_vmo_stream_size(&self) -> Result<u64, proto::Error> {
-        Err(self.expected_type(fidl::ObjectType::VMO).unwrap_err())
+        Err(self.expected_type(zx::ObjectType::VMO).unwrap_err())
     }
 
     /// Implements setting the stream size of a VMO.
     fn set_vmo_stream_size(&self, _size: u64) -> Result<(), proto::Error> {
-        self.expected_type(fidl::ObjectType::VMO)
+        self.expected_type(zx::ObjectType::VMO)
     }
 }
 
-impl HandleType for fidl::Socket {
-    fn object_type(&self) -> fidl::ObjectType {
-        fidl::ObjectType::SOCKET
+impl HandleType for handle::Socket {
+    fn object_type(&self) -> zx::ObjectType {
+        zx::ObjectType::SOCKET
     }
 
     #[cfg(not(target_os = "fuchsia"))]
@@ -105,7 +110,7 @@ impl HandleType for fidl::Socket {
         _disposition: proto::SocketDisposition,
         _disposition_peer: proto::SocketDisposition,
     ) -> Result<(), proto::Error> {
-        Err(proto::Error::TargetError(fidl::Status::NOT_SUPPORTED.into_raw()))
+        Err(proto::Error::TargetError(zx::Status::NOT_SUPPORTED.into_raw()))
     }
 
     #[cfg(target_os = "fuchsia")]
@@ -165,7 +170,7 @@ impl HandleType for fidl::Socket {
                 buf.truncate(size);
                 Ok(Some(buf))
             }
-            Err(fidl::Status::SHOULD_WAIT) => Ok(None),
+            Err(zx::Status::SHOULD_WAIT) => Ok(None),
             Err(other) => Err(proto::Error::TargetError(other.into_raw())),
         }
     }
@@ -181,7 +186,7 @@ impl HandleType for fidl::Socket {
                         break Ok(wrote);
                     }
                 }
-                Err(fidl::Status::SHOULD_WAIT) => break Ok(wrote),
+                Err(zx::Status::SHOULD_WAIT) => break Ok(wrote),
 
                 Err(other) => break Err(proto::Error::TargetError(other.into_raw())),
             }
@@ -189,15 +194,15 @@ impl HandleType for fidl::Socket {
     }
 }
 
-impl HandleType for fidl::Channel {
-    fn object_type(&self) -> fidl::ObjectType {
-        fidl::ObjectType::CHANNEL
+impl HandleType for handle::Channel {
+    fn object_type(&self) -> zx::ObjectType {
+        zx::ObjectType::CHANNEL
     }
 
-    fn read_channel(&self) -> Result<Option<fidl::MessageBufEtc>, proto::Error> {
-        let mut buf = fidl::MessageBufEtc::new();
+    fn read_channel(&self) -> Result<Option<handle::MessageBufEtc>, proto::Error> {
+        let mut buf = handle::MessageBufEtc::new();
         match self.read_etc(&mut buf) {
-            Err(fidl::Status::SHOULD_WAIT) => Ok(None),
+            Err(zx::Status::SHOULD_WAIT) => Ok(None),
             other => other.map(|_| Some(buf)).map_err(|e| proto::Error::TargetError(e.into_raw())),
         }
     }
@@ -205,11 +210,11 @@ impl HandleType for fidl::Channel {
     fn write_channel(
         &self,
         data: &[u8],
-        handles: &mut Vec<fidl::HandleDisposition<'static>>,
+        handles: &mut Vec<handle::HandleDisposition<'static>>,
     ) -> Option<Result<(), proto::WriteChannelError>> {
         match self.write_etc(data, handles) {
             Ok(()) => Some(Ok(())),
-            Err(fidl::Status::SHOULD_WAIT) => None,
+            Err(zx::Status::SHOULD_WAIT) => None,
             Err(other) => {
                 if handles.iter().any(|x| x.result.is_err()) {
                     Some(Err(proto::WriteChannelError::OpErrors(
@@ -232,21 +237,21 @@ impl HandleType for fidl::Channel {
     }
 }
 
-impl HandleType for fidl::EventPair {
-    fn object_type(&self) -> fidl::ObjectType {
-        fidl::ObjectType::EVENTPAIR
+impl HandleType for handle::EventPair {
+    fn object_type(&self) -> zx::ObjectType {
+        zx::ObjectType::EVENTPAIR
     }
 }
 
-impl HandleType for fidl::Event {
-    fn object_type(&self) -> fidl::ObjectType {
-        fidl::ObjectType::EVENT
+impl HandleType for handle::Event {
+    fn object_type(&self) -> zx::ObjectType {
+        zx::ObjectType::EVENT
     }
 }
 
-impl HandleType for fidl::Vmo {
-    fn object_type(&self) -> fidl::ObjectType {
-        fidl::ObjectType::VMO
+impl HandleType for handle::Vmo {
+    fn object_type(&self) -> zx::ObjectType {
+        zx::ObjectType::VMO
     }
 
     #[cfg(target_os = "fuchsia")]
@@ -256,7 +261,7 @@ impl HandleType for fidl::Vmo {
 
     #[cfg(not(target_os = "fuchsia"))]
     fn read_vmo(&self, _offset: u64, _size: u64) -> Result<Vec<u8>, proto::Error> {
-        Err(proto::Error::TargetError(fidl::Status::NOT_SUPPORTED.into_raw()))
+        Err(proto::Error::TargetError(zx::Status::NOT_SUPPORTED.into_raw()))
     }
 
     #[cfg(target_os = "fuchsia")]
@@ -266,7 +271,7 @@ impl HandleType for fidl::Vmo {
 
     #[cfg(not(target_os = "fuchsia"))]
     fn write_vmo(&self, _offset: u64, _data: &[u8]) -> Result<(), proto::Error> {
-        Err(proto::Error::TargetError(fidl::Status::NOT_SUPPORTED.into_raw()))
+        Err(proto::Error::TargetError(zx::Status::NOT_SUPPORTED.into_raw()))
     }
 
     #[cfg(target_os = "fuchsia")]
@@ -276,7 +281,7 @@ impl HandleType for fidl::Vmo {
 
     #[cfg(not(target_os = "fuchsia"))]
     fn get_vmo_size(&self) -> Result<u64, proto::Error> {
-        Err(proto::Error::TargetError(fidl::Status::NOT_SUPPORTED.into_raw()))
+        Err(proto::Error::TargetError(zx::Status::NOT_SUPPORTED.into_raw()))
     }
 
     #[cfg(target_os = "fuchsia")]
@@ -286,7 +291,7 @@ impl HandleType for fidl::Vmo {
 
     #[cfg(not(target_os = "fuchsia"))]
     fn set_vmo_size(&self, _size: u64) -> Result<(), proto::Error> {
-        Err(proto::Error::TargetError(fidl::Status::NOT_SUPPORTED.into_raw()))
+        Err(proto::Error::TargetError(zx::Status::NOT_SUPPORTED.into_raw()))
     }
 
     #[cfg(target_os = "fuchsia")]
@@ -296,7 +301,7 @@ impl HandleType for fidl::Vmo {
 
     #[cfg(not(target_os = "fuchsia"))]
     fn get_vmo_stream_size(&self) -> Result<u64, proto::Error> {
-        Err(proto::Error::TargetError(fidl::Status::NOT_SUPPORTED.into_raw()))
+        Err(proto::Error::TargetError(zx::Status::NOT_SUPPORTED.into_raw()))
     }
 
     #[cfg(target_os = "fuchsia")]
@@ -306,36 +311,36 @@ impl HandleType for fidl::Vmo {
 
     #[cfg(not(target_os = "fuchsia"))]
     fn set_vmo_stream_size(&self, _size: u64) -> Result<(), proto::Error> {
-        Err(proto::Error::TargetError(fidl::Status::NOT_SUPPORTED.into_raw()))
+        Err(proto::Error::TargetError(zx::Status::NOT_SUPPORTED.into_raw()))
     }
 }
 
-pub struct Unknown(pub fidl::NullableHandle, pub fidl::ObjectType);
+pub struct Unknown(pub handle::NullableHandle, pub zx::ObjectType);
 
-impl Into<fidl::NullableHandle> for Unknown {
-    fn into(self) -> fidl::NullableHandle {
+impl Into<handle::NullableHandle> for Unknown {
+    fn into(self) -> handle::NullableHandle {
         self.0
     }
 }
 
-impl fidl::AsHandleRef for Unknown {
-    fn as_handle_ref(&self) -> fidl::HandleRef<'_> {
+impl handle::AsHandleRef for Unknown {
+    fn as_handle_ref(&self) -> handle::HandleRef<'_> {
         self.0.as_handle_ref()
     }
 }
 
 impl HandleType for Unknown {
-    fn object_type(&self) -> fidl::ObjectType {
+    fn object_type(&self) -> zx::ObjectType {
         self.1
     }
 }
 
 pub enum AnyHandle {
-    Socket(fidl::Socket),
-    EventPair(fidl::EventPair),
-    Event(fidl::Event),
-    Channel(fidl::Channel),
-    Vmo(fidl::Vmo),
+    Socket(handle::Socket),
+    EventPair(handle::EventPair),
+    Event(handle::Event),
+    Channel(handle::Channel),
+    Vmo(handle::Vmo),
     Unknown(Unknown),
 }
 
@@ -355,25 +360,25 @@ impl IsDatagramSocket {
 
 impl AnyHandle {
     /// Signals that indicate we should do write processing on a handle.
-    pub(crate) fn write_signals(&self) -> fidl::Signals {
+    pub(crate) fn write_signals(&self) -> handle::Signals {
         let sock_signals = if let AnyHandle::Socket(_) = self {
-            fidl::Signals::SOCKET_WRITE_DISABLED
+            handle::Signals::SOCKET_WRITE_DISABLED
         } else {
-            fidl::Signals::empty()
+            handle::Signals::empty()
         };
 
-        sock_signals | fidl::Signals::OBJECT_WRITABLE | fidl::Signals::OBJECT_PEER_CLOSED
+        sock_signals | handle::Signals::OBJECT_WRITABLE | handle::Signals::OBJECT_PEER_CLOSED
     }
 
     /// Signals that indicate we should do write processing on a handle.
-    pub(crate) fn read_signals(&self) -> fidl::Signals {
+    pub(crate) fn read_signals(&self) -> handle::Signals {
         let sock_signals = if let AnyHandle::Socket(_) = self {
-            fidl::Signals::SOCKET_PEER_WRITE_DISABLED
+            handle::Signals::SOCKET_PEER_WRITE_DISABLED
         } else {
-            fidl::Signals::empty()
+            handle::Signals::empty()
         };
 
-        sock_signals | fidl::Signals::OBJECT_READABLE | fidl::Signals::OBJECT_PEER_CLOSED
+        sock_signals | handle::Signals::OBJECT_READABLE | handle::Signals::OBJECT_PEER_CLOSED
     }
 
     /// Whether this is a datagram socket.
@@ -394,31 +399,31 @@ impl AnyHandle {
     }
 
     /// zx_handle_duplicate but preserving our metadata.
-    pub fn duplicate(&self, rights: fidl::Rights) -> Result<AnyHandle, proto::Error> {
+    pub fn duplicate(&self, rights: zx::Rights) -> Result<AnyHandle, proto::Error> {
         let handle = self
             .as_handle_ref()
             .duplicate_handle(rights)
             .map_err(|e| proto::Error::TargetError(e.into_raw()))?;
 
         Ok(match self {
-            AnyHandle::Socket(_) => AnyHandle::Socket(fidl::Socket::from(handle)),
-            AnyHandle::EventPair(_) => AnyHandle::EventPair(fidl::EventPair::from(handle)),
-            AnyHandle::Event(_) => AnyHandle::Event(fidl::Event::from(handle)),
-            AnyHandle::Channel(_) => AnyHandle::Channel(fidl::Channel::from(handle)),
-            AnyHandle::Vmo(_) => AnyHandle::Vmo(fidl::Vmo::from(handle)),
+            AnyHandle::Socket(_) => AnyHandle::Socket(handle::Socket::from(handle)),
+            AnyHandle::EventPair(_) => AnyHandle::EventPair(handle::EventPair::from(handle)),
+            AnyHandle::Event(_) => AnyHandle::Event(handle::Event::from(handle)),
+            AnyHandle::Channel(_) => AnyHandle::Channel(handle::Channel::from(handle)),
+            AnyHandle::Vmo(_) => AnyHandle::Vmo(handle::Vmo::from(handle)),
             AnyHandle::Unknown(Unknown(_, ty)) => AnyHandle::Unknown(Unknown(handle, *ty)),
         })
     }
 
     /// zx_handle_replace but preserving our metadata.
     #[cfg(not(target_os = "fuchsia"))]
-    pub fn replace(self, _rights: fidl::Rights) -> Result<AnyHandle, proto::Error> {
-        Err(proto::Error::TargetError(fidl::Status::NOT_SUPPORTED.into_raw()))
+    pub fn replace(self, _rights: zx::Rights) -> Result<AnyHandle, proto::Error> {
+        Err(proto::Error::TargetError(zx::Status::NOT_SUPPORTED.into_raw()))
     }
 
     /// zx_handle_replace but preserving our metadata.
     #[cfg(target_os = "fuchsia")]
-    pub fn replace(self, rights: fidl::Rights) -> Result<AnyHandle, proto::Error> {
+    pub fn replace(self, rights: zx::Rights) -> Result<AnyHandle, proto::Error> {
         Ok(match self {
             AnyHandle::Socket(h) => AnyHandle::Socket(
                 h.replace_handle(rights).map_err(|e| proto::Error::TargetError(e.into_raw()))?,
@@ -442,7 +447,7 @@ impl AnyHandle {
         })
     }
 
-    pub fn signal(&self, clear: fidl::Signals, set: fidl::Signals) -> Result<(), proto::Error> {
+    pub fn signal(&self, clear: handle::Signals, set: handle::Signals) -> Result<(), proto::Error> {
         match self {
             AnyHandle::Socket(s) => s.signal(clear, set),
             AnyHandle::EventPair(e) => e.signal(clear, set),
@@ -456,8 +461,8 @@ impl AnyHandle {
 
     pub fn signal_peer(
         &self,
-        clear: fidl::Signals,
-        set: fidl::Signals,
+        clear: handle::Signals,
+        set: handle::Signals,
     ) -> Result<(), proto::Error> {
         // TODO: Rust is being helpful and only letting us signal peers for
         // things we know have them, but we'd really like to just make the
@@ -467,41 +472,41 @@ impl AnyHandle {
         match self {
             AnyHandle::Socket(h) => h.signal_peer(clear, set),
             AnyHandle::EventPair(h) => h.signal_peer(clear, set),
-            AnyHandle::Event(_) => Err(fidl::Status::INVALID_ARGS),
+            AnyHandle::Event(_) => Err(zx::Status::INVALID_ARGS),
             AnyHandle::Channel(h) => h.signal_peer(clear, set),
-            AnyHandle::Vmo(_) => Err(fidl::Status::INVALID_ARGS),
-            AnyHandle::Unknown(_) => Err(fidl::Status::INVALID_ARGS),
+            AnyHandle::Vmo(_) => Err(zx::Status::INVALID_ARGS),
+            AnyHandle::Unknown(_) => Err(zx::Status::INVALID_ARGS),
         }
         .map_err(|e| proto::Error::TargetError(e.into_raw()))
     }
 }
 
-impl From<fidl::Channel> for AnyHandle {
-    fn from(other: fidl::Channel) -> AnyHandle {
+impl From<handle::Channel> for AnyHandle {
+    fn from(other: handle::Channel) -> AnyHandle {
         AnyHandle::Channel(other)
     }
 }
 
-impl From<fidl::Socket> for AnyHandle {
-    fn from(other: fidl::Socket) -> AnyHandle {
+impl From<handle::Socket> for AnyHandle {
+    fn from(other: handle::Socket) -> AnyHandle {
         AnyHandle::Socket(other)
     }
 }
 
-impl From<fidl::EventPair> for AnyHandle {
-    fn from(other: fidl::EventPair) -> AnyHandle {
+impl From<handle::EventPair> for AnyHandle {
+    fn from(other: handle::EventPair) -> AnyHandle {
         AnyHandle::EventPair(other)
     }
 }
 
-impl From<fidl::Event> for AnyHandle {
-    fn from(other: fidl::Event) -> AnyHandle {
+impl From<handle::Event> for AnyHandle {
+    fn from(other: handle::Event) -> AnyHandle {
         AnyHandle::Event(other)
     }
 }
 
-impl From<fidl::Vmo> for AnyHandle {
-    fn from(other: fidl::Vmo) -> AnyHandle {
+impl From<handle::Vmo> for AnyHandle {
+    fn from(other: handle::Vmo) -> AnyHandle {
         AnyHandle::Vmo(other)
     }
 }
@@ -520,7 +525,7 @@ macro_rules! impl_method {
 }
 
 impl HandleType for AnyHandle {
-    fn object_type(&self) -> fidl::ObjectType {
+    fn object_type(&self) -> zx::ObjectType {
         impl_method!(self => h.object_type())
     }
 
@@ -536,7 +541,7 @@ impl HandleType for AnyHandle {
         impl_method!(self => h.read_socket(max_bytes))
     }
 
-    fn read_channel(&self) -> Result<Option<fidl::MessageBufEtc>, proto::Error> {
+    fn read_channel(&self) -> Result<Option<handle::MessageBufEtc>, proto::Error> {
         impl_method!(self => h.read_channel())
     }
 
@@ -547,7 +552,7 @@ impl HandleType for AnyHandle {
     fn write_channel(
         &self,
         data: &[u8],
-        handles: &mut Vec<fidl::HandleDisposition<'static>>,
+        handles: &mut Vec<handle::HandleDisposition<'static>>,
     ) -> Option<Result<(), proto::WriteChannelError>> {
         impl_method!(self => h.write_channel(data, handles))
     }
@@ -577,14 +582,14 @@ impl HandleType for AnyHandle {
     }
 }
 
-impl fidl::AsHandleRef for AnyHandle {
-    fn as_handle_ref(&self) -> fidl::HandleRef<'_> {
+impl handle::AsHandleRef for AnyHandle {
+    fn as_handle_ref(&self) -> handle::HandleRef<'_> {
         impl_method!(self => h.as_handle_ref())
     }
 }
 
-impl Into<fidl::NullableHandle> for AnyHandle {
-    fn into(self) -> fidl::NullableHandle {
+impl Into<handle::NullableHandle> for AnyHandle {
+    fn into(self) -> handle::NullableHandle {
         impl_method!(self => h.into())
     }
 }

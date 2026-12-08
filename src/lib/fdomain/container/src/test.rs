@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 use super::*;
+use crate::handles::handle;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -122,7 +123,7 @@ async fn socket() {
     let proto::Error::TargetError(err) = error else {
         panic!();
     };
-    assert_eq!(fidl::Status::PEER_CLOSED.into_raw(), err);
+    assert_eq!(zx::Status::PEER_CLOSED.into_raw(), err);
 
     let tid_write_fail_2nd = 103.try_into().unwrap();
 
@@ -146,7 +147,7 @@ async fn socket() {
     let proto::Error::TargetError(err) = error else {
         panic!();
     };
-    assert_eq!(fidl::Status::PEER_CLOSED.into_raw(), err);
+    assert_eq!(zx::Status::PEER_CLOSED.into_raw(), err);
 
     let tid_read_fail = 105.try_into().unwrap();
     fdomain.read_socket(
@@ -262,19 +263,19 @@ async fn channel() {
     let got_handle = got_message.handles.pop().unwrap();
 
     assert_ne!(0, got_handle.handle.id & (1 << 31));
-    assert_eq!(fidl::ObjectType::SOCKET, got_handle.type_);
+    assert_eq!(zx::ObjectType::SOCKET, got_handle.type_);
     assert_eq!(
-        fidl::Rights::DUPLICATE
-            | fidl::Rights::TRANSFER
-            | fidl::Rights::READ
-            | fidl::Rights::WRITE
-            | fidl::Rights::GET_PROPERTY
-            | fidl::Rights::SET_PROPERTY
-            | fidl::Rights::SIGNAL
-            | fidl::Rights::SIGNAL_PEER
-            | fidl::Rights::WAIT
-            | fidl::Rights::INSPECT
-            | fidl::Rights::MANAGE_SOCKET,
+        zx::Rights::DUPLICATE
+            | zx::Rights::TRANSFER
+            | zx::Rights::READ
+            | zx::Rights::WRITE
+            | zx::Rights::GET_PROPERTY
+            | zx::Rights::SET_PROPERTY
+            | zx::Rights::SIGNAL
+            | zx::Rights::SIGNAL_PEER
+            | zx::Rights::WAIT
+            | zx::Rights::INSPECT
+            | zx::Rights::MANAGE_SOCKET,
         got_handle.rights
     );
 
@@ -372,7 +373,7 @@ async fn channel() {
     };
 
     assert_eq!(tid_write_fail, got_tid);
-    assert_eq!(fidl::Status::PEER_CLOSED.into_raw(), err);
+    assert_eq!(zx::Status::PEER_CLOSED.into_raw(), err);
 
     let tid_write_fail_2nd = 103.try_into().unwrap();
 
@@ -395,7 +396,7 @@ async fn channel() {
     };
 
     assert_eq!(tid_write_fail_2nd, got_tid);
-    assert_eq!(fidl::Status::PEER_CLOSED.into_raw(), err);
+    assert_eq!(zx::Status::PEER_CLOSED.into_raw(), err);
 
     let tid_read_fail = 105.try_into().unwrap();
     fdomain.read_channel(
@@ -511,7 +512,7 @@ async fn bad_channel_writes() {
             proto::FDomainReplaceRequest {
                 handle: proto::HandleId { id: socket_hid_b },
                 new_handle: proto::NewHandleId { id: socket_hid_c },
-                rights: fidl::Rights::READ | fidl::Rights::INSPECT,
+                rights: zx::Rights::READ | zx::Rights::INSPECT,
             },
         )
         .unwrap();
@@ -528,7 +529,7 @@ async fn bad_channel_writes() {
             data: vec![],
             handles: proto::Handles::Dispositions(vec![proto::HandleDisposition {
                 handle: proto::HandleOp::Duplicate(proto::HandleId { id: socket_hid_c }),
-                rights: fidl::Rights::SAME_RIGHTS,
+                rights: zx::Rights::SAME_RIGHTS,
             }]),
         },
     );
@@ -547,7 +548,7 @@ async fn bad_channel_writes() {
         panic!();
     };
 
-    assert_eq!(fidl::Status::ACCESS_DENIED.into_raw(), e);
+    assert_eq!(zx::Status::ACCESS_DENIED.into_raw(), e);
 
     let tid = 44.try_into().unwrap();
     fdomain.write_channel(
@@ -594,8 +595,8 @@ async fn event_signal() {
         fdomain
             .signal(proto::FDomainSignalRequest {
                 handle: event_hid,
-                set: fidl::Signals::USER_5.bits(),
-                clear: fidl::Signals::empty().bits(),
+                set: handle::Signals::USER_5.bits(),
+                clear: handle::Signals::empty().bits(),
             })
             .is_ok()
     );
@@ -604,7 +605,7 @@ async fn event_signal() {
         tid,
         proto::FDomainWaitForSignalsRequest {
             handle: event_hid,
-            signals: fidl::Signals::USER_5.bits(),
+            signals: handle::Signals::USER_5.bits(),
         },
     );
 
@@ -613,7 +614,7 @@ async fn event_signal() {
     };
 
     assert_eq!(tid, got_tid);
-    assert_eq!(fidl::Signals::USER_5, fidl::Signals::from_bits_retain(signals.signals));
+    assert_eq!(handle::Signals::USER_5, handle::Signals::from_bits_retain(signals.signals));
 }
 
 #[fuchsia::test]
@@ -641,8 +642,8 @@ async fn eventpair_signal() {
         fdomain
             .signal_peer(proto::FDomainSignalPeerRequest {
                 handle: event_hid_a,
-                set: fidl::Signals::USER_5.bits(),
-                clear: fidl::Signals::empty().bits(),
+                set: handle::Signals::USER_5.bits(),
+                clear: handle::Signals::empty().bits(),
             })
             .is_ok()
     );
@@ -651,7 +652,7 @@ async fn eventpair_signal() {
         tid,
         proto::FDomainWaitForSignalsRequest {
             handle: event_hid_b,
-            signals: fidl::Signals::USER_5.bits(),
+            signals: handle::Signals::USER_5.bits(),
         },
     );
 
@@ -660,7 +661,7 @@ async fn eventpair_signal() {
     };
 
     assert_eq!(tid, got_tid);
-    assert_eq!(fidl::Signals::USER_5, fidl::Signals::from_bits_retain(signals.signals));
+    assert_eq!(handle::Signals::USER_5, handle::Signals::from_bits_retain(signals.signals));
 }
 
 #[fuchsia::test]
@@ -707,7 +708,7 @@ async fn duplicate_socket() {
             .duplicate(proto::FDomainDuplicateRequest {
                 handle: hid_a,
                 new_handle: proto::NewHandleId { id: hid_c },
-                rights: fidl::Rights::SAME_RIGHTS,
+                rights: zx::Rights::SAME_RIGHTS,
             })
             .is_ok()
     );
@@ -876,7 +877,7 @@ async fn socket_disposition() {
     };
     let proto::Error::TargetError(error) = error else { panic!() };
     assert_eq!(tid_3, got_tid);
-    assert_eq!(fidl::Status::BAD_STATE.into_raw(), error);
+    assert_eq!(zx::Status::BAD_STATE.into_raw(), error);
     assert_eq!(0, wrote_actual);
 }
 
@@ -948,7 +949,7 @@ async fn socket_disposition_peer() {
     };
     let proto::Error::TargetError(error) = error else { panic!() };
     assert_eq!(tid_3, got_tid);
-    assert_eq!(fidl::Status::BAD_STATE.into_raw(), error);
+    assert_eq!(zx::Status::BAD_STATE.into_raw(), error);
     assert_eq!(0, wrote_actual);
 }
 
@@ -1116,7 +1117,7 @@ async fn socket_async_read_detect_close() {
     else {
         panic!()
     };
-    assert_eq!(*err, proto::Error::TargetError(fidl::Status::PEER_CLOSED.into_raw()));
+    assert_eq!(*err, proto::Error::TargetError(zx::Status::PEER_CLOSED.into_raw()));
     assert_eq!(hid_b, got_handle);
 }
 
@@ -1385,7 +1386,7 @@ async fn channel_async_read_detect_close() {
     else {
         panic!()
     };
-    assert_eq!(*err, proto::Error::TargetError(fidl::Status::PEER_CLOSED.into_raw()));
+    assert_eq!(*err, proto::Error::TargetError(zx::Status::PEER_CLOSED.into_raw()));
     assert_eq!(hid_b, got_handle);
 }
 
@@ -1959,7 +1960,7 @@ async fn waker_wakes_on_close_and_replace() {
             proto::FDomainReplaceRequest {
                 handle: proto::HandleId { id: hid_a },
                 new_handle: proto::NewHandleId { id: 2 },
-                rights: fidl::Rights::SAME_RIGHTS,
+                rights: zx::Rights::SAME_RIGHTS,
             },
         )
         .unwrap();
@@ -1981,7 +1982,7 @@ async fn waker_wakes_on_close_and_replace() {
             proto::FDomainReplaceRequest {
                 handle: proto::HandleId { id: 999 },
                 new_handle: proto::NewHandleId { id: 3 },
-                rights: fidl::Rights::SAME_RIGHTS,
+                rights: zx::Rights::SAME_RIGHTS,
             },
         )
         .unwrap();

@@ -16,16 +16,16 @@ pub use zx::{
 };
 
 #[cfg(not(target_os = "fuchsia"))]
-pub use fuchsia_emulated_handle::channel::Channel as AsyncChannel;
+pub use fdomain_container::emulated_handle::channel::Channel as AsyncChannel;
 #[cfg(not(target_os = "fuchsia"))]
-pub use fuchsia_emulated_handle::on_signals::OnSignalsRef;
+pub use fdomain_container::emulated_handle::on_signals::OnSignalsRef;
 #[cfg(not(target_os = "fuchsia"))]
-pub use fuchsia_emulated_handle::socket::Socket as AsyncSocket;
+pub use fdomain_container::emulated_handle::socket::Socket as AsyncSocket;
 #[cfg(not(target_os = "fuchsia"))]
-pub use fuchsia_emulated_handle::{
-    AsHandleRef, Channel, EmulatedHandleRef, EventPair, Handle, Handle as NullableHandle,
-    HandleDisposition, HandleInfo, HandleOp, HandleRef, Koid, MessageBuf, MessageBufEtc,
-    ObjectType, Peered, Rights, Signals, Socket, SocketOpts, shut_down_handles,
+pub use fdomain_container::emulated_handle::{
+    AsHandleRef, Channel, EmulatedHandleRef, EventPair, Handle, HandleDisposition, HandleInfo,
+    HandleOp, HandleRef, Koid, MessageBuf, MessageBufEtc, NullableHandle, ObjectType, Peered,
+    Rights, Signals, Socket, SocketOpts, shut_down_handles,
 };
 #[cfg(not(target_os = "fuchsia"))]
 pub use zx::Status;
