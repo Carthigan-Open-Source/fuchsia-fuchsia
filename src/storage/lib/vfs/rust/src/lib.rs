@@ -23,6 +23,7 @@ pub mod remote;
 mod request_handler;
 pub mod service;
 pub mod symlink;
+#[cfg(target_os = "fuchsia")]
 pub mod temp_clone;
 pub mod test_utils;
 pub mod token_registry;
