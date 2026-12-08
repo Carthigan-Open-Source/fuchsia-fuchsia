@@ -169,15 +169,6 @@ fn gen_declare_kernel_classes(
                 Self::NAMES[*self as usize]
             }
 
-            /// Returns the [`KernelClass`] corresponding to the supplied policy class `name`,
-            /// if any.
-            pub fn from_name(name: &str) -> Option<Self> {
-                match name {
-                    #(#variant_names => Some(Self::#variant_idents),)*
-                    _ => None,
-                }
-            }
-
             #[inline]
             pub(super) const fn permission_count(&self) -> u8 {
                 Self::PERMISSION_COUNTS[*self as usize]

@@ -895,6 +895,7 @@ class_permission_enum! {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
 
     #[test]
     fn permission_set_from_permission() {
@@ -990,8 +991,14 @@ mod tests {
 
     #[test]
     fn kernel_class_and_permission_names() {
+        let mut seen_names = HashSet::new();
         for class in KernelClass::VARIANTS {
-            assert_eq!(KernelClass::from_name(class.name()), Some(*class));
+            assert!(!class.name().is_empty());
+            assert!(
+                seen_names.insert(class.name()),
+                "duplicate kernel class name: {}",
+                class.name()
+            );
             let perms: Vec<_> = class.permissions().collect();
             assert!((1..=32).contains(&perms.len()));
             for perm in &perms {
