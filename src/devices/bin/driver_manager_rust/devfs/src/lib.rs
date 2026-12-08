@@ -4,7 +4,8 @@
 
 use crate::builtin_devices::BuiltinDevVnode;
 use crate::class_names::{
-    CLASS_NAME_TO_SERVICE, CLASSES_THAT_ALLOW_TOPOLOGICAL_PATH, CLASSES_THAT_ASSUME_ORDERING, State,
+    CLASS_NAME_TO_SERVICE, CLASSES_THAT_ALLOW_TOPOLOGICAL_PATH, CLASSES_THAT_ASSUME_ORDERING,
+    State, TRANSITION_ALLOWLIST,
 };
 use driver_manager_types::StartRequestReceiver;
 use fidl::endpoints::ServerEnd;
@@ -31,6 +32,12 @@ use vfs::{ObjectRequestRef, pseudo_directory};
 
 mod builtin_devices;
 mod class_names;
+
+/// Returns true if `class_name` is permitted by the transitional devfs allowlist
+/// used for drivers that omit `program.devfs_class_names` from their manifest.
+pub fn is_class_name_in_transition_allowlist(class_name: &str) -> bool {
+    TRANSITION_ALLOWLIST.contains(class_name)
+}
 
 pub enum ConnectorMsg {
     Controller(ServerEnd<fdevice::ControllerMarker>),

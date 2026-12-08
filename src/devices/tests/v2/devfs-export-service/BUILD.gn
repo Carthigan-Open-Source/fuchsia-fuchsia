@@ -91,6 +91,11 @@ fuchsia_unittest_package("devfs_services_test_cpp") {
     "//sdk/lib/driver_test_realm:driver_manager_test",
     "//sdk/lib/driver_test_realm:driver_test_realm_component",
   ]
+  test_specs = {
+    log_settings = {
+      max_severity = "ERROR"
+    }
+  }
 }
 
 fuchsia_unittest_package("devfs_services_test") {
@@ -100,6 +105,11 @@ fuchsia_unittest_package("devfs_services_test") {
     "//sdk/lib/driver_test_realm:driver_manager_test",
     "//sdk/lib/driver_test_realm:driver_test_realm_component",
   ]
+  test_specs = {
+    log_settings = {
+      max_severity = "ERROR"
+    }
+  }
 }
 
 fuchsia_unittest_package("devfs_services_test-rust") {
@@ -110,4 +120,9 @@ fuchsia_unittest_package("devfs_services_test-rust") {
     "//sdk/lib/driver_test_realm:driver_manager_test_rust",
     "//sdk/lib/driver_test_realm:driver_test_realm_component",
   ]
+  test_specs = {
+    log_settings = {
+      max_severity = "ERROR"
+    }
+  }
 }

@@ -41,7 +41,19 @@ class DriverRunnerDeathTest : public DriverRunnerTestBase {
  public:
   void SetUp() override {
     SetupDriverRunner();
-    root_driver_ = StartRootDriver();
+    PrepareRealmForDriverComponentStart("root", root_driver_url);
+    auto start = driver_runner().StartRootDriver(root_driver_url);
+    ASSERT_EQ(ZX_OK, start.status_value());
+    EXPECT_TRUE(RunLoopUntilIdle());
+    // Declare both class names in devfs_class_names so AddChild succeeds for both children and
+    // this test exercises ControllerAllowlistPassthrough without adding kDisallowedClassName to
+    // the production devfs transition allowlist.
+    root_driver_ = zx::ok(StartDriver("root", {
+                                                  .url = root_driver_url,
+                                                  .binary = root_driver_binary,
+                                                  .devfs_class_names = std::vector<std::string>{
+                                                      kAllowedClassName, kDisallowedClassName},
+                                              }));
     ASSERT_EQ(ZX_OK, root_driver_.status_value());
     allowed_child_ =
         root_driver_->driver->AddChild(kAllowedChildName, true, false, kAllowedClassName);

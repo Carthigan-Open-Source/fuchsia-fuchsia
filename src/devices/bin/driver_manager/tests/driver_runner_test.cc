@@ -114,16 +114,19 @@ class DriverRunnerTest : public DriverRunnerTestBase, public ::testing::WithPara
   }
 
   // If |use_dynamic_linker| is not provided, it will be generated from the test configuration.
-  void ValidateProgram(std::optional<::fuchsia_data::Dictionary>& program, std::string_view binary,
-                       std::string_view colocate, std::string_view host_restart_on_crash,
-                       std::string_view use_next_vdso,
-                       std::optional<std::string_view> use_dynamic_linker = std::nullopt) {
+  void ValidateProgram(
+      std::optional<::fuchsia_data::Dictionary>& program, std::string_view binary,
+      std::string_view colocate, std::string_view host_restart_on_crash,
+      std::string_view use_next_vdso,
+      std::optional<std::string_view> use_dynamic_linker = std::nullopt,
+      const std::optional<std::vector<std::string>>& devfs_class_names = std::nullopt) {
     std::string use_dynamic_linker_str = use_dynamic_linker_ ? "true" : "false";
     if (use_dynamic_linker.has_value()) {
       use_dynamic_linker_str = use_dynamic_linker.value();
     }
     return DriverRunnerTestBase::ValidateProgram(program, binary, colocate, host_restart_on_crash,
-                                                 use_next_vdso, use_dynamic_linker_str);
+                                                 use_next_vdso, use_dynamic_linker_str, "",
+                                                 devfs_class_names);
   }
 
   bool use_dynamic_linker() const { return use_dynamic_linker_; }
@@ -677,15 +680,14 @@ TEST_P(DriverRunnerTest, StartRootDriver_AddUnownedChild_OfferMissingSource) {
 
   fdfw::NodeAddArgs args({
       .name = "second",
-      .offers2 =
+      .offers2 = {
           {
-              {
-                  fuchsia_driver_framework::Offer::WithZirconTransport(
-                      fuchsia_component_decl::Offer::WithService(fdecl::OfferService({
-                          .target_name = std::make_optional<std::string>("fuchsia.package.Renamed"),
-                      }))),
-              },
+              fuchsia_driver_framework::Offer::WithZirconTransport(
+                  fuchsia_component_decl::Offer::WithService(fdecl::OfferService({
+                      .target_name = std::make_optional<std::string>("fuchsia.package.Renamed"),
+                  }))),
           },
+      },
   });
   std::shared_ptr<CreatedChild> child = root_driver->driver->AddChild(std::move(args), false, true);
   EXPECT_TRUE(RunLoopUntilIdle());
@@ -705,21 +707,20 @@ TEST_P(DriverRunnerTest, StartRootDriver_AddUnownedChild_OfferHasRef) {
 
   fdfw::NodeAddArgs args({
       .name = "second",
-      .offers2 =
+      .offers2 = {
           {
-              {
-                  fuchsia_driver_framework::Offer::WithZirconTransport(
-                      fuchsia_component_decl::Offer::WithService(fdecl::OfferService({
-                          .source = fdecl::Ref::WithSelf(fdecl::SelfRef()),
-                          .source_name = "fuchsia.package.Protocol",
-                      }))),
-                  fuchsia_driver_framework::Offer::WithZirconTransport(
-                      fuchsia_component_decl::Offer::WithService(fdecl::OfferService({
-                          .source_name = "fuchsia.package.Protocol",
-                          .target = fdecl::Ref::WithSelf(fdecl::SelfRef()),
-                      }))),
-              },
+              fuchsia_driver_framework::Offer::WithZirconTransport(
+                  fuchsia_component_decl::Offer::WithService(fdecl::OfferService({
+                      .source = fdecl::Ref::WithSelf(fdecl::SelfRef()),
+                      .source_name = "fuchsia.package.Protocol",
+                  }))),
+              fuchsia_driver_framework::Offer::WithZirconTransport(
+                  fuchsia_component_decl::Offer::WithService(fdecl::OfferService({
+                      .source_name = "fuchsia.package.Protocol",
+                      .target = fdecl::Ref::WithSelf(fdecl::SelfRef()),
+                  }))),
           },
+      },
   });
   std::shared_ptr<CreatedChild> child = root_driver->driver->AddChild(std::move(args), false, true);
   EXPECT_TRUE(RunLoopUntilIdle());
@@ -740,19 +741,18 @@ TEST_P(DriverRunnerTest, StartRootDriver_AddUnownedChild_DuplicateSymbols) {
 
   fdfw::NodeAddArgs args({
       .name = "second",
-      .symbols =
+      .symbols = {
           {
-              {
-                  fdfw::NodeSymbol({
-                      .name = "sym",
-                      .address = 0xf00d,
-                  }),
-                  fdfw::NodeSymbol({
-                      .name = "sym",
-                      .address = 0xf00d,
-                  }),
-              },
+              fdfw::NodeSymbol({
+                  .name = "sym",
+                  .address = 0xf00d,
+              }),
+              fdfw::NodeSymbol({
+                  .name = "sym",
+                  .address = 0xf00d,
+              }),
           },
+      },
   });
   std::shared_ptr<CreatedChild> child = root_driver->driver->AddChild(std::move(args), false, true);
   EXPECT_TRUE(RunLoopUntilIdle());
@@ -772,14 +772,13 @@ TEST_P(DriverRunnerTest, StartRootDriver_AddUnownedChild_SymbolMissingAddress) {
 
   fdfw::NodeAddArgs args({
       .name = "second",
-      .symbols =
+      .symbols = {
           {
-              {
-                  fdfw::NodeSymbol({
-                      .name = std::make_optional<std::string>("sym"),
-                  }),
-              },
+              fdfw::NodeSymbol({
+                  .name = std::make_optional<std::string>("sym"),
+              }),
           },
+      },
   });
   std::shared_ptr<CreatedChild> child = root_driver->driver->AddChild(std::move(args), false, true);
   EXPECT_TRUE(RunLoopUntilIdle());
@@ -798,15 +797,14 @@ TEST_P(DriverRunnerTest, StartRootDriver_AddUnownedChild_SymbolMissingName) {
 
   fdfw::NodeAddArgs args({
       .name = "second",
-      .symbols =
+      .symbols = {
           {
-              {
-                  fdfw::NodeSymbol({
-                      .name = std::nullopt,
-                      .address = 0xfeed,
-                  }),
-              },
+              fdfw::NodeSymbol({
+                  .name = std::nullopt,
+                  .address = 0xfeed,
+              }),
           },
+      },
   });
   std::shared_ptr<CreatedChild> child = root_driver->driver->AddChild(std::move(args), false, true);
   EXPECT_TRUE(RunLoopUntilIdle());
@@ -845,29 +843,26 @@ TEST_P(DriverRunnerTest, StartSecondDriver_NewDriverHost) {
 
   fdfw::NodeAddArgs args({
       .name = "second",
-      .symbols =
+      .symbols = {
           {
-              {
-                  fdfw::NodeSymbol({
-                      .name = "sym",
-                      .address = 0xfeed,
-                  }),
-              },
+              fdfw::NodeSymbol({
+                  .name = "sym",
+                  .address = 0xfeed,
+              }),
           },
-      .offers2 =
+      },
+      .offers2 = {
           {
-              {
-                  fuchsia_driver_framework::Offer::WithZirconTransport(
-                      fuchsia_component_decl::Offer::WithService(fdecl::OfferService({
-                          .source_name = "fuchsia.package.Protocol",
-                          .source_instance_filter = std::vector<std::string>{"default"},
-                          .renamed_instances =
-                              std::vector<fdecl::NameMapping>{
-                                  fdecl::NameMapping("default", "instance-1"),
-                              },
-                      }))),
-              },
+              fuchsia_driver_framework::Offer::WithZirconTransport(
+                  fuchsia_component_decl::Offer::WithService(fdecl::OfferService({
+                      .source_name = "fuchsia.package.Protocol",
+                      .source_instance_filter = std::vector<std::string>{"default"},
+                      .renamed_instances = std::vector<fdecl::NameMapping>{
+                          fdecl::NameMapping("default", "instance-1"),
+                      },
+                  }))),
           },
+      },
   });
 
   std::shared_ptr<CreatedChild> child =
@@ -908,29 +903,26 @@ TEST_P(DriverRunnerTest, StartSecondDriver_SameDriverHost) {
   PrepareRealmForSecondDriverComponentStart();
   fdfw::NodeAddArgs args({
       .name = "second",
-      .symbols =
+      .symbols = {
           {
-              {
-                  fdfw::NodeSymbol({
-                      .name = "sym",
-                      .address = 0xfeed,
-                  }),
-              },
+              fdfw::NodeSymbol({
+                  .name = "sym",
+                  .address = 0xfeed,
+              }),
           },
-      .offers2 =
+      },
+      .offers2 = {
           {
-              {
-                  fuchsia_driver_framework::Offer::WithZirconTransport(
-                      fuchsia_component_decl::Offer::WithService(fdecl::OfferService({
-                          .source_name = "fuchsia.package.Protocol",
-                          .source_instance_filter = std::vector<std::string>{"default"},
-                          .renamed_instances =
-                              std::vector<fdecl::NameMapping>{
-                                  fdecl::NameMapping("default", "instance-1"),
-                              },
-                      }))),
-              },
+              fuchsia_driver_framework::Offer::WithZirconTransport(
+                  fuchsia_component_decl::Offer::WithService(fdecl::OfferService({
+                      .source_name = "fuchsia.package.Protocol",
+                      .source_instance_filter = std::vector<std::string>{"default"},
+                      .renamed_instances = std::vector<fdecl::NameMapping>{
+                          fdecl::NameMapping("default", "instance-1"),
+                      },
+                  }))),
           },
+      },
   });
 
   std::shared_ptr<CreatedChild> child =
@@ -1000,12 +992,11 @@ TEST_P(DriverRunnerTest, StartSecondDriver_UseProperties) {
   PrepareRealmForSecondDriverComponentStart();
   fdfw::NodeAddArgs args({
       .name = "second",
-      .properties2 =
+      .properties2 = {
           {
-              {
-                  fdf::MakeProperty2("second_node_prop", 0x2301u),
-              },
+              fdf::MakeProperty2("second_node_prop", 0x2301u),
           },
+      },
   });
 
   std::shared_ptr<CreatedChild> child =
@@ -1031,12 +1022,11 @@ TEST_P(DriverRunnerTest, CheckOnBindNode) {
   PrepareRealmForSecondDriverComponentStart();
   fdfw::NodeAddArgs args({
       .name = "second",
-      .properties2 =
+      .properties2 = {
           {
-              {
-                  fdf::MakeProperty2("second_node_prop", 0x2301u),
-              },
+              fdf::MakeProperty2("second_node_prop", 0x2301u),
           },
+      },
   });
 
   std::shared_ptr<CreatedChild> child =
@@ -1591,15 +1581,14 @@ TEST_P(DriverRunnerTest, StartSecondDriver_BindOrphanToBaseDriver) {
 
   fdfw::NodeAddArgs args({
       .name = "second",
-      .properties2 =
+      .properties2 = {
           {
-              {
-                  fdfw::NodeProperty2({
-                      .key = "driver.prop-one",
-                      .value = fdfw::NodePropertyValue::WithStringValue("value"),
-                  }),
-              },
+              fdfw::NodeProperty2({
+                  .key = "driver.prop-one",
+                  .value = fdfw::NodePropertyValue::WithStringValue("value"),
+              }),
           },
+      },
   });
   std::shared_ptr<CreatedChild> child =
       root_driver->driver->AddChild(std::move(args), false, false);
@@ -1988,48 +1977,41 @@ TEST_P(DriverRunnerTest, StartAndInspect) {
   ASSERT_EQ(ZX_OK, root_driver.status_value());
 
   PrepareRealmForSecondDriverComponentStart();
-  fdfw::NodeAddArgs args(
-      {
-          .name = "second",
-          .symbols =
-              {
-                  {
-                      fdfw::NodeSymbol({
-                          .name = "symbol-A",
-                          .address = 0x2301,
-                      }),
-                      fdfw::NodeSymbol({
-                          .name = "symbol-B",
-                          .address = 0x1985,
-                      }),
-                  },
-              },
-          .offers2 =
-              {
-                  {
-                      fuchsia_driver_framework::Offer::WithZirconTransport(
-                          fuchsia_component_decl::Offer::WithService(fdecl::OfferService({
-                              .source_name = "fuchsia.package.ProtocolA",
-                              .source_instance_filter = std::vector<std::string>{"default"},
-                              .renamed_instances =
-                                  std::vector<fdecl::NameMapping>{
-                                      fdecl::NameMapping("default", "instance-1"),
-                                  },
-                          }))),
-                      fuchsia_driver_framework::Offer::WithZirconTransport(
-                          fuchsia_component_decl::Offer::WithService(
-                              fdecl::OfferService(
-                                  {
-                                      .source_name = "fuchsia.package.ProtocolB",
-                                      .source_instance_filter = std::vector<std::string>{"default"},
-                                      .renamed_instances =
-                                          std::vector<fdecl::NameMapping>{
-                                              fdecl::NameMapping("default", "instance-1"),
-                                          },
-                                  }))),
-                  },
-              },
-      });
+  fdfw::NodeAddArgs args({
+      .name = "second",
+      .symbols = {
+          {
+              fdfw::NodeSymbol({
+                  .name = "symbol-A",
+                  .address = 0x2301,
+              }),
+              fdfw::NodeSymbol({
+                  .name = "symbol-B",
+                  .address = 0x1985,
+              }),
+          },
+      },
+      .offers2 = {
+          {
+              fuchsia_driver_framework::Offer::WithZirconTransport(
+                  fuchsia_component_decl::Offer::WithService(fdecl::OfferService({
+                      .source_name = "fuchsia.package.ProtocolA",
+                      .source_instance_filter = std::vector<std::string>{"default"},
+                      .renamed_instances = std::vector<fdecl::NameMapping>{
+                          fdecl::NameMapping("default", "instance-1"),
+                      },
+                  }))),
+              fuchsia_driver_framework::Offer::WithZirconTransport(
+                  fuchsia_component_decl::Offer::WithService(fdecl::OfferService({
+                      .source_name = "fuchsia.package.ProtocolB",
+                      .source_instance_filter = std::vector<std::string>{"default"},
+                      .renamed_instances = std::vector<fdecl::NameMapping>{
+                          fdecl::NameMapping("default", "instance-1"),
+                      },
+                  }))),
+          },
+      },
+  });
   std::shared_ptr<CreatedChild> child =
       root_driver->driver->AddChild(std::move(args), false, false);
   EXPECT_TRUE(RunLoopUntilIdle());
@@ -2400,11 +2382,10 @@ TEST(CompositeServiceOfferTest, WorkingOffer) {
       .transport = driver_manager::OfferTransport::ZirconTransport,
       .service_name = std::string(kServiceName),
       .source_instance_filter = std::vector<std::string>{"default", "instance-2"},
-      .renamed_instances =
-          std::vector<fdecl::NameMapping>{
-              fdecl::NameMapping("instance-1", "default"),
-              fdecl::NameMapping("instance-1", "instance-2"),
-          },
+      .renamed_instances = std::vector<fdecl::NameMapping>{
+          fdecl::NameMapping("instance-1", "default"),
+          fdecl::NameMapping("instance-1", "instance-2"),
+      },
   };
   auto new_offer = driver_manager::CreateCompositeOffer(offer, "parent_node", false);
   ASSERT_EQ(2ul, new_offer.renamed_instances.size());
@@ -2432,11 +2413,10 @@ TEST(CompositeServiceOfferTest, WorkingOfferPrimary) {
       .transport = driver_manager::OfferTransport::ZirconTransport,
       .service_name = std::string(kServiceName),
       .source_instance_filter = std::vector<std::string>{"default", "instance-2"},
-      .renamed_instances =
-          std::vector<fdecl::NameMapping>{
-              fdecl::NameMapping("instance-1", "default"),
-              fdecl::NameMapping("instance-1", "instance-2"),
-          },
+      .renamed_instances = std::vector<fdecl::NameMapping>{
+          fdecl::NameMapping("instance-1", "default"),
+          fdecl::NameMapping("instance-1", "instance-2"),
+      },
   };
   auto new_offer = driver_manager::CreateCompositeOffer(offer, "parent_node", true);
 
@@ -3317,12 +3297,11 @@ TEST_P(DriverRunnerTest, InspectHealthChecks) {
 
   auto root_driver = StartRootDriver();
   ASSERT_EQ(ZX_OK, root_driver.status_value());
-  root_driver->driver->SetHealthCheckHandler([](const fdfw::HealthCheckRequest& req)
-                                                 -> fit::result<fdfw::HealthCheckError,
-                                                                fdfw::HealthCheckResponse> {
-    return fit::ok(fdfw::HealthCheckResponse{{
-        .diagnostics =
-            std::vector<fdfw::HealthDiagnosticItem>{
+  root_driver->driver->SetHealthCheckHandler(
+      [](const fdfw::HealthCheckRequest& req)
+          -> fit::result<fdfw::HealthCheckError, fdfw::HealthCheckResponse> {
+        return fit::ok(fdfw::HealthCheckResponse{{
+            .diagnostics = std::vector<fdfw::HealthDiagnosticItem>{
                 {{.key = "pipe", .value = fdfw::HealthDiagnosticValue::WithStringValue("stalled")}},
                 {{.key = "drift", .value = fdfw::HealthDiagnosticValue::WithIntValue(-12)}},
                 {{.key = "frames", .value = fdfw::HealthDiagnosticValue::WithUintValue(42u)}},
@@ -3330,17 +3309,15 @@ TEST_P(DriverRunnerTest, InspectHealthChecks) {
                 {{.key = "last_vsync",
                   .value = fdfw::HealthDiagnosticValue::WithTimestamp(zx::time_boot(123456789))}},
             },
-        .conditions =
-            std::vector<fdfw::HealthCondition>{
+            .conditions = std::vector<fdfw::HealthCondition>{
                 {{
                     .status = fdfw::HealthStatus::kUnhealthy,
                     .reason_code = "VSYNC_STALLED",
                     .message = "No VSYNC interrupt in 500ms",
-                    .diagnostics =
-                        std::vector<fdfw::HealthDiagnosticItem>{
-                            {{.key = "stall_ms",
-                              .value = fdfw::HealthDiagnosticValue::WithUintValue(500u)}},
-                        },
+                    .diagnostics = std::vector<fdfw::HealthDiagnosticItem>{
+                        {{.key = "stall_ms",
+                          .value = fdfw::HealthDiagnosticValue::WithUintValue(500u)}},
+                    },
                     .first_observed = zx::time_boot(1000),
                     .last_observed = zx::time_boot(2000),
                     .occurrence_count = 3,
@@ -3350,8 +3327,8 @@ TEST_P(DriverRunnerTest, InspectHealthChecks) {
                     .reason_code = "TE_JITTER",
                 }},
             },
-    }});
-  });
+        }});
+      });
 
   auto read_hc_inspect = [this]() -> inspect::Hierarchy {
     class FakeHcContext : public fpromise::context {
@@ -3710,6 +3687,228 @@ TEST_P(DriverRunnerTest, AddSpecPrecreatesColocatedDriverHost) {
   EXPECT_TRUE(RunLoopUntilIdle());
   EXPECT_TRUE(shutdown_done);
   EXPECT_TRUE(driver_runner().driver_hosts().is_empty());
+}
+
+namespace {
+
+fidl::Client<fdfw::Node> AddChildWithDevfsClass(async_dispatcher_t* dispatcher,
+                                                fidl::Client<fdfw::Node>& parent_node,
+                                                std::string child_name,
+                                                std::optional<std::string> class_name, bool owned,
+                                                std::optional<fdfw::NodeError> expected_error,
+                                                bool& completed) {
+  fdfw::DevfsAddArgs devfs_args;
+  if (class_name.has_value()) {
+    devfs_args.class_name(*std::move(class_name));
+  }
+  fdfw::NodeAddArgs args;
+  args.name(std::move(child_name));
+  args.devfs_args(std::move(devfs_args));
+
+  auto controller_endpoints = fidl::Endpoints<fdfw::NodeController>::Create();
+  auto child_node_endpoints = fidl::Endpoints<fdfw::Node>::Create();
+  fidl::ServerEnd<fdfw::Node> child_node_server;
+  if (owned) {
+    child_node_server = std::move(child_node_endpoints.server);
+  }
+
+  completed = false;
+  parent_node
+      ->AddChild(
+          {std::move(args), std::move(controller_endpoints.server), std::move(child_node_server)})
+      .Then([expected_error, &completed](fidl::Result<fdfw::Node::AddChild>& result) {
+        completed = true;
+        if (expected_error.has_value()) {
+          ASSERT_TRUE(result.is_error());
+          ASSERT_TRUE(result.error_value().is_domain_error())
+              << result.error_value().FormatDescription();
+          EXPECT_EQ(*expected_error, result.error_value().domain_error());
+        } else {
+          EXPECT_TRUE(result.is_ok()) << result.error_value().FormatDescription();
+        }
+      });
+
+  if (owned) {
+    return fidl::Client<fdfw::Node>(std::move(child_node_endpoints.client), dispatcher);
+  }
+  return {};
+}
+
+}  // namespace
+
+// Verify transition allowlist enforcement when program.devfs_class_names is omitted.
+TEST_P(DriverRunnerTest, DevfsClassNameOmittedUsesTransitionAllowlist) {
+  SetupDriverRunner();
+
+  auto root_driver = StartRootDriver();
+  ASSERT_EQ(ZX_OK, root_driver.status_value());
+
+  bool allowed_done = false;
+  auto allowed_node =
+      AddChildWithDevfsClass(dispatcher(), root_driver->driver->node(), "allowed_class",
+                             "driver_runner_test", /*owned=*/true, std::nullopt, allowed_done);
+  bool disallowed_done = false;
+  AddChildWithDevfsClass(dispatcher(), root_driver->driver->node(), "disallowed_class",
+                         "not_allowed_class_name", /*owned=*/true,
+                         fdfw::NodeError::kUnsupportedArgs, disallowed_done);
+
+  EXPECT_TRUE(RunLoopUntilIdle());
+  EXPECT_TRUE(allowed_done);
+  EXPECT_TRUE(disallowed_done);
+}
+
+// Verify declared program.devfs_class_names replaces the transition allowlist without fallback.
+TEST_P(DriverRunnerTest, DevfsClassNameDeclaredReplacesAllowlist) {
+  SetupDriverRunner();
+
+  auto root_driver = StartRootDriver();
+  ASSERT_EQ(ZX_OK, root_driver.status_value());
+
+  PrepareRealmForSecondDriverComponentStart();
+  std::shared_ptr<CreatedChild> child = root_driver->driver->AddChild("second", false, false);
+  EXPECT_TRUE(RunLoopUntilIdle());
+
+  const std::vector<std::string> declared = {"foo", "bar"};
+  Driver second_driver = {
+      .url = second_driver_url,
+      .binary = second_driver_binary,
+      .colocate = true,
+      .use_dynamic_linker = use_dynamic_linker(),
+      .devfs_class_names = declared,
+  };
+  StartDriverHandler start_handler = [this, declared](TestDriver* driver,
+                                                      fdfw::DriverStartArgs start_args) {
+    ValidateProgram(start_args.program(), second_driver_binary, "true", "false", "false",
+                    use_dynamic_linker() ? "true" : "false", declared);
+  };
+  StartDriverResult start_result =
+      StartDriverWithConfig("dev.second", std::move(second_driver), std::move(start_handler),
+                            kDefaultSecondDriverPkgConfig);
+  ASSERT_NE(start_result.driver, nullptr);
+
+  bool foo_done = false;
+  auto foo_node = AddChildWithDevfsClass(dispatcher(), start_result.driver->node(), "foo_child",
+                                         "foo", /*owned=*/true, std::nullopt, foo_done);
+  bool bar_done = false;
+  auto bar_node = AddChildWithDevfsClass(dispatcher(), start_result.driver->node(), "bar_child",
+                                         "bar", /*owned=*/true, std::nullopt, bar_done);
+  bool undeclared_done = false;
+  AddChildWithDevfsClass(dispatcher(), start_result.driver->node(), "undeclared_child", "baz",
+                         /*owned=*/true, fdfw::NodeError::kUnsupportedArgs, undeclared_done);
+  bool allowlisted_done = false;
+  AddChildWithDevfsClass(dispatcher(), start_result.driver->node(), "allowlisted_child",
+                         "driver_runner_test", /*owned=*/true, fdfw::NodeError::kUnsupportedArgs,
+                         allowlisted_done);
+
+  EXPECT_TRUE(RunLoopUntilIdle());
+  EXPECT_TRUE(foo_done);
+  EXPECT_TRUE(bar_done);
+  EXPECT_TRUE(undeclared_done);
+  EXPECT_TRUE(allowlisted_done);
+
+  // Verify multi-hop OwnedByParent children inherit and enforce the owning DriverComponent's list.
+  bool mid_done = false;
+  auto mid_node = AddChildWithDevfsClass(dispatcher(), foo_node, "mid_child", std::nullopt,
+                                         /*owned=*/true, std::nullopt, mid_done);
+  EXPECT_TRUE(RunLoopUntilIdle());
+  EXPECT_TRUE(mid_done);
+
+  bool grandchild_ok_done = false;
+  auto grandchild_ok = AddChildWithDevfsClass(dispatcher(), mid_node, "grandchild_ok", "bar",
+                                              /*owned=*/true, std::nullopt, grandchild_ok_done);
+  bool grandchild_bad_done = false;
+  AddChildWithDevfsClass(dispatcher(), mid_node, "grandchild_bad", "driver_runner_test",
+                         /*owned=*/true, fdfw::NodeError::kUnsupportedArgs, grandchild_bad_done);
+  EXPECT_TRUE(RunLoopUntilIdle());
+  EXPECT_TRUE(grandchild_ok_done);
+  EXPECT_TRUE(grandchild_bad_done);
+}
+
+// Verify explicit empty program.devfs_class_names denies even transition-allowlisted class names,
+// while still allowing topological-only devfs_args without a class_name.
+TEST_P(DriverRunnerTest, DevfsClassNameEmptyListDeniesAllClasses) {
+  SetupDriverRunner();
+
+  auto root_driver = StartRootDriver();
+  ASSERT_EQ(ZX_OK, root_driver.status_value());
+
+  PrepareRealmForSecondDriverComponentStart();
+  std::shared_ptr<CreatedChild> child = root_driver->driver->AddChild("second", false, false);
+  EXPECT_TRUE(RunLoopUntilIdle());
+
+  const std::vector<std::string> empty_list = {};
+  Driver second_driver = {
+      .url = second_driver_url,
+      .binary = second_driver_binary,
+      .colocate = true,
+      .use_dynamic_linker = use_dynamic_linker(),
+      .devfs_class_names = empty_list,
+  };
+  StartDriverHandler start_handler = [this, empty_list](TestDriver* driver,
+                                                        fdfw::DriverStartArgs start_args) {
+    ValidateProgram(start_args.program(), second_driver_binary, "true", "false", "false",
+                    use_dynamic_linker() ? "true" : "false", empty_list);
+  };
+  StartDriverResult start_result =
+      StartDriverWithConfig("dev.second", std::move(second_driver), std::move(start_handler),
+                            kDefaultSecondDriverPkgConfig);
+  ASSERT_NE(start_result.driver, nullptr);
+
+  bool allowlisted_done = false;
+  AddChildWithDevfsClass(dispatcher(), start_result.driver->node(), "allowlisted_child",
+                         "driver_runner_test", /*owned=*/true, fdfw::NodeError::kUnsupportedArgs,
+                         allowlisted_done);
+  bool topo_only_done = false;
+  auto topo_only =
+      AddChildWithDevfsClass(dispatcher(), start_result.driver->node(), "topo_only_child",
+                             std::nullopt, /*owned=*/true, std::nullopt, topo_only_done);
+
+  EXPECT_TRUE(RunLoopUntilIdle());
+  EXPECT_TRUE(allowlisted_done);
+  EXPECT_TRUE(topo_only_done);
+}
+
+// Verify malformed program.devfs_class_names (Str instead of StrVec) fails driver start closed.
+TEST_P(DriverRunnerTest, DevfsClassNameMalformedFailsDriverStart) {
+  SetupDriverRunner();
+
+  // Start the root driver so DriverRunnerTestBase::TearDown() has an active driver host binding.
+  auto root_driver = StartRootDriver();
+  ASSERT_EQ(ZX_OK, root_driver.status_value());
+
+  PrepareRealmForSecondDriverComponentStart();
+  std::shared_ptr<CreatedChild> child = root_driver->driver->AddChild("second", false, false);
+  EXPECT_TRUE(RunLoopUntilIdle());
+  ASSERT_EQ(1u, driver_runner().root_node()->children().size());
+  std::shared_ptr<Node> child_node = driver_runner().root_node()->children().front();
+
+  fidl::Arena arena;
+  fidl::VectorView<fuchsia_data::wire::DictionaryEntry> entries(arena, 4);
+  entries[0].key.Set(arena, "binary");
+  entries[0].value = fuchsia_data::wire::DictionaryValue::WithStr(arena, second_driver_binary);
+  entries[1].key.Set(arena, "colocate");
+  entries[1].value = fuchsia_data::wire::DictionaryValue::WithStr(arena, "true");
+  entries[2].key.Set(arena, "use_dynamic_linker");
+  entries[2].value =
+      fuchsia_data::wire::DictionaryValue::WithStr(arena, use_dynamic_linker() ? "true" : "false");
+  entries[3].key.Set(arena, "devfs_class_names");
+  entries[3].value = fuchsia_data::wire::DictionaryValue::WithStr(arena, "driver_runner_test");
+
+  auto program = fuchsia_data::wire::Dictionary::Builder(arena).entries(entries).Build();
+  auto start_info = frunner::wire::ComponentStartInfo::Builder(arena)
+                        .resolved_url(second_driver_url)
+                        .program(program)
+                        .Build();
+  auto controller_endpoints = fidl::Endpoints<frunner::ComponentController>::Create();
+
+  std::optional<zx_status_t> start_status;
+  child_node->StartDriver(
+      start_info, std::move(controller_endpoints.server),
+      [&start_status](zx::result<> result) { start_status = result.status_value(); });
+  RunLoopUntilIdle();
+
+  ASSERT_TRUE(start_status.has_value());
+  EXPECT_EQ(ZX_ERR_INVALID_ARGS, *start_status);
 }
 
 // The tests are parameterized on whether to use the dynamic linker or not.

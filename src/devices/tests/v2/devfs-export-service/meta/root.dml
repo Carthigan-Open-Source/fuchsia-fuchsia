@@ -6,6 +6,9 @@
     program: {
         binary: "driver/devfs_services_root.so",
     },
+    capabilities: [
+        { devfs_class: "devfs_service_test" },
+    ],
 
     // This would be included for the driver to advertise the service itself
     // capabilities: [

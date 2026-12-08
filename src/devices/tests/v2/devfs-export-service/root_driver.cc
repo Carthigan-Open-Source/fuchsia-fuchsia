@@ -9,6 +9,7 @@
 #include <lib/driver/devfs/cpp/connector.h>
 #include <lib/driver/logging/cpp/logger.h>
 #include <lib/driver/logging/cpp/structured_logger.h>
+#include <zircon/assert.h>
 
 namespace ft = fuchsia_services_test;
 
@@ -30,6 +31,32 @@ class RootDriver : public fdf::DriverBase2,
       fidl::BindServer(dispatcher(), std::move(server_end), this);
     };
     ft::Device::InstanceHandler handler({.control = std::move(control), .data = std::move(data)});
+
+    // Negative test: attempt to add a child with a disallowed devfs class name.
+    // It should fail with NodeError::kUnsupportedArgs.
+    {
+      fidl::Arena temp_arena;
+      auto temp_devfs = fuchsia_driver_framework::wire::DevfsAddArgs::Builder(temp_arena)
+                            .class_name("disallowed_class_name")
+                            .Build();
+      auto temp_args = fuchsia_driver_framework::wire::NodeAddArgs::Builder(temp_arena)
+                           .name(temp_arena, "disallowed_child")
+                           .devfs_args(temp_devfs)
+                           .Build();
+      auto temp_controller_endpoints =
+          fidl::Endpoints<fuchsia_driver_framework::NodeController>::Create();
+      auto temp_node_endpoints = fidl::Endpoints<fuchsia_driver_framework::Node>::Create();
+
+      fidl::WireResult temp_result =
+          fidl::WireCall(node())->AddChild(temp_args, std::move(temp_controller_endpoints.server),
+                                           std::move(temp_node_endpoints.server));
+      ZX_ASSERT(temp_result.ok());
+      ZX_ASSERT(temp_result->is_error());
+      ZX_ASSERT(temp_result->error_value() ==
+                fuchsia_driver_framework::NodeError::kUnsupportedArgs);
+      FDF_SLOG(INFO,
+               "Negative test passed: AddChild with disallowed class name failed as expected.");
+    }
 
     // Create a node for devfs.
     fidl::Arena arena;
@@ -59,6 +86,11 @@ class RootDriver : public fdf::DriverBase2,
     if (!result.ok()) {
       FDF_SLOG(ERROR, "Failed to add child", KV("status", result.status_string()));
       return zx::error(result.status());
+    }
+    if (result->is_error()) {
+      FDF_SLOG(ERROR, "Failed to add child",
+               KV("error", static_cast<uint32_t>(result->error_value())));
+      return zx::error(ZX_ERR_INTERNAL);
     }
     FDF_SLOG(INFO, "Added child to root driver");
     controller_.Bind(std::move(controller_endpoints.client));

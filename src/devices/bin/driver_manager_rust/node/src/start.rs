@@ -14,7 +14,30 @@ use fidl_fuchsia_driver_framework as fdf;
 use fidl_fuchsia_driver_host as fdh;
 use futures::StreamExt;
 use log::{debug, error, warn};
+use std::collections::HashSet;
 use std::rc::Rc;
+
+fn parse_allowed_devfs_class_names(
+    program: Option<&fdata::Dictionary>,
+    url: &str,
+) -> Result<Option<HashSet<String>>, zx::Status> {
+    let Some(entry) = program
+        .and_then(|p| p.entries.as_ref())
+        .and_then(|entries| entries.iter().find(|entry| entry.key == "devfs_class_names"))
+    else {
+        return Ok(None);
+    };
+    match entry.value.as_deref() {
+        Some(fdata::DictionaryValue::StrVec(values)) => Ok(Some(values.iter().cloned().collect())),
+        _ => {
+            error!(
+                "Failed to start driver '{}': program.devfs_class_names must be a vector of strings",
+                url
+            );
+            Err(zx::Status::INVALID_ARGS)
+        }
+    }
+}
 
 impl Node {
     pub async fn send_start_request(&self) -> Result<(), zx::Status> {
@@ -103,6 +126,7 @@ impl Node {
         let host_restart_on_crash =
             get_prog_val("host_restart_on_crash").as_deref() == Some("true");
         let use_dynamic_linker = get_prog_val("use_dynamic_linker").as_deref() == Some("true");
+        let allowed_devfs_class_names = parse_allowed_devfs_class_names(program, &url)?;
 
         if host_restart_on_crash && colocate {
             error!(
@@ -204,6 +228,7 @@ impl Node {
             Some(node_server_binding),
             Some(driver_client_binding),
             DriverState::Binding,
+            allowed_devfs_class_names,
         )));
 
         let symbols = if colocate { Some(self.symbols()) } else { None };

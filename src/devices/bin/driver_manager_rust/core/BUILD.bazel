@@ -80,5 +80,6 @@ rustc_test(
 
 fx_unittest_package(
     name = "driver-manager-core-unittests",
+    max_log_severity = "ERROR",
     unit_tests = [":driver_manager_core_test"],
 )

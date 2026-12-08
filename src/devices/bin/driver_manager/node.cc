@@ -20,6 +20,7 @@
 #include <cstring>
 #include <deque>
 #include <format>
+#include <iterator>
 #include <optional>
 #include <queue>
 #include <unordered_set>
@@ -91,6 +92,23 @@ zx::result<> RegistrationErrorToResult(fuchsia_power_broker::RegisterDependencyT
     default:
       ZX_PANIC("Unknown register dependency token error");
   }
+}
+
+template <typename DictionaryType>
+zx::result<std::optional<std::unordered_set<std::string>>> ParseAllowedDevfsClassNames(
+    const DictionaryType& program, std::string_view url) {
+  zx::result<std::vector<std::string>> parsed =
+      fdf_internal::ProgramValueAsVector(program, "devfs_class_names");
+  if (parsed.is_ok()) {
+    return zx::ok(std::unordered_set<std::string>(std::make_move_iterator(parsed->begin()),
+                                                  std::make_move_iterator(parsed->end())));
+  }
+  if (parsed.error_value() == ZX_ERR_NOT_FOUND) {
+    return zx::ok(std::nullopt);
+  }
+  fdf_log::error("Failed to start driver '{}': failed to parse devfs_class_names: {}", url,
+                 parsed.status_string());
+  return zx::error(ZX_ERR_INVALID_ARGS);
 }
 
 }  // namespace
@@ -1452,6 +1470,49 @@ void Node::AddChildHelper(fuchsia_driver_framework::NodeAddArgs args,
       return;
     }
   };
+  // Validate that the owning driver component is allowed to export `devfs_args.class_name`.
+  // Walk up primary parents only while nodes are `OwnedByParent` to locate the owning
+  // `DriverComponent`; any other state stops the walk.
+  // - Succeeds if the driver declared `program.devfs_class_names` and it contains `class_name`,
+  //   or if `program.devfs_class_names` was omitted and `class_name` is in `kTransitionAllowlist`.
+  //   An explicit `program.devfs_class_names` (including `[]`) replaces the transition allowlist
+  //   without fallback.
+  // - Fails with `NodeError::kUnsupportedArgs` if no owning `DriverComponent` is found or if
+  //   `class_name` is not allowed.
+  if (args.devfs_args().has_value() && args.devfs_args()->class_name().has_value()) {
+    const std::string& class_name = args.devfs_args()->class_name().value();
+    const Node* owner = this;
+    while (owner != nullptr && std::holds_alternative<OwnedByParent>(owner->state_)) {
+      owner = owner->GetPrimaryParent();
+    }
+    if (owner == nullptr || !std::holds_alternative<DriverComponent>(owner->state_)) {
+      fdf_log::error(
+          "Failed to add Node '{}': no owning DriverComponent found to validate devfs "
+          "class_name '{}'",
+          name, class_name);
+      callback(fit::as_error(fdf::NodeError::kUnsupportedArgs));
+      return;
+    }
+    const auto& driver_component = std::get<DriverComponent>(owner->state_);
+    const auto& allowed = driver_component.allowed_devfs_class_names;
+    if (allowed.has_value()) {
+      if (!allowed->contains(class_name)) {
+        fdf_log::error(
+            "Failed to add Node '{}': driver '{}' in node '{}' requested devfs class_name '{}' "
+            "which is not in its declared devfs_class_names",
+            name, driver_component.driver_url, owner->name(), class_name);
+        callback(fit::as_error(fdf::NodeError::kUnsupportedArgs));
+        return;
+      }
+    } else if (!IsDevfsClassNameInTransitionAllowlist(class_name)) {
+      fdf_log::error(
+          "Failed to add Node '{}': driver '{}' in node '{}' requested devfs class_name '{}' "
+          "which is not in the transition allowlist",
+          name, driver_component.driver_url, owner->name(), class_name);
+      callback(fit::as_error(fdf::NodeError::kUnsupportedArgs));
+      return;
+    }
+  }
   std::map<std::string, zx::event> child_token_overrides;
   if (!node_token_overrides_.empty()) {
     child_token_overrides = DuplicateTokenOverrides(node_token_overrides_);
@@ -2207,6 +2268,17 @@ void Node::StartDriver(
   ResetPowerHandles();
   state_ = Starting{.driver_url = std::string(url)};
 
+  std::optional<std::unordered_set<std::string>> allowed_devfs_class_names;
+  if (start_info.has_program()) {
+    zx::result<std::optional<std::unordered_set<std::string>>> parsed_class_names =
+        ParseAllowedDevfsClassNames(start_info.program(), url);
+    if (parsed_class_names.is_error()) {
+      cb(parsed_class_names.take_error());
+      return;
+    }
+    allowed_devfs_class_names = std::move(parsed_class_names.value());
+  }
+
   if (host_restart_on_crash && colocate) {
     fdf_log::error(
         "Failed to start driver '{}'. Both host_restart_on_crash and colocate cannot be true.",
@@ -2304,8 +2376,9 @@ void Node::StartDriver(
        dynamic_linker_load_args = std::move(dynamic_linker_load_args),
        dynamic_linker_start_args = std::move(dynamic_linker_start_args), url = url_str,
        component_controller = std::move(component_controller), use_next_vdso = use_next_vdso,
-       cb = std::move(cb),
-       normal_start_args = std::move(normal_start_args)](zx::result<> power_setup) mutable {
+       cb = std::move(cb), normal_start_args = std::move(normal_start_args),
+       allowed_devfs_class_names =
+           std::move(allowed_devfs_class_names)](zx::result<> power_setup) mutable {
         std::shared_ptr<driver_manager::Node> self = weak_self.lock();
         if (!self) {
           cb(zx::error(ZX_ERR_CANCELED));
@@ -2394,7 +2467,8 @@ void Node::StartDriver(
 
         self->state_.emplace<DriverComponent>(
             *self, std::string(url), std::move(component_controller), std::move(server_end),
-            std::move(driver_endpoints.client), std::move(node_token_dup));
+            std::move(driver_endpoints.client), std::move(node_token_dup),
+            std::move(allowed_devfs_class_names));
         self->ResetHealthCheckState();
 
         fidl::Arena arena;
@@ -2858,9 +2932,20 @@ void Node::StartDriverWithDynamicLinker(
   }
   ZX_ASSERT(node_token.duplicate(ZX_RIGHT_SAME_RIGHTS, &node_token_dup) == ZX_OK);
 
+  std::optional<std::unordered_set<std::string>> allowed_devfs_class_names;
+  if (start_args.start_info_.program().has_value()) {
+    zx::result<std::optional<std::unordered_set<std::string>>> parsed_class_names =
+        ParseAllowedDevfsClassNames(*start_args.start_info_.program(), url);
+    if (parsed_class_names.is_error()) {
+      cb(parsed_class_names.take_error());
+      return;
+    }
+    allowed_devfs_class_names = std::move(parsed_class_names.value());
+  }
+
   state_.emplace<DriverComponent>(*this, std::string(url), std::move(component_controller),
                                   std::move(server_end), std::move(driver_endpoints.client),
-                                  std::move(node_token_dup));
+                                  std::move(node_token_dup), std::move(allowed_devfs_class_names));
   ResetHealthCheckState();
   driver_host()->StartWithDynamicLinker(std::move(client_end), name_, std::move(load_args),
                                         std::move(start_args), std::move(node_token),
@@ -3311,7 +3396,8 @@ Node::DriverComponent::DriverComponent(
     Node& node, std::string url,
     fidl::ServerEnd<fuchsia_component_runner::ComponentController> component_controller,
     fidl::ServerEnd<fuchsia_driver_framework::Node> node_server,
-    fidl::ClientEnd<fuchsia_driver_host::Driver> driver, zx::event component_inst)
+    fidl::ClientEnd<fuchsia_driver_host::Driver> driver, zx::event component_inst,
+    std::optional<std::unordered_set<std::string>> allowed_devfs_class_names)
     : runner_component_controller_ref(
           node.dispatcher_, std::move(component_controller), &node,
           [](Node* node, fidl::UnbindInfo info) {
@@ -3335,7 +3421,8 @@ Node::DriverComponent::DriverComponent(
                 [](Node* node, fidl::UnbindInfo info) { node->OnNodeServerUnbound(info); }),
       driver(std::move(driver), node.dispatcher_, &node.driver_host_handler_),
       driver_url(std::move(url)),
-      component_instance(std::move(component_inst)) {
+      component_instance(std::move(component_inst)),
+      allowed_devfs_class_names(std::move(allowed_devfs_class_names)) {
   zx_info_handle_basic_t info;
   zx_status_t status =
       component_instance.get_info(ZX_INFO_HANDLE_BASIC, &info, sizeof(info), nullptr, nullptr);

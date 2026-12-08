@@ -19,7 +19,10 @@
 #include <deque>
 #include <list>
 #include <memory>
+#include <optional>
+#include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <variant>
 
@@ -818,7 +821,8 @@ class Node : public fidl::WireServer<fuchsia_driver_framework::NodeController>,
         Node& node, std::string url,
         fidl::ServerEnd<fuchsia_component_runner::ComponentController> component_controller,
         fidl::ServerEnd<fuchsia_driver_framework::Node> node_server,
-        fidl::ClientEnd<fuchsia_driver_host::Driver> driver, zx::event component_instance);
+        fidl::ClientEnd<fuchsia_driver_host::Driver> driver, zx::event component_instance,
+        std::optional<std::unordered_set<std::string>> allowed_devfs_class_names);
 
     // This represents the Driver Component instance within the Component Framework.
     // When we send the OnStop event through it, that signals to the Component Framework
@@ -831,6 +835,7 @@ class Node : public fidl::WireServer<fuchsia_driver_framework::NodeController>,
     zx::event component_instance;
     zx_koid_t component_instance_koid = 0;
     bool memory_attributed = false;
+    std::optional<std::unordered_set<std::string>> allowed_devfs_class_names;
 
     DriverState state = DriverState::kBinding;
   };

@@ -26,6 +26,10 @@ impl Node {
 
         self.wait_for_child_to_exit(&name).await?;
 
+        if let Some(class_name) = args.devfs_args.as_ref().and_then(|d| d.class_name.as_deref()) {
+            self.validate_devfs_class_name(&name, class_name)?;
+        }
+
         let child = Node::new(&name, self.weak_self.clone(), self.node_manager.clone_box());
 
         let mut properties = args.properties2.unwrap_or_default();
@@ -217,6 +221,72 @@ impl Node {
         child.add_to_parents();
 
         Ok(child)
+    }
+
+    // Traverses up primary parents while nodes are `OwnedByParent` to find the owning
+    // `DriverComponent` and verify it is allowed to export `class_name`.
+    // Succeeds if `class_name` is in the component's declared `program.devfs_class_names`
+    // (which, even when empty `[]`, replaces `TRANSITION_ALLOWLIST` with no fallback), or in
+    // `TRANSITION_ALLOWLIST` when `program.devfs_class_names` is omitted. Returns
+    // `NodeError::UnsupportedArgs` if no owning `DriverComponent` is found or the class is denied.
+    fn validate_devfs_class_name(
+        self: &Rc<Self>,
+        child_name: &str,
+        class_name: &str,
+    ) -> Result<(), fdf::NodeError> {
+        let mut owner = Some(self.clone());
+        while let Some(current) = owner {
+            let state = current.state.borrow();
+            match &*state {
+                NodeState::OwnedByParent { .. } => {
+                    drop(state);
+                    owner = current.get_primary_parent();
+                }
+                NodeState::DriverComponent(dc) => {
+                    return match &dc.allowed_devfs_class_names {
+                        Some(allowed) if allowed.contains(class_name) => Ok(()),
+                        Some(_) => {
+                            error!(
+                                "Failed to add Node '{}': driver '{}' in node '{}' requested devfs class_name '{}' which is not in its declared devfs_class_names",
+                                child_name,
+                                dc.driver_url,
+                                current.name(),
+                                class_name
+                            );
+                            Err(fdf::NodeError::UnsupportedArgs)
+                        }
+                        None if driver_manager_devfs::is_class_name_in_transition_allowlist(
+                            class_name,
+                        ) =>
+                        {
+                            Ok(())
+                        }
+                        None => {
+                            error!(
+                                "Failed to add Node '{}': driver '{}' in node '{}' requested devfs class_name '{}' which is not in the transition allowlist",
+                                child_name,
+                                dc.driver_url,
+                                current.name(),
+                                class_name
+                            );
+                            Err(fdf::NodeError::UnsupportedArgs)
+                        }
+                    };
+                }
+                _ => {
+                    error!(
+                        "Failed to add Node '{}': no owning DriverComponent found to validate devfs class_name '{}'",
+                        child_name, class_name
+                    );
+                    return Err(fdf::NodeError::UnsupportedArgs);
+                }
+            }
+        }
+        error!(
+            "Failed to add Node '{}': no owning DriverComponent found to validate devfs class_name '{}'",
+            child_name, class_name
+        );
+        Err(fdf::NodeError::UnsupportedArgs)
     }
 
     async fn wait_for_child_to_exit(&self, name: &str) -> Result<(), fdf::NodeError> {

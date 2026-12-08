@@ -154,4 +154,9 @@ fuchsia_unittest_package("driver-manager-core-unittests") {
   package_name = "driver-manager-core-unittests-gn"
   component_name = "driver-manager-core-unittests"
   deps = [ ":driver_manager_core_test" ]
+  test_specs = {
+    log_settings = {
+      max_severity = "ERROR"
+    }
+  }
 }

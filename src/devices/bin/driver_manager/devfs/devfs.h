@@ -14,6 +14,7 @@
 #include <lib/component/outgoing/cpp/outgoing_directory.h>
 
 #include <random>
+#include <string_view>
 
 #include <fbl/ref_ptr.h>
 #include <fbl/string.h>
@@ -27,6 +28,10 @@ namespace driver_manager {
 class Devfs;
 class PseudoDir;
 class DevfsDevice;
+
+// Returns true if |class_name| is permitted by the transitional devfs allowlist
+// used for drivers that omit `program.devfs_class_names` from their manifest.
+bool IsDevfsClassNameInTransitionAllowlist(std::string_view class_name);
 
 // PathServer acts as a contained TopologicalPath server, allowing clients
 // to connect and vending the topological path of the devnode.

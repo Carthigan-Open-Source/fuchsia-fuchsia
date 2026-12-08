@@ -932,10 +932,13 @@ impl DriverRunner {
 mod tests {
     use super::*;
     use crate::testing::{MockDriverHost, MockNodeManager};
+    use fidl::endpoints::ClientEnd;
     use futures::channel::mpsc;
     use std::sync::atomic::Ordering;
 
+    use fidl_fuchsia_component_runner as frunner;
     use fidl_fuchsia_component_runtime as fruntime;
+    use fidl_fuchsia_data as fdata;
     use fidl_fuchsia_driver_index as fdi;
 
     #[fuchsia::test]
@@ -980,6 +983,7 @@ mod tests {
                 None,
                 None,
                 driver_manager_node::types::DriverState::Running,
+                None,
             ),
         ));
 
@@ -1037,6 +1041,7 @@ mod tests {
                 None,
                 None,
                 driver_manager_node::types::DriverState::Running,
+                None,
             ),
         ));
 
@@ -1048,5 +1053,199 @@ mod tests {
         let random_token = zx::Event::create();
         let result = driver_runner.get_host_koid(random_token).await;
         assert_eq!(result, Err(zx::Status::NOT_FOUND));
+    }
+
+    async fn start_test_node_with_program(
+        entries: Vec<fdata::DictionaryEntry>,
+    ) -> (
+        std::sync::Arc<Devfs>,
+        ClientEnd<frunner::ComponentControllerMarker>,
+        Rc<Node>,
+        Result<(), zx::Status>,
+    ) {
+        let devfs = Devfs::new(mpsc::unbounded().0);
+        let node = Node::new("dev", Weak::new(), Box::new(MockNodeManager));
+        node.setup_devfs_for_root_node(devfs.root_node());
+        node.set_host(Rc::new(MockDriverHost::new()));
+
+        let mut all_entries = vec![fdata::DictionaryEntry {
+            key: "colocate".to_string(),
+            value: Some(Box::new(fdata::DictionaryValue::Str("true".to_string()))),
+        }];
+        all_entries.extend(entries);
+
+        let start_info = frunner::ComponentStartInfo {
+            resolved_url: Some("fuchsia-boot:///test#meta/test.cm".to_string()),
+            program: Some(fdata::Dictionary { entries: Some(all_entries), ..Default::default() }),
+            ..Default::default()
+        };
+        let (controller_client, controller_server) =
+            create_endpoints::<frunner::ComponentControllerMarker>();
+        let result = node.start_driver(start_info, controller_server).await;
+        (devfs, controller_client, node, result)
+    }
+
+    fn make_devfs_add_args(name: &str, class_name: Option<&str>) -> fdf::NodeAddArgs {
+        fdf::NodeAddArgs {
+            name: Some(name.to_string()),
+            devfs_args: Some(fdf::DevfsAddArgs {
+                class_name: class_name.map(str::to_string),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[fuchsia::test]
+    async fn test_devfs_class_name_omitted_uses_transition_allowlist() {
+        let (_devfs, _controller, node, start_result) = start_test_node_with_program(vec![]).await;
+        assert_eq!(start_result, Ok(()));
+
+        let (_c1, s1) = create_endpoints::<fdf::NodeMarker>();
+        assert!(
+            node.add_child(
+                make_devfs_add_args("allowed", Some("driver_runner_test")),
+                None,
+                Some(s1),
+            )
+            .await
+            .is_ok()
+        );
+
+        let (_c2, s2) = create_endpoints::<fdf::NodeMarker>();
+        let err = node
+            .add_child(
+                make_devfs_add_args("disallowed", Some("not_allowed_class_name")),
+                None,
+                Some(s2),
+            )
+            .await
+            .err();
+        assert_eq!(err, Some(fdf::NodeError::UnsupportedArgs));
+    }
+
+    #[fuchsia::test]
+    async fn test_devfs_class_name_declared_replaces_allowlist_and_multihop() {
+        let (_devfs, _controller, node, start_result) =
+            start_test_node_with_program(vec![fdata::DictionaryEntry {
+                key: "devfs_class_names".to_string(),
+                value: Some(Box::new(fdata::DictionaryValue::StrVec(vec![
+                    "foo".to_string(),
+                    "bar".to_string(),
+                ]))),
+            }])
+            .await;
+        assert_eq!(start_result, Ok(()));
+
+        let (_c_foo, s_foo) = create_endpoints::<fdf::NodeMarker>();
+        let foo_child = node
+            .add_child(make_devfs_add_args("foo_child", Some("foo")), None, Some(s_foo))
+            .await
+            .expect("foo should be allowed");
+
+        let (_c_bar, s_bar) = create_endpoints::<fdf::NodeMarker>();
+        assert!(
+            node.add_child(make_devfs_add_args("bar_child", Some("bar")), None, Some(s_bar))
+                .await
+                .is_ok()
+        );
+
+        assert_eq!(
+            node.add_child(make_devfs_add_args("undeclared", Some("baz")), None, None).await.err(),
+            Some(fdf::NodeError::UnsupportedArgs)
+        );
+        assert_eq!(
+            node.add_child(
+                make_devfs_add_args("allowlisted_not_declared", Some("driver_runner_test")),
+                None,
+                None,
+            )
+            .await
+            .err(),
+            Some(fdf::NodeError::UnsupportedArgs)
+        );
+
+        // Multi-hop OwnedByParent chain inherits and enforces the owning DriverComponent's list.
+        let (_c_mid, s_mid) = create_endpoints::<fdf::NodeMarker>();
+        let mid_child = foo_child
+            .add_child(make_devfs_add_args("mid_child", None), None, Some(s_mid))
+            .await
+            .expect("topological-only OwnedByParent child should succeed");
+
+        assert!(
+            mid_child
+                .add_child(make_devfs_add_args("grandchild_ok", Some("bar")), None, None)
+                .await
+                .is_ok()
+        );
+        assert_eq!(
+            mid_child
+                .add_child(
+                    make_devfs_add_args("grandchild_bad", Some("driver_runner_test")),
+                    None,
+                    None,
+                )
+                .await
+                .err(),
+            Some(fdf::NodeError::UnsupportedArgs)
+        );
+
+        // An Unbound child must not walk past non-OwnedByParent state.
+        let unbound_child = node
+            .add_child(make_devfs_add_args("unbound_child", None), None, None)
+            .await
+            .expect("unbound child creation should succeed");
+        assert_eq!(
+            unbound_child
+                .add_child(make_devfs_add_args("from_unbound", Some("foo")), None, None)
+                .await
+                .err(),
+            Some(fdf::NodeError::UnsupportedArgs)
+        );
+    }
+
+    #[fuchsia::test]
+    async fn test_devfs_class_name_empty_list_denies_all_but_allows_no_class_name() {
+        let (_devfs, _controller, node, start_result) =
+            start_test_node_with_program(vec![fdata::DictionaryEntry {
+                key: "devfs_class_names".to_string(),
+                value: Some(Box::new(fdata::DictionaryValue::StrVec(vec![]))),
+            }])
+            .await;
+        assert_eq!(start_result, Ok(()));
+
+        assert_eq!(
+            node.add_child(
+                make_devfs_add_args("allowlisted", Some("driver_runner_test")),
+                None,
+                None,
+            )
+            .await
+            .err(),
+            Some(fdf::NodeError::UnsupportedArgs)
+        );
+
+        assert!(node.add_child(make_devfs_add_args("topo_only", None), None, None).await.is_ok());
+    }
+
+    #[fuchsia::test]
+    async fn test_devfs_class_name_malformed_fails_start() {
+        let (_devfs, _controller, _, str_result) =
+            start_test_node_with_program(vec![fdata::DictionaryEntry {
+                key: "devfs_class_names".to_string(),
+                value: Some(Box::new(fdata::DictionaryValue::Str(
+                    "driver_runner_test".to_string(),
+                ))),
+            }])
+            .await;
+        assert_eq!(str_result, Err(zx::Status::INVALID_ARGS));
+
+        let (_devfs, _controller, _, none_result) =
+            start_test_node_with_program(vec![fdata::DictionaryEntry {
+                key: "devfs_class_names".to_string(),
+                value: None,
+            }])
+            .await;
+        assert_eq!(none_result, Err(zx::Status::INVALID_ARGS));
     }
 }

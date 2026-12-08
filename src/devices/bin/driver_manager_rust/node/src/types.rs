@@ -8,6 +8,7 @@ use crate::serve::{
 };
 use driver_manager_types::NodeType;
 use fuchsia_component::runtime::Dictionary;
+use std::collections::HashSet;
 use std::rc::Weak;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -47,9 +48,11 @@ pub struct DriverComponent {
     node_server_binding: Option<NodeServerBinding>,
     pub driver_client_binding: Option<DriverHostClientBinding>,
     pub state: DriverState,
+    pub allowed_devfs_class_names: Option<HashSet<String>>,
 }
 
 impl DriverComponent {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         driver_url: String,
         component_instance: zx::Event,
@@ -58,6 +61,7 @@ impl DriverComponent {
         node_server_binding: Option<NodeServerBinding>,
         driver_client_binding: Option<DriverHostClientBinding>,
         state: DriverState,
+        allowed_devfs_class_names: Option<HashSet<String>>,
     ) -> Self {
         Self {
             driver_url,
@@ -67,6 +71,7 @@ impl DriverComponent {
             node_server_binding,
             driver_client_binding,
             state,
+            allowed_devfs_class_names,
         }
     }
 

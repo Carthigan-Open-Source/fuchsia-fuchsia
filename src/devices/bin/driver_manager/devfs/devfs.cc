@@ -37,6 +37,10 @@ namespace driver_manager {
 
 namespace fio = fuchsia_io;
 
+bool IsDevfsClassNameInTransitionAllowlist(std::string_view class_name) {
+  return kTransitionAllowlist.contains(class_name);
+}
+
 std::string_view Devnode::name() const {
   if (name_.has_value()) {
     return name_.value();

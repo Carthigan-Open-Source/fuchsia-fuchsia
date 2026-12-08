@@ -548,6 +548,9 @@ DriverRunnerTestBase::StartDriverResult DriverRunnerTestBase::StartDriver(
   if (driver.power_managed_dispatchers_enabled) {
     num_program_entries++;
   }
+  if (driver.devfs_class_names.has_value()) {
+    num_program_entries++;
+  }
 
   fidl::VectorView<fdata::wire::DictionaryEntry> program_entries(arena, num_program_entries);
   program_entries[0].key.Set(arena, "binary");
@@ -583,6 +586,15 @@ DriverRunnerTestBase::StartDriverResult DriverRunnerTestBase::StartDriver(
   if (driver.power_managed_dispatchers_enabled) {
     program_entries[next_idx].key.Set(arena, "power_managed_dispatchers_enabled");
     program_entries[next_idx].value = fdata::wire::DictionaryValue::WithStr(arena, "true");
+    next_idx++;
+  }
+  if (driver.devfs_class_names.has_value()) {
+    fidl::VectorView<fidl::StringView> class_names(arena, driver.devfs_class_names->size());
+    for (size_t i = 0; i < driver.devfs_class_names->size(); ++i) {
+      class_names[i].Set(arena, (*driver.devfs_class_names)[i]);
+    }
+    program_entries[next_idx].key.Set(arena, "devfs_class_names");
+    program_entries[next_idx].value = fdata::wire::DictionaryValue::WithStrVec(arena, class_names);
     next_idx++;
   }
 
@@ -767,17 +779,19 @@ void DriverRunnerTestBase::Unbind() {
   RunLoopUntilIdle();
 }
 
-void DriverRunnerTestBase::ValidateProgram(std::optional<::fuchsia_data::Dictionary>& program,
-                                           std::string_view binary, std::string_view colocate,
-                                           std::string_view host_restart_on_crash,
-                                           std::string_view use_next_vdso,
-                                           std::string_view use_dynamic_linker,
-                                           std::string_view compat) {
+void DriverRunnerTestBase::ValidateProgram(
+    std::optional<::fuchsia_data::Dictionary>& program, std::string_view binary,
+    std::string_view colocate, std::string_view host_restart_on_crash,
+    std::string_view use_next_vdso, std::string_view use_dynamic_linker, std::string_view compat,
+    const std::optional<std::vector<std::string>>& devfs_class_names) {
   ZX_ASSERT(program.has_value());
   auto& entries_opt = program.value().entries();
   ZX_ASSERT(entries_opt.has_value());
   auto& entries = entries_opt.value();
   size_t min_expected_entries = (compat == "") ? 5u : 6u;
+  if (devfs_class_names.has_value()) {
+    min_expected_entries++;
+  }
   EXPECT_GE(entries.size(), min_expected_entries);
   EXPECT_EQ("binary", entries[0].key());
   EXPECT_EQ(std::string(binary), entries[0].value()->str().value());
@@ -792,6 +806,15 @@ void DriverRunnerTestBase::ValidateProgram(std::optional<::fuchsia_data::Diction
   if (compat != "") {
     EXPECT_EQ("compat", entries[5].key());
     EXPECT_EQ(std::string(compat), entries[5].value()->str().value());
+  }
+  if (devfs_class_names.has_value()) {
+    auto it = std::find_if(entries.begin(), entries.end(),
+                           [](const auto& entry) { return entry.key() == "devfs_class_names"; });
+    ASSERT_NE(it, entries.end());
+    ASSERT_NE(it->value(), nullptr);
+    const auto& class_names_opt = it->value()->str_vec();
+    ASSERT_TRUE(class_names_opt.has_value());
+    EXPECT_EQ(*devfs_class_names, class_names_opt.value());
   }
 }
 void DriverRunnerTestBase::AssertNodeBound(const std::shared_ptr<CreatedChild>& child) {

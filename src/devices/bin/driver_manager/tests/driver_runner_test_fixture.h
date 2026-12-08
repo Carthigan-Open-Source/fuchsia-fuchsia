@@ -56,21 +56,19 @@ using driver_manager::DriverRunner;
 static const test_utils::TestPkg::Config kDefaultDriverHostPkgConfig = {
     .main_module = {.test_pkg_path = "/pkg/bin/fake_driver_host_with_bootstrap",
                     .open_path = "bin/driver_host2"},
-    .expected_libs =
-        {
-            "libdh-deps-a.so",
-            "libdh-deps-b.so",
-            "libdh-deps-c.so",
-        },
+    .expected_libs = {
+        "libdh-deps-a.so",
+        "libdh-deps-b.so",
+        "libdh-deps-c.so",
+    },
 };
 
 static const test_utils::TestPkg::Config kDefaultRootDriverPkgConfig = {
     .main_module = {.test_pkg_path = "/pkg/lib/fake_root_driver.so",
                     .open_path = root_driver_binary},
-    .expected_libs =
-        {
-            "libfake_root_driver_deps.so",
-        },
+    .expected_libs = {
+        "libfake_root_driver_deps.so",
+    },
 };
 
 static const test_utils::TestPkg::Config kCompatDriverPkgConfig = {
@@ -463,6 +461,7 @@ struct Driver {
   bool power_managed_dispatchers_enabled = false;
   // The driver to load under the compatibility shim.
   std::string compat;
+  std::optional<std::vector<std::string>> devfs_class_names;
 };
 
 class TestDriver : public fidl::testing::TestBase<fdh::Driver> {
@@ -681,12 +680,12 @@ class DriverRunnerTestBase : public gtest::TestLoopFixture {
   // Node::driver_host_ raw pointers.
   void CloseDriverHostBindings() { driver_host_bindings_.CloseAll(ZX_OK); }
 
-  static void ValidateProgram(std::optional<::fuchsia_data::Dictionary>& program,
-                              std::string_view binary, std::string_view colocate,
-                              std::string_view host_restart_on_crash,
-                              std::string_view use_next_vdso,
-                              std::string_view use_dynamic_linker = "false",
-                              std::string_view compat = "");
+  static void ValidateProgram(
+      std::optional<::fuchsia_data::Dictionary>& program, std::string_view binary,
+      std::string_view colocate, std::string_view host_restart_on_crash,
+      std::string_view use_next_vdso, std::string_view use_dynamic_linker = "false",
+      std::string_view compat = "",
+      const std::optional<std::vector<std::string>>& devfs_class_names = std::nullopt);
 
   static void AssertNodeBound(const std::shared_ptr<CreatedChild>& child);
 
