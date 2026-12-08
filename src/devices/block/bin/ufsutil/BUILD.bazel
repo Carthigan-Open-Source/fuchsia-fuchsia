@@ -8,6 +8,8 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
+# Binaries do not export public headers in GN.
+# @bazel2gn:raw_attribute:public = []
 fx_cc_binary(
     name = "ufsutil",
     srcs = [
@@ -29,13 +31,19 @@ fx_cc_binary(
         "//sdk/fidl/fuchsia.hardware.rpmb:fuchsia.hardware.rpmb_cpp",
         "//sdk/fidl/fuchsia.hardware.ufs:fuchsia.hardware.ufs_cpp",
         "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/fidl/cpp/wire",
+        "//sdk/lib/fit",
         "//src/lib/files",
+        "//src/zircon/lib/zircon",
         "//third_party/boringssl:crypto",
         "//zircon/system/ulib/fzl",
+        "//zircon/system/ulib/zx",
         "//zircon/third_party/ulib/safemath",
     ],
 )
 
+# Binaries do not export public headers in GN.
+# @bazel2gn:raw_attribute:public = []
 fx_cc_test_binary(
     name = "ufsutil-test-bin",
     srcs = [
@@ -66,7 +74,10 @@ fx_cc_test_binary(
         "//sdk/lib/async-loop:async-loop-cpp",
         "//sdk/lib/async-loop:async-loop-default",
         "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/fidl/cpp/wire",
+        "//sdk/lib/fit",
         "//src/lib/files",
+        "//src/zircon/lib/zircon",
         "//third_party/boringssl:crypto",
         "//zircon/system/ulib/fzl",
         "//zircon/system/ulib/zxtest",

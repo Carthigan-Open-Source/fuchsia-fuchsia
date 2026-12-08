@@ -54,6 +54,8 @@ fx_cc_library(
         "//build/config/fuchsia:enable_zircon_asserts",
     ],
     implementation_deps = [
+        "//sdk/fidl/fuchsia.hardware.usb.endpoint:fuchsia.hardware.usb.endpoint_cpp",
+        "//sdk/lib/async-default",
         "//src/devices/bind/fuchsia:fuchsia_cpp",
         "//src/devices/bind/fuchsia.usb:fuchsia.usb_cpp",
     ],
@@ -70,6 +72,7 @@ fx_cc_library(
         "//sdk/lib/driver/devfs/cpp",
         "//sdk/lib/driver/metadata/cpp",
         "//sdk/lib/fidl",
+        "//sdk/lib/fit-promise",
         "//src/devices/usb/lib/usb:cdc",
         "//src/devices/usb/lib/usb:peripheral",
         "//src/devices/usb/lib/usb:usb-dfv2-compat-logging",
@@ -116,6 +119,7 @@ fx_package(
     visibility = ["//bundles/assembly:__subpackages__"],
 )
 
+# @bazel2gn:raw_attribute:public = []
 fx_cc_test_binary(
     name = "usb-peripheral-unittest-bin",
     srcs = [
@@ -130,10 +134,21 @@ fx_cc_test_binary(
         "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_cpp",
         "//sdk/fidl/fuchsia.hardware.usb.function:fuchsia.hardware.usb.function_cpp_testing",
         "//sdk/fidl/fuchsia.inspect:fuchsia.inspect_cpp",
+        "//sdk/lib/async_patterns/testing/cpp",
+        "//sdk/lib/component/outgoing/cpp",
         "//sdk/lib/driver/testing/cpp",
+        "//sdk/lib/fit",
         "//sdk/lib/inspect/testing/cpp",
+        "//src/devices/usb/lib/usb:descriptors",
+        "//src/devices/usb/lib/usb:peripheral",
+        "//src/devices/usb/lib/usb:usb-dfv2-compat-logging",
+        "//src/devices/usb/lib/usb-inspect",
         "//src/lib/fxl/test:gtest_main",
         "//src/lib/testing/predicates",
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
+        "//zircon/system/ulib/inspect",
+        "//zircon/system/ulib/sync:sync-cpp",
+        "//zircon/system/ulib/zx",
         "@com_google_googletest//:gtest",
     ],
 )

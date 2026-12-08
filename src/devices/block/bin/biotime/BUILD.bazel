@@ -16,6 +16,7 @@ fx_cc_binary(
         "//sdk/lib/component/incoming/cpp",
         "//sdk/lib/fit",
         "//src/storage/lib/block_protocol:block_fifo",
+        "//zircon/system/public",
         "//zircon/system/ulib/perftest",
         "//zircon/system/ulib/zircon-internal",
     ],
@@ -28,6 +29,7 @@ fx_cc_test_binary(
     deps = [
         "//sdk/lib/device-watcher/cpp",
         "//sdk/lib/fdio",
+        "//sdk/lib/fit",
         "//src/storage/lib/block_protocol:block_fifo",
         "//src/storage/lib/ramdevice_client/cpp",
         "//zircon/system/ulib/fbl",

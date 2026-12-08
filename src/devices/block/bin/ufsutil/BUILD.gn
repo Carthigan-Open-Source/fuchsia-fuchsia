@@ -52,11 +52,16 @@ executable("ufsutil") {
     "//sdk/fidl/fuchsia.hardware.rpmb:fuchsia.hardware.rpmb_cpp",
     "//sdk/fidl/fuchsia.hardware.ufs:fuchsia.hardware.ufs_cpp",
     "//sdk/lib/component/incoming/cpp",
+    "//sdk/lib/fidl/cpp/wire",
+    "//sdk/lib/fit",
     "//src/lib/files",
+    "//src/zircon/lib/zircon",
     "//third_party/boringssl:crypto",
     "//zircon/system/ulib/fzl",
+    "//zircon/system/ulib/zx",
     "//zircon/third_party/ulib/safemath",
   ]
+  public = []
 }
 
 cc_test_executable("ufsutil-test-bin") {
@@ -84,7 +89,10 @@ cc_test_executable("ufsutil-test-bin") {
     "//sdk/lib/async-loop:async-loop-cpp",
     "//sdk/lib/async-loop:async-loop-default",
     "//sdk/lib/component/incoming/cpp",
+    "//sdk/lib/fidl/cpp/wire",
+    "//sdk/lib/fit",
     "//src/lib/files",
+    "//src/zircon/lib/zircon",
     "//third_party/boringssl:crypto",
     "//zircon/system/ulib/fzl",
     "//zircon/system/ulib/zxtest",
@@ -93,6 +101,7 @@ cc_test_executable("ufsutil-test-bin") {
   deps += [ "//src/sys/test_runners:tmp_storage" ]
   testonly = true
   emit_tool_path = false
+  public = []
 }
 
 fuchsia_unittest_package("ufsutil-test") {

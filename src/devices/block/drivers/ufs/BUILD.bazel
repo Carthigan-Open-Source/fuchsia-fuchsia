@@ -97,6 +97,9 @@ fx_cc_library(
         "upiu/upiu_transactions.h",
     ],
     build_flags = ["//build/config:all_source"],
+    implementation_deps = [
+        "//zircon/system/ulib/sync:sync-cpp",
+    ],
     deps = [
         ":ufs-config",
         "//sdk/fidl/fuchsia.hardware.block.volume:fuchsia.hardware.block.volume_cpp",
@@ -123,6 +126,7 @@ fx_cc_library(
         "//src/devices/block/lib/scsi",
         "//src/devices/lib/dma-buffer",
         "//src/devices/lib/driver:driver_runtime",
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
         "//zircon/kernel/lib/arch:headers",
         "//zircon/system/ulib/fzl",
         "//zircon/system/ulib/hwreg",
@@ -136,6 +140,7 @@ fx_cc_library(
     alwayslink = True,
 )
 
+# @bazel2gn:raw_attribute:public = []
 cc_driver(
     name = "ufs-pci-driver",
     srcs = [
@@ -147,9 +152,13 @@ cc_driver(
     output_name = "ufs-pci",
     deps = [
         ":ufs-common",
+        "//sdk/fidl/fuchsia.hardware.pci:fuchsia.hardware.pci_cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/logging/cpp",
     ],
 )
 
+# @bazel2gn:raw_attribute:public = []
 cc_driver(
     name = "ufs-pdev-driver",
     srcs = [
@@ -161,7 +170,16 @@ cc_driver(
     output_name = "ufs-pdev",
     deps = [
         ":ufs-common",
+        "//sdk/fidl/fuchsia.hardware.interconnect:fuchsia.hardware.interconnect_cpp",
+        "//sdk/fidl/fuchsia.hardware.platform.device:fuchsia.hardware.platform.device_cpp",
         "//sdk/fidl/fuchsia.hardware.ufs.phy:fuchsia.hardware.ufs.phy_cpp",
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/logging/cpp",
+        "//sdk/lib/driver/platform-device/cpp",
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
+        "//zircon/system/ulib/zircon-internal",
+        "//zircon/system/ulib/zx",
     ],
 )
 
@@ -253,6 +271,7 @@ fuchsia_prebuilt_package(
     visibility = ["//vendor/google:__subpackages__"],
 )
 
+# @bazel2gn:raw_attribute:public = []
 fx_cc_test_binary(
     name = "ufs-unit-tests-bin",
     srcs = [
@@ -298,21 +317,44 @@ fx_cc_test_binary(
     tags = ["manual"],
     deps = [
         ":ufs-common",
+        "//sdk/fidl/fuchsia.hardware.interconnect:fuchsia.hardware.interconnect_cpp",
+        "//sdk/fidl/fuchsia.hardware.pci:fuchsia.hardware.pci_cpp",
+        "//sdk/fidl/fuchsia.hardware.platform.device:fuchsia.hardware.platform.device_cpp",
         "//sdk/fidl/fuchsia.hardware.platform.device:fuchsia.hardware.platform.device_cpp_testing",
+        "//sdk/fidl/fuchsia.hardware.rpmb:fuchsia.hardware.rpmb_cpp",
+        "//sdk/fidl/fuchsia.hardware.ufs:fuchsia.hardware.ufs_cpp",
+        "//sdk/fidl/fuchsia.hardware.ufs.phy:fuchsia.hardware.ufs.phy_cpp",
+        "//sdk/fidl/fuchsia.mem:fuchsia.mem_cpp",
+        "//sdk/fidl/fuchsia.power.broker:fuchsia.power.broker_cpp",
         "//sdk/fidl/fuchsia.power.broker:fuchsia.power.broker_cpp_testing",
+        "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_cpp",
         "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_cpp_testing",
+        "//sdk/lib/driver/component/cpp",
         "//sdk/lib/driver/logging/cpp",
+        "//sdk/lib/driver/mmio/cpp",
+        "//sdk/lib/driver/mmio/testing/cpp",
+        "//sdk/lib/driver/platform-device/cpp",
         "//sdk/lib/driver/power/cpp/testing",
         "//sdk/lib/driver/testing/cpp",
         "//sdk/lib/fdio-caller",
         "//sdk/lib/fit",
+        "//sdk/lib/fit-promise",
         "//sdk/lib/inspect/testing/cpp",
+        "//sdk/lib/stdcompat",
+        "//src/devices/block/lib/common",
+        "//src/devices/block/lib/scsi",
         "//src/devices/pci/testing:pci-protocol-fake",
         "//src/devices/testing/fake-mmio-reg",
         "//src/lib/fxl/test:gtest_main",
         "//src/lib/json_parser",
         "//src/lib/testing/predicates",
         "//src/storage/lib/block_client/cpp",
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
+        "//zircon/system/ulib/fzl",
+        "//zircon/system/ulib/mmio-ptr",
+        "//zircon/system/ulib/sync:sync-cpp",
+        "//zircon/system/ulib/zircon-internal",
+        "//zircon/system/ulib/zx",
         "//zircon/third_party/ulib/safemath",
     ],
 )

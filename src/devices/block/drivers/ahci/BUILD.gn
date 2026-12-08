@@ -105,6 +105,7 @@ source_set("shared") {
     "//src/storage/lib/block_server:block_server_cc",
     "//zircon/system/ulib/fbl",
     "//zircon/system/ulib/inspect",
+    "//zircon/system/ulib/sync",
     "//zircon/system/ulib/sync:sync-cpp",
     "//zircon/system/ulib/zx",
   ]
@@ -117,7 +118,10 @@ fuchsia_cc_driver("ahci-driver") {
     "//build/config/fuchsia:enable_zircon_asserts",
   ]
   output_name = "ahci"
-  deps = [ ":shared" ]
+  deps = [
+    ":shared",
+    "//sdk/lib/driver/component/cpp",
+  ]
 }
 
 fuchsia_driver_component("ahci-component") {
@@ -141,19 +145,26 @@ cc_test_executable("ahci-unittest-bin") {
   deps = [
     ":shared",
     "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_cpp",
+    "//sdk/lib/driver/component/cpp",
     "//sdk/lib/driver/logging/cpp",
     "//sdk/lib/driver/testing/cpp",
     "//sdk/lib/driver/testing/cpp:minimal_compat_environment",
     "//sdk/lib/driver/testing/cpp:scoped_global_logger",
+    "//sdk/lib/fit-promise",
     "//sdk/lib/inspect/testing/cpp",
     "//src/lib/fxl/test:gtest_main",
     "//src/lib/testing/predicates",
     "//src/storage/lib/block_protocol:block_fifo",
     "//src/storage/lib/block_server:block_server_cc",
     "//src/storage/lib/buffer",
+    "//zircon/system/ulib/fbl",
+    "//zircon/system/ulib/sync",
+    "//zircon/system/ulib/zx",
   ]
   testonly = true
   emit_tool_path = false
+  public = []
+  check_includes = false
 }
 
 fuchsia_unittest_package("ahci-unittest") {

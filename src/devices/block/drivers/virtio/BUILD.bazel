@@ -28,6 +28,10 @@ driver_bind_bytecode(
     ],
 )
 
+# Includes headers from //zircon/system/ulib/virtio:virtio, which is not
+# visible to this target.
+# TODO(https://fxbug.dev/573092893): Remove check_includes = false.
+# @bazel2gn:raw_attribute:check_includes = false
 fx_cc_library(
     name = "block_lib",
     srcs = ["block.cc"],
@@ -49,6 +53,7 @@ fx_cc_library(
         "//src/devices/lib/driver:driver_runtime",
         "//src/lib/listnode",
         "//src/storage/lib/block_server:block_server_cc",
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
         "//zircon/system/ulib/fbl",
         "//zircon/system/ulib/inspect",
         "//zircon/system/ulib/sync",
@@ -68,6 +73,7 @@ cc_driver(
     output_name = "virtio_block",
     deps = [
         ":block_lib",
+        "//sdk/lib/driver/component/cpp",
         "//src/devices/bus/lib/virtio",
     ],
 )
@@ -86,6 +92,10 @@ driver_component(
     ],
 )
 
+# Includes headers from //zircon/system/ulib/virtio:virtio, which is not
+# visible to this target.
+# TODO(https://fxbug.dev/573092893): Remove check_includes = false.
+# @bazel2gn:raw_attribute:check_includes = false
 fx_cc_library(
     name = "scsi_lib",
     srcs = ["scsi.cc"],
@@ -139,6 +149,7 @@ cc_driver(
     output_name = "virtio_scsi",
     deps = [
         ":scsi_lib",
+        "//sdk/lib/driver/component/cpp",
         "//src/devices/bus/lib/virtio",
     ],
 )

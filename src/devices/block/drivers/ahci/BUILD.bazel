@@ -68,6 +68,7 @@ fx_cc_library(
         "//src/storage/lib/block_server:block_server_cc",
         "//zircon/system/ulib/fbl",
         "//zircon/system/ulib/inspect",
+        "//zircon/system/ulib/sync",
         "//zircon/system/ulib/sync:sync-cpp",
         "//zircon/system/ulib/zx",
     ],
@@ -82,7 +83,10 @@ cc_driver(
         "//build/config/fuchsia:enable_zircon_asserts",
     ],
     output_name = "ahci",
-    deps = [":shared"],
+    deps = [
+        ":shared",
+        "//sdk/lib/driver/component/cpp",
+    ],
 )
 
 driver_component(
@@ -107,6 +111,11 @@ fuchsia_prebuilt_package(
     visibility = ["//build/images/guest:__pkg__"],
 )
 
+# Binaries do not export public headers in GN.
+# Includes headers from visibility-restricted //sdk/lib/driver/runtime:driver_runtime_env.
+# TODO(https://fxbug.dev/573092893): Remove check_includes = false.
+# @bazel2gn:raw_attribute:public = []
+# @bazel2gn:raw_attribute:check_includes = false
 fx_cc_test_binary(
     name = "ahci-unittest-bin",
     srcs = [
@@ -120,16 +129,21 @@ fx_cc_test_binary(
     deps = [
         ":shared",
         "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_cpp",
+        "//sdk/lib/driver/component/cpp",
         "//sdk/lib/driver/logging/cpp",
         "//sdk/lib/driver/testing/cpp",
         "//sdk/lib/driver/testing/cpp:minimal_compat_environment",
         "//sdk/lib/driver/testing/cpp:scoped_global_logger",
+        "//sdk/lib/fit-promise",
         "//sdk/lib/inspect/testing/cpp",
         "//src/lib/fxl/test:gtest_main",
         "//src/lib/testing/predicates",
         "//src/storage/lib/block_protocol:block_fifo",
         "//src/storage/lib/block_server:block_server_cc",
         "//src/storage/lib/buffer",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/sync",
+        "//zircon/system/ulib/zx",
     ],
 )
 

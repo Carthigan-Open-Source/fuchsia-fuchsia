@@ -77,7 +77,10 @@ fuchsia_cc_driver("xhci-driver") {
   ]
   deps = [
     ":common",
+    "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_banjo_c",
+    "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_cpp",
     "//src/devices/lib/driver:driver_runtime",
+    "//zircon/system/public",
   ]
 }
 

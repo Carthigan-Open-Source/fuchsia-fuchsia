@@ -53,6 +53,7 @@ executable("blktest") {
     "//sdk/lib/fdio",
     "//sdk/lib/fdio-caller",
     "//src/storage/lib/block_client/cpp",
+    "//zircon/system/public",
     "//zircon/system/ulib/fbl",
     "//zircon/system/ulib/fzl",
     "//zircon/system/ulib/pretty",

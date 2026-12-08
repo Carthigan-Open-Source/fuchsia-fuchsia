@@ -22,6 +22,10 @@ fx_cc_binary(
         "//sdk/lib/component/incoming/cpp",
         "//src/lib/fxl",
         "//src/storage/gpt",
+        "//src/zircon/lib/zircon",
+        # On Fuchsia, //zircon/system/public would shadow the sysroot's
+        # <zircon/syscalls.h> without the generated syscalls/gen/*.inc files.
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
         "//zircon/system/ulib/fbl",
         "//zircon/system/ulib/fzl",
         "//zircon/system/ulib/pretty",

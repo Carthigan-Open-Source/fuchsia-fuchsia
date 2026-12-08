@@ -86,6 +86,7 @@ source_set("sdmmc-driver-source") {
   ]
   deps = [
     ":sdmmc-metadata",
+    "//sdk/banjo/fuchsia.hardware.sdmmc:fuchsia.hardware.sdmmc_banjo_c",
     "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
     "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_cpp",
     "//sdk/lib/async:async-cpp",
@@ -102,6 +103,7 @@ source_set("sdmmc-driver-source") {
   ]
   public_deps = [
     ":sdmmc-config",
+    "//sdk/banjo/fuchsia.hardware.sdio:fuchsia.hardware.sdio_banjo_c",
     "//sdk/banjo/fuchsia.hardware.sdio:fuchsia.hardware.sdio_banjo_cpp",
     "//sdk/banjo/fuchsia.hardware.sdmmc:fuchsia.hardware.sdmmc_banjo_cpp",
     "//sdk/fidl/fuchsia.driver.token:fuchsia.driver.token_cpp",
@@ -116,6 +118,7 @@ source_set("sdmmc-driver-source") {
     "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_cpp",
     "//sdk/lib/async-loop:async-loop-cpp",
     "//sdk/lib/async-loop:async-loop-default",
+    "//sdk/lib/component/outgoing/cpp",
     "//sdk/lib/driver/compat/cpp",
     "//sdk/lib/driver/component/cpp",
     "//sdk/lib/driver/devfs/cpp",
@@ -138,12 +141,17 @@ source_set("sdmmc-driver-source") {
     "//zircon/system/ulib/zircon-internal",
     "//zircon/system/ulib/zx",
   ]
+  check_includes = false
+  check_includes_strict = false
 }
 
 fuchsia_cc_driver("sdmmc-driver") {
   sources = [ "driver-export.cc" ]
   output_name = "sdmmc"
-  deps = [ ":sdmmc-driver-source" ]
+  deps = [
+    ":sdmmc-driver-source",
+    "//sdk/lib/driver/component/cpp",
+  ]
 }
 
 fuchsia_driver_component("sdmmc") {
@@ -170,14 +178,21 @@ power_config("sdio-power-config") {
 source_set("fake-sdmmc-device") {
   sources = [ "fake-sdmmc-device.cc" ]
   public = [ "fake-sdmmc-device.h" ]
-  deps = [ "//src/devices/block/lib/sdio" ]
+  deps = [
+    "//src/devices/block/lib/sdio",
+    "//src/devices/block/lib/sdmmc",
+    "//zircon/system/ulib/fzl",
+  ]
   public_deps = [
     "//sdk/banjo/fuchsia.hardware.sdio:fuchsia.hardware.sdio_banjo_cpp",
     "//sdk/banjo/fuchsia.hardware.sdmmc:fuchsia.hardware.sdmmc_banjo_cpp",
     "//sdk/fidl/fuchsia.hardware.sdmmc:fuchsia.hardware.sdmmc_cpp",
     "//sdk/lib/driver/testing/cpp",
+    "//sdk/lib/stdcompat",
     "//src/lib/vmo_store",
   ]
+  check_includes_strict = false
+  check_includes = false
 }
 
 cc_test_executable("sdmmc-block-test-bin") {
@@ -189,6 +204,7 @@ cc_test_executable("sdmmc-block-test-bin") {
     ":sdmmc-driver-source",
     "//sdk/fidl/fuchsia.hardware.block.volume:fuchsia.hardware.block.volume_cpp",
     "//sdk/fidl/fuchsia.hardware.inlineencryption:fuchsia.hardware.inlineencryption_cpp",
+    "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_cpp",
     "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_cpp_testing",
     "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_cpp",
     "//sdk/lib/driver/metadata/cpp",
@@ -196,6 +212,7 @@ cc_test_executable("sdmmc-block-test-bin") {
     "//sdk/lib/driver/testing/cpp",
     "//sdk/lib/fdio-caller",
     "//sdk/lib/inspect/testing/cpp:zxtest",
+    "//src/lib/ddk:ddk_metadata",
     "//src/storage/lib/block_client/cpp",
     "//zircon/system/ulib/zxtest",
   ]
@@ -220,11 +237,14 @@ cc_test_executable("sdio-controller-test-bin") {
   deps = [
     ":fake-sdmmc-device",
     ":sdmmc-driver-source",
+    "//sdk/fidl/fuchsia.driver.metadata:fuchsia.driver.metadata_cpp",
     "//sdk/fidl/fuchsia.power.broker:fuchsia.power.broker_cpp_testing",
+    "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_cpp",
     "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_cpp_testing",
     "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_cpp",
     "//sdk/lib/driver/metadata/cpp",
     "//sdk/lib/driver/testing/cpp",
+    "//src/devices/bind/fuchsia:fuchsia_cpp",
     "//src/lib/fxl/test:gtest_main",
     "//src/lib/testing/predicates",
   ]

@@ -8,9 +8,6 @@
 #include <fidl/fuchsia.hardware.ufs/cpp/natural_types.h>
 #include <fidl/fuchsia.hardware.ufs/cpp/wire_types.h>
 #include <fidl/fuchsia.mem/cpp/wire.h>
-#include <lib/fidl/cpp/wire/channel.h>
-#include <lib/fidl/cpp/wire/vector_view.h>
-#include <lib/fidl/cpp/wire/wire_types.h>
 #include <lib/fzl/owned-vmo-mapper.h>
 #include <zircon/errors.h>
 
@@ -818,12 +815,11 @@ TEST_F(UfsRpmbTest, RpmbRequest) {
         .size = 512,
     };
     fuchsia_hardware_rpmb::wire::Request req{
-        .tx_frames =
-            fuchsia_mem::wire::Range{
-                .vmo = std::move(tx_vmo),
-                .offset = 0,
-                .size = 512,
-            },
+        .tx_frames = fuchsia_mem::wire::Range{
+            .vmo = std::move(tx_vmo),
+            .offset = 0,
+            .size = 512,
+        },
         .rx_frames = fidl::ObjectView<fuchsia_mem::wire::Range>::FromExternal(&rx_range),
     };
 

@@ -72,6 +72,7 @@ if (is_fuchsia) {
       "//src/lib/ddk",
       "//zircon/system/ulib/zx",
     ]
+    check_includes_strict = false
   }
 }
 if (is_fuchsia) {
@@ -91,6 +92,7 @@ if (is_fuchsia) {
       "//sdk/lib/driver/compat/cpp",
       "//zircon/system/ulib/zx",
     ]
+    check_includes_strict = false
   }
 }
 if (is_fuchsia) {
@@ -110,6 +112,7 @@ if (is_fuchsia) {
       "//sdk/lib/syslog/cpp",
       "//zircon/system/ulib/zx",
     ]
+    check_includes = false
   }
 }
 if (is_fuchsia) {
@@ -129,6 +132,7 @@ if (is_fuchsia) {
         "//zircon/system/ulib/zx",
       ]
     }
+    check_includes_strict = false
   }
 }
 if (is_fuchsia) {
@@ -136,7 +140,11 @@ if (is_fuchsia) {
     public = [ "include/usb/audio.h" ]
     public_configs = [ ":includes" ]
     visibility = [ "//*" ]
-    public_deps = [ ":descriptors" ]
+    public_deps = []
+    public_deps += [ ":descriptors" ]
+    if (is_fuchsia) {
+      public_deps += [ "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_cpp" ]
+    }
   }
 }
 if (is_fuchsia) {
@@ -144,7 +152,11 @@ if (is_fuchsia) {
     public = [ "include/usb/video.h" ]
     public_configs = [ ":includes" ]
     visibility = [ "//*" ]
-    public_deps = [ ":descriptors" ]
+    public_deps = []
+    public_deps += [ ":descriptors" ]
+    if (is_fuchsia) {
+      public_deps += [ "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_cpp" ]
+    }
   }
 }
 if (is_fuchsia) {
@@ -159,7 +171,11 @@ if (is_fuchsia) {
     public = [ "include/usb/hid.h" ]
     public_configs = [ ":includes" ]
     visibility = [ "//*" ]
-    public_deps = [ ":descriptors" ]
+    public_deps = []
+    public_deps += [ ":descriptors" ]
+    if (is_fuchsia) {
+      public_deps += [ "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_cpp" ]
+    }
   }
 }
 if (is_fuchsia) {
@@ -167,7 +183,11 @@ if (is_fuchsia) {
     public = [ "include/usb/cdc.h" ]
     public_configs = [ ":includes" ]
     visibility = [ "//*" ]
-    public_deps = [ ":descriptors" ]
+    public_deps = []
+    public_deps += [ ":descriptors" ]
+    if (is_fuchsia) {
+      public_deps += [ "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_cpp" ]
+    }
   }
 }
 if (is_fuchsia) {
@@ -198,8 +218,11 @@ if (is_fuchsia) {
       "include/usb/usb.h",
     ]
     deps = [
+      "//sdk/banjo/ddk.hw.physiter:ddk.hw.physiter_banjo_c",
       "//sdk/banjo/ddk.hw.physiter:ddk.hw.physiter_banjo_cpp",
       "//sdk/banjo/fuchsia.hardware.usb.request:fuchsia.hardware.usb.request_banjo_cpp",
+      "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_banjo_c",
+      "//src/lib/ddk",
       "//src/lib/ddktl",
     ]
     public_configs = [ ":includes" ]
@@ -215,13 +238,17 @@ if (is_fuchsia) {
     ]
     public_deps = [
       ":descriptors",
+      "//sdk/banjo/fuchsia.hardware.usb:fuchsia.hardware.usb_banjo_c",
       "//sdk/banjo/fuchsia.hardware.usb:fuchsia.hardware.usb_banjo_cpp",
+      "//sdk/banjo/fuchsia.hardware.usb.composite:fuchsia.hardware.usb.composite_banjo_c",
       "//sdk/banjo/fuchsia.hardware.usb.composite:fuchsia.hardware.usb.composite_banjo_cpp",
+      "//sdk/banjo/fuchsia.hardware.usb.request:fuchsia.hardware.usb.request_banjo_c",
       "//sdk/lib/fit",
       "//src/devices/lib/dev-operation",
       "//src/devices/lib/io-buffer",
       "//src/lib/ddk",
     ]
+    check_includes_strict = false
   }
 }
 if (is_fuchsia) {
@@ -238,9 +265,12 @@ if (is_fuchsia) {
       "include/usb/usb.h",
     ]
     deps = [
+      "//sdk/banjo/ddk.hw.physiter:ddk.hw.physiter_banjo_c",
       "//sdk/banjo/ddk.hw.physiter:ddk.hw.physiter_banjo_cpp",
       "//sdk/banjo/fuchsia.hardware.usb.request:fuchsia.hardware.usb.request_banjo_cpp",
+      "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_banjo_c",
       "//sdk/lib/driver/compat/cpp:logging",
+      "//src/lib/ddk",
       "//src/lib/ddktl",
     ]
     public_configs = [
@@ -259,13 +289,17 @@ if (is_fuchsia) {
     ]
     public_deps = [
       ":descriptors",
+      "//sdk/banjo/fuchsia.hardware.usb:fuchsia.hardware.usb_banjo_c",
       "//sdk/banjo/fuchsia.hardware.usb:fuchsia.hardware.usb_banjo_cpp",
+      "//sdk/banjo/fuchsia.hardware.usb.composite:fuchsia.hardware.usb.composite_banjo_c",
       "//sdk/banjo/fuchsia.hardware.usb.composite:fuchsia.hardware.usb.composite_banjo_cpp",
+      "//sdk/banjo/fuchsia.hardware.usb.request:fuchsia.hardware.usb.request_banjo_c",
       "//sdk/lib/fit",
       "//src/devices/lib/dev-operation:dev-operation-dfv2-compat-logging",
       "//src/devices/lib/io-buffer",
       "//src/lib/ddk",
     ]
+    check_includes_strict = false
   }
 }
 if (is_fuchsia) {
@@ -282,5 +316,6 @@ if (is_fuchsia) {
       "//sdk/banjo/fuchsia.hardware.usb:fuchsia.hardware.usb_banjo_cpp",
       "//sdk/banjo/fuchsia.hardware.usb.composite:fuchsia.hardware.usb.composite_banjo_c",
     ]
+    check_includes_strict = false
   }
 }

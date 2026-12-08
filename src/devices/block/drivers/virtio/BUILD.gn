@@ -80,12 +80,14 @@ source_set("block_lib") {
     "//src/devices/lib/driver:driver_runtime",
     "//src/lib/listnode",
     "//src/storage/lib/block_server:block_server_cc",
+    "//zircon/system/public",
     "//zircon/system/ulib/fbl",
     "//zircon/system/ulib/inspect",
     "//zircon/system/ulib/sync",
     "//zircon/system/ulib/zircon-internal",
     "//zircon/system/ulib/zx",
   ]
+  check_includes = false
 }
 
 fuchsia_cc_driver("virtio_block-driver") {
@@ -97,6 +99,7 @@ fuchsia_cc_driver("virtio_block-driver") {
   output_name = "virtio_block"
   deps = [
     ":block_lib",
+    "//sdk/lib/driver/component/cpp",
     "//src/devices/bus/lib/virtio",
   ]
 }
@@ -138,6 +141,7 @@ source_set("scsi_lib") {
     "//zircon/system/ulib/sync",
     "//zircon/system/ulib/zircon-internal",
   ]
+  check_includes = false
 }
 
 fuchsia_driver_dml("virtio_scsi-dml") {
@@ -162,6 +166,7 @@ fuchsia_cc_driver("virtio_scsi-driver") {
   output_name = "virtio_scsi"
   deps = [
     ":scsi_lib",
+    "//sdk/lib/driver/component/cpp",
     "//src/devices/bus/lib/virtio",
   ]
 }

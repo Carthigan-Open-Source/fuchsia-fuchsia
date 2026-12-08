@@ -15,6 +15,7 @@ test("usb-virtual-bus-test-bin") {
   deps = [
     ":fuchsia.hardware.usb.virtualbustest_cpp",
     "//sdk/fidl/fuchsia.device:fuchsia.device_cpp",
+    "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_cpp",
     "//sdk/fidl/fuchsia.hardware.usb.peripheral:fuchsia.hardware.usb.peripheral_cpp",
     "//sdk/fidl/fuchsia.hardware.usb.virtual.bus:fuchsia.hardware.usb.virtual.bus_cpp",
     "//sdk/lib/component/incoming/cpp",
@@ -23,6 +24,8 @@ test("usb-virtual-bus-test-bin") {
     "//src/devices/usb/lib/usb:usb-dfv2-compat-logging",
     "//src/devices/usb/testing/usb-virtual-bus-launcher:usb-virtual-bus-launcher-dfv2-compat-logging",
     "//src/lib/fxl/test:gtest_main",
+    "//src/zircon/lib/zircon",
+    "//zircon/system/ulib/fbl",
     "//zircon/system/ulib/zx",
   ]
 }
@@ -55,12 +58,16 @@ fuchsia_unittest_package("usb-virtual-bus-fidl-test") {
 }
 
 test("usb-virtual-bus-unit-test-bin") {
+  # Transitively #includes headers from visibility-restricted target
+  # //sdk/banjo/fuchsia.hardware.usb.bus:fuchsia.hardware.usb.bus_banjo_cpp.
+  check_includes = false
   sources = [ "usb-virtual-bus-unit-test.cc" ]
   output_name = "usb-virtual-bus-unit-test"
   deps = [
     "..:common",
     "//sdk/lib/driver/testing/cpp",
     "//src/lib/fxl/test:gtest_main",
+    "//zircon/system/ulib/sync",
   ]
 }
 

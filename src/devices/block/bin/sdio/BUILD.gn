@@ -49,7 +49,9 @@ executable("sdio") {
     "//sdk/fidl/fuchsia.hardware.sdio:fuchsia.hardware.sdio_cpp",
     "//sdk/lib/component/incoming/cpp",
     "//zircon/system/ulib/fzl",
+    "//zircon/system/ulib/zx",
   ]
+  public = []
 }
 
 cc_test_executable("sdio-test-bin") {
@@ -68,6 +70,7 @@ cc_test_executable("sdio-test-bin") {
   ]
   testonly = true
   emit_tool_path = false
+  public = []
 }
 
 fuchsia_unittest_package("sdio-test") {

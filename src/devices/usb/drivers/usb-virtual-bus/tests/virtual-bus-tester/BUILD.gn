@@ -31,6 +31,7 @@ source_set("virtual-bus-tester-common") {
     "//sdk/lib/driver/logging/cpp",
     "//src/devices/usb/lib/usb:usb-dfv2-compat-logging",
   ]
+  deps = [ "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_cpp" ]
 }
 
 fuchsia_structured_config_cpp_elf_lib("virtual-bus-tester-config") {

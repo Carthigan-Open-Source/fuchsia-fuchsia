@@ -24,6 +24,7 @@ fx_cc_binary(
         "//sdk/lib/fdio",
         "//sdk/lib/fdio-caller",
         "//src/storage/lib/block_client/cpp",
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
         "//zircon/system/ulib/fbl",
         "//zircon/system/ulib/fzl",
         "//zircon/system/ulib/pretty",

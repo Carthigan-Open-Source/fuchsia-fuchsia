@@ -38,10 +38,11 @@ source_set("aml-sdmmc-driver-source") {
   ]
   deps = [
     "//sdk/lib/driver/logging/cpp",
-    "//sdk/lib/driver/power/cpp",
     "//src/devices/block/lib/sdmmc",
     "//src/lib/ddk:ddk_metadata",
     "//zircon/system/ulib/ddk-platform-defs",
+    "//zircon/system/ulib/fbl",
+    "//zircon/system/ulib/fzl",
     "//zircon/system/ulib/sync",
   ]
   public_deps = [
@@ -60,23 +61,33 @@ source_set("aml-sdmmc-driver-source") {
     "//sdk/lib/driver/metadata/cpp",
     "//sdk/lib/driver/mmio/cpp",
     "//sdk/lib/driver/platform-device/cpp",
+    "//sdk/lib/driver/power/cpp",
     "//sdk/lib/inspect/component/cpp",
     "//sdk/lib/memory_barriers",
     "//src/devices/lib/amlogic",
     "//src/devices/lib/dma-buffer",
     "//src/lib/vmo_store",
+    "//zircon/system/public",
     "//zircon/system/ulib/hwreg",
     "//zircon/system/ulib/inspect",
     "//zircon/system/ulib/trace",
     "//zircon/system/ulib/zircon-internal",
     "//zircon/system/ulib/zx",
   ]
+
+  # Allow dependents to #include transitive public_deps headers without
+  # declaring direct dependencies on them.
+  # TODO(https://fxbug.dev/573092893): Remove check_includes_strict = false.
+  check_includes_strict = false
 }
 
 fuchsia_cc_driver("aml-sdmmc-driver") {
   output_name = "aml-sdmmc"
   sources = [ "aml-sdmmc-with-banjo-export.cc" ]
-  deps = [ ":aml-sdmmc-driver-source" ]
+  deps = [
+    ":aml-sdmmc-driver-source",
+    "//sdk/lib/driver/component/cpp",
+  ]
 }
 
 fuchsia_driver_component("aml-sdmmc") {
@@ -102,20 +113,28 @@ test("aml-sdmmc-test-bin") {
   sources = [ "aml-sdmmc-with-banjo-test.cc" ]
   deps = [
     ":aml-sdmmc-driver-source",
+    "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_cpp",
     "//sdk/fidl/fuchsia.hardware.clock:fuchsia.hardware.clock_cpp",
     "//sdk/fidl/fuchsia.hardware.platform.device:fuchsia.hardware.platform.device_cpp",
     "//sdk/fidl/fuchsia.hardware.power:fuchsia.hardware.power_cpp",
     "//sdk/fidl/fuchsia.power.broker:fuchsia.power.broker_cpp",
     "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_cpp",
+    "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_cpp_testing",
     "//sdk/lib/async_patterns/testing/cpp",
+    "//sdk/lib/driver/component/cpp",
     "//sdk/lib/driver/fake-bti/cpp",
     "//sdk/lib/driver/fake-clock/cpp",
     "//sdk/lib/driver/fake-platform-device/cpp",
+    "//sdk/lib/driver/mmio/cpp",
     "//sdk/lib/driver/mmio/testing/cpp",
     "//sdk/lib/driver/power/cpp/testing",
     "//sdk/lib/driver/testing/cpp",
     "//sdk/lib/inspect/testing/cpp:zxtest",
     "//src/devices/block/lib/sdio",
+    "//src/devices/block/lib/sdmmc:sdmmc_headers",
+    "//src/devices/lib/amlogic",
+    "//zircon/system/public",
+    "//zircon/system/ulib/fzl",
     "//zircon/system/ulib/mmio-ptr",
     "//zircon/system/ulib/zxtest",
   ]

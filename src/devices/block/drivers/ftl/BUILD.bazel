@@ -46,6 +46,7 @@ fx_cc_library(
     copts = ["-Wno-conversion"],
     visibility = ["//src/devices/block/drivers/ftl:__subpackages__"],
     deps = [
+        "//sdk/banjo/fuchsia.hardware.nand:fuchsia.hardware.nand_banjo_c",
         "//sdk/banjo/fuchsia.hardware.nand:fuchsia.hardware.nand_banjo_cpp",
         "//sdk/fidl/fuchsia.driver.token:fuchsia.driver.token_cpp",
         "//sdk/fidl/fuchsia.hardware.badblock:fuchsia.hardware.badblock_cpp",
@@ -57,8 +58,10 @@ fx_cc_library(
         "//sdk/lib/fdio",
         "//sdk/lib/fit-promise",
         "//sdk/lib/zbi-format",
+        "//src/lib/ddk",
         "//src/storage/lib/block_server:block_server_cc",
         "//src/storage/lib/ftl",
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
         "//zircon/system/ulib/fbl",
         "//zircon/system/ulib/fzl",
         "//zircon/system/ulib/inspect",

@@ -29,6 +29,8 @@ fx_cc_binary(
         "//src/storage/gpt",
         "//src/storage/lib/block_client/cpp",
         "//src/storage/lib/block_client/cpp:remote_rebindable_block_device",
+        "//src/zircon/lib/zircon",
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
         "//zircon/system/ulib/zx",
     ],
 )

@@ -61,6 +61,7 @@ executable("biotime") {
     "//sdk/lib/component/incoming/cpp",
     "//sdk/lib/fit",
     "//src/storage/lib/block_protocol:block_fifo",
+    "//zircon/system/public",
     "//zircon/system/ulib/perftest",
     "//zircon/system/ulib/zircon-internal",
   ]
@@ -72,6 +73,7 @@ cc_test_executable("biotime-test") {
   deps = [
     "//sdk/lib/device-watcher/cpp",
     "//sdk/lib/fdio",
+    "//sdk/lib/fit",
     "//src/storage/lib/block_protocol:block_fifo",
     "//src/storage/lib/ramdevice_client/cpp",
     "//zircon/system/ulib/fbl",

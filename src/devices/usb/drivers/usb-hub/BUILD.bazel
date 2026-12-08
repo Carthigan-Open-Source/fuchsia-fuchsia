@@ -51,6 +51,7 @@ fx_cc_library(
         "//sdk/lib/fit-promise",
         "//src/devices/lib/synchronous-executor",
         "//src/devices/usb/lib/usb",
+        "//src/lib/ddktl",
         "//zircon/system/ulib/fbl",
         "//zircon/system/ulib/inspect",
         "//zircon/system/ulib/sync",
@@ -90,6 +91,7 @@ fx_package(
     visibility = ["//bundles/assembly:__subpackages__"],
 )
 
+# @bazel2gn:raw_attribute:public = []
 fx_cc_test_binary(
     name = "usb-hub-test",
     srcs = [
@@ -99,8 +101,19 @@ fx_cc_test_binary(
     defines = ["UNITTEST"],
     deps = [
         ":usb-hub-common",
+        "//sdk/banjo/fuchsia.hardware.usb.hub:fuchsia.hardware.usb.hub_banjo_c",
+        "//sdk/banjo/fuchsia.hardware.usb.request:fuchsia.hardware.usb.request_banjo_c",
+        "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_cpp",
+        "//sdk/lib/fit",
+        "//sdk/lib/fit-promise",
+        "//sdk/lib/stdcompat",
+        "//src/devices/lib/synchronous-executor",
         "//src/devices/testing/fake-bti",
         "//src/devices/testing/mock-ddk",
+        "//src/devices/usb/lib/usb:descriptors",
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/zx",
         "//zircon/system/ulib/zxtest",
     ],
 )

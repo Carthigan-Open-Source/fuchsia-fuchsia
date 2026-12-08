@@ -67,6 +67,7 @@ fx_cc_library(
         "//sdk/fidl/fuchsia.hardware.usb.endpoint:fuchsia.hardware.usb.endpoint_cpp",
         "//sdk/lib/syslog/cpp",
         "//src/devices/usb/lib/usb:usb-fidl-syslog",
+        "//zircon/system/ulib/zx",
     ],
     alwayslink = True,
 )
@@ -149,7 +150,11 @@ fx_cc_library(
     name = "usb-endpoint-server-sdk",
     srcs = ["usb-endpoint-server-sdk.cc"],
     hdrs = ["include/usb-endpoint/sdk/usb-endpoint-server.h"],
-    implementation_deps = [":vmo-validation"],
+    implementation_deps = [
+        ":vmo-validation",
+        "//sdk/lib/fit",
+        "//src/zircon/lib/zircon",
+    ],
     includes = ["include"],
     public_configs = [":includes"],
     target_compatible_with = ["@platforms//os:fuchsia"],
@@ -160,6 +165,7 @@ fx_cc_library(
     ] + select({
         "//build/bazel/platforms:is_fuchsia_platform": [
             "//sdk/fidl/fuchsia.hardware.usb.endpoint:fuchsia.hardware.usb.endpoint_cpp",
+            "//sdk/lib/async",
         ],
         "//build/bazel/platforms:is_fuchsia_with_sdk_rules": [
             # @bazel2gn:skip

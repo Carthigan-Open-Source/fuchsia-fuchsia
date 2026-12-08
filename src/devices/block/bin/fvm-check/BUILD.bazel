@@ -11,8 +11,11 @@ fx_cc_binary(
     srcs = ["main.cc"],
     visibility = ["//visibility:private"],
     deps = [
+        "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+        "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_cpp",
         "//sdk/lib/fdio-caller",
         "//src/storage/fvm",
+        "//src/zircon/lib/zircon",
         "//zircon/system/ulib/fbl",
     ],
 )

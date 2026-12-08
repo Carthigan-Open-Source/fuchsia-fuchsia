@@ -34,7 +34,9 @@ test("xhci-unittest-bin") {
   ]
   deps = [
     ":test-libs",
+    "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_banjo_c",
     "//sdk/lib/driver/mmio/testing/cpp",
+    "//zircon/system/public",
     "//zircon/system/ulib/mmio-ptr",
   ]
 }
@@ -59,8 +61,13 @@ test("xhci-core-unittest-bin") {
   deps = [
     ":test-libs",
     "//sdk/fidl/fuchsia.hardware.usb:fuchsia.hardware.usb_cpp",
+    "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_cpp",
+    "//sdk/fidl/fuchsia.hardware.usb.endpoint:fuchsia.hardware.usb.endpoint_cpp",
     "//sdk/lib/async:async-cpp",
     "//src/devices/lib/driver:driver_runtime",
+    "//zircon/system/public",
+    "//zircon/system/ulib/sync",
+    "//zircon/system/ulib/sync:sync-cpp",
   ]
   defines = [ "TEST_SKIP_INIT" ]
 }
@@ -82,8 +89,10 @@ test("xhci-event-ring-unittest-bin") {
   ]
   deps = [
     ":test-libs",
+    "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_cpp_testing",
     "//sdk/lib/async:async-cpp",
     "//sdk/lib/async-loop:async-loop-cpp",
+    "//zircon/system/public",
   ]
 }
 
@@ -119,6 +128,8 @@ test("xhci-endpoint-unittest-bin") {
   ]
   deps = [
     ":test-libs",
+    "//sdk/fidl/fuchsia.hardware.usb.endpoint:fuchsia.hardware.usb.endpoint_cpp",
+    "//sdk/fidl/fuchsia.hardware.usb.request:fuchsia.hardware.usb.request_cpp",
     "//sdk/lib/driver/fake-bti/cpp",
   ]
 }

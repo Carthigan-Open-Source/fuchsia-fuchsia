@@ -54,6 +54,7 @@ fx_cc_library(
         "//src/devices/usb/lib/usb:ums",
         "//src/devices/usb/lib/usb:usb-fidl-dfv2-compat-logging",
         "//src/devices/usb/lib/usb-endpoint:usb-endpoint-client-dfv2-compat-logging",
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
         "//zircon/system/ulib/zx",
     ],
     alwayslink = True,
