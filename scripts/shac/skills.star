@@ -85,13 +85,17 @@ def _agent_customizations_lint(ctx):
     if not target_files_map:
         return
 
-    # SHAC's `gitCheckout` backend (`shac check` and `shac check --all`) sets a
-    # non-empty `meta.action` on files modified or deleted in git and `""` on
-    # untouched tracked files. Passing `include_deleted = True` keeps
-    # deletion-only CLs git-backed. On a clean checkout (`HEAD == upstream`)
-    # under `shac check --all`, every tracked file has `meta.action == ""`
-    # (`git_backed == False`), which is distinguished from `specifiedFiles`
-    # (`shac check <file>...`) by `len(affected_all) > _MAX_SPECIFIED_FILES`.
+    # In a git checkout, SHAC sets a non-empty `meta.action` on files modified
+    # relative to upstream and `""` on untouched tracked files (whether returned
+    # by `shac check --all` or passed explicitly via `shac check <file>...`).
+    # Passing `include_deleted = True` reports `meta.action == "D"` for
+    # committed and staged deletions in default diff mode (and unstaged
+    # deletions in diff or `--all` mode); committed/staged deletions are omitted
+    # under `--all` and rejected as missing paths when passed explicitly. On a
+    # clean checkout (`HEAD == upstream`) or committed deletion-only CL under
+    # `shac check --all`, every returned file has `meta.action == ""`
+    # (`git_backed == False`), which is distinguished from explicit unmodified
+    # file arguments by `len(affected_all) > _MAX_SPECIFIED_FILES`.
     affected_all = ctx.scm.affected_files(include_deleted = True)
     git_backed = any([m.action for m in affected_all.values()])
     modified_files = [f for f, meta in target_files_map.items() if meta.action]

@@ -70,10 +70,9 @@ def _third_party_readme_update(ctx):
 
     # Under `shac check --all` (how presubmit runs) every file in the repository
     # is returned, and only the files git reports as modified have a non-empty
-    # `action`. Only those are changes. When shac is given an explicit file
-    # list instead (e.g. `fx lint --files=...`), `action` is never set and the
-    # check does not run, since nothing distinguishes changed files from the
-    # rest; see the note on `action` in cpp.star.
+    # `action`. Only those are changes. Unmodified files passed explicitly
+    # (e.g. `fx lint --files=...` on an untouched file) also have an empty
+    # `action` and are skipped; see the note on `action` in cpp.star.
     modified_files = [path for path, meta in affected_files.items() if meta.action]
     if not modified_files:
         return

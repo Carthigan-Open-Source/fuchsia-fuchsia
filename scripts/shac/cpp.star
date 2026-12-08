@@ -170,21 +170,19 @@ def _clang_tidy(ctx):
         "*.hpp",
     ] + _IGNORED_GLOBS)
 
-    # SHAC's `ctx.scm.affected_files()` populates `meta.action` differently
-    # depending on how SHAC is invoked:
-    # 1. `shac check` (default git diff) or `shac check --all`: SHAC uses its
-    #    `gitCheckout` backend, setting `meta.action` to the git diff-filter
-    #    code (e.g. "M", "A") for modified/added files and `""` for untouched
-    #    files. Filtering to non-empty `meta.action` narrows `--all` runs down
-    #    to only the files actually modified in git.
-    # 2. `shac check <file1> ...` (e.g. `fx lint --files=...`): SHAC uses its
-    #    `specifiedFiles` backend, which does not query git and sets
-    #    `meta.action == ""` on all passed files (even if modified in git).
+    # SHAC's `ctx.scm.affected_files()` sets `meta.action` to the git
+    # diff-filter code (e.g. "M", "A") for files modified/added relative to
+    # upstream (across `shac check`, `shac check --all`, and explicit file
+    # arguments) and `""` for untouched files (including unmodified files
+    # under `--all`, unmodified explicit file arguments such as
+    # `fx lint path/to/file.cc`, and non-git checkouts).
     #
     # Therefore, if any file has a non-empty `meta.action`, analyze only those
-    # modified/added files; otherwise fall back to all returned keys (which handles
-    # explicit file arguments, while `_MAX_CLANG_TIDY_FILES` below still skips
-    # `--all` runs when zero C/C++ files were modified in git).
+    # modified/added files (which narrows `--all` runs down to modified files);
+    # otherwise fall back to all returned keys (which handles explicit
+    # unmodified file arguments and non-git checkouts, while
+    # `_MAX_CLANG_TIDY_FILES` below still skips `--all` runs when zero C/C++
+    # files were modified in git).
     cpp_modified = [f for f, m in cpp_affected.items() if m.action]
     header_modified = [f for f, m in header_affected.items() if m.action]
     if cpp_modified or header_modified:
@@ -241,20 +239,41 @@ def _clang_tidy(ctx):
     if res.stderr:
         print(res.stderr.strip())  # allow-print
 
+    # Cache affected line numbers per file to avoid recomputing for multiple
+    # findings in the same file. `meta.affected_lines()` returns only added or
+    # modified lines for default `shac check` and explicit modified files, while
+    # returning all lines for `--all` (preserving `fx lint --all
+    # --only=clang_tidy <file>` for whole-file checks), unmodified explicit
+    # files, untracked explicit files under `--no-untracked`, and non-git
+    # checkouts. File-level findings (no line number) are always emitted.
+    affected_lines_by_file = {}
     for finding in json.decode(res.stdout):
-        if "line" in finding:
+        filepath = finding["filepath"]
+        line = finding.get("line")
+        if line:
+            meta = cpp_affected.get(filepath)
+            if meta == None:
+                meta = header_affected.get(filepath)
+            if meta != None:
+                if filepath not in affected_lines_by_file:
+                    affected_lines_by_file[filepath] = set([
+                        num
+                        for num, _ in meta.affected_lines()
+                    ])
+                if line not in affected_lines_by_file[filepath]:
+                    continue
             ctx.emit.finding(
                 level = "warning",
                 message = finding["message"],
-                filepath = finding["filepath"],
-                line = finding["line"],
-                col = finding["col"],
+                filepath = filepath,
+                line = line,
+                col = finding.get("col"),
             )
         else:
             ctx.emit.finding(
                 level = "warning",
                 message = finding["message"],
-                filepath = finding["filepath"],
+                filepath = filepath,
             )
 
 def register_cpp_checks():

@@ -61,6 +61,12 @@ host_shac_test(
 )
 
 host_shac_test(
+    name = "cpp_test",
+    src = "cpp_test.star",
+    data = ["//scripts/shac:starlark_files"],
+)
+
+host_shac_test(
     name = "dml_test",
     src = "dml_test.star",
     data = ["//scripts/shac:starlark_files"],

@@ -313,8 +313,8 @@ def test_agent_customizations_lint_all_mode_narrowing_and_specified_files():
     asserts.eq(len(res_narrowed.findings), 1)
     asserts.eq(res_narrowed.findings[0].level, "error")
 
-    # 3. `specifiedFiles` mode (`shac check <file>`), where all passed files have
-    # `action == ""`: still runs and reports errors on the explicitly passed file.
+    # 3. Explicit unmodified file (`shac check <file>` on an untouched file),
+    # where `action == ""`: still runs and reports errors on the passed file.
     explicit_findings = [
         {
             "filepath": ".agents/skills/explicit/SKILL.md",
