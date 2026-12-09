@@ -1,0 +1,110 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+# "class Demo" is the base class for all demos that can be run by DemoHarness.
+# Split into a separate source_set so that it can be used in tests that don't
+# use DemoHarness.
+fx_cc_library(
+    name = "demo_base",
+    srcs = ["demo.cc"],
+    hdrs = ["demo.h"],
+    # TODO(https://fxbug.dev/42136089): delete -Wno-conversion and fix compiler warnings.
+    # TODO(https://fxbug.dev/379153784): In GN, -Wno-unused-variable is inherited from
+    # //src/ui/lib/escher:vk_mem_alloc public_configs.
+    copts = [
+        "-Wno-conversion",
+        "-Wno-unused-variable",
+    ],  # @bazel2gn:raw_overwrite:[ "//build/config:Wno-conversion" ]
+    visibility = ["//src/ui/examples/escher/rainfall:__pkg__"],
+    deps = [
+        "//src/ui/lib/escher:escher_with_glslang",
+        "//src/ui/lib/escher/util:tracer",
+    ],
+    alwayslink = True,
+)
+
+# TODO(https://fxbug.dev/570694755): Preserve GN configs += [ ":vulkan_no_nodiscard" ]
+# until bazel2gn maps local_defines to GN defines.
+# @bazel2gn:raw_attribute:configs += [ ":vulkan_no_nodiscard" ]
+fx_cc_library(
+    name = "demo_harness_fuchsia_on_fb",
+    srcs = [
+        "demo_harness_fuchsia.cc",
+        "demo_harness_fuchsia.h",
+    ],
+    # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings
+    copts = ["-Wno-conversion"],
+    implementation_deps = [
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/sys/cpp",
+        "//src/lib/fsl",
+        "//src/lib/vulkan/swapchain:image_pipe_swapchain_fb_layer",
+        "//src/ui/input/lib/hid",
+        "//zircon/system/ulib/trace-provider",
+    ],
+    # TODO(https://fxbug.dev/570694755): bazel2gn does not map local_defines; GN uses
+    # configs += [ ":vulkan_no_nodiscard" ] via raw_attribute above.
+    # @bazel2gn:skip
+    local_defines = ["VULKAN_HPP_NO_NODISCARD_WARNINGS"],
+    # Uses Fuchsia-only deps/headers (//sdk/lib/sys/cpp, //zircon/system/ulib/trace-provider).
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":demo_base",
+        ":headers",
+    ],
+    alwayslink = True,
+)
+
+# TODO(https://fxbug.dev/570694755): Preserve GN configs += [ ":vulkan_no_nodiscard" ]
+# until bazel2gn maps local_defines to GN defines.
+# @bazel2gn:raw_attribute:configs += [ ":vulkan_no_nodiscard" ]
+fx_cc_library(
+    name = "demo_harness_fuchsia_on_scenic",
+    srcs = [
+        "demo_harness_fuchsia.cc",
+        "demo_harness_fuchsia.h",
+    ],
+    # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings
+    copts = ["-Wno-conversion"],
+    defines = ["FUCHSIA_USE_SCENIC"],
+    implementation_deps = [
+        "//sdk/fidl/fuchsia.element:fuchsia.element_cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/sys/cpp",
+        "//sdk/lib/ui/scenic/cpp",
+        "//src/lib/fsl",
+        "//src/lib/vulkan/swapchain:image_pipe_swapchain_layer",
+        "//src/ui/input/lib/hid",
+        "//zircon/system/ulib/trace-provider",
+    ],
+    # TODO(https://fxbug.dev/570694755): bazel2gn does not map local_defines; GN uses
+    # configs += [ ":vulkan_no_nodiscard" ] via raw_attribute above.
+    # @bazel2gn:skip
+    local_defines = ["VULKAN_HPP_NO_NODISCARD_WARNINGS"],
+    # Uses Fuchsia-only deps/headers (//sdk/lib/sys/cpp, //zircon/system/ulib/trace-provider).
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":demo_base",
+        ":headers",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "headers",
+    hdrs = ["demo_harness.h"],
+    deps = [
+        "//src/ui/lib/escher:escher_with_glslang",
+        "//src/ui/lib/escher:hack_filesystem",
+        "//src/ui/lib/escher/util:tracer",
+    ],
+    alwayslink = True,
+)
