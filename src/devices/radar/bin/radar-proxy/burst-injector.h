@@ -6,6 +6,7 @@
 #define SRC_DEVICES_RADAR_BIN_RADAR_PROXY_BURST_INJECTOR_H_
 
 #include <fidl/fuchsia.hardware.radar/cpp/fidl.h>
+#include <lib/async/cpp/task.h>
 #include <lib/async/dispatcher.h>
 #include <lib/fzl/vmo-mapper.h>
 #include <lib/stdcompat/span.h>
@@ -50,8 +51,9 @@ class BurstInjector : public fidl::Server<FidlRadar::RadarBurstInjector> {
   bool inject_bursts_ = false;
   std::list<MappedInjectorVmo> injector_vmo_queue_;
   fidl::ServerBindingRef<FidlRadar::RadarBurstInjector> server_;
-  bool schedule_next_burst_ = false;
   std::optional<StopBurstInjectionCompleter::Async> stop_burst_injection_completer_;
+  async::TaskClosureMethod<BurstInjector, &BurstInjector::OnBurstInjectionTimerExpire>
+      burst_injection_task_{this};
 };
 
 class BurstInjectorManager {
