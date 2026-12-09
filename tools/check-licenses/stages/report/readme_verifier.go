@@ -34,7 +34,7 @@ func (v *ReadmeVerifier) Run(ctx context.Context, projects []*pipeline.Project, 
 			continue
 		}
 
-		readme.UpdateWithClassifiedFiles(v.FuchsiaDir, proj.RootPath, proj.Readme.UpdatedSegments(), proj.FoundLicenses(), false)
+		readme.UpdateWithClassifiedFilesDryRun(v.FuchsiaDir, proj.RootPath, proj.Readme.UpdatedSegments(), proj.FoundLicenses(), false)
 		newFormatted := readme.Format(proj.Readme.UpdatedSegments())
 
 		rawBytes, err := os.ReadFile(proj.Readme.Path)
@@ -47,7 +47,7 @@ func (v *ReadmeVerifier) Run(ctx context.Context, projects []*pipeline.Project, 
 				CheckName: validate.CheckReadmeNeedsUpdate,
 				Project:   proj.RootPath,
 				FilePath:  proj.Readme.Path,
-				Issue:     "README.fuchsia is out of date. Run 'fx check-licenses fix' or 'fx check-licenses update' to update it.",
+				Issue:     "README.fuchsia is out of date. Run 'fx check-licenses fix' or 'fx check-licenses project update' to update it.",
 			})
 		}
 	}

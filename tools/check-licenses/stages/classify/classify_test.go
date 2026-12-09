@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"go.fuchsia.dev/fuchsia/tools/check-licenses/metrics"
 	"go.fuchsia.dev/fuchsia/tools/check-licenses/pipeline"
 )
 
@@ -348,4 +349,70 @@ func splitLinesForTest(b []byte) [][]byte {
 	}
 	lines = append(lines, b[start:])
 	return lines
+}
+
+func TestClassifier_IncrementsFilesProcessedMetric(t *testing.T) {
+	tempDir := t.TempDir()
+	patternDir := filepath.Join(tempDir, "Permissive", "MIT")
+	if err := os.MkdirAll(patternDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(patternDir, "mit.txt"), []byte("Permission is hereby granted"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	classifiedPath := filepath.Join(tempDir, "ok.cmetric")
+	skippedExtPath := filepath.Join(tempDir, "skip.xmetric")
+	skippedNonLicPath := filepath.Join(tempDir, "nonlic.nmetric")
+	for _, p := range []string{classifiedPath, skippedExtPath, skippedNonLicPath} {
+		if err := os.WriteFile(p, []byte("plain content"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	c, err := NewClassifier(Config{
+		Threshold:        0.8,
+		TargetExtensions: map[string]bool{".cmetric": true},
+		PatternDirs:      []string{tempDir},
+	})
+	if err != nil {
+		t.Fatalf("NewClassifier failed: %v", err)
+	}
+
+	in := make(chan pipeline.FilteredProject, 1)
+	in <- pipeline.FilteredProject{
+		Project: pipeline.Project{
+			RootPath: tempDir,
+			Files: []pipeline.FileInfo{
+				{Path: classifiedPath},
+				{Path: skippedExtPath},
+				{Path: skippedNonLicPath, IsNonLicense: true},
+			},
+		},
+	}
+	close(in)
+
+	out, err := c.Run(context.Background(), in)
+	if err != nil {
+		t.Fatalf("classifier.Run failed: %v", err)
+	}
+	for range out {
+	}
+
+	for _, tc := range []struct {
+		ext    string
+		status string
+	}{
+		{".cmetric", "classified"},
+		{".xmetric", "skipped_extension"},
+		{".nmetric", "skipped_non_license"},
+	} {
+		got, err := metrics.FilesProcessed.GetCount(tc.ext, tc.status)
+		if err != nil {
+			t.Fatalf("GetCount(%q, %q) error: %v", tc.ext, tc.status, err)
+		}
+		if got != 1 {
+			t.Errorf("FilesProcessed(%q, %q) = %d, want 1", tc.ext, tc.status, got)
+		}
+	}
 }

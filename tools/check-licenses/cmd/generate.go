@@ -8,7 +8,6 @@ import (
 	"context"
 	"flag"
 	"fmt"
-	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -171,32 +170,10 @@ func (p *GenerateCommand) executeImpl(ctx context.Context, f *flag.FlagSet) erro
 }
 
 func (p *GenerateCommand) setupLogging() error {
-	logTargets := []io.Writer{}
-
-	if p.logLevel == 1 || p.logLevel == 2 {
-		if p.outDir != "" {
-			if _, err := os.Stat(p.outDir); os.IsNotExist(err) {
-				if err := os.MkdirAll(p.outDir, 0755); err != nil {
-					return fmt.Errorf("failed to create out directory [%v]: %w", p.outDir, err)
-				}
-			}
-			logfilePath := filepath.Join(p.outDir, "logs")
-			f, err := os.OpenFile(logfilePath, os.O_RDWR|os.O_CREATE|os.O_APPEND, 0666)
-			if err != nil {
-				return fmt.Errorf("failed to create log file [%v]: %w", logfilePath, err)
-			}
-			logTargets = append(logTargets, f)
-		}
+	w, err := getLogWriters(p.logLevel, p.outDir)
+	if err != nil {
+		return err
 	}
-
-	switch p.logLevel {
-	case 0:
-		logTargets = append(logTargets, io.Discard)
-	case 2:
-		logTargets = append(logTargets, os.Stdout)
-	}
-
-	w := io.MultiWriter(logTargets...)
 	log.SetOutput(w)
 	log.SetFlags(0)
 	return nil

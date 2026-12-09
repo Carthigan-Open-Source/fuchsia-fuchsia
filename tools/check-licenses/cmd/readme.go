@@ -32,7 +32,8 @@ func (*ReadmeCommand) Usage() string {
 
   Subcommands:
     format   Formats the README.fuchsia file in-place.
-    check    Checks if the README.fuchsia file is valid and formatted.
+    check    Checks if the README.fuchsia file is valid.
+    list     Lists discovered README.fuchsia files.
 `
 }
 

@@ -94,7 +94,12 @@ func (m *MetricsRenderer) Run(ctx context.Context, projects []*pipeline.Project,
 
 	var validationErrors int64 = 0
 	var allowlistHits int64 = 0
+	seenChecks := make(map[string]bool)
 	for _, e := range errors {
+		if seenChecks[e.CheckName] {
+			continue
+		}
+		seenChecks[e.CheckName] = true
 		vErr, _ := metrics.ValidationErrors.GetCount(e.CheckName)
 		validationErrors += vErr
 		aHits, _ := metrics.AllowlistHits.GetCount(e.CheckName)

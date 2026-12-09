@@ -589,3 +589,15 @@ func TestValidator_UnclassifiedRequiresApproval(t *testing.T) {
 		t.Errorf("Expected error issue to mention 'Misc (Unclassified)', got: %s", errors[0].Issue)
 	}
 }
+
+func TestAddCopyrightToBytes_AssemblyExtensions(t *testing.T) {
+	for _, filename := range []string{"boot.S", "boot.s"} {
+		out, err := AddCopyrightToBytes(filename, []byte(".globl _start\n"))
+		if err != nil {
+			t.Fatalf("AddCopyrightToBytes(%q) returned unexpected error: %v", filename, err)
+		}
+		if !strings.HasPrefix(string(out), "// Copyright ") {
+			t.Errorf("AddCopyrightToBytes(%q) = %q, want '// Copyright ' prefix", filename, string(out))
+		}
+	}
+}

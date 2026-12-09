@@ -230,6 +230,7 @@ host_go_test(
     target_compatible_with = HOST_OS_CONSTRAINTS,
     deps = [
         ":pipeline",
+        "//tools/check-licenses/metrics",
         "//tools/readme_fuchsia:readme_fuchsia_lib",
     ],
 )
@@ -302,6 +303,7 @@ host_go_test(
     target_compatible_with = HOST_OS_CONSTRAINTS,
     deps = [
         ":pipeline",
+        "//tools/check-licenses/metrics",
     ],
 )
 

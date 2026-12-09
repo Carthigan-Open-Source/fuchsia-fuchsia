@@ -103,3 +103,42 @@ func TestReadmeVerifier_OutOfDate(t *testing.T) {
 		t.Errorf("Expected error for out-of-date README.fuchsia, got nil")
 	}
 }
+
+func TestReadmeVerifier_DoesNotWriteNoticeFile(t *testing.T) {
+	tempDir := t.TempDir()
+	readmePath := filepath.Join(tempDir, "README.fuchsia")
+	if err := os.WriteFile(readmePath, []byte("Name: foo\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	orig := &readme_fuchsia.Readme{Name: "foo"}
+	clone := *orig
+	proj := &pipeline.Project{
+		RootPath: tempDir,
+		Readme: &pipeline.ReadmeFile{
+			Path: readmePath,
+			Segments: []*pipeline.ReadmeSegment{
+				{Original: orig, Updated: &clone},
+			},
+		},
+		ClassifiedFiles: []pipeline.ClassifiedFile{
+			{
+				Path:          filepath.Join(tempDir, "foo.cc"),
+				ProjectRoot:   tempDir,
+				IsLicenseFile: false,
+				Matches: []pipeline.LicenseMatch{
+					{SPDXID: "MIT", MatchType: "Permissive", Text: []byte("MIT source header")},
+				},
+			},
+		},
+	}
+
+	verifier := NewReadmeVerifier(tempDir)
+	if err := verifier.Run(context.Background(), []*pipeline.Project{proj}, nil); err == nil {
+		t.Fatalf("Expected out-of-date error, got nil")
+	}
+	noticePath := filepath.Join(tempDir, "NOTICE.fuchsia")
+	if _, err := os.Stat(noticePath); !os.IsNotExist(err) {
+		t.Errorf("Expected ReadmeVerifier to run dry-run without writing %s", noticePath)
+	}
+}

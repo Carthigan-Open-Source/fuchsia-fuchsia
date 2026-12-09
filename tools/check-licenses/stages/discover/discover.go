@@ -112,7 +112,7 @@ func (c *Crawler) Run(ctx context.Context, rootDirs []string) (<-chan pipeline.R
 				}
 
 				if !d.IsDir() {
-					metrics.FilesProcessed.Inc("discovered")
+					metrics.FilesProcessed.Inc(filepath.Ext(path), "discovered")
 				}
 
 				// Emit the path
