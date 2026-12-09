@@ -947,6 +947,7 @@ async fn notify_when_disconnect_detected(
         common_options,
         options,
         types::DisconnectReason::DisconnectDetectedFromSme,
+        Some(fidl_info.disconnect_source),
     )
     .await
 }
@@ -1010,7 +1011,13 @@ async fn notify_on_manual_disconnect_request_received(
         ),
     };
     log_disconnect_to_telemetry(common_options, options, fidl_info, false).await;
-    log_disconnect_to_config_manager(common_options, options, reason).await
+    log_disconnect_to_config_manager(
+        common_options,
+        options,
+        reason,
+        Some(fidl_info.disconnect_source),
+    )
+    .await
 }
 
 async fn notify_on_manual_connect_request_received(
@@ -1025,7 +1032,13 @@ async fn notify_on_manual_connect_request_received(
         ),
     };
     log_disconnect_to_telemetry(common_options, options, fidl_info, false).await;
-    log_disconnect_to_config_manager(common_options, options, reason).await
+    log_disconnect_to_config_manager(
+        common_options,
+        options,
+        reason,
+        Some(fidl_info.disconnect_source),
+    )
+    .await
 }
 
 /// On a roam success:
@@ -1074,8 +1087,13 @@ async fn handle_roam_result(
     if roam_succeeded {
         // Record BSS disconnect to config manager. We do not report a disconnect to
         // telemetry, since we are still connected to the same ESS.
-        log_disconnect_to_config_manager(common_options, options, types::DisconnectReason::Unknown)
-            .await;
+        log_disconnect_to_config_manager(
+            common_options,
+            options,
+            types::DisconnectReason::Unknown,
+            None,
+        )
+        .await;
         // Update internals of connected state to proceed with connection.
         update_internal_state_on_roam_success(common_options, options, result)?;
         info!("Roam succeeded!");
@@ -1102,8 +1120,13 @@ async fn handle_roam_result(
         };
         // Record a disconnect to both config manager and telemetry.
         log_disconnect_to_telemetry(common_options, options, sme_disconnect_info, true).await;
-        log_disconnect_to_config_manager(common_options, options, types::DisconnectReason::Unknown)
-            .await;
+        log_disconnect_to_config_manager(
+            common_options,
+            options,
+            types::DisconnectReason::Unknown,
+            Some(sme_disconnect_info.disconnect_source),
+        )
+        .await;
         info!("Roam attempt failed, original association not maintained, disconnecting");
     }
     notify_on_roam_result(common_options, options, result, *original_ap_state, pending_roam).await;
@@ -1180,8 +1203,13 @@ async fn notify_on_roam_error_and_exit(
         ),
     };
     log_disconnect_to_telemetry(common_options, options, fidl_info, false).await;
-    log_disconnect_to_config_manager(common_options, options, types::DisconnectReason::Unknown)
-        .await;
+    log_disconnect_to_config_manager(
+        common_options,
+        options,
+        types::DisconnectReason::Unknown,
+        Some(fidl_info.disconnect_source),
+    )
+    .await;
 
     // Clear the network from the updates stream, since this state machine will exit.
     let networks = Some(ClientNetworkState {
@@ -1217,6 +1245,7 @@ async fn log_disconnect_to_config_manager(
     common_options: &CommonStateOptions,
     options: &ConnectedOptions,
     reason: types::DisconnectReason,
+    disconnect_source: Option<fidl_sme::DisconnectSource>,
 ) {
     let curr_time = fasync::MonotonicInstant::now();
     let uptime = curr_time - options.bss_connect_start_time;
@@ -1225,6 +1254,7 @@ async fn log_disconnect_to_config_manager(
         curr_time,
         uptime,
         reason,
+        disconnect_source,
         options.ap_state.tracked.signal,
         // TODO: record average phy rate over connection once available
         0,
@@ -1728,6 +1758,7 @@ mod tests {
                 disconnect_time: fasync::MonotonicInstant::now(),
                 connection_uptime: zx::MonotonicDuration::from_minutes(0),
                 disconnect_reason: types::DisconnectReason::DisconnectDetectedFromSme,
+                disconnect_source: Some(fidl_disconnect_info.disconnect_source),
                 signal_at_disconnect: types::Signal {
                     rssi_dbm: bss_description.rssi_dbm,
                     snr_db: bss_description.snr_db,
@@ -2323,6 +2354,9 @@ mod tests {
                 disconnect_time,
                 connection_uptime: zx::MonotonicDuration::from_hours(12),
                 disconnect_reason: types::DisconnectReason::FidlStopClientConnectionsRequest,
+                disconnect_source: Some(fidl_sme::DisconnectSource::User(
+                    fidl_sme::UserDisconnectReason::FidlStopClientConnectionsRequest,
+                )),
                 signal_at_disconnect: types::Signal {
                     rssi_dbm: bss_description.rssi_dbm,
                     snr_db: bss_description.snr_db,
@@ -2406,6 +2440,7 @@ mod tests {
                 disconnect_time,
                 connection_uptime: zx::MonotonicDuration::from_hours(12),
                 disconnect_reason: types::DisconnectReason::DisconnectDetectedFromSme,
+                disconnect_source: Some(fidl_disconnect_info.disconnect_source),
                 signal_at_disconnect: types::Signal {
                     rssi_dbm: bss_description.rssi_dbm,
                     snr_db: bss_description.snr_db,
@@ -2600,8 +2635,9 @@ mod tests {
         let disconnect_time = fasync::MonotonicInstant::after(zx::MonotonicDuration::from_hours(5));
         exec.set_fake_time(disconnect_time);
         let is_sme_reconnecting = false;
+        let fidl_disconnect_info = generate_disconnect_info(is_sme_reconnecting);
         connect_txn_handle
-            .send_on_disconnect(&generate_disconnect_info(is_sme_reconnecting), None)
+            .send_on_disconnect(&fidl_disconnect_info, None)
             .expect("failed to send disconnection event");
         assert_matches!(exec.run_until_stalled(&mut state_fut), Poll::Pending);
 
@@ -2620,6 +2656,7 @@ mod tests {
                 disconnect_time,
                 connection_uptime: zx::MonotonicDuration::from_hours(5),
                 disconnect_reason: types::DisconnectReason::DisconnectDetectedFromSme,
+                disconnect_source: Some(fidl_disconnect_info.disconnect_source),
                 signal_at_disconnect: types::Signal {
                     rssi_dbm: bss_description.rssi_dbm,
                     snr_db: bss_description.snr_db,
@@ -2866,6 +2903,9 @@ mod tests {
                 disconnect_time,
                 connection_uptime: zx::MonotonicDuration::from_hours(12),
                 disconnect_reason: types::DisconnectReason::ProactiveNetworkSwitch,
+                disconnect_source: Some(fidl_sme::DisconnectSource::User(
+                    fidl_sme::UserDisconnectReason::ProactiveNetworkSwitch,
+                )),
                 signal_at_disconnect: types::Signal {
                     rssi_dbm: first_bss_desc.rssi_dbm,
                     snr_db: first_bss_desc.snr_db,

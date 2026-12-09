@@ -14,6 +14,8 @@ use crate::telemetry::{self, TelemetryEvent, TelemetrySender};
 use anyhow::format_err;
 use async_trait::async_trait;
 use fidl_fuchsia_wlan_common as fidl_common;
+use fidl_fuchsia_wlan_ieee80211 as fidl_ieee80211;
+use fidl_fuchsia_wlan_sme as fidl_sme;
 use fuchsia_async as fasync;
 use fuchsia_inspect::Node as InspectNode;
 use fuchsia_inspect_contrib::inspect_insert;
@@ -43,6 +45,9 @@ const RECENT_DISCONNECT_WINDOW: zx::MonotonicDuration =
     zx::MonotonicDuration::from_seconds(60 * 15);
 const RECENT_FAILURE_WINDOW: zx::MonotonicDuration = zx::MonotonicDuration::from_seconds(60 * 5);
 const SHORT_CONNECT_DURATION: zx::MonotonicDuration = zx::MonotonicDuration::from_seconds(7 * 60);
+/// Longer than the other windows because the driver waits at least 30 minutes before it repeats a
+/// deauth on the same BSS.
+const RECENT_DRIVER_DEAUTH_WINDOW: zx::MonotonicDuration = zx::MonotonicDuration::from_hours(2);
 
 #[derive(Clone)]
 pub struct ConnectionSelectionRequester {
@@ -505,6 +510,25 @@ impl types::ScannedCandidate {
             .filter(|d| d.connection_uptime < SHORT_CONNECT_DURATION)
             .count()
     }
+    /// The number of recent connections to this BSS that the driver ended with a deauth for a
+    /// high WME RX error rate.
+    pub fn recent_driver_deauths(&self) -> usize {
+        self.saved_network_info
+            .past_connections
+            .get(&self.bss.bssid)
+            .cloned()
+            .unwrap_or_default()
+            .get_recent(fasync::MonotonicInstant::now() - RECENT_DRIVER_DEAUTH_WINDOW)
+            .iter()
+            .filter(|d| {
+                matches!(
+                    d.disconnect_source,
+                    Some(fidl_sme::DisconnectSource::Mlme(cause))
+                        if cause.reason_code == fidl_ieee80211::ReasonCode::FwHighWmeRxErrRate
+                )
+            })
+            .count()
+    }
 
     pub fn saved_security_type_to_string(&self) -> String {
         match self.network.security_type {
@@ -542,9 +566,10 @@ impl types::ScannedCandidate {
         let rssi = self.bss.signal.rssi_dbm;
         let recent_failure_count = self.recent_failure_count();
         let recent_short_connection_count = self.recent_short_connections();
+        let recent_driver_deauth_count = self.recent_driver_deauths();
 
         format!(
-            "{}({:4}), {}({:6}), {:>4}dBm, channel {:8}, score {:4}{}{}{}{}",
+            "{}({:4}), {}({:6}), {:>4}dBm, channel {:8}, score {:4}{}{}{}{}{}",
             self.network.ssid,
             self.saved_security_type_to_string(),
             self.bss.bssid,
@@ -560,6 +585,11 @@ impl types::ScannedCandidate {
             },
             if recent_short_connection_count > 0 {
                 format!(", {recent_short_connection_count} recent short disconnects")
+            } else {
+                "".to_string()
+            },
+            if recent_driver_deauth_count > 0 {
+                format!(", {recent_driver_deauth_count} recent driver deauths")
             } else {
                 "".to_string()
             },

@@ -303,6 +303,7 @@ pub fn random_connection_data() -> PastConnectionData {
         disconnect_time,
         uptime,
         client_types::DisconnectReason::DisconnectDetectedFromSme,
+        None,
         client_types::Signal {
             rssi_dbm: rng.random_range(-90..-20),
             snr_db: rng.random_range(10..50),
