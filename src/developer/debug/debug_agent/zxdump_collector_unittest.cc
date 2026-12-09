@@ -673,6 +673,24 @@ TEST(ZxdumpCollector, DumpsModifiedPagerBackedClones) {
                                          normal));
 }
 
+TEST(ZxdumpCollector, IdentifiesRelroMappings) {
+  auto make_ro = [](const char* name, zx_vm_option_t mmu_flags) {
+    zx_info_maps_t m = {};
+    m.type = ZX_INFO_MAPS_TYPE_MAPPING;
+    m.base = kTestUserBase;
+    m.size = 0x2000;
+    m.u.mapping.mmu_flags = mmu_flags;
+    std::strncpy(m.name, name, sizeof(m.name) - 1);
+    return m;
+  };
+
+  EXPECT_TRUE(IsRelroMapping(make_ro("relro:blob-e1e73114", ZX_VM_PERM_READ)));
+  EXPECT_FALSE(
+      IsRelroMapping(make_ro("relro:blob-e1e73114", ZX_VM_PERM_READ | ZX_VM_PERM_EXECUTE)));
+  EXPECT_FALSE(IsRelroMapping(make_ro("relro:blob-e1e73114", 0)));
+  EXPECT_FALSE(IsRelroMapping(make_ro("blob-e1e73114", ZX_VM_PERM_READ)));
+}
+
 TEST(ZxdumpCollector, SharedChildLeavesOutSharedAddressSpace) {
   const AspaceLayout child = {
       .kind = AspaceKind::kSharedChild,

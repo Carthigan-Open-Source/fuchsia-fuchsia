@@ -70,7 +70,12 @@ std::unordered_map<zx_koid_t, uint64_t> ExtractRestrictedStateAddrs(
 uint64_t GetStackPointer(const zx_thread_state_general_regs_t& regs);
 uint64_t GetStackPointer(const zx_restricted_state_t& state);
 
-// Returns whether a core holds the bytes of a writable mapping.
+// Returns whether |mapping| is a relocated read-only (RELRO) segment protected read-only by the
+// dynamic linker after runtime relocations. These hold vtables and cannot be reconstructed from
+// the unrelocated ELF file on disk.
+bool IsRelroMapping(const zx_info_maps_t& mapping);
+
+// Returns whether a core holds the bytes of a writable (or RELRO) mapping.
 // - Sanitizer shadow VMOs ("asan-shadow", "hwasan-shadow") are left out.
 // - A kSharedChild leaves out its shared address space (via IsSharedChildMapping).
 // - A mapping without populated pages has nothing to dump and avoids faulting in pages from a

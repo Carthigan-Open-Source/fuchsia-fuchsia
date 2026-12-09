@@ -114,6 +114,17 @@ uint64_t GetStackPointer(const zx_restricted_state_t& state) {
 #endif
 }
 
+bool IsRelroMapping(const zx_info_maps_t& mapping) {
+  if (mapping.type != ZX_INFO_MAPS_TYPE_MAPPING) {
+    return false;
+  }
+  if ((mapping.u.mapping.mmu_flags & ZX_VM_PERM_READ) == 0 ||
+      (mapping.u.mapping.mmu_flags & ZX_VM_PERM_EXECUTE) != 0) {
+    return false;
+  }
+  const std::string_view name(mapping.name, strnlen(mapping.name, sizeof(mapping.name)));
+  return name.starts_with("relro:");
+}
 namespace {
 
 // Maximum unpopulated byte count (filesz - populated_bytes) allowed for a non-pager-backed sparse
@@ -126,7 +137,6 @@ bool HoldsAnyPointer(const std::set<uint64_t>& pointers, const zx_info_maps_t& m
 }
 
 }  // namespace
-
 bool ShouldDumpWritableMapping(const zx_info_maps_t& mapping, const zx_info_vmo_t& vmo,
                                const AspaceLayout& layout, const ThreadPointers& pointers,
                                std::optional<uint64_t> segment_filesz) {
@@ -249,7 +259,7 @@ void AppendThreadPointers(
 
 // Segment pruning policy using SegmentDisposition::filesz only:
 // - Unreadable mappings (guard pages) are elided.
-// - Writable mappings follow ShouldDumpWritableMapping.
+// - Writable and non-executable RELRO mappings follow ShouldDumpWritableMapping.
 // - Read-only ELF mappings keep their leading pages up to the GNU build ID note.
 // - Other read-only mappings are elided.
 zxdump::SegmentCallback MakeSegmentPruner(zxdump::ProcessDump& dump, uint64_t page_size,
@@ -262,7 +272,7 @@ zxdump::SegmentCallback MakeSegmentPruner(zxdump::ProcessDump& dump, uint64_t pa
       segment.filesz = 0;
       return fit::ok(segment);
     }
-    if ((mapping.u.mapping.mmu_flags & ZX_VM_PERM_WRITE) != 0) {  // NOLINT(bugprone-signed-bitwise)
+    if ((mapping.u.mapping.mmu_flags & ZX_VM_PERM_WRITE) != 0 || IsRelroMapping(mapping)) {
       if (!ShouldDumpWritableMapping(mapping, vmo, layout, pointers, segment.filesz)) {
         segment.filesz = 0;
       }
