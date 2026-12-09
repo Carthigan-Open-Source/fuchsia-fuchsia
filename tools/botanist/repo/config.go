@@ -14,8 +14,6 @@ import (
 	"regexp"
 	"strings"
 
-	tuf_data "github.com/theupdateframework/go-tuf/data"
-
 	"go.fuchsia.dev/fuchsia/src/sys/pkg/lib/repo"
 )
 
@@ -68,9 +66,9 @@ func (c *ConfigServer) parseConfig(repoUrl string) (repo.Config, error) {
 		StorageType: c.storageType,
 	}
 
-	root, err := func() (tuf_data.Root, error) {
-		var signed tuf_data.Signed
-		var root tuf_data.Root
+	root, err := func() (repo.Root, error) {
+		var signed repo.Signed
+		var root repo.Root
 		if err := json.Unmarshal(c.rootKeyFetcher(), &signed); err != nil {
 			return root, err
 		}

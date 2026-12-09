@@ -8,43 +8,42 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
-	"os"
-	"path/filepath"
 	"testing"
-
-	tuf_data "github.com/theupdateframework/go-tuf/data"
 
 	repo_structs "go.fuchsia.dev/fuchsia/src/sys/pkg/lib/repo"
 )
 
 func TestConfigV2(t *testing.T) {
-	repoDir := t.TempDir()
-
-	repository, err := New(repoDir, t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if err := repository.Init(); err != nil {
-		t.Fatal(err)
-	}
-
-	if err := repository.AddTargets([]string{}, json.RawMessage{}); err != nil {
-		t.Fatal(err)
-	}
-
-	if err := repository.CommitUpdates(false); err != nil {
-		t.Fatal(err)
-	}
-
-	rootBytes, err := os.ReadFile(filepath.Join(repoDir, "repository", "root.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	rootBytes := []byte(`{
+		"signatures": [],
+		"signed": {
+			"_type": "root",
+			"consistent_snapshot": true,
+			"expires": "2100-01-01T00:00:00Z",
+			"keys": {
+				"01acc7f6ba34c9303a8365c8c6093b3e4433e3a631f8ebaa1a4118467fc6d79a": {
+					"keyid_hash_algorithms": ["sha256"],
+					"keytype": "ed25519",
+					"keyval": {
+						"public": "1d4c564cb8466c49f97f042f5f3f242365ffd4210a9a1a82759d7d58afd66d71"
+					},
+					"scheme": "ed25519"
+				}
+			},
+			"roles": {
+				"root": {
+					"keyids": ["01acc7f6ba34c9303a8365c8c6093b3e4433e3a631f8ebaa1a4118467fc6d79a"],
+					"threshold": 1
+				}
+			},
+			"spec_version": "1.0",
+			"version": 1
+		}
+	}`)
 
 	t.Run("parse config", func(t *testing.T) {
-		var signed tuf_data.Signed
-		var root tuf_data.Root
+		var signed repo_structs.Signed
+		var root repo_structs.Root
 		if err := json.Unmarshal(rootBytes, &signed); err != nil {
 			t.Fatal(err)
 		}
@@ -73,8 +72,8 @@ func TestConfigV2(t *testing.T) {
 	})
 
 	t.Run("parse config with persistency flag set", func(t *testing.T) {
-		var signed tuf_data.Signed
-		var root tuf_data.Root
+		var signed repo_structs.Signed
+		var root repo_structs.Root
 		if err := json.Unmarshal(rootBytes, &signed); err != nil {
 			t.Fatal(err)
 		}
@@ -107,8 +106,8 @@ func TestConfigV2(t *testing.T) {
 	})
 
 	t.Run("parse config errs with underflow root version", func(t *testing.T) {
-		var signed tuf_data.Signed
-		var root tuf_data.Root
+		var signed repo_structs.Signed
+		var root repo_structs.Root
 		if err := json.Unmarshal(rootBytes, &signed); err != nil {
 			t.Fatal(err)
 		}
@@ -117,6 +116,7 @@ func TestConfigV2(t *testing.T) {
 		}
 
 		root.Version = -1
+		var err error
 		signed.Signed, err = json.Marshal(root)
 		if err != nil {
 			t.Fatal(err)
@@ -133,8 +133,8 @@ func TestConfigV2(t *testing.T) {
 	})
 
 	t.Run("parse config errs with overflow root version", func(t *testing.T) {
-		var signed tuf_data.Signed
-		var root tuf_data.Root
+		var signed repo_structs.Signed
+		var root repo_structs.Root
 		if err := json.Unmarshal(rootBytes, &signed); err != nil {
 			t.Fatal(err)
 		}
@@ -143,6 +143,7 @@ func TestConfigV2(t *testing.T) {
 		}
 
 		root.Version = math.MaxUint32 + 1
+		var err error
 		signed.Signed, err = json.Marshal(root)
 		if err != nil {
 			t.Fatal(err)
@@ -159,8 +160,8 @@ func TestConfigV2(t *testing.T) {
 	})
 
 	t.Run("parse config errs with underflow root threshold", func(t *testing.T) {
-		var signed tuf_data.Signed
-		var root tuf_data.Root
+		var signed repo_structs.Signed
+		var root repo_structs.Root
 		if err := json.Unmarshal(rootBytes, &signed); err != nil {
 			t.Fatal(err)
 		}
@@ -169,6 +170,7 @@ func TestConfigV2(t *testing.T) {
 		}
 
 		root.Roles["root"].Threshold = -1
+		var err error
 		signed.Signed, err = json.Marshal(root)
 		if err != nil {
 			t.Fatal(err)
@@ -185,8 +187,8 @@ func TestConfigV2(t *testing.T) {
 	})
 
 	t.Run("parse config errs with overrflow root threshold", func(t *testing.T) {
-		var signed tuf_data.Signed
-		var root tuf_data.Root
+		var signed repo_structs.Signed
+		var root repo_structs.Root
 		if err := json.Unmarshal(rootBytes, &signed); err != nil {
 			t.Fatal(err)
 		}
@@ -195,6 +197,7 @@ func TestConfigV2(t *testing.T) {
 		}
 
 		root.Roles["root"].Threshold = math.MaxUint32 + 1
+		var err error
 		signed.Signed, err = json.Marshal(root)
 		if err != nil {
 			t.Fatal(err)

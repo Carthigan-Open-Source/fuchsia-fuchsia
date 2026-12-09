@@ -252,19 +252,6 @@ github.com/spiffe/go-spiffe/v2/internal/jwtutil
 github.com/spiffe/go-spiffe/v2/internal/pemutil
 github.com/spiffe/go-spiffe/v2/internal/x509util
 github.com/spiffe/go-spiffe/v2/spiffeid
-# github.com/tent/canonical-json-go v0.0.0-20130607151641-96e4ba3a7613
-## explicit
-github.com/tent/canonical-json-go
-# github.com/theupdateframework/go-tuf v0.0.0-20211108161206-fc0190d925a5
-## explicit; go 1.14
-github.com/theupdateframework/go-tuf
-github.com/theupdateframework/go-tuf/data
-github.com/theupdateframework/go-tuf/encrypted
-github.com/theupdateframework/go-tuf/internal/signer
-github.com/theupdateframework/go-tuf/pkg/keys
-github.com/theupdateframework/go-tuf/sign
-github.com/theupdateframework/go-tuf/util
-github.com/theupdateframework/go-tuf/verify
 # go.opentelemetry.io/auto/sdk v1.2.1
 ## explicit; go 1.24.0
 go.opentelemetry.io/auto/sdk
@@ -360,16 +347,12 @@ golang.org/x/crypto/curve25519
 golang.org/x/crypto/hkdf
 golang.org/x/crypto/internal/alias
 golang.org/x/crypto/internal/poly1305
-golang.org/x/crypto/nacl/secretbox
 golang.org/x/crypto/openpgp
 golang.org/x/crypto/openpgp/armor
 golang.org/x/crypto/openpgp/elgamal
 golang.org/x/crypto/openpgp/errors
 golang.org/x/crypto/openpgp/packet
 golang.org/x/crypto/openpgp/s2k
-golang.org/x/crypto/pbkdf2
-golang.org/x/crypto/salsa20/salsa
-golang.org/x/crypto/scrypt
 golang.org/x/crypto/ssh
 golang.org/x/crypto/ssh/internal/bcrypt_pbkdf
 # golang.org/x/exp v0.0.0-20261014143641-f0251eb4aa3e

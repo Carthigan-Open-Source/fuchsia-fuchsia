@@ -25,9 +25,6 @@ go_library(
         "//third_party/golibs/vendor/github.com/kr/pretty",
         "//third_party/golibs/vendor/github.com/pkg/sftp",
         "//third_party/golibs/vendor/github.com/spf13/pflag",
-        "//third_party/golibs/vendor/github.com/theupdateframework/go-tuf",
-        "//third_party/golibs/vendor/github.com/theupdateframework/go-tuf/data",
-        "//third_party/golibs/vendor/github.com/theupdateframework/go-tuf/pkg/keys",
         "//third_party/golibs/vendor/go.starlark.net/syntax",
         "//third_party/golibs/vendor/golang.org/x/crypto/openpgp",
         "//third_party/golibs/vendor/golang.org/x/crypto/ssh",
@@ -124,21 +121,6 @@ alias(
 alias(
     name = "github.com/spf13/pflag",
     actual = "//third_party/golibs/vendor/github.com/spf13/pflag",
-)
-
-alias(
-    name = "github.com/theupdateframework/go-tuf",
-    actual = "//third_party/golibs/vendor/github.com/theupdateframework/go-tuf",
-)
-
-alias(
-    name = "github.com/theupdateframework/go-tuf/data",
-    actual = "//third_party/golibs/vendor/github.com/theupdateframework/go-tuf/data",
-)
-
-alias(
-    name = "github.com/theupdateframework/go-tuf/pkg/keys",
-    actual = "//third_party/golibs/vendor/github.com/theupdateframework/go-tuf/pkg/keys",
 )
 
 alias(

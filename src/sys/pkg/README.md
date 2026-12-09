@@ -43,7 +43,6 @@ For wider system tests, including end-to-end tests of system OTA updates, see `/
 #### Key Dependencies
 
 *   [rust-tuf](https://fuchsia.googlesource.com/third_party/rust-mirrors/rust-tuf/)
-*   [go-tuf](https://fuchsia.googlesource.com/third_party/go-tuf/)
 *   [hyper](https://github.com/hyperium/hyper)
 *   [rustls](https://github.com/ctz/rustls).
 

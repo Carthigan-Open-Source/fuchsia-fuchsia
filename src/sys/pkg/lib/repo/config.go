@@ -8,8 +8,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
-
-	tuf_data "github.com/theupdateframework/go-tuf/data"
 )
 
 // Config is a struct that mirrors an associated FIDL table
@@ -123,7 +121,7 @@ type typeAndValue struct {
 
 func (key *KeyConfig) MarshalJSON() ([]byte, error) {
 	return json.Marshal(&typeAndValue{
-		Type:  tuf_data.KeyTypeEd25519,
+		Type:  KeyTypeEd25519,
 		Value: key.ED25519Key,
 	})
 }
@@ -135,7 +133,7 @@ func (key *KeyConfig) UnmarshalJSON(data []byte) error {
 	}
 
 	switch tv.Type {
-	case tuf_data.KeyTypeEd25519:
+	case KeyTypeEd25519:
 		key.ED25519Key = tv.Value
 		return nil
 	default:
@@ -145,15 +143,15 @@ func (key *KeyConfig) UnmarshalJSON(data []byte) error {
 
 // GetRootKeys returns the list of public key config objects as read from the
 // contents of a repository's root metadata file.
-func GetRootKeys(root *tuf_data.Root) ([]KeyConfig, error) {
+func GetRootKeys(root *Root) ([]KeyConfig, error) {
 	rootKeys := make(map[string]struct{})
 	if role, ok := root.Roles["root"]; ok {
 		for _, id := range role.KeyIDs {
 			if key, ok := root.Keys[id]; ok {
 				switch key.Type {
-				case tuf_data.KeyTypeEd25519:
+				case KeyTypeEd25519:
 					var kv struct {
-						Public tuf_data.HexBytes `json:"public"`
+						Public HexBytes `json:"public"`
 					}
 					if err := json.Unmarshal(key.Value, &kv); err != nil {
 						return nil, fmt.Errorf("failed to unmarshal key: %w", err)
