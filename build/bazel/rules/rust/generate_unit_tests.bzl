@@ -49,8 +49,6 @@ _ALLOWED_PACKAGES = {
     "src/developer/fastboot": True,
     "src/developer/ffx/command": True,
     "src/developer/ffx/command/error": True,
-    "src/developer/ffx/config": True,
-    "src/developer/ffx/config/domain": True,
     "src/developer/ffx/core/macro": True,
     "src/developer/ffx/lib/addr": True,
     "src/developer/ffx/lib/arg_parsing": True,

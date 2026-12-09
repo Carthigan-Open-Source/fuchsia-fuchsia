@@ -44,12 +44,6 @@ group("tests") {
 
 bazel_test_suite("bazel_tests") {
   tests = [ "//src/developer/..." ]
-  exclude_tests = [
-    # TODO(https://fxbug.dev/512640761): These can't find their test data in
-    # Bazel yet.
-    "//src/developer/ffx/config:lib_test",
-    "//src/developer/ffx/config/domain:lib_test",
-  ]
 }
 
 group("e2e_tests") {
