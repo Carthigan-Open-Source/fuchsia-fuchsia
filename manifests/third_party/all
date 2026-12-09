@@ -103,7 +103,7 @@
     <project name="third_party/crashpad"
              path="third_party/crashpad/src"
              remote="https://fuchsia.googlesource.com/third_party/crashpad"
-             revision="4adc4dda10a314a87c5f04dbab0fef45d64121c8"
+             revision="c1273b2807d0e149732e310c28c4fc0e60bd8137"
              gerrithost="https://fuchsia-review.googlesource.com"/>
     <project name="chromium/mini_chromium"
              path="third_party/mini_chromium/src"
