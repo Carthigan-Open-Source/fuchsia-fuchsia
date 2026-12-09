@@ -4481,7 +4481,7 @@ b/345596983 is resolved
 
 **Current value (from the default):** `false`
 
-From //build/rust/build.gni:30
+From //build/rust/build.gni:27
 
 ### icu_copy_icudata_to_root_build_dir
 
@@ -8440,7 +8440,7 @@ means no timeout
 
 **Current value (from the default):** `0`
 
-From //build/rust/build.gni:34
+From //build/rust/build.gni:31
 
 ### rustc_use_response_files
 
@@ -9326,14 +9326,6 @@ From //build/images/args.gni:28
 **Current value (from the default):** `""`
 
 From //build/images/args.gni:29
-
-### verify_depfile
-
-Controls whether the build runs the depfile verifier
-
-**Current value (from the default):** `true`
-
-From //build/rust/build.gni:25
 
 ### vim3_mcu_fan_default_level
 
