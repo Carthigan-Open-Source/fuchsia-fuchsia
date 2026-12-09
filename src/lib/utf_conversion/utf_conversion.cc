@@ -132,20 +132,89 @@ zx_status_t Utf16ToUtf8(const uint16_t* src, size_t src_len, uint8_t* dst, size_
 
 // If there is space to do so, encode the Unicode code point provided as UTF16.
 // No matter what, return the number of 16-bit characters that the encoded code
-// point would take.
+// point would take.  Code points in the supplementary planes are encoded as a
+// surrogate pair, which is only written if there is space for both halves.
 //
 // If the input is an invalid Unicode codepoint, signal this by returning 0.
-// Input length is in bytes.  Output length is in 16-bit units.
+// Output length is in 16-bit units.
 uint32_t EncodeUtf16CodePoint(uint32_t code_point, uint16_t* tgt, size_t tgt_len, size_t offset) {
   if (code_point > kMaxUnicodeCodePoint) {
     return 0;
   }
 
-  // TODO(https://fxbug.dev/592193132): encode code points above U+FFFF as surrogate pairs.
-  if (tgt_len > offset) {
-    tgt[offset] = static_cast<uint16_t>(code_point);
+  if (code_point < kSupplementaryPlaneStart) {
+    if (tgt_len > offset) {
+      tgt[offset] = static_cast<uint16_t>(code_point);
+    }
+    return 1;
   }
-  return 1;
+
+  if ((tgt_len > offset) && ((tgt_len - offset) >= 2)) {
+    const uint32_t offset_code_point = code_point - kSupplementaryPlaneStart;
+    tgt[offset + 0] = static_cast<uint16_t>(0xD800u | (offset_code_point >> 10u));
+    tgt[offset + 1] = static_cast<uint16_t>(0xDC00u | (offset_code_point & 0x3FFu));
+  }
+  return 2;
+}
+
+// Decode a single code point from the UTF8 string |src| starting at |*rd|, and
+// advance |*rd| past the bytes that were consumed.
+//
+// Ill-formed input (stray continuation bytes, overlong encodings, encoded
+// surrogates, code points above U+10FFFF, and truncated sequences) decodes to
+// the Unicode replacement character.  Each maximal subpart of an ill-formed
+// sequence is replaced by a single replacement character, per the Unicode
+// Standard section 3.9 "U+FFFD Substitution of Maximal Subparts".
+uint32_t DecodeUtf8CodePoint(const uint8_t* src, size_t src_len, size_t* rd) {
+  ZX_DEBUG_ASSERT(*rd < src_len);
+  const uint32_t lead = src[(*rd)++];
+  if (lead < 0x80) {
+    return lead;
+  }
+
+  // The valid range for the first continuation byte depends on the lead byte,
+  // which is how overlong encodings, surrogates, and code points above
+  // U+10FFFF are rejected.  Later continuation bytes are always [0x80, 0xBF].
+  size_t continuation_bytes;
+  uint32_t code_point;
+  uint32_t lower = 0x80;
+  uint32_t upper = 0xBF;
+  if ((lead >= 0xC2) && (lead <= 0xDF)) {
+    continuation_bytes = 1;
+    code_point = lead & 0x1Fu;
+  } else if ((lead >= 0xE0) && (lead <= 0xEF)) {
+    continuation_bytes = 2;
+    code_point = lead & 0x0Fu;
+    if (lead == 0xE0) {
+      lower = 0xA0;
+    } else if (lead == 0xED) {
+      upper = 0x9F;
+    }
+  } else if ((lead >= 0xF0) && (lead <= 0xF4)) {
+    continuation_bytes = 3;
+    code_point = lead & 0x07u;
+    if (lead == 0xF0) {
+      lower = 0x90;
+    } else if (lead == 0xF4) {
+      upper = 0x8F;
+    }
+  } else {
+    return kUnicodeReplacementChar;
+  }
+
+  for (size_t i = 0; i < continuation_bytes; ++i) {
+    // Don't consume a byte which doesn't continue this sequence; it will be
+    // decoded on its own next.
+    if ((*rd >= src_len) || (src[*rd] < lower) || (src[*rd] > upper)) {
+      return kUnicodeReplacementChar;
+    }
+    const uint32_t continuation = src[(*rd)++];
+    code_point = (code_point << 6u) | (continuation & 0x3Fu);
+    lower = 0x80;
+    upper = 0xBF;
+  }
+
+  return code_point;
 }
 
 }  // namespace
@@ -203,17 +272,30 @@ zx_status_t utf16_to_utf8(const uint16_t* src, size_t src_len, uint8_t* dst, siz
 }
 
 zx_status_t utf8_to_utf16(const uint8_t* src, size_t src_len, uint16_t* dst, size_t* dst_len) {
-  zx_status_t ret = ZX_OK;
+  // dst_len *must* be provided.
+  if (dst_len == nullptr) {
+    return ZX_ERR_INVALID_ARGS;
+  }
+
+  // dst may only be null if dst_len is zero (eg; a sizing operation)
+  if ((dst == nullptr) && (*dst_len != 0)) {
+    return ZX_ERR_INVALID_ARGS;
+  }
+
+  // handle the special case of an empty source string.
+  if (!src || !src_len) {
+    *dst_len = 0;
+    return ZX_OK;
+  }
+
   size_t rd = 0;
   size_t wr = 0;
 
   while (rd < src_len) {
-    uint32_t code_point = src[rd++];
-
-    // TODO(https://fxbug.dev/592192935): should correctly process multibyte characters here.
+    uint32_t code_point = DecodeUtf8CodePoint(src, src_len, &rd);
     wr += EncodeUtf16CodePoint(code_point, dst, *dst_len, wr);
   }
 
   *dst_len = wr;
-  return ret;
+  return ZX_OK;
 }

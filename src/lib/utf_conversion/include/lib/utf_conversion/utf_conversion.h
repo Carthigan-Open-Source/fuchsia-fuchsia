@@ -75,8 +75,24 @@ zx_status_t utf16_to_utf8(const uint16_t* src, size_t src_len, uint8_t* dst, siz
                           uint32_t flags);
 #endif
 
-// Convert UTF8 to UTF16.  Note that while src_len is in bytes, dst_len is
-// in 16-bit units.
+// Convert UTF8 to UTF16 in host endianness.  Note that while src_len is in
+// bytes, dst_len is in 16-bit units.
+//
+// Code points above U+FFFF are encoded as UTF16 surrogate pairs.  Ill-formed
+// UTF8 is replaced with the Unicode replacement character (U+FFFD), one per
+// maximal subpart of each ill-formed sequence.
+//
+// dst_len is updated to the total number of 16-bit units it would take to hold
+// the UTF16 string, even if there was not enough room in the destination buffer
+// to perform a full conversion.  A surrogate pair is only written if there is
+// room for both halves.  No error is returned if the buffer is not big enough.
+//
+// dst may be NULL only if *dst_len is 0, to query the required length.  Returns
+// ZX_ERR_INVALID_ARGS if dst_len is NULL, or if dst is NULL and *dst_len is
+// non-zero.
+//
+// Note:  Embedded nulls within the source will be processed and encoded.  *No*
+// null termination of the destination buffer will be performed.
 zx_status_t utf8_to_utf16(const uint8_t* src, size_t src_len, uint16_t* dst, size_t* dst_len);
 
 __END_CDECLS

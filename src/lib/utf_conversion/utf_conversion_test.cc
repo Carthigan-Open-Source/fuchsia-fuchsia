@@ -7,6 +7,8 @@
 #include <stdio.h>
 
 #include <iterator>
+#include <string_view>
+#include <vector>
 
 #include <fbl/algorithm.h>
 #include <zxtest/zxtest.h>
@@ -320,16 +322,187 @@ TEST(UTF16To8TestCase, EndiannessAndBom) {
   }
 }
 
+struct Utf8To16Case {
+  std::string_view src;
+  std::vector<uint16_t> expected;
+};
+
+void CheckUtf8To16(const Utf8To16Case& c) {
+  uint16_t actual[16];
+  ASSERT_LE(c.expected.size(), std::size(actual));
+  size_t encoded_len = std::size(actual);
+  ASSERT_OK(utf8_to_utf16(reinterpret_cast<const uint8_t*>(c.src.data()), c.src.size(), actual,
+                          &encoded_len));
+  ASSERT_EQ(c.expected.size(), encoded_len);
+  ASSERT_BYTES_EQ(c.expected.data(), actual, encoded_len * sizeof(uint16_t));
+}
+
+TEST(UTF8To16TestCase, BadArgs) {
+  const uint8_t src = 'a';
+  uint16_t dst = 0xFEFE;
+  size_t dst_len;
+
+  // Bad destination buffer with non-zero destination length.
+  dst_len = 1;
+  ASSERT_EQ(ZX_ERR_INVALID_ARGS, utf8_to_utf16(&src, 1, nullptr, &dst_len));
+  ASSERT_EQ(1, dst_len);
+
+  // Bad dest len pointer.
+  ASSERT_EQ(ZX_ERR_INVALID_ARGS, utf8_to_utf16(&src, 1, &dst, nullptr));
+  ASSERT_EQ(0xFEFE, dst);
+
+  // A null dest buffer is allowed if (and only if) the dst_len is zero.
+  dst_len = 0;
+  ASSERT_OK(utf8_to_utf16(&src, 1, nullptr, &dst_len));
+  ASSERT_EQ(1, dst_len);
+}
+
+TEST(UTF8To16TestCase, EmptySource) {
+  const uint8_t src = 'a';
+  uint16_t dst = 0xFEFE;
+  size_t dst_len;
+
+  // A zero length or null source results in a length of zero and no changes to
+  // the destination buffer.
+  dst_len = 1;
+  ASSERT_OK(utf8_to_utf16(&src, 0, &dst, &dst_len));
+  ASSERT_EQ(0, dst_len);
+  ASSERT_EQ(0xFEFE, dst);
+
+  dst_len = 1;
+  ASSERT_OK(utf8_to_utf16(nullptr, 1, &dst, &dst_len));
+  ASSERT_EQ(0, dst_len);
+  ASSERT_EQ(0xFEFE, dst);
+}
+
 TEST(UTF8To16TestCase, SimpleCodepoints) {
-  // Only one-byte code points are currently handled.
-  constexpr uint8_t kExpected[] = {0x00, 0x01, 0x7f};
-  for (const uint8_t expected : kExpected) {
-    uint16_t actual[16];
-    size_t encoded_len = std::size(actual);
-    ASSERT_OK(utf8_to_utf16(&expected, 1, actual, &encoded_len));
-    ASSERT_EQ(encoded_len, 1);
-    ASSERT_EQ(actual[0], static_cast<uint16_t>(expected));
+  const Utf8To16Case kCases[] = {
+      // One byte.
+      {std::string_view("\x00", 1), {0x0000}},
+      {"\x01", {0x0001}},
+      {"\x7F", {0x007F}},
+      // Two bytes.
+      {"\xC2\x80", {0x0080}},
+      {"\xC2\xA2", {0x00A2}},
+      {"\xDF\xBF", {0x07FF}},
+      // Three bytes.
+      {"\xE0\xA0\x80", {0x0800}},
+      {"\xE2\x82\xAC", {0x20AC}},
+      {"\xED\x9F\xBF", {0xD7FF}},
+      {"\xEE\x80\x80", {0xE000}},
+      {"\xEF\xBF\xBF", {0xFFFF}},
+  };
+  for (const auto& c : kCases) {
+    ASSERT_NO_FATAL_FAILURE(CheckUtf8To16(c));
   }
+}
+
+TEST(UTF8To16TestCase, SurrogatePairs) {
+  const Utf8To16Case kCases[] = {
+      {"\xF0\x90\x80\x80", {0xD800, 0xDC00}},  // U+10000
+      {"\xF0\x9F\x98\x80", {0xD83D, 0xDE00}},  // U+1F600
+      {"\xF4\x8F\xBF\xBF", {0xDBFF, 0xDFFF}},  // U+10FFFF
+      {"a\xF0\x9F\x98\x80z", {'a', 0xD83D, 0xDE00, 'z'}},
+  };
+  for (const auto& c : kCases) {
+    ASSERT_NO_FATAL_FAILURE(CheckUtf8To16(c));
+  }
+}
+
+TEST(UTF8To16TestCase, IllFormedSequences) {
+  constexpr uint16_t R = 0xFFFD;
+  const Utf8To16Case kCases[] = {
+      // Stray continuation bytes.
+      {"\x80", {R}},
+      {"\xBF", {R}},
+      {"a\x80\x80z", {'a', R, R, 'z'}},
+      // Bytes which can never appear in UTF-8.
+      {"\xC0\x80", {R, R}},
+      {"\xC1\xBF", {R, R}},
+      {"\xF5\x80\x80\x80", {R, R, R, R}},
+      {"\xFF", {R}},
+      // Overlong encodings.
+      {"\xE0\x80\x80", {R, R, R}},
+      {"\xE0\x9F\x80", {R, R, R}},
+      {"\xF0\x80\x80\x80", {R, R, R, R}},
+      {"\xF0\x8F\x80\x80", {R, R, R, R}},
+      // Encoded surrogates.
+      {"\xED\xA0\x80", {R, R, R}},
+      {"\xED\xBF\xBF", {R, R, R}},
+      // Above U+10FFFF.
+      {"\xF4\x90\x80\x80", {R, R, R, R}},
+      // Truncated sequences are replaced by a single replacement character.
+      {"\xC2", {R}},
+      {"\xE2\x82", {R}},
+      {"\xF0\x9F", {R}},
+      {"\xF0\x9F\x98", {R}},
+      {"a\xE2\x82z", {'a', R, 'z'}},
+      // A byte which interrupts a sequence starts a new one.
+      {"\xE2\x82\xC2\xA2", {R, 0x00A2}},
+      {"\xF0\x9F\x98\xF0\x9F\x98\x80", {R, 0xD83D, 0xDE00}},
+  };
+  for (const auto& c : kCases) {
+    ASSERT_NO_FATAL_FAILURE(CheckUtf8To16(c));
+  }
+}
+
+TEST(UTF8To16TestCase, SurrogatePairBufferLengths) {
+  const uint8_t src[] = {'a', 0xF0, 0x9F, 0x98, 0x80};
+  const uint16_t expected[] = {'a', 0xD83D, 0xDE00};
+
+  // Sizing query.
+  size_t encoded_len = 0;
+  ASSERT_OK(utf8_to_utf16(src, std::size(src), nullptr, &encoded_len));
+  EXPECT_EQ(std::size(expected), encoded_len);
+
+  // With only room for one half of the surrogate pair, neither half is written.
+  uint16_t actual[3] = {0xABAB, 0xABAB, 0xABAB};
+  encoded_len = 2;
+  ASSERT_OK(utf8_to_utf16(src, std::size(src), actual, &encoded_len));
+  EXPECT_EQ(std::size(expected), encoded_len);
+  EXPECT_EQ('a', actual[0]);
+  EXPECT_EQ(0xABAB, actual[1]);
+  EXPECT_EQ(0xABAB, actual[2]);
+
+  // Exactly enough room.
+  encoded_len = std::size(actual);
+  ASSERT_OK(utf8_to_utf16(src, std::size(src), actual, &encoded_len));
+  EXPECT_EQ(std::size(expected), encoded_len);
+  EXPECT_BYTES_EQ(expected, actual, sizeof(expected));
+}
+
+TEST(UTF8To16TestCase, RoundTrip) {
+  constexpr std::string_view kSrc = "ASCII, \xC2\xA2, \xE2\x82\xAC, \xF0\x9F\x98\x80.";
+  uint16_t utf16[32];
+  size_t utf16_len = std::size(utf16);
+  ASSERT_OK(
+      utf8_to_utf16(reinterpret_cast<const uint8_t*>(kSrc.data()), kSrc.size(), utf16, &utf16_len));
+  ASSERT_LE(utf16_len, std::size(utf16));
+
+  uint8_t utf8[64];
+  size_t utf8_len = std::size(utf8);
+  ASSERT_OK(utf16_to_utf8(utf16, utf16_len, utf8, &utf8_len));
+  ASSERT_EQ(kSrc.size(), utf8_len);
+  EXPECT_BYTES_EQ(kSrc.data(), utf8, utf8_len);
+}
+
+TEST(UTF8To16TestCase, RoundTripLeadingNonCharacter) {
+  // U+FFFE is a valid code point which looks like a byte-swapped BOM in UTF16,
+  // so the conversion back to UTF8 must force host endianness.
+  constexpr std::string_view kSrc = "\xEF\xBF\xBEz";
+  uint16_t utf16[4];
+  size_t utf16_len = std::size(utf16);
+  ASSERT_OK(
+      utf8_to_utf16(reinterpret_cast<const uint8_t*>(kSrc.data()), kSrc.size(), utf16, &utf16_len));
+  ASSERT_EQ(2, utf16_len);
+  EXPECT_EQ(0xFFFE, utf16[0]);
+  EXPECT_EQ('z', utf16[1]);
+
+  uint8_t utf8[8];
+  size_t utf8_len = std::size(utf8);
+  ASSERT_OK(utf16_to_utf8(utf16, utf16_len, utf8, &utf8_len, HOST_ENDIAN_FLAG));
+  ASSERT_EQ(kSrc.size(), utf8_len);
+  EXPECT_BYTES_EQ(kSrc.data(), utf8, utf8_len);
 }
 
 TEST(UTF8To16TestCase, BufferLengths) {
