@@ -938,12 +938,19 @@ const PAGER_THREAD_ROLE: &str = "fuchsia.storage.blob.delivery";
 
 /// An RAII guard for the background pager thread spawned by [`Files::spawn_pager_thread`].
 ///
-/// The thread services page requests for as long as this guard is kept alive, and stops
-/// when this guard is dropped.
-#[must_use = "Dropping PagerThread immediately stops the background pager thread"]
+/// The thread is detached on spawn rather than joined synchronously in `Drop`: this guard is
+/// normally dropped on an async executor thread (which may be single-threaded), while the pager
+/// thread can be blocked waiting for `BufferAllocator` capacity that is only freed when in-flight
+/// async `BlockService` reads complete or are cancelled on that same executor. Calling
+/// `thread.join()` in `Drop` would therefore deadlock the executor.
+///
+/// Instead, dropping this guard only queues `PAGER_SHUTDOWN_KEY` to stop the thread
+/// asynchronously. The thread retains its `Arc<Files>` (and therefore `Arc<S>`) until just before
+/// it exits, so callers that need to wait for teardown can cancel in-flight reads first and then
+/// await `S` being dropped.
+#[must_use = "Dropping PagerThread immediately signals the background pager thread to stop"]
 pub struct PagerThread<S: ?Sized, D: DeliveryHandler> {
     files: Arc<Files<S, D>>,
-    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl<S: ?Sized, D: DeliveryHandler> Drop for PagerThread<S, D> {
@@ -954,9 +961,6 @@ impl<S: ?Sized, D: DeliveryHandler> Drop for PagerThread<S, D> {
             zx::UserPacket::from_u8_array([0; 32]),
         );
         let _ = self.files.port.queue(&packet);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
     }
 }
 
@@ -1212,10 +1216,10 @@ impl<S: BlockService + ?Sized + 'static, D: DeliveryHandler> Files<S, D> {
         self.parent_files.is_some()
     }
 
-    /// Spawns a background thread with `name` to service pager requests for `self`.
+    /// Spawns a detached background thread with `name` to service pager requests for `self`.
     pub fn spawn_pager_thread(self: &Arc<Self>, name: &str) -> PagerThread<S, D> {
         let files = self.clone();
-        let thread = std::thread::Builder::new()
+        std::thread::Builder::new()
             .name(name.to_string())
             .spawn(move || {
                 if let Err(error) = fuchsia_scheduler::set_role_for_this_thread(PAGER_THREAD_ROLE) {
@@ -1224,7 +1228,7 @@ impl<S: BlockService + ?Sized + 'static, D: DeliveryHandler> Files<S, D> {
                 files.run_pager_loop();
             })
             .expect("failed to spawn pager thread");
-        PagerThread { files: self.clone(), thread: Some(thread) }
+        PagerThread { files: self.clone() }
     }
 
     // Dispatches a `D::Request` to either `file.read_child_range` (for child sessions) or
@@ -8352,8 +8356,15 @@ pub mod tests {
         assert!(files.is_loading(key));
         pager.detach_vmo(&vmo).expect("detach_vmo failed");
 
-        let pager_thread = files.spawn_pager_thread("pager");
-        drop(pager_thread);
+        // Drive `run_pager_loop` synchronously rather than via `spawn_pager_thread`, because
+        // `PagerThread` detaches on drop and would not guarantee queued packets are drained first.
+        let packet = zx::Packet::from_user_packet(
+            PAGER_SHUTDOWN_KEY,
+            0,
+            zx::UserPacket::from_u8_array([0; 32]),
+        );
+        files.port.queue(&packet).expect("queue shutdown packet failed");
+        files.run_pager_loop();
 
         assert!(!files.is_loading(key));
         assert!(!files.is_loaded(key));
