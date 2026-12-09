@@ -15,9 +15,10 @@ pub enum State {
     DevfsAndService,
 }
 
-// When removing an entry here, first remove any `program.devfs_class_names`
+// When removing an entry here, first remove any `capabilities[].devfs_class`
 // declarations referencing it in driver `.dml` manifests (including external
-// repositories such as `vendor/google`) for cross-repo soft-transition safety.
+// repositories) and `program.devfs_class_names` in raw `.cml` manifests for
+// cross-repo soft-transition safety.
 // LINT.IfChange(devfs_class_names)
 pub static CLASS_NAME_TO_SERVICE: phf::Map<&'static str, ServiceEntry> = phf_map! {
     "acpi" => ServiceEntry { state: State::Devfs, service_name: "", member_name: "" },

@@ -47,6 +47,11 @@ struct ServiceEntry {
 // update the driver_test entry in kClassNameToService to:
 // {"driver_test", {ServiceEntry::kDevfsAndService,
 //                        "fidl.examples.echo.DriverEchoService", "echo_device"}},
+//
+// When removing an entry here, first remove any `capabilities[].devfs_class`
+// declarations referencing it in driver `.dml` manifests (including external
+// repositories) and `program.devfs_class_names` in raw `.cml` manifests for
+// cross-repo soft-transition safety.
 // LINT.IfChange(devfs_class_names)
 const std::unordered_map<std::string_view, ServiceEntry> kClassNameToService = {
     {"acpi", {ServiceEntry::kDevfs, "", ""}},
