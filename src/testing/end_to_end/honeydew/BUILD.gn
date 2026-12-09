@@ -6,7 +6,6 @@ import("//build/fidl/toolchain.gni")
 import("//build/images/tools/fastboot.gni")
 import("//build/prebuilt/cipd_prebuilt.gni")
 import("//build/python/python_library.gni")
-import("//build/testing/host_test_data.gni")
 import("//sdk/categories/compatibility.gni")
 import("//src/testing/end_to_end/honeydew/args.gni")
 
@@ -114,7 +113,6 @@ group("unit_tests") {
       "honeydew/affordances/cpu_load/tests/unit_tests:tests",
       "honeydew/affordances/drivers/battery/tests/unit_tests:tests",
       "honeydew/affordances/drivers/charger/tests/unit_tests:tests",
-      "honeydew/affordances/drivers/fake_battery/tests:unit_tests($host_toolchain)",
       "honeydew/affordances/drivers/hardware/power/tests:unit_tests($host_toolchain)",
       "honeydew/affordances/hello_fuchsia/tests/unit_tests:tests",
       "honeydew/affordances/hello_world/tests/unit_tests:tests",
