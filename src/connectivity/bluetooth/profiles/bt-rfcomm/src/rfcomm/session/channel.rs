@@ -10,8 +10,8 @@ use futures::future::{BoxFuture, Fuse};
 use futures::{FutureExt, Sink, SinkExt, Stream, StreamExt, select};
 use log::{info, trace, warn};
 use std::collections::VecDeque;
+use std::fmt::Debug;
 use std::pin::pin;
-use zx;
 
 use super::{Runner, RunnerHandle};
 
@@ -34,10 +34,10 @@ const LOW_CREDIT_WATERMARK: usize = 4;
 
 /// Reads data received from the remote peer and forwards to the flow controller to be sent
 /// to the RFCOMM application.
-async fn rx_task(
+async fn rx_task<E: Debug>(
     dlci: DLCI,
     mut data_from_flow_controller: mpsc::Receiver<UserData>,
-    mut application_writer: impl Sink<Vec<u8>, Error = zx::Status> + Send + Unpin + 'static,
+    mut application_writer: impl Sink<Vec<u8>, Error = E> + Send + Unpin + 'static,
 ) {
     trace!(dlci:%; "RFCOMM RX task started");
 
@@ -55,10 +55,10 @@ async fn rx_task(
 
 /// Reads data from the RFCOMM application and forwards to the flow controller to be sent
 /// to the remote peer.
-async fn tx_task(
+async fn tx_task<E: Debug>(
     dlci: DLCI,
     max_packet_size: usize,
-    mut client_reader: impl Stream<Item = Result<Vec<u8>, zx::Status>> + Send + Unpin + 'static,
+    mut client_reader: impl Stream<Item = Result<Vec<u8>, E>> + Send + Unpin + 'static,
     mut tx_to_flow_controller_sender: mpsc::Sender<UserData>,
 ) {
     trace!(dlci:%; "RFCOMM TX task started");
