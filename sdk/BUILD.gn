@@ -21,7 +21,6 @@ import("//build/sdk/sdk_documentation.gni")
 import("//build/sdk/sdk_final_manifest_golden.gni")
 import("//build/sdk/sdk_molecule.gni")
 import("//build/sdk/sdk_version_history.gni")
-import("//tools/check-licenses/build/license_data.gni")
 import("config.gni")
 
 visibility = [ ":*" ]
@@ -418,15 +417,6 @@ sdk_documentation("musl_license") {
     },
   ]
 }
-
-# Build this target to generate a NOTICE file for the SDK.
-# Uncomment the next line, build it, then manually copy the output
-# to "//tools/check-licenses/assets/sdk/NOTICE.fuchsia"
-# TODO(https://fxbug.dev/42053181): Build the NOTICE file automatically during SDK generation.
-#
-#license_data("sdk_notice_gen") {
-#  target = "//sdk"
-#}
 
 # Notice file for all contents in the Fuchsia SDK.
 # TODO(https://fxbug.dev/42053181): Replace this with individual notices for each SDK element.
