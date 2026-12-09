@@ -28,6 +28,8 @@ idk_cc_source_library(
         "//sdk/lib/async_patterns/cpp/tests:__pkg__",
         "//src/developer/adb/bin/adb-shell:__pkg__",
         "//src/graphics/display/drivers/virtio-gpu-display:__pkg__",
+        "//src/graphics/drivers/misc/goldfish_address_space:__pkg__",
+        "//src/graphics/drivers/misc/goldfish_control:__pkg__",
         "//src/lib/testing/loop_fixture:__pkg__",
         "//src/media/audio/drivers/codecs/alc5663/tests:__pkg__",
         "//src/media/audio/services/common:__pkg__",
