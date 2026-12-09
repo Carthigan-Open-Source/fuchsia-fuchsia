@@ -134,12 +134,12 @@ impl MetadataGeometry {
         ensure!(self.checksum == self.compute_checksum(), "Invalid metadata geometry checksum.");
         ensure!(self.metadata_slot_count > 0, "Invalid metadata slot count. Must be more than 0.");
         ensure!(
-            self.metadata_max_size % SECTOR_SIZE == 0,
-            "Invalid metadata maximum size. Must be sector-aligned."
+            self.metadata_max_size > 0 && self.metadata_max_size % SECTOR_SIZE == 0,
+            "Invalid metadata maximum size. Must be non-zero and sector-aligned."
         );
         ensure!(
-            self.logical_block_size % SECTOR_SIZE == 0,
-            "Invalid logical block size. Must be sector-aligned."
+            self.logical_block_size > 0 && self.logical_block_size % SECTOR_SIZE == 0,
+            "Invalid logical block size. Must be non-zero and sector-aligned."
         );
 
         // Check for potential arithmetic overflow.
@@ -296,8 +296,12 @@ impl MetadataTableDescriptor {
     }
 
     fn validate(&self, total_tables_size: u32) -> Result<(), Error> {
-        ensure!(self.offset < total_tables_size, "Invalid table bounds.");
-        ensure!(self.get_table_size()? < total_tables_size, "Invalid table bounds.");
+        let table_size = self.get_table_size()?;
+        let end = self
+            .offset
+            .checked_add(table_size)
+            .ok_or_else(|| anyhow!("Invalid table bounds: offset + size overflow."))?;
+        ensure!(end <= total_tables_size, "Invalid table bounds.");
         Ok(())
     }
 }
@@ -348,6 +352,13 @@ fn get_trimmed_len(chars: &[u8]) -> usize {
     chars.iter().position(|&x| x == 0).unwrap_or(chars.len())
 }
 
+fn trimmed_name_str(bytes: &[u8], kind: &str) -> Result<String, Error> {
+    let end = get_trimmed_len(bytes);
+    std::str::from_utf8(&bytes[..end])
+        .map(str::to_owned)
+        .map_err(|e| anyhow!("failed to convert {kind} UTF8 name to string: {e}"))
+}
+
 // Used to update slot names to include the slot suffix.
 fn add_slot_suffix(name: &mut [u8], slot_number: u32) -> Result<(), Error> {
     ensure!(slot_number < 2, "Invalid slot number. Must be 0 or 1.");
@@ -385,10 +396,7 @@ pub struct MetadataPartition {
 
 impl MetadataPartition {
     pub fn trimmed_name(&self) -> Result<String, Error> {
-        Ok(String::from_utf8(self.name.to_vec())
-            .map_err(|e| anyhow!("failed to convert partition UTF8 name to string: {e}"))?
-            .trim_end_matches(|c| c == '\0')
-            .to_string())
+        trimmed_name_str(&self.name, "partition")
     }
 }
 
@@ -399,12 +407,12 @@ impl ValidateTable for MetadataPartition {
         } else {
             ensure!(self.attributes.difference(PARTITION_ATTRIBUTE_MASK).is_empty());
         }
+        let end_extent =
+            self.first_extent_index.checked_add(self.num_extents).ok_or_else(|| {
+                anyhow!("Logical partition's first_extent_index and num_extents overflowed.")
+            })?;
         ensure!(
-            self.first_extent_index + self.num_extents >= self.first_extent_index,
-            "Logical partition's first_extent_index and num_extents overflowed."
-        );
-        ensure!(
-            self.first_extent_index + self.num_extents <= header.extents.num_entries,
+            end_extent <= header.extents.num_entries,
             "Logical partition has invalid extent list."
         );
         ensure!(
@@ -525,6 +533,13 @@ pub struct MetadataPartitionGroup {
     pub maximum_size: u64,
 }
 
+impl MetadataPartitionGroup {
+    /// Returns the partition group name up to the first NUL byte.
+    pub fn trimmed_name(&self) -> Result<String, Error> {
+        trimmed_name_str(&self.name, "partition group")
+    }
+}
+
 impl ValidateTable for MetadataPartitionGroup {
     fn validate(&self, _header: &MetadataHeader) -> Result<(), Error> {
         ensure!(self.name.is_ascii(), "Partition group name is not ASCII.");
@@ -635,6 +650,11 @@ impl MetadataBlockDevice {
         self.first_logical_sector
             .checked_mul(SECTOR_SIZE.into())
             .ok_or_else(|| anyhow!("calculate first logical sector bytes: arithmetic overflow"))
+    }
+
+    /// Returns the block device partition name up to the first NUL byte.
+    pub fn trimmed_name(&self) -> Result<String, Error> {
+        trimmed_name_str(&self.partition_name, "block device")
     }
 }
 
@@ -1175,5 +1195,63 @@ mod tests {
                 .validate(&VALID_METADATA_HEADER_BEFORE_COMPUTING_CHECKSUM)
                 .expect_err("metadata block device passed validation unexpectedly");
         }
+    }
+
+    #[fuchsia::test]
+    async fn test_zero_geometry_sizes_rejected() {
+        let mut geom = VALID_METADATA_GEOMETRY_BEFORE_COMPUTING_CHECKSUM;
+        geom.metadata_max_size = 0;
+        geom.checksum = geom.compute_checksum();
+        geom.validate().expect_err("zero metadata_max_size must be rejected");
+
+        let mut geom = VALID_METADATA_GEOMETRY_BEFORE_COMPUTING_CHECKSUM;
+        geom.logical_block_size = 0;
+        geom.checksum = geom.compute_checksum();
+        geom.validate().expect_err("zero logical_block_size must be rejected");
+    }
+
+    #[fuchsia::test]
+    async fn test_table_descriptor_bounds_and_overflow() {
+        let empty_trailing = MetadataTableDescriptor { offset: 64, num_entries: 0, entry_size: 52 };
+        empty_trailing.validate(64).expect("empty trailing table at offset == total_tables_size");
+
+        let exact_fit = MetadataTableDescriptor { offset: 0, num_entries: 1, entry_size: 64 };
+        exact_fit.validate(64).expect("single table spanning full tables_size");
+
+        let past_end = MetadataTableDescriptor { offset: 60, num_entries: 1, entry_size: 8 };
+        past_end.validate(64).expect_err("offset + table_size > total_tables_size must fail");
+
+        let overflow = MetadataTableDescriptor { offset: u32::MAX, num_entries: 1, entry_size: 8 };
+        overflow.validate(u32::MAX).expect_err("offset + table_size overflow must fail");
+    }
+
+    #[fuchsia::test]
+    async fn test_partition_extent_overflow_rejected() {
+        let mut part = VALID_PARTITION_TABLE_ENTRY;
+        part.first_extent_index = u32::MAX;
+        part.num_extents = 1;
+        part.validate(&VALID_METADATA_HEADER_BEFORE_COMPUTING_CHECKSUM)
+            .expect_err("first_extent_index + num_extents overflow must fail");
+    }
+
+    #[fuchsia::test]
+    async fn test_trimmed_name_stops_at_first_nul() {
+        let mut part = VALID_PARTITION_TABLE_ENTRY;
+        part.name = [0; 36];
+        part.name[..6].copy_from_slice(b"system");
+        part.name[7] = 0xff;
+        assert_eq!(part.trimmed_name().unwrap(), "system");
+
+        let mut group = VALID_PARTITION_GROUP;
+        group.name = [0; 36];
+        group.name[..4].copy_from_slice(b"main");
+        group.name[5] = 0xff;
+        assert_eq!(group.trimmed_name().unwrap(), "main");
+
+        let mut bdev = VALID_METADATA_BLOCK_DEVICE;
+        bdev.partition_name = [0; 36];
+        bdev.partition_name[..5].copy_from_slice(b"super");
+        bdev.partition_name[6] = 0xff;
+        assert_eq!(bdev.trimmed_name().unwrap(), "super");
     }
 }
