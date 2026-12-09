@@ -30,6 +30,7 @@ namespace {
 enum MmioMetadataIdx {
   RESET_MMIO,
   HIU_MMIO,
+  AO_RTI_MMIO,
 
   MMIO_COUNT,
 };
@@ -42,6 +43,10 @@ static const std::vector<fpbus::Mmio> registers_mmios{
     {{
         .base = S905D2_HIU_BASE,
         .length = S905D2_HIU_LENGTH,
+    }},
+    {{
+        .base = S905D2_POWER_DOMAIN_BASE,
+        .length = S905D2_POWER_DOMAIN_LENGTH,
     }},
 };
 
@@ -86,32 +91,30 @@ static const fidl_metadata::registers::Register<uint32_t> kRegisters[]{
     {
         .name = aml_registers::REGISTER_MALI_HIU,
         .mmio_id = HIU_MMIO,
-        .masks =
+        .masks = {
             {
-                {
-                    .value = aml_registers::MALI_HIU_CLK_CNTL_MASK,
-                    .mmio_offset = aml_registers::HHI_MALI_CLK_CNTL_OFFSET,
-                },
+                .value = aml_registers::MALI_HIU_CLK_CNTL_MASK,
+                .mmio_offset = aml_registers::HHI_MALI_CLK_CNTL_OFFSET,
             },
+        },
     },
     {
         .name = aml_registers::REGISTER_VDEC_HIU,
         .mmio_id = HIU_MMIO,
-        .masks =
+        .masks = {
             {
-                {
-                    .value = aml_registers::VDEC_GCLK_MPEG1_MASK,
-                    .mmio_offset = aml_registers::HHI_GCLK_MPEG1_OFFSET,
-                },
-                {
-                    .value = aml_registers::VDEC_GCLK_MPEG2_MASK,
-                    .mmio_offset = aml_registers::HHI_GCLK_MPEG2_OFFSET,
-                },
-                {
-                    .value = aml_registers::VDEC_HEVC_CLK_CNTL_MASK,
-                    .mmio_offset = aml_registers::HHI_HEVC_CLK_CNTL_OFFSET,
-                },
+                .value = aml_registers::VDEC_GCLK_MPEG1_MASK,
+                .mmio_offset = aml_registers::HHI_GCLK_MPEG1_OFFSET,
             },
+            {
+                .value = aml_registers::VDEC_GCLK_MPEG2_MASK,
+                .mmio_offset = aml_registers::HHI_GCLK_MPEG2_OFFSET,
+            },
+            {
+                .value = aml_registers::VDEC_HEVC_CLK_CNTL_MASK,
+                .mmio_offset = aml_registers::HHI_HEVC_CLK_CNTL_OFFSET,
+            },
+        },
     },
     {
         .name = aml_registers::REGISTER_DISPLAY_HIU,

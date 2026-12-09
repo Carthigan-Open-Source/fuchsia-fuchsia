@@ -40,6 +40,11 @@ struct MaskEntry32 {
     };
   }
 };
+
+// Shared AO-RTI power domain register offsets.
+constexpr uint32_t AO_RTI_GEN_PWR_SLEEP0_OFFSET = 0x3au << 2u;
+constexpr uint32_t AO_RTI_GEN_PWR_ISO0_OFFSET = 0x3bu << 2u;
+
 // REGISTER_USB_PHY_V2_RESET constants
 constexpr uint32_t USB_RESET1_REGISTER_UNKNOWN_1_MASK = 0x4;
 constexpr uint32_t USB_RESET1_REGISTER_UNKNOWN_2_MASK = 0x1'0000;
