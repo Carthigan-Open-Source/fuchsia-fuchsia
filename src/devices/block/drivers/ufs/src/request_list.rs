@@ -496,15 +496,6 @@ impl RequestList {
         }
     }
 
-    /// Marks every regular LU clean. Called after `START STOP UNIT` to `PowerDown` succeeds while
-    /// client IO is paused and no client request is in flight.
-    pub fn mark_all_luns_clean(&mut self) {
-        for state in &mut self.lun_cache {
-            debug_assert_eq!(state.in_flight_dirty_writes, 0);
-            state.clean_gen = state.dirty_gen;
-        }
-    }
-
     /// Returns a bitmask of regular LUs (`0..32`) that may hold unflushed writes.
     pub fn dirty_volatile_cache_mask(&self) -> u32 {
         let mut mask = 0u32;

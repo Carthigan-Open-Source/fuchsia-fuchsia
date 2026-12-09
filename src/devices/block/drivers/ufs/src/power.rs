@@ -35,14 +35,16 @@
 //! Failures: transitions do not try to undo individual steps. Suspend waits without a timeout
 //! for in-flight transfers to drain, because a data request cannot be aborted while the
 //! controller owns its DMA buffers; driver teardown can still abandon that wait before hardware is
-//! touched, leaving the driver `Active`. Any other suspend failure stops the transition where it
-//! is, keeps client IO paused, and marks the hardware as needing a reset on the next demand wake.
-//! A failed `LinkIdle` entry disables `LinkIdle` and rolls back in place to `Active` (resetting
-//! via [`PowerGuard::resume`] only if rollback fails). A failed `RuntimeSleep` entry disables
-//! `RuntimeSleep` and resets immediately, while a deferral query error before sleep leaves runtime
-//! sleep enabled and returns `Active`. If a hardware reset is needed while any regular LU may hold
-//! unflushed cached writes, or if reset still fails after [`HARDWARE_RESET_ATTEMPTS`] attempts,
-//! resume panics so the system reboots rather than losing cached writes or hanging client IO.
+//! touched, leaving the driver `Active`. Any other suspend failure (including a cache flush
+//! failure) stops the transition where it is, keeps client IO paused, and marks the hardware as
+//! needing a reset on the next demand wake. A failed `LinkIdle` entry disables `LinkIdle` and
+//! rolls back in place to `Active` (resetting via [`PowerGuard::resume`] only if rollback fails).
+//! A failed `RuntimeSleep` entry disables `RuntimeSleep` and resets immediately, while a deferral
+//! query error or a `CheckCondition` or `Busy` cache flush error before sleep leaves runtime sleep
+//! enabled, reopens client IO, and returns `Active`. If a hardware reset is needed while any
+//! regular LU may hold unflushed cached writes, or if reset still fails after
+//! [`HARDWARE_RESET_ATTEMPTS`] attempts, resume panics so the system reboots rather than losing
+//! cached writes or hanging client IO.
 
 use std::future::Future;
 use std::ops::{Deref, DerefMut};
@@ -178,15 +180,16 @@ pub enum PhySupport {
 /// way.
 ///
 /// `PhyError(BAD_STATE)` is recoverable because a controller reset and a new `UfsPhy.Init` (plus
-/// the `Active` vote after a failed `Init`) can clear a PHY state mismatch. `CheckCondition` is
-/// recoverable because a reset can clear the device state that caused the sense error.
+/// the `Active` vote after a failed `Init`) can clear a PHY state mismatch. `CheckCondition` and
+/// `Busy` are recoverable because a reset can clear the device state that caused them.
 fn is_recoverable_error(err: UfsError) -> bool {
     match err {
         UfsError::Timeout
         | UfsError::UicError { .. }
         | UfsError::PowerModeError { .. }
         | UfsError::IoError
-        | UfsError::CheckCondition => true,
+        | UfsError::CheckCondition
+        | UfsError::Busy => true,
         UfsError::PhyError(status) => !matches!(
             status,
             zx::Status::PEER_CLOSED
@@ -428,6 +431,48 @@ impl<M: Mmio, H: PowerHooks> IoGuard<'_, '_, M, H> {
         self.guard.processor.wait_for_inflight_drain().await
     }
 
+    /// Sends `SYNCHRONIZE CACHE (10)` (UFS 4.0 section 11.3.24) on `ADMIN_SLOT` to every regular LU
+    /// that may hold unflushed writes. Runs before `START STOP UNIT`, while this guard keeps
+    /// client IO paused and no client request is in flight.
+    ///
+    /// Sends nothing when all LUs are clean. Advances `clean_gen` for an LU only after
+    /// `send_admin_scsi_command` returns `Ok(())`, which means `GOOD` SCSI status.
+    ///
+    /// Returns `Ok(true)` once every dirty LU is flushed. With `abort_on_activity`, stops before
+    /// the next LU when client IO is waiting and returns `Ok(false)`, so a demand wake does not
+    /// wait for flushes that the caller is about to abandon. The remaining LUs are then still
+    /// dirty and the caller must not enter a low-power state.
+    async fn flush_dirty_volatile_cache(
+        &mut self,
+        abort_on_activity: bool,
+    ) -> Result<bool, UfsError> {
+        let mut dirty_mask = self.guard.processor.requests().dirty_volatile_cache_mask();
+        let cdb = ScsiOpcode::build_synchronize_cache_10_cdb();
+        while dirty_mask != 0 {
+            if abort_on_activity && !self.is_idle() {
+                return Ok(false);
+            }
+            let lun = dirty_mask.trailing_zeros() as u8;
+            dirty_mask &= dirty_mask - 1;
+            let start_gen = self.guard.processor.requests().dirty_gen(lun);
+            let res = if self.is_admin_slot_timed_out() {
+                Err(UfsError::Timeout)
+            } else {
+                self.guard.processor.send_admin_scsi_command(lun, cdb).await
+            };
+            if let Err(err) = res {
+                error!(lun, err:%; "Failed to flush the volatile write cache");
+                self.inspect().cache_flush_failures.add(1);
+                return Err(err);
+            }
+            // Client IO is paused under this guard, so no write is sent after `start_gen` is
+            // read. `Ok(())` means the flush completed with `GOOD` status, so it covers every
+            // write counted up to `start_gen` on `lun`.
+            self.advance_clean_gen(lun, start_gen);
+        }
+        Ok(true)
+    }
+
     /// Records `mode` and `needs_reset` while keeping client IO admission closed until this guard
     /// drops.
     fn set_state(&mut self, mode: PowerState, needs_reset: bool) {
@@ -634,11 +679,13 @@ impl<'a, M: Mmio, H: PowerHooks> PowerGuard<'a, M, H> {
     ///
     /// Stops at the first failure.
     async fn enter_sleep(&mut self) -> Result<(), UfsError> {
+        debug_assert_eq!(
+            self.processor.requests().dirty_volatile_cache_mask(),
+            0,
+            "dirty volatile cache must be flushed before enter_sleep"
+        );
         self.prepare_low_power_entry().await?;
         self.send_start_stop_unit(StartStopPowerCondition::Sleep).await?;
-        // Do not mark LUs clean here: `UFS-Sleep` keeps `VCCQ`/`VCCQ2` powered and UFS 4.0
-        // section 7.4.2 only says `NO_FLUSH = 0` "should" flush dynamic data, so a compliant
-        // device may keep dirty volatile write-cache entries across sleep.
         self.processor.controller().hibernate_enter(HIBERNATE_TIMEOUT).await?;
         self.block_register_access();
         let _ = self
@@ -650,7 +697,7 @@ impl<'a, M: Mmio, H: PowerHooks> PowerGuard<'a, M, H> {
     /// Moves hardware from `Active` into `PowerDown` with client IO already paused.
     ///
     /// 1. Stop WriteBooster flush, background operations, and hardware auto-hibernate.
-    /// 2. Put the device in `PowerDown` (`START STOP UNIT`), which commits its cached data.
+    /// 2. Put the device in `PowerDown` (`START STOP UNIT`).
     /// 3. Put the link in hibernate (`DME_HIBERNATE_ENTER`).
     /// 4. Stop the transfer list and disable the host controller (`HCE = 0`), then set the PHY to
     ///    `PowerDown` and drop bus bandwidth.
@@ -658,11 +705,13 @@ impl<'a, M: Mmio, H: PowerHooks> PowerGuard<'a, M, H> {
     /// Stops at the first failure so PHY power and bus votes are never cut before the device
     /// confirms `PowerDown` and the host controller stops (`HCE = 0`).
     async fn enter_power_down(&mut self) -> Result<(), UfsError> {
+        debug_assert_eq!(
+            self.processor.requests().dirty_volatile_cache_mask(),
+            0,
+            "dirty volatile cache must be flushed before enter_power_down"
+        );
         self.prepare_low_power_entry().await?;
         self.send_start_stop_unit(StartStopPowerCondition::PowerDown).await?;
-        // Assume the device committed its volatile write cache on `START STOP UNIT` to `PowerDown`
-        // (UFS 4.0 section 7.4.2 uses "should").
-        self.mark_all_luns_clean();
         self.processor.controller().hibernate_enter(HIBERNATE_TIMEOUT).await?;
         self.stop_for_power_down().await?;
         // Drop the bus vote even if the PHY call fails, so a failed suspend does not keep it.
@@ -782,7 +831,7 @@ impl<'a, M: Mmio, H: PowerHooks> PowerGuard<'a, M, H> {
     }
 
     /// Pauses client IO, waits for active transfers to drain, wakes from any runtime low-power
-    /// state, and drives the hardware into `target`.
+    /// state, flushes dirty regular LUs, and drives the hardware into `target`.
     async fn enter_suspend(
         &mut self,
         from: PowerState,
@@ -795,7 +844,7 @@ impl<'a, M: Mmio, H: PowerHooks> PowerGuard<'a, M, H> {
             paused.drain().await?;
         }
         let res = async {
-            // Wake to `Active` first so every source state shares one entry sequence.
+            // Wake to `Active` first so every source state shares one flush and entry sequence.
             match from {
                 PowerState::LinkIdle => {
                     paused.wake_phy_from_link_idle().await?;
@@ -807,6 +856,8 @@ impl<'a, M: Mmio, H: PowerHooks> PowerGuard<'a, M, H> {
                 }
                 PowerState::Active | PowerState::SystemSleep | PowerState::PowerDown => {}
             }
+            // Client IO stays parked until resume, so the flush covers every dirty LU.
+            paused.flush_dirty_volatile_cache(false).await?;
             if paused.power_down_supported {
                 paused.enter_power_down().await
             } else {
@@ -828,9 +879,10 @@ impl<'a, M: Mmio, H: PowerHooks> PowerGuard<'a, M, H> {
     /// # Errors
     ///
     /// Returns `IoError` without changing hardware state if driver teardown interrupts the
-    /// in-flight drain before hardware is touched (leaving the driver `Active`). For any later
-    /// transition error, records the target state with client IO paused, marks the hardware for a
-    /// reset on the next demand wake, and stops the host controller if it is still reachable.
+    /// in-flight drain before hardware is touched (leaving the driver `Active`). On any other
+    /// error (including a dirty-cache flush failure), records the target state with client IO
+    /// paused, marks the hardware for a reset on the next demand wake, stops the host controller if
+    /// it is still reachable, and returns the error.
     pub async fn suspend(&mut self) -> Result<(), UfsError> {
         let state = self.power();
         // A failed suspend leaves `needs_reset` set in `SystemSleep` or `PowerDown` until a
@@ -1523,8 +1575,20 @@ impl<'a, M: Mmio, H: PowerHooks> PowerGuard<'a, M, H> {
     /// failure latches `runtime_sleep_disabled` (as does a failed `RuntimeSleep` exit in
     /// [`Self::resume`] or [`Self::enter_suspend`]), whereas a failed wake from `LinkIdle`
     /// latches `link_idle_disabled` in [`Self::wake_phy_from_link_idle`]; all three reset through
-    /// [`Self::resume`] at once. A deferral query error before touching hardware only ends the
-    /// current idle period.
+    /// [`Self::resume`] at once.
+    ///
+    /// Also returns `Ok(())` and stays `Active` when client IO arrives before the device sleeps;
+    /// the cache flush then stops before the next dirty LU.
+    ///
+    /// # Errors
+    ///
+    /// A deferral query error, or a `CheckCondition` or `Busy` cache flush error, occurs before the
+    /// driver changes hardware state: it returns `Err(e)` and stays `Active` with client IO open.
+    ///
+    /// # Panics
+    ///
+    /// Any other flush error (such as `Timeout` or `IoError`) falls back to [`Self::resume`] while
+    /// at least one regular LU is still dirty, which panics instead of resetting the hardware.
     pub async fn enter_runtime_sleep(&mut self) -> Result<(), UfsError> {
         let state = self.power();
         let mut from = state.mode;
@@ -1563,6 +1627,19 @@ impl<'a, M: Mmio, H: PowerHooks> PowerGuard<'a, M, H> {
                     return Err(e);
                 }
                 Ok(false) => {}
+            }
+            match paused.flush_dirty_volatile_cache(true).await {
+                // Client IO arrived before or during the flush: stay `Active` and let it run.
+                Ok(false) => return Ok(()),
+                Ok(true) if !paused.is_idle() => return Ok(()),
+                Ok(true) => {}
+                // `CheckCondition` and `Busy` carry a SCSI status, so the device answered and the
+                // controller is healthy: stay `Active` and keep the cached writes.
+                Err(e @ (UfsError::CheckCondition | UfsError::Busy)) => {
+                    log_transition(from, PowerState::RuntimeSleep, log_start, &Err(e));
+                    return Err(e);
+                }
+                Err(e) => break 'fail (PowerState::RuntimeSleep, e),
             }
 
             match paused.enter_sleep().await {
@@ -1615,7 +1692,7 @@ pub mod tests {
     use crate::constants::{
         AUTO_HIBERNATE_TIMER_US, LINK_STARTUP_ATTEMPTS, PA_ACTIVERXDATALANES, PA_ACTIVETXDATALANES,
         PA_AVAILRXDATALANES, PA_AVAILTXDATALANES, PA_CONNECTEDRXDATALANES, PA_CONNECTEDTXDATALANES,
-        PA_MAXRXHSGEAR, PA_PWRMODE, START_STOP_POWER_CONDITION_SHIFT,
+        PA_MAXRXHSGEAR, PA_PWRMODE, RPMB_LUN, SCSI_RETRIES, START_STOP_POWER_CONDITION_SHIFT,
     };
     use crate::power_worker::tests::spawn_test_power_worker_with_timeouts;
     use crate::query::{QueryOpcode, RefClkFreq};
@@ -1625,8 +1702,8 @@ pub mod tests {
         InterruptEnableReg, InterruptStatusReg, PowerModeStatus, UicCommandArgument1Reg,
         UicCommandArgument3Reg, UtrListRunStopReg,
     };
-    use crate::request_list::SlotState;
-    use crate::scsi::{ScsiOpcode, SenseKey, StartStopPowerCondition};
+    use crate::request_list::{DataDirection, OverallCommandStatus, SlotState};
+    use crate::scsi::{ScsiOpcode, ScsiStatus, SenseKey, StartStopPowerCondition};
     use crate::testing::fake_ufs::{
         CAP_AUTO_HIBERNATE_SUPPORT, FakeMmio, FakeUtp, HCS_ACTIVE_LINK, HCS_DEVICE_PRESENT,
         HCS_UIC_COMMAND_READY, complete_uic_command, hcs_power_mode_status, map_vmo, uic_hardware,
@@ -1634,8 +1711,9 @@ pub mod tests {
     };
     use crate::testing::{
         ADMIN_SLOT, MMIO_SIZE, OCS_SUCCESS, PAGE_SIZE, answer_admin_query, answer_admin_query_val,
-        answer_link_startup_and_nop_out, answer_runtime_sleep_entry, answer_sleep_resume,
-        answer_start_stop_unit, answer_system_suspend, answer_uic, check_condition,
+        answer_admin_sync_cache, answer_admin_sync_cache_with, answer_link_startup_and_nop_out,
+        answer_runtime_sleep_entry, answer_sleep_resume, answer_start_stop_unit,
+        answer_start_stop_unit_with, answer_system_suspend, answer_uic, check_condition,
         complete_power_down_reinit, create_test_processor, create_test_processor_with_power_domain,
         create_unstarted_test_processor, delivered, expire_deadline, fake_phy,
         fake_phy_on_set_power, fake_phy_with_set_power, fake_utp, io_callback, reject_admin_query,
@@ -2488,10 +2566,11 @@ pub mod tests {
             assert_eq!(processor.requests().power().admission, Admission::Wait);
             assert_eq!(slot_state(&processor, ADMIN_SLOT), SlotState::Free);
 
-            // Once the overdue data slot finishes, the drain completes and suspend enters
-            // `PowerDown`.
+            // Once the overdue data slot finishes, the drain completes, and suspend flushes dirty
+            // LUN 0 and enters `PowerDown`.
             utp.complete(0, scsi_response(0, 0).as_bytes(), OCS_SUCCESS);
             let hardware = thread::spawn(move || {
+                answer_admin_sync_cache(&mut utp, 0);
                 answer_system_suspend(&mut utp, &mut uic_regs, StartStopPowerCondition::PowerDown);
             });
             assert_eq!(suspend_fut.await, Ok(()));
@@ -6377,6 +6456,7 @@ pub mod tests {
             (UfsError::PowerModeError { opcode: UicCommandOpcode::DmeSet as u8, status: 5 }, true),
             (UfsError::IoError, true),
             (UfsError::CheckCondition, true),
+            (UfsError::Busy, true),
             (UfsError::InvalidParameter, false),
             (UfsError::InvalidSlot(0), false),
             (UfsError::PhyError(zx::Status::PEER_CLOSED), false),
@@ -6515,7 +6595,7 @@ pub mod tests {
 
     #[fuchsia::test]
     #[should_panic(expected = "Refusing UFS hardware reset")]
-    async fn test_dirty_non_fua_write_panics_on_failed_runtime_sleep_start_stop_unit() {
+    async fn test_dirty_non_fua_write_panics_on_runtime_sleep_sync_cache_timeout() {
         let (mmio_vmo, processor) = create_test_processor();
         let mut utp = fake_utp(&mmio_vmo, &processor);
         let _uic_regs = uic_hardware(&mmio_vmo, HCS_UIC_COMMAND_READY);
@@ -6525,22 +6605,22 @@ pub mod tests {
         });
         complete_non_fua_write(&processor, &mut utp, 0, true);
 
-        let _hardware = thread::spawn(move || {
+        let sync_ringed = Arc::new(AtomicBool::new(false));
+        let sync_ringed_hw = Arc::clone(&sync_ringed);
+        let hardware = thread::spawn(move || {
             answer_admin_query_val(
                 &mut utp,
                 QueryOpcode::ReadAttribute,
                 Attribute::BackgroundOpStatus as u8,
                 0,
             );
-            answer_admin_query(&mut utp, QueryOpcode::ClearFlag, Flag::BackgroundOpsEn as u8);
+            // Observe `SYNCHRONIZE CACHE (10)` on `ADMIN_SLOT` and leave it unanswered so the
+            // test can deterministically expire and quarantine `ADMIN_SLOT`.
             assert!(utp.wait_for_doorbell(ADMIN_SLOT));
             let cmd: CommandUpiu = utp.request(ADMIN_SLOT);
-            assert_eq!(cmd.cdb[0], ScsiOpcode::StartStopUnit as u8);
-            utp.complete(
-                ADMIN_SLOT,
-                check_condition(ADMIN_SLOT, SenseKey::IllegalRequest.as_u8()).as_bytes(),
-                OCS_SUCCESS,
-            );
+            assert_eq!(cmd.header.lun, 0);
+            assert_eq!(cmd.cdb[0], ScsiOpcode::SynchronizeCache10 as u8);
+            sync_ringed_hw.store(true, Ordering::Release);
         });
 
         let power = PowerControl::new(
@@ -6550,14 +6630,24 @@ pub mod tests {
             TestPowerHooks::default(),
         );
         let mut p = power.lock().await;
-        // `START STOP UNIT` (`Sleep`) fails while LUN 0 is dirty; `enter_runtime_sleep` calls
-        // `resume()`, which stops the controller (`HCE = 0`) and panics.
-        let _: Result<(), UfsError> = p.enter_runtime_sleep().await;
+        let mut sleep_fut = Box::pin(p.enter_runtime_sleep());
+        while !sync_ringed.load(Ordering::Acquire) && !hardware.is_finished() {
+            assert!(poll!(sleep_fut.as_mut()).is_pending());
+            fasync::Timer::new(zx::MonotonicInstant::after(zx::MonotonicDuration::from_millis(1)))
+                .await;
+        }
+        assert!(poll!(sleep_fut.as_mut()).is_pending());
+        hardware.join().unwrap();
+        expire_deadline(&processor, ADMIN_SLOT);
+        processor.handle_expired_slots().await;
+        // The `SYNCHRONIZE CACHE (10)` timeout quarantines `ADMIN_SLOT` while LUN 0 is still dirty.
+        // `enter_runtime_sleep` falls back to `resume()`, which panics because LUN 0 is dirty.
+        let _: Result<(), UfsError> = sleep_fut.await;
     }
 
     #[fuchsia::test]
     #[should_panic(expected = "Refusing UFS hardware reset")]
-    async fn test_dirty_non_fua_write_panics_on_resume_after_failed_suspend_start_stop_unit() {
+    async fn test_dirty_non_fua_write_panics_on_runtime_sleep_sync_cache_fatal_ocs() {
         let (mmio_vmo, processor) = create_test_processor();
         let mut utp = fake_utp(&mmio_vmo, &processor);
         let _uic_regs = uic_hardware(&mmio_vmo, HCS_UIC_COMMAND_READY);
@@ -6568,12 +6658,95 @@ pub mod tests {
         complete_non_fua_write(&processor, &mut utp, 0, false);
 
         let hardware = thread::spawn(move || {
-            answer_admin_query(&mut utp, QueryOpcode::ClearFlag, Flag::BackgroundOpsEn as u8);
+            answer_admin_query_val(
+                &mut utp,
+                QueryOpcode::ReadAttribute,
+                Attribute::BackgroundOpStatus as u8,
+                0,
+            );
+            answer_admin_sync_cache_with(
+                &mut utp,
+                0,
+                scsi_response(ADMIN_SLOT, 0).as_bytes(),
+                OverallCommandStatus::DeviceFatalError as u8,
+            );
+        });
+
+        let power = PowerControl::new(
+            DeviceManager::new(HostQuirks::default()),
+            Arc::clone(&processor),
+            None,
+            TestPowerHooks::default(),
+        );
+        let mut p = power.lock().await;
+        // A fatal OCS error on `SYNCHRONIZE CACHE (10)` is not `CheckCondition`, so
+        // `enter_runtime_sleep` takes the failure path and `resume()` panics with LUN 0 dirty.
+        let _: Result<(), UfsError> = p.enter_runtime_sleep().await;
+        hardware.join().unwrap();
+    }
+
+    #[fuchsia::test]
+    #[should_panic(expected = "Refusing UFS hardware reset")]
+    async fn test_dirty_non_fua_write_panics_on_resume_after_suspend_sync_cache_timeout() {
+        let (mmio_vmo, processor) = create_test_processor();
+        let mut utp = fake_utp(&mmio_vmo, &processor);
+        let _uic_regs = uic_hardware(&mmio_vmo, HCS_UIC_COMMAND_READY);
+        processor.controller().with_mmio(|mmio| {
+            mmio.store32(HostControllerEnableReg::OFFSET, 1);
+            mmio.store32(UtrListRunStopReg::OFFSET, 1);
+        });
+        complete_non_fua_write(&processor, &mut utp, 0, false);
+
+        let sync_ringed = Arc::new(AtomicBool::new(false));
+        let sync_ringed_hw = Arc::clone(&sync_ringed);
+        let hardware = thread::spawn(move || {
+            // Observe `SYNCHRONIZE CACHE (10)` on `ADMIN_SLOT` and leave it unanswered so the
+            // test can deterministically expire and quarantine `ADMIN_SLOT`.
             assert!(utp.wait_for_doorbell(ADMIN_SLOT));
             let cmd: CommandUpiu = utp.request(ADMIN_SLOT);
-            assert_eq!(cmd.cdb[0], ScsiOpcode::StartStopUnit as u8);
-            utp.complete(
-                ADMIN_SLOT,
+            assert_eq!(cmd.header.lun, 0);
+            assert_eq!(cmd.cdb[0], ScsiOpcode::SynchronizeCache10 as u8);
+            sync_ringed_hw.store(true, Ordering::Release);
+        });
+
+        let mut mgr = DeviceManager::new(HostQuirks::default());
+        mgr.power_down_supported = true;
+        let power = PowerControl::new(mgr, Arc::clone(&processor), None, TestPowerHooks::default());
+        let mut p = power.lock().await;
+        let mut suspend_fut = Box::pin(p.suspend());
+        while !sync_ringed.load(Ordering::Acquire) && !hardware.is_finished() {
+            assert!(poll!(suspend_fut.as_mut()).is_pending());
+            fasync::Timer::new(zx::MonotonicInstant::after(zx::MonotonicDuration::from_millis(1)))
+                .await;
+        }
+        assert!(poll!(suspend_fut.as_mut()).is_pending());
+        hardware.join().unwrap();
+        expire_deadline(&processor, ADMIN_SLOT);
+        processor.handle_expired_slots().await;
+        assert_eq!(suspend_fut.await, Err(UfsError::Timeout));
+        assert_eq!(p.register_access(), RegisterAccess::Off);
+        assert_eq!(processor.requests().dirty_volatile_cache_mask(), 0b01);
+
+        // Next wake must panic instead of resetting while LUN 0 is dirty.
+        p.resume().await;
+    }
+
+    #[fuchsia::test]
+    #[should_panic(expected = "Refusing UFS hardware reset")]
+    async fn test_dirty_non_fua_write_panics_on_resume_after_suspend_sync_cache_check_condition() {
+        let (mmio_vmo, processor) = create_test_processor();
+        let mut utp = fake_utp(&mmio_vmo, &processor);
+        let _uic_regs = uic_hardware(&mmio_vmo, HCS_UIC_COMMAND_READY);
+        processor.controller().with_mmio(|mmio| {
+            mmio.store32(HostControllerEnableReg::OFFSET, 1);
+            mmio.store32(UtrListRunStopReg::OFFSET, 1);
+        });
+        complete_non_fua_write(&processor, &mut utp, 0, false);
+
+        let hardware = thread::spawn(move || {
+            answer_admin_sync_cache_with(
+                &mut utp,
+                0,
                 check_condition(ADMIN_SLOT, SenseKey::IllegalRequest.as_u8()).as_bytes(),
                 OCS_SUCCESS,
             );
@@ -6585,6 +6758,14 @@ pub mod tests {
         let mut p = power.lock().await;
         assert_eq!(p.suspend().await, Err(UfsError::CheckCondition));
         hardware.join().unwrap();
+        assert_eq!(
+            p.power(),
+            DevicePowerState {
+                mode: PowerState::PowerDown,
+                admission: Admission::Wait,
+                needs_reset: true,
+            }
+        );
         assert_eq!(p.register_access(), RegisterAccess::Off);
         assert_eq!(processor.requests().dirty_volatile_cache_mask(), 0b01);
 
@@ -6800,9 +6981,8 @@ pub mod tests {
             | HCS_DEVICE_PRESENT
             | hcs_power_mode_status(PowerModeStatus::PowerLocal);
 
-        // Case A: `START STOP UNIT` (`Sleep`) does not mark LUN 0 clean, because UFS 4.0 section
-        // 7.4.2 allows a device to retain volatile write-cache entries across `UFS-Sleep`; a
-        // healthy wake resumes through `exit_sleep()` without resetting while keeping LUN 0 dirty.
+        // Case A: flushing dirty LUN 0 before `START STOP UNIT` (`Sleep`) marks it clean, so a
+        // later `exit_sleep` failure recovers through `reset_hardware()`.
         {
             let (mmio_vmo, processor) = create_test_processor();
             let mut utp = fake_utp(&mmio_vmo, &processor);
@@ -6814,8 +6994,30 @@ pub mod tests {
             complete_non_fua_write(&processor, &mut utp, 0, false);
 
             let hardware = thread::spawn(move || {
-                answer_runtime_sleep_entry(&mut utp, &mut uic_regs);
-                crate::testing::answer_sleep_resume(&mut utp, &mut uic_regs);
+                answer_admin_query_val(
+                    &mut utp,
+                    QueryOpcode::ReadAttribute,
+                    Attribute::BackgroundOpStatus as u8,
+                    0,
+                );
+                answer_admin_sync_cache(&mut utp, 0);
+                answer_system_suspend(&mut utp, &mut uic_regs, StartStopPowerCondition::Sleep);
+                // Fail `DME_HIBERNATE_EXIT` so `resume()` falls back to `reset_hardware()`.
+                assert!(wait_until(|| {
+                    uic_opcode(&uic_regs) == UicCommandOpcode::DmeHibernateExit as u32
+                }));
+                uic_regs.store32(
+                    HostControllerStatusReg::OFFSET,
+                    HCS_UIC_COMMAND_READY | hcs_power_mode_status(PowerModeStatus::PowerFatalError),
+                );
+                complete_uic_command(&mut uic_regs, 0, 0, |is| {
+                    is.set_uic_hibernate_exit_status(true);
+                });
+                assert!(wait_until(|| {
+                    !InterruptStatusReg::read(&uic_regs).uic_hibernate_exit_status()
+                }));
+                uic_regs.store32(HostControllerStatusReg::OFFSET, hcs_local);
+                complete_power_down_reinit(&mut utp, &mut uic_regs);
             });
 
             let power = PowerControl::new(
@@ -6826,16 +7028,15 @@ pub mod tests {
             );
             let mut p = power.lock().await;
             assert_eq!(p.enter_runtime_sleep().await, Ok(()));
-            assert_eq!(processor.requests().dirty_volatile_cache_mask(), 0b01);
+            assert_eq!(processor.requests().dirty_volatile_cache_mask(), 0);
             p.resume().await;
             hardware.join().unwrap();
             assert_eq!(p.power().mode, PowerState::Active);
-            assert_eq!(processor.requests().dirty_volatile_cache_mask(), 0b01);
             let _: Result<(), UfsError> = p.quiesce().await;
         }
 
-        // Case B: `START STOP UNIT` (`PowerDown`) succeeds, `PowerDown` entry marks LUN 0 clean,
-        // and the driver resumes.
+        // Case B: flushing dirty LUN 0 before `START STOP UNIT` (`PowerDown`) marks it clean, and
+        // the driver resumes.
         {
             let (mmio_vmo, processor) = create_test_processor();
             let mut utp = fake_utp(&mmio_vmo, &processor);
@@ -6847,6 +7048,7 @@ pub mod tests {
             complete_non_fua_write(&processor, &mut utp, 0, false);
 
             let hardware = thread::spawn(move || {
+                answer_admin_sync_cache(&mut utp, 0);
                 answer_system_suspend(&mut utp, &mut uic_regs, StartStopPowerCondition::PowerDown);
                 complete_power_down_reinit(&mut utp, &mut uic_regs);
             });
@@ -6864,8 +7066,9 @@ pub mod tests {
             let _: Result<(), UfsError> = p.quiesce().await;
         }
 
-        // Case C: `START STOP UNIT` (`PowerDown`) succeeds, then `DME_HIBERNATE_ENTER` fails. The
-        // dirty mask is already `0`, so `resume()` recovers through `reset_hardware()`.
+        // Case C: flushing dirty LUN 0 succeeds before `START STOP UNIT` (`PowerDown`), then
+        // `DME_HIBERNATE_ENTER` fails. The dirty mask is already `0`, so `resume()` recovers
+        // through `reset_hardware()`.
         {
             let (mmio_vmo, processor) = create_test_processor();
             let mut utp = fake_utp(&mmio_vmo, &processor);
@@ -6877,6 +7080,7 @@ pub mod tests {
             complete_non_fua_write(&processor, &mut utp, 0, false);
 
             let hardware = thread::spawn(move || {
+                answer_admin_sync_cache(&mut utp, 0);
                 answer_admin_query(&mut utp, QueryOpcode::ClearFlag, Flag::BackgroundOpsEn as u8);
                 answer_start_stop_unit(&mut utp, StartStopPowerCondition::PowerDown);
                 assert!(wait_until(|| {
@@ -6908,5 +7112,527 @@ pub mod tests {
             assert_eq!(p.power().mode, PowerState::Active);
             let _: Result<(), UfsError> = p.quiesce().await;
         }
+    }
+
+    #[fuchsia::test]
+    async fn test_sleep_and_power_down_flush_only_dirty_regular_luns_before_start_stop_unit() {
+        let hcs_local = HCS_UIC_COMMAND_READY
+            | HCS_DEVICE_PRESENT
+            | hcs_power_mode_status(PowerModeStatus::PowerLocal);
+
+        // Case A (`RuntimeSleep`): dirty LUNs 0 and 2 (while LUN 1 had a read and RPMB had a frame
+        // write) are flushed in ascending order before `ClearFlag(BackgroundOpsEn)` and
+        // `START STOP UNIT` (`Sleep`). When `START STOP UNIT` then fails, `dirty_mask` is already
+        // `0`, so `resume()` recovers without panicking.
+        {
+            let (mmio_vmo, processor) = create_test_processor();
+            let mut utp = fake_utp(&mmio_vmo, &processor);
+            let mut uic_regs = uic_hardware(&mmio_vmo, hcs_local);
+            processor.controller().with_mmio(|mmio| {
+                mmio.store32(HostControllerEnableReg::OFFSET, 1);
+                mmio.store32(UtrListRunStopReg::OFFSET, 1);
+            });
+            complete_non_fua_write(&processor, &mut utp, 0, false);
+            complete_non_fua_write(&processor, &mut utp, 2, false);
+            let buf = Arc::new(zx::Vmo::create(PAGE_SIZE).unwrap());
+            let (c_read, mut rx_read) = io_callback();
+            processor.submit_io(
+                1,
+                ScsiOpcode::build_read_10_cdb(0, 1),
+                Some(DataTransfer::read(Arc::clone(&buf), 0, 512)),
+                c_read,
+            );
+            utp.complete(0, scsi_response(0, 0).as_bytes(), OCS_SUCCESS);
+            assert_eq!(delivered(&mut rx_read), Ok(()));
+            let (c_rpmb, mut rx_rpmb) = io_callback();
+            processor.submit_io(
+                RPMB_LUN,
+                ScsiOpcode::build_security_protocol_cdb(DataDirection::HostToDevice, 512),
+                Some(DataTransfer::write(buf, 0, 512)),
+                c_rpmb,
+            );
+            utp.complete(0, scsi_response(0, 0).as_bytes(), OCS_SUCCESS);
+            assert_eq!(delivered(&mut rx_rpmb), Ok(()));
+            assert_eq!(processor.requests().dirty_volatile_cache_mask(), 0b101);
+
+            let hardware = thread::spawn(move || {
+                answer_admin_query_val(
+                    &mut utp,
+                    QueryOpcode::ReadAttribute,
+                    Attribute::BackgroundOpStatus as u8,
+                    0,
+                );
+                answer_admin_sync_cache(&mut utp, 0);
+                answer_admin_sync_cache(&mut utp, 2);
+                answer_admin_query(&mut utp, QueryOpcode::ClearFlag, Flag::BackgroundOpsEn as u8);
+                answer_start_stop_unit_with(
+                    &mut utp,
+                    StartStopPowerCondition::Sleep,
+                    check_condition(ADMIN_SLOT, SenseKey::IllegalRequest.as_u8()).as_bytes(),
+                    OCS_SUCCESS,
+                );
+                complete_power_down_reinit(&mut utp, &mut uic_regs);
+            });
+
+            let power = PowerControl::new(
+                DeviceManager::new(HostQuirks::default()),
+                Arc::clone(&processor),
+                None,
+                TestPowerHooks::default(),
+            );
+            let mut p = power.lock().await;
+            assert_eq!(p.enter_runtime_sleep().await, Err(UfsError::CheckCondition));
+            hardware.join().unwrap();
+            assert_eq!(processor.requests().dirty_volatile_cache_mask(), 0);
+            assert_eq!(p.power().mode, PowerState::Active);
+            let _: Result<(), UfsError> = p.quiesce().await;
+        }
+
+        // Case B (`PowerDown`): dirty LUNs 0 and 2 are flushed before `START STOP UNIT`
+        // (`PowerDown`), so a `START STOP UNIT` failure leaves `dirty_mask == 0` and `resume()`
+        // recovers.
+        {
+            let (mmio_vmo, processor) = create_test_processor();
+            let mut utp = fake_utp(&mmio_vmo, &processor);
+            let mut uic_regs = uic_hardware(&mmio_vmo, hcs_local);
+            processor.controller().with_mmio(|mmio| {
+                mmio.store32(HostControllerEnableReg::OFFSET, 1);
+                mmio.store32(UtrListRunStopReg::OFFSET, 1);
+            });
+            complete_non_fua_write(&processor, &mut utp, 0, false);
+            complete_non_fua_write(&processor, &mut utp, 2, false);
+            assert_eq!(processor.requests().dirty_volatile_cache_mask(), 0b101);
+
+            let hardware = thread::spawn(move || {
+                answer_admin_sync_cache(&mut utp, 0);
+                answer_admin_sync_cache(&mut utp, 2);
+                answer_admin_query(&mut utp, QueryOpcode::ClearFlag, Flag::BackgroundOpsEn as u8);
+                answer_start_stop_unit_with(
+                    &mut utp,
+                    StartStopPowerCondition::PowerDown,
+                    check_condition(ADMIN_SLOT, SenseKey::IllegalRequest.as_u8()).as_bytes(),
+                    OCS_SUCCESS,
+                );
+                complete_power_down_reinit(&mut utp, &mut uic_regs);
+            });
+
+            let mut mgr = DeviceManager::new(HostQuirks::default());
+            mgr.power_down_supported = true;
+            let power =
+                PowerControl::new(mgr, Arc::clone(&processor), None, TestPowerHooks::default());
+            let mut p = power.lock().await;
+            assert_eq!(p.suspend().await, Err(UfsError::CheckCondition));
+            assert_eq!(processor.requests().dirty_volatile_cache_mask(), 0);
+            p.resume().await;
+            hardware.join().unwrap();
+            assert_eq!(p.power().mode, PowerState::Active);
+            let _: Result<(), UfsError> = p.quiesce().await;
+        }
+    }
+
+    #[fuchsia::test]
+    async fn test_sync_cache_check_condition_in_runtime_sleep_and_suspend() {
+        let hcs_local = HCS_UIC_COMMAND_READY
+            | HCS_DEVICE_PRESENT
+            | hcs_power_mode_status(PowerModeStatus::PowerLocal);
+
+        // Case A: on `SYNCHRONIZE CACHE (10)` `CheckCondition`, `enter_runtime_sleep` returns the
+        // error without touching `AHIT`, latching `runtime_sleep_disabled`, resetting, or
+        // panicking, and records `cache_flush_failures`.
+        {
+            let (mmio_vmo, processor) = create_test_processor();
+            let mut utp = fake_utp(&mmio_vmo, &processor);
+            let _uic_regs = uic_hardware(&mmio_vmo, hcs_local);
+            processor.controller().with_mmio(|mmio| {
+                mmio.store32(HostControllerEnableReg::OFFSET, 1);
+                mmio.store32(CapabilityReg::OFFSET, CAP_AUTO_HIBERNATE_SUPPORT);
+                mmio.store32(UtrListRunStopReg::OFFSET, 1);
+            });
+            processor.controller().configure_auto_hibernate(AUTO_HIBERNATE_TIMER_US);
+            let ahit_before =
+                processor.controller().with_mmio(|mmio| AutoHibernateIdleTimerReg::read(mmio).0);
+            assert_ne!(ahit_before, 0);
+            complete_non_fua_write(&processor, &mut utp, 0, false);
+
+            let hardware = thread::spawn(move || {
+                answer_admin_query_val(
+                    &mut utp,
+                    QueryOpcode::ReadAttribute,
+                    Attribute::BackgroundOpStatus as u8,
+                    0,
+                );
+                answer_admin_sync_cache_with(
+                    &mut utp,
+                    0,
+                    check_condition(ADMIN_SLOT, SenseKey::IllegalRequest.as_u8()).as_bytes(),
+                    OCS_SUCCESS,
+                );
+            });
+
+            let inspector = inspect::Inspector::default();
+            let ufs_node = inspector.root().create_child("ufs");
+            let mut mgr = DeviceManager::new(HostQuirks::default());
+            mgr.init_inspect(&ufs_node);
+            inspector.root().record(ufs_node);
+            let power =
+                PowerControl::new(mgr, Arc::clone(&processor), None, TestPowerHooks::default());
+            let mut p = power.lock().await;
+            assert_eq!(p.enter_runtime_sleep().await, Err(UfsError::CheckCondition));
+            hardware.join().unwrap();
+            assert_eq!(p.power(), DevicePowerState::ACTIVE);
+            assert!(p.runtime_sleep_available());
+            assert_eq!(p.register_access(), RegisterAccess::Reachable);
+            assert_eq!(processor.requests().dirty_volatile_cache_mask(), 0b01);
+            assert_eq!(
+                processor.controller().with_mmio(|mmio| AutoHibernateIdleTimerReg::read(mmio).0),
+                ahit_before
+            );
+            assert_data_tree!(inspector, root: {
+                ufs: contains {
+                    cache_flush_failures: 1u64,
+                }
+            });
+            let _: Result<(), UfsError> = p.quiesce().await;
+        }
+
+        // Case B: on `SYNCHRONIZE CACHE (10)` `CheckCondition`, `suspend` fails like any other
+        // suspend error: stops the controller (`HCE = 0`), records `PowerDown` + `Wait` +
+        // `needs_reset`, keeps LUN 0 dirty, and records `suspend_failures` and
+        // `cache_flush_failures`.
+        {
+            let (mmio_vmo, processor) = create_test_processor();
+            let mut utp = fake_utp(&mmio_vmo, &processor);
+            let _uic_regs = uic_hardware(&mmio_vmo, hcs_local);
+            processor.controller().with_mmio(|mmio| {
+                mmio.store32(HostControllerEnableReg::OFFSET, 1);
+                mmio.store32(CapabilityReg::OFFSET, CAP_AUTO_HIBERNATE_SUPPORT);
+                mmio.store32(UtrListRunStopReg::OFFSET, 1);
+            });
+            processor.controller().configure_auto_hibernate(AUTO_HIBERNATE_TIMER_US);
+            complete_non_fua_write(&processor, &mut utp, 0, false);
+
+            let hardware = thread::spawn(move || {
+                answer_admin_sync_cache_with(
+                    &mut utp,
+                    0,
+                    check_condition(ADMIN_SLOT, SenseKey::IllegalRequest.as_u8()).as_bytes(),
+                    OCS_SUCCESS,
+                );
+            });
+
+            let inspector = inspect::Inspector::default();
+            let ufs_node = inspector.root().create_child("ufs");
+            let mut mgr = DeviceManager::new(HostQuirks::default());
+            mgr.init_inspect(&ufs_node);
+            mgr.power_down_supported = true;
+            inspector.root().record(ufs_node);
+            let power =
+                PowerControl::new(mgr, Arc::clone(&processor), None, TestPowerHooks::default());
+            let mut p = power.lock().await;
+            assert_eq!(p.suspend().await, Err(UfsError::CheckCondition));
+            hardware.join().unwrap();
+            assert_eq!(
+                p.power(),
+                DevicePowerState {
+                    mode: PowerState::PowerDown,
+                    admission: Admission::Wait,
+                    needs_reset: true,
+                }
+            );
+            assert_eq!(p.register_access(), RegisterAccess::Off);
+            assert!(!processor.controller().with_mmio_unchecked(|mmio| {
+                HostControllerEnableReg::read(mmio).host_controller_enable()
+            }));
+            assert_eq!(processor.requests().dirty_volatile_cache_mask(), 0b01);
+            assert_data_tree!(inspector, root: {
+                ufs: contains {
+                    power_suspended: true,
+                    needs_reset: true,
+                    suspend_failures: 1u64,
+                    cache_flush_failures: 1u64,
+                }
+            });
+            let _: Result<(), UfsError> = p.quiesce().await;
+        }
+
+        // Case C: partial multi-LU flush progress -- LUN 0 flushes `GOOD` and LUN 2 returns
+        // `CheckCondition`, so bit 0 is cleared and bit 2 remains dirty (`0b100`).
+        // Runtime sleep stays `Active`; system suspend enters the failed-suspend state.
+        {
+            let (mmio_vmo, processor) = create_test_processor();
+            let mut utp = fake_utp(&mmio_vmo, &processor);
+            let _uic_regs = uic_hardware(&mmio_vmo, hcs_local);
+            processor.controller().with_mmio(|mmio| {
+                mmio.store32(HostControllerEnableReg::OFFSET, 1);
+                mmio.store32(UtrListRunStopReg::OFFSET, 1);
+            });
+            complete_non_fua_write(&processor, &mut utp, 0, false);
+            complete_non_fua_write(&processor, &mut utp, 2, false);
+            assert_eq!(processor.requests().dirty_volatile_cache_mask(), 0b101);
+
+            let hardware = thread::spawn(move || {
+                answer_admin_query_val(
+                    &mut utp,
+                    QueryOpcode::ReadAttribute,
+                    Attribute::BackgroundOpStatus as u8,
+                    0,
+                );
+                answer_admin_sync_cache(&mut utp, 0);
+                answer_admin_sync_cache_with(
+                    &mut utp,
+                    2,
+                    check_condition(ADMIN_SLOT, SenseKey::IllegalRequest.as_u8()).as_bytes(),
+                    OCS_SUCCESS,
+                );
+            });
+
+            let power = PowerControl::new(
+                DeviceManager::new(HostQuirks::default()),
+                Arc::clone(&processor),
+                None,
+                TestPowerHooks::default(),
+            );
+            let mut p = power.lock().await;
+            assert_eq!(p.enter_runtime_sleep().await, Err(UfsError::CheckCondition));
+            hardware.join().unwrap();
+            assert_eq!(p.power(), DevicePowerState::ACTIVE);
+            assert!(p.runtime_sleep_available());
+            assert_eq!(p.register_access(), RegisterAccess::Reachable);
+            assert_eq!(processor.requests().dirty_volatile_cache_mask(), 0b100);
+            let _: Result<(), UfsError> = p.quiesce().await;
+        }
+        {
+            let (mmio_vmo, processor) = create_test_processor();
+            let mut utp = fake_utp(&mmio_vmo, &processor);
+            let _uic_regs = uic_hardware(&mmio_vmo, hcs_local);
+            processor.controller().with_mmio(|mmio| {
+                mmio.store32(HostControllerEnableReg::OFFSET, 1);
+                mmio.store32(UtrListRunStopReg::OFFSET, 1);
+            });
+            complete_non_fua_write(&processor, &mut utp, 0, false);
+            complete_non_fua_write(&processor, &mut utp, 2, false);
+            assert_eq!(processor.requests().dirty_volatile_cache_mask(), 0b101);
+
+            let hardware = thread::spawn(move || {
+                answer_admin_sync_cache(&mut utp, 0);
+                answer_admin_sync_cache_with(
+                    &mut utp,
+                    2,
+                    check_condition(ADMIN_SLOT, SenseKey::IllegalRequest.as_u8()).as_bytes(),
+                    OCS_SUCCESS,
+                );
+            });
+
+            let mut mgr = DeviceManager::new(HostQuirks::default());
+            mgr.power_down_supported = true;
+            let power =
+                PowerControl::new(mgr, Arc::clone(&processor), None, TestPowerHooks::default());
+            let mut p = power.lock().await;
+            assert_eq!(p.suspend().await, Err(UfsError::CheckCondition));
+            hardware.join().unwrap();
+            assert_eq!(
+                p.power(),
+                DevicePowerState {
+                    mode: PowerState::PowerDown,
+                    admission: Admission::Wait,
+                    needs_reset: true,
+                }
+            );
+            assert_eq!(p.register_access(), RegisterAccess::Off);
+            assert_eq!(processor.requests().dirty_volatile_cache_mask(), 0b100);
+            let _: Result<(), UfsError> = p.quiesce().await;
+        }
+
+        // Case D: `suspend()` from `LinkIdle` wakes PHY clocks to `Active` before flushing. When
+        // `SYNCHRONIZE CACHE (10)` returns `CheckCondition`, suspend takes the failed-suspend
+        // path: stops the controller (`HCE = 0`), records `PowerDown` + `Wait` + `needs_reset`,
+        // and leaves LUN 0 dirty.
+        {
+            let (mmio_vmo, processor) = create_test_processor();
+            let mut utp = fake_utp(&mmio_vmo, &processor);
+            let _uic_regs = uic_hardware(&mmio_vmo, HCS_UIC_COMMAND_READY);
+            processor.controller().with_mmio(|mmio| {
+                mmio.store32(HostControllerEnableReg::OFFSET, 1);
+                mmio.store32(CapabilityReg::OFFSET, CAP_AUTO_HIBERNATE_SUPPORT);
+                mmio.store32(UtrListRunStopReg::OFFSET, 1);
+            });
+            processor.controller().configure_auto_hibernate(AUTO_HIBERNATE_TIMER_US);
+            complete_non_fua_write(&processor, &mut utp, 0, false);
+
+            let (phy_proxy, phy_calls, phy_task) = fake_phy(0);
+            let mut mgr = DeviceManager::new(HostQuirks::default());
+            mgr.power_down_supported = true;
+            let power = PowerControl::new(
+                mgr,
+                Arc::clone(&processor),
+                Some(phy_proxy),
+                TestPowerHooks::default(),
+            );
+            let mut p = power.lock().await;
+            assert_eq!(p.enter_link_idle().await, Ok(()));
+            assert_eq!(p.power().mode, PowerState::LinkIdle);
+            assert_eq!(p.register_access(), RegisterAccess::Blocked);
+
+            let hardware = thread::spawn(move || {
+                answer_admin_sync_cache_with(
+                    &mut utp,
+                    0,
+                    check_condition(ADMIN_SLOT, SenseKey::IllegalRequest.as_u8()).as_bytes(),
+                    OCS_SUCCESS,
+                );
+            });
+
+            assert_eq!(p.suspend().await, Err(UfsError::CheckCondition));
+            hardware.join().unwrap();
+            assert_eq!(
+                p.power(),
+                DevicePowerState {
+                    mode: PowerState::PowerDown,
+                    admission: Admission::Wait,
+                    needs_reset: true,
+                }
+            );
+            assert_eq!(p.register_access(), RegisterAccess::Off);
+            assert_eq!(processor.requests().dirty_volatile_cache_mask(), 0b01);
+            assert_eq!(
+                *phy_calls.lock(),
+                vec![fufs_phy::PowerState::LinkIdle, fufs_phy::PowerState::Active]
+            );
+            let _: Result<(), UfsError> = p.quiesce().await;
+            drop(p);
+            drop(power);
+            phy_task.await;
+        }
+    }
+
+    #[fuchsia::test]
+    async fn test_sync_cache_busy_stays_active_in_runtime_sleep() {
+        let hcs_local = HCS_UIC_COMMAND_READY
+            | HCS_DEVICE_PRESENT
+            | hcs_power_mode_status(PowerModeStatus::PowerLocal);
+
+        // When `SYNCHRONIZE CACHE (10)` returns `BUSY` or `TASK SET FULL` on every attempt,
+        // `enter_runtime_sleep` returns `Busy` and stays `Active` with LUN 0 dirty, without
+        // latching `runtime_sleep_disabled`, resetting, or panicking.
+        for status in [ScsiStatus::Busy, ScsiStatus::TaskSetFull] {
+            let (mmio_vmo, processor) = create_test_processor();
+            let mut utp = fake_utp(&mmio_vmo, &processor);
+            let _uic_regs = uic_hardware(&mmio_vmo, hcs_local);
+            processor.controller().with_mmio(|mmio| {
+                mmio.store32(HostControllerEnableReg::OFFSET, 1);
+                mmio.store32(UtrListRunStopReg::OFFSET, 1);
+            });
+            complete_non_fua_write(&processor, &mut utp, 0, false);
+
+            let hardware = thread::spawn(move || {
+                answer_admin_query_val(
+                    &mut utp,
+                    QueryOpcode::ReadAttribute,
+                    Attribute::BackgroundOpStatus as u8,
+                    0,
+                );
+                for _ in 0..(SCSI_RETRIES + 1) {
+                    answer_admin_sync_cache_with(
+                        &mut utp,
+                        0,
+                        scsi_response(ADMIN_SLOT, status.as_u8()).as_bytes(),
+                        OCS_SUCCESS,
+                    );
+                }
+            });
+
+            let inspector = inspect::Inspector::default();
+            let ufs_node = inspector.root().create_child("ufs");
+            let mut mgr = DeviceManager::new(HostQuirks::default());
+            mgr.init_inspect(&ufs_node);
+            inspector.root().record(ufs_node);
+            let power =
+                PowerControl::new(mgr, Arc::clone(&processor), None, TestPowerHooks::default());
+            let mut p = power.lock().await;
+            assert_eq!(p.enter_runtime_sleep().await, Err(UfsError::Busy));
+            hardware.join().unwrap();
+            assert_eq!(p.power(), DevicePowerState::ACTIVE);
+            assert!(p.runtime_sleep_available());
+            assert_eq!(p.register_access(), RegisterAccess::Reachable);
+            assert_eq!(processor.requests().dirty_volatile_cache_mask(), 0b01);
+            assert_data_tree!(inspector, root: {
+                ufs: contains {
+                    cache_flush_failures: 1u64,
+                }
+            });
+            let _: Result<(), UfsError> = p.quiesce().await;
+        }
+    }
+
+    #[fuchsia::test]
+    async fn test_runtime_sleep_flush_stops_when_client_io_arrives() {
+        let hcs_local = HCS_UIC_COMMAND_READY
+            | HCS_DEVICE_PRESENT
+            | hcs_power_mode_status(PowerModeStatus::PowerLocal);
+        let (mmio_vmo, processor) = create_test_processor();
+        let mut utp = fake_utp(&mmio_vmo, &processor);
+        let _uic_regs = uic_hardware(&mmio_vmo, hcs_local);
+        processor.controller().with_mmio(|mmio| {
+            mmio.store32(HostControllerEnableReg::OFFSET, 1);
+            mmio.store32(UtrListRunStopReg::OFFSET, 1);
+        });
+        complete_non_fua_write(&processor, &mut utp, 0, false);
+        complete_non_fua_write(&processor, &mut utp, 2, false);
+        assert_eq!(processor.requests().dirty_volatile_cache_mask(), 0b101);
+
+        let flush_started = Arc::new(AtomicBool::new(false));
+        let flush_started_hw = Arc::clone(&flush_started);
+        let (release_tx, release_rx) = sync_mpsc::channel::<()>();
+        let hardware = thread::spawn(move || {
+            answer_admin_query_val(
+                &mut utp,
+                QueryOpcode::ReadAttribute,
+                Attribute::BackgroundOpStatus as u8,
+                0,
+            );
+            // Hold LUN 0's flush in flight until the test has parked a client.
+            assert!(utp.wait_for_doorbell(ADMIN_SLOT));
+            flush_started_hw.store(true, Ordering::Release);
+            release_rx.recv().unwrap();
+            answer_admin_sync_cache(&mut utp, 0);
+            utp
+        });
+
+        let power = PowerControl::new(
+            DeviceManager::new(HostQuirks::default()),
+            Arc::clone(&processor),
+            None,
+            TestPowerHooks::default(),
+        );
+        let mut p = power.lock().await;
+        let mut sleep_fut = Box::pin(p.enter_runtime_sleep());
+        while !flush_started.load(Ordering::Acquire) && !hardware.is_finished() {
+            assert!(poll!(sleep_fut.as_mut()).is_pending());
+            fasync::Timer::new(zx::MonotonicInstant::after(zx::MonotonicDuration::from_millis(1)))
+                .await;
+        }
+        assert!(poll!(sleep_fut.as_mut()).is_pending());
+
+        // A client parks on admission and requests a wake while LUN 0's flush is in flight.
+        let woken = Arc::new(CountingWake(AtomicBool::new(false)));
+        let waker = Waker::from(Arc::clone(&woken));
+        let mut cx = Context::from_waker(&waker);
+        let mut client = Box::pin(processor.begin_client_transaction());
+        assert!(client.as_mut().poll(&mut cx).is_pending());
+
+        // LUN 0's flush completes. The flush stops before LUN 2, the driver stays `Active`, and
+        // the client is admitted.
+        release_tx.send(()).unwrap();
+        assert_eq!(sleep_fut.await, Ok(()));
+        let utp = hardware.join().unwrap();
+        assert_eq!(utp.doorbell(), 0);
+        assert_eq!(slot_state(&processor, ADMIN_SLOT), SlotState::Free);
+        assert_eq!(processor.requests().dirty_volatile_cache_mask(), 0b100);
+        assert_eq!(p.power(), DevicePowerState::ACTIVE);
+        assert!(p.runtime_sleep_available());
+        assert!(woken.0.load(Ordering::SeqCst));
+        assert!(client.as_mut().poll(&mut cx).is_ready());
+        drop(client);
+        let _: Result<(), UfsError> = p.quiesce().await;
     }
 }

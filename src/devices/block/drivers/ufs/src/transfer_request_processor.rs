@@ -557,6 +557,11 @@ impl<M: Mmio> Requests<'_, M> {
         self.list.dirty_volatile_cache_mask()
     }
 
+    /// Returns the current volatile write-cache dirty generation for regular LU `lun`.
+    pub fn dirty_gen(&self, lun: u8) -> u64 {
+        self.list.dirty_gen(lun)
+    }
+
     /// Returns the number of synchronous submitters waiting for a free IO slot.
     pub fn blocked_reservers(&self) -> usize {
         self.processor.blocked_reservers.load(Ordering::Acquire)
@@ -2310,10 +2315,9 @@ impl<M: Mmio, H: PowerHooks> PowerGuard<'_, M, H> {
         Ok(())
     }
 
-    /// Marks every regular LU clean. Called after `START STOP UNIT` to `PowerDown` succeeds while
-    /// client IO is paused and no client request is in flight.
-    pub fn mark_all_luns_clean(&mut self) {
-        self.processor().request_list.lock().mark_all_luns_clean();
+    /// Advances `clean_gen` for regular LU `lun` after a confirmed admin flush.
+    pub fn advance_clean_gen(&mut self, lun: u8, start_gen: u64) {
+        self.processor().request_list.lock().advance_clean_gen(lun, start_gen);
     }
 
     /// Stops the controller so it can no longer access any buffer, fails outstanding requests
@@ -2518,7 +2522,7 @@ fn check_scsi_status(lun: u8, scsi_opcode: u8, response: &ResponseUpiu) -> ScsiO
         }
         ScsiStatus::Busy | ScsiStatus::TaskSetFull => {
             warn!(lun, status = status.as_u8(); "Transient SCSI status");
-            ScsiOutcome::Retry { error: UfsError::IoError, delay: true }
+            ScsiOutcome::Retry { error: UfsError::Busy, delay: true }
         }
     };
     if matches!(outcome, ScsiOutcome::Good) {
@@ -2930,13 +2934,20 @@ mod tests {
         let mut utp = fake_utp(&mmio_vmo, &processor);
 
         let hardware = thread::spawn(move || {
-            // Recover after `UNIT ATTENTION` and `NOT READY` on `ADMIN_SLOT`.
+            // Recover after `UNIT ATTENTION`, `NOT READY`, and `BUSY` on `ADMIN_SLOT`.
             for sense_key in [SenseKey::UnitAttention, SenseKey::NotReady] {
                 let slot = wait_for_any_doorbell(&utp);
                 assert_eq!(slot, ADMIN_SLOT);
                 let response = check_condition(slot, sense_key.as_u8());
                 utp.complete(slot, response.as_bytes(), OCS_SUCCESS);
             }
+            let slot = wait_for_any_doorbell(&utp);
+            assert_eq!(slot, ADMIN_SLOT);
+            utp.complete(
+                slot,
+                scsi_response(slot, ScsiStatus::Busy.as_u8()).as_bytes(),
+                OCS_SUCCESS,
+            );
             let slot = wait_for_any_doorbell(&utp);
             assert_eq!(slot, ADMIN_SLOT);
             utp.complete(slot, scsi_response(slot, 0).as_bytes(), OCS_SUCCESS);
@@ -2948,15 +2959,34 @@ mod tests {
                 let response = check_condition(slot, SenseKey::NotReady.as_u8());
                 utp.complete(slot, response.as_bytes(), OCS_SUCCESS);
             }
+
+            // Exhaust `SCSI_RETRIES + 1` consecutive `BUSY`, then `TASK SET FULL`, responses.
+            for status in [ScsiStatus::Busy, ScsiStatus::TaskSetFull] {
+                for _ in 0..(SCSI_RETRIES + 1) {
+                    let slot = wait_for_any_doorbell(&utp);
+                    assert_eq!(slot, ADMIN_SLOT);
+                    let response = scsi_response(slot, status.as_u8());
+                    utp.complete(slot, response.as_bytes(), OCS_SUCCESS);
+                }
+            }
         });
 
         let start = zx::MonotonicInstant::get();
         assert_eq!(processor.send_admin_test_unit_ready(0).await, Ok(()));
-        assert!(zx::MonotonicInstant::get() - start >= SCSI_RETRY_DELAY);
+        assert!(zx::MonotonicInstant::get() - start >= SCSI_RETRY_DELAY * 2);
         assert_eq!(slot_state(&processor, ADMIN_SLOT), SlotState::Free);
 
         assert_eq!(processor.send_admin_test_unit_ready(0).await, Err(UfsError::CheckCondition));
         assert_eq!(slot_state(&processor, ADMIN_SLOT), SlotState::Free);
+
+        for _ in 0..2 {
+            let start = zx::MonotonicInstant::get();
+            assert_eq!(processor.send_admin_test_unit_ready(0).await, Err(UfsError::Busy));
+            assert!(
+                zx::MonotonicInstant::get() - start >= SCSI_RETRY_DELAY * i64::from(SCSI_RETRIES)
+            );
+            assert_eq!(slot_state(&processor, ADMIN_SLOT), SlotState::Free);
+        }
         hardware.join().unwrap();
     }
 

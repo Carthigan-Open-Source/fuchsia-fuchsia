@@ -524,6 +524,8 @@ pub struct DeviceInspect {
     pub link_idle_disabled: inspect::BoolProperty,
     pub runtime_sleep_disabled: inspect::BoolProperty,
     pub suspend_failures: inspect::UintProperty,
+    /// Failed `SYNCHRONIZE CACHE (10)` attempts before `RuntimeSleep` or system suspend.
+    pub cache_flush_failures: inspect::UintProperty,
     /// Failed reset attempts in [`crate::power::PowerGuard::resume`]: `reset_hardware` or
     /// `finish_resume` returned an error.
     pub reset_failures: inspect::UintProperty,
@@ -598,6 +600,7 @@ impl DeviceInspect {
             link_idle_disabled: ufs_node.create_bool("link_idle_disabled", false),
             runtime_sleep_disabled: ufs_node.create_bool("runtime_sleep_disabled", false),
             suspend_failures: ufs_node.create_uint("suspend_failures", 0),
+            cache_flush_failures: ufs_node.create_uint("cache_flush_failures", 0),
             reset_failures: ufs_node.create_uint("reset_failures", 0),
             bring_up_retries: ufs_node.create_uint("bring_up_retries", 0),
             needs_reset: ufs_node.create_bool("needs_reset", false),
@@ -866,6 +869,7 @@ mod tests {
                 link_idle_disabled: false,
                 runtime_sleep_disabled: false,
                 suspend_failures: 0u64,
+                cache_flush_failures: 0u64,
                 reset_failures: 0u64,
                 bring_up_retries: 0u64,
                 needs_reset: false,

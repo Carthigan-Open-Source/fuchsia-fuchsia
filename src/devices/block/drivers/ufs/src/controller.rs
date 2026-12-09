@@ -1076,7 +1076,8 @@ impl<M: Mmio> UfsController<M> {
                     | UfsError::IoError
                     | UfsError::InvalidParameter
                     | UfsError::InvalidSlot(_)
-                    | UfsError::CheckCondition),
+                    | UfsError::CheckCondition
+                    | UfsError::Busy),
                 ) => {
                     warn!(attempt, err:% = e; "UFS link startup failed");
                     return Err(e);

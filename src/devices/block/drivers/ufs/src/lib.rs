@@ -312,6 +312,7 @@ fn ufs_error_to_raw_status(err: UfsError) -> i32 {
         UfsError::IoError => zx::Status::BAD_STATE.into_raw(),
         UfsError::InvalidSlot(_)
         | UfsError::CheckCondition
+        | UfsError::Busy
         | UfsError::InvalidParameter
         | UfsError::PhyError(_) => zx::Status::INTERNAL.into_raw(),
     }
@@ -1529,6 +1530,9 @@ pub enum UfsError {
     /// Target device returned SCSI `CHECK CONDITION`.
     #[error("SCSI Check Condition")]
     CheckCondition,
+    /// Target device returned SCSI `BUSY` or `TASK SET FULL`.
+    #[error("SCSI Busy or Task Set Full")]
+    Busy,
     /// General hardware or transport I/O error.
     #[error("UFS I/O error")]
     IoError,
@@ -1545,7 +1549,7 @@ impl From<UfsError> for zx::Status {
             UfsError::UicError { .. } | UfsError::PowerModeError { .. } => zx::Status::INTERNAL,
             UfsError::PhyError(status) => status,
             UfsError::CheckCondition => zx::Status::IO_REFUSED,
-            UfsError::IoError => zx::Status::IO,
+            UfsError::IoError | UfsError::Busy => zx::Status::IO,
             UfsError::InvalidParameter => zx::Status::INVALID_ARGS,
         }
     }
@@ -1685,6 +1689,7 @@ mod tests {
             zx::Status::PEER_CLOSED
         );
         assert_eq!(zx::Status::from(UfsError::CheckCondition), zx::Status::IO_REFUSED);
+        assert_eq!(zx::Status::from(UfsError::Busy), zx::Status::IO);
         assert_eq!(zx::Status::from(UfsError::IoError), zx::Status::IO);
         assert_eq!(zx::Status::from(UfsError::InvalidParameter), zx::Status::INVALID_ARGS);
 

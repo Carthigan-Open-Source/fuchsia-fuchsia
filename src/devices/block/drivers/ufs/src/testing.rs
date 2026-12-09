@@ -381,9 +381,14 @@ pub fn answer_admin_query(utp: &mut FakeUtp, opcode: QueryOpcode, idn: u8) {
     answer_admin_query_val(utp, opcode, idn, 0);
 }
 
-/// Answers the `START STOP UNIT` (`condition`) rung on the admin slot of `utp` for the Device
-/// W-LUN.
-pub fn answer_start_stop_unit(utp: &mut FakeUtp, condition: StartStopPowerCondition) {
+/// Waits for `START STOP UNIT` (`condition`) on the admin slot of `utp` for the Device W-LUN and
+/// completes it with `response` and `ocs`.
+pub fn answer_start_stop_unit_with(
+    utp: &mut FakeUtp,
+    condition: StartStopPowerCondition,
+    response: &[u8],
+    ocs: u8,
+) {
     assert!(
         utp.wait_for_doorbell(ADMIN_SLOT),
         "START STOP UNIT ({condition:?}) not issued on ADMIN_SLOT"
@@ -392,7 +397,41 @@ pub fn answer_start_stop_unit(utp: &mut FakeUtp, condition: StartStopPowerCondit
     assert_eq!(cmd.header.lun, UFS_DEVICE_WLUN);
     assert_eq!(cmd.cdb[0], ScsiOpcode::StartStopUnit as u8);
     assert_eq!(cmd.cdb[4] >> START_STOP_POWER_CONDITION_SHIFT, condition as u8);
-    utp.complete(ADMIN_SLOT, scsi_response(ADMIN_SLOT, 0).as_bytes(), OCS_SUCCESS);
+    utp.complete(ADMIN_SLOT, response, ocs);
+}
+
+/// Answers the `START STOP UNIT` (`condition`) rung on the admin slot of `utp` for the Device
+/// W-LUN.
+pub fn answer_start_stop_unit(utp: &mut FakeUtp, condition: StartStopPowerCondition) {
+    answer_start_stop_unit_with(
+        utp,
+        condition,
+        scsi_response(ADMIN_SLOT, 0).as_bytes(),
+        OCS_SUCCESS,
+    );
+}
+
+/// Waits for `SYNCHRONIZE CACHE (10)` for `expected_lun` on the admin slot of `utp` and completes
+/// it with `response` and `ocs`.
+pub fn answer_admin_sync_cache_with(utp: &mut FakeUtp, expected_lun: u8, response: &[u8], ocs: u8) {
+    assert!(
+        utp.wait_for_doorbell(ADMIN_SLOT),
+        "SYNCHRONIZE CACHE (lun {expected_lun:#x}) not issued on ADMIN_SLOT"
+    );
+    let cmd: CommandUpiu = utp.request(ADMIN_SLOT);
+    assert_eq!(cmd.header.lun, expected_lun);
+    assert_eq!(cmd.cdb[0], ScsiOpcode::SynchronizeCache10 as u8);
+    utp.complete(ADMIN_SLOT, response, ocs);
+}
+
+/// Answers `SYNCHRONIZE CACHE (10)` for `expected_lun` on the admin slot of `utp` with `GOOD`.
+pub fn answer_admin_sync_cache(utp: &mut FakeUtp, expected_lun: u8) {
+    answer_admin_sync_cache_with(
+        utp,
+        expected_lun,
+        scsi_response(ADMIN_SLOT, 0).as_bytes(),
+        OCS_SUCCESS,
+    );
 }
 
 /// Answers the `TEST UNIT READY` rung on the admin slot of `utp` for `expected_lun`.

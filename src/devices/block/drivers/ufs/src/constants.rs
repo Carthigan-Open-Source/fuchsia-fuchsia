@@ -176,7 +176,13 @@ pub const OCS_RETRIES: u32 = 100;
 /// `TASK SET FULL` (SAM-5 section 5.3).
 pub const SCSI_RETRIES: u32 = 3;
 /// Delay before each [`SCSI_RETRIES`] attempt.
-pub const SCSI_RETRY_DELAY: zx::MonotonicDuration = zx::MonotonicDuration::from_millis(5);
+///
+/// Applies to `NOT READY`, `BUSY` and `TASK SET FULL`; `UNIT ATTENTION` is retried at once. UFS 4.0
+/// sets no retry delay: the recovery for `BUSY` is to issue the command later (section 10.7.2.1,
+/// Table 10.17), and the Control mode page counts `BUSY TIMEOUT PERIOD` in units of 100 ms
+/// (section 11.4.2.1.1, Table 11.68). Three retries give the device 300 ms to recover before the
+/// command fails.
+pub const SCSI_RETRY_DELAY: zx::MonotonicDuration = zx::MonotonicDuration::from_millis(100);
 /// Largest transfer, in pages, whose PRDT and physical address list are built on the stack
 /// instead of in a heap allocation.
 pub const SMALL_TRANSFER_PAGES: usize = 32;

@@ -217,6 +217,15 @@ The driver does not reset the hardware while a logical unit may hold unflushed
 cached writes, because a reset can discard them. It panics instead so that the
 system reboots.
 
+Before `RuntimeSleep` and system suspend, the driver sends `SYNCHRONIZE CACHE`
+to each logical unit that may hold unflushed writes. On `RuntimeSleep`, a flush
+that ends in `CHECK CONDITION`, or in `BUSY` or `TASK SET FULL` after the
+retries, leaves the driver `Active` and reopens client IO; any other flush
+error, and any flush error during system suspend, takes the failure path and
+panics instead of resetting with a dirty cache. On `RuntimeSleep`, the driver
+also stops flushing before the next logical unit once client IO arrives, and
+stays `Active`.
+
 ## Configuration {:#configuration}
 
 `meta/ufs-rust.shard.cml` defines the structured configuration shared by
