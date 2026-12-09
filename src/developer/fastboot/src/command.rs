@@ -59,6 +59,8 @@ pub enum Command {
     // Reboot back into the bootloader. Useful for upgrade processes that require upgrading
     // the bootloader and then upgrading other partitions using the new bootloader.
     RebootBootLoader,
+    // Reboot into userspace fastboot (fastbootd).
+    RebootFastboot,
     // Set the active slot.
     SetActive(String),
 
@@ -158,6 +160,7 @@ impl TryFrom<&Command> for Vec<u8> {
             Command::Continue => Ok(b"continue".to_vec()),
             Command::Reboot => Ok(b"reboot".to_vec()),
             Command::RebootBootLoader => Ok(b"reboot-bootloader".to_vec()),
+            Command::RebootFastboot => Ok(b"reboot-fastboot".to_vec()),
             Command::UpdateSuper(partition_name, arg) => {
                 concat_message(b"update-super:", &format!("{}:{}", partition_name, arg))
             }
@@ -196,6 +199,7 @@ fn write_command(reply: &Command, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         Command::Continue => write!(f, "CONTINUE"),
         Command::Reboot => write!(f, "REBOOT"),
         Command::RebootBootLoader => write!(f, "REBOOT_BOOTLOADER"),
+        Command::RebootFastboot => write!(f, "REBOOT_FASTBOOT"),
         Command::UpdateSuper(partition_name, arg) => {
             write!(f, "UPDATE_SUPER: {}:{}", partition_name, arg)
         }
@@ -367,6 +371,14 @@ mod test {
         let byte_vector = Vec::<u8>::try_from(&Command::RebootBootLoader);
         assert!(!byte_vector.is_err());
         assert_eq!(byte_vector.unwrap(), b"reboot-bootloader".to_vec());
+    }
+
+    #[test]
+    fn test_reboot_fastboot() {
+        let byte_vector = Vec::<u8>::try_from(&Command::RebootFastboot);
+        assert!(!byte_vector.is_err());
+        assert_eq!(byte_vector.unwrap(), b"reboot-fastboot".to_vec());
+        assert_eq!(Command::RebootFastboot.to_string(), "REBOOT_FASTBOOT");
     }
 
     #[test]
