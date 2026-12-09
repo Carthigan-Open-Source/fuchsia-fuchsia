@@ -219,6 +219,12 @@ zx_status_t FsckWorker::ValidateNodeBlock(const Node &node_block, NodeInfo node_
   }
 
   if (ntype == NodeType::kTypeInode) {
+    // The inline layout decides which entries of |i_addr| the traversal reads.
+    if (!IsValidInlineLayout(node_block.i)) {
+      FX_LOGS(ERROR) << "\tino[0x" << std::hex << node_info.ino << "] has an invalid inline layout";
+      return ZX_ERR_INTERNAL;
+    }
+
     uint32_t i_links = LeToCpu(node_block.i.i_links);
 
     // Orphan node. i_links should be 0.

@@ -763,6 +763,70 @@ TEST(FsckTest, InodeLinkCountAndBlockCount) {
   EXPECT_EQ(fsck.Run(), ZX_ERR_INTERNAL);
 }
 
+TEST(FsckTest, InvalidInlineLayout) {
+  std::unique_ptr<BcacheMapper> bc;
+  nid_t ino;
+  FileTester::MkfsOnFakeDev(&bc);
+
+  {
+    std::unique_ptr<F2fs> fs;
+    async::Loop loop(&kAsyncLoopConfigAttachToCurrentThread);
+    FileTester::MountWithOptions(loop.dispatcher(), MountOptions{}, &bc, &fs);
+
+    fbl::RefPtr<VnodeF2fs> root;
+    FileTester::CreateRoot(fs.get(), &root);
+    fbl::RefPtr<Dir> root_dir = fbl::RefPtr<Dir>::Downcast(std::move(root));
+
+    // Create a file that has no data blocks.
+    zx::result child = root_dir->Create("test", fs::CreationType::kFile);
+    ASSERT_TRUE(child.is_ok()) << child.status_string();
+    fbl::RefPtr<VnodeF2fs> child_vnode = fbl::RefPtr<VnodeF2fs>::Downcast(*std::move(child));
+
+    // Save the inode number for fsck to retrieve it.
+    ino = child_vnode->GetKey();
+
+    ASSERT_EQ(child_vnode->Close(), ZX_OK);
+    child_vnode = nullptr;
+    ASSERT_EQ(root_dir->Close(), ZX_OK);
+    root_dir = nullptr;
+
+    FileTester::Unmount(std::move(fs), &bc);
+  }
+
+  FsckWorker fsck(std::move(bc), FsckOptions{.repair = false});
+  ASSERT_EQ(fsck.DoMount(), ZX_OK);
+
+  // Retrieve the node block with the saved ino.
+  BlockBuffer<Node> node_block;
+  auto node_info_or = fsck.ReadNodeBlock(ino, node_block);
+  ASSERT_TRUE(node_info_or.is_ok());
+  auto node_info = std::move(*node_info_or);
+
+  // Reserve the extra attributes and the inline xattr area with valid sizes.
+  node_block->i.i_inline |= kExtraAttr | kInlineXattr;
+  node_block->i.i_extra_isize = CpuToLe(kMinExtraAttrSize);
+  node_block->i.i_inline_xattr_size = CpuToLe(uint16_t{kInlineXattrAddrs});
+  ASSERT_EQ(fsck.WriteBlock(&node_block, node_info.blk_addr), ZX_OK);
+  EXPECT_EQ(fsck.Run(), ZX_OK);
+
+  // Shrink the inline xattr area and see if fsck can detect it.
+  node_block->i.i_inline_xattr_size = CpuToLe(uint16_t{10});
+  ASSERT_EQ(fsck.WriteBlock(&node_block, node_info.blk_addr), ZX_OK);
+  EXPECT_EQ(fsck.Run(), ZX_ERR_INTERNAL);
+
+  // Grow the inline xattr area beyond the block address array and see if fsck can detect it.
+  node_block->i.i_inline_xattr_size = CpuToLe(uint16_t{kAddrsPerInode + 1});
+  ASSERT_EQ(fsck.WriteBlock(&node_block, node_info.blk_addr), ZX_OK);
+  EXPECT_EQ(fsck.Run(), ZX_ERR_INTERNAL);
+
+  // Grow the extra attributes beyond the inode of an inline file and see if fsck can detect it.
+  node_block->i.i_inline_xattr_size = CpuToLe(uint16_t{kInlineXattrAddrs});
+  node_block->i.i_inline |= kInlineData;
+  node_block->i.i_extra_isize = CpuToLe(uint16_t{kBlockSize});
+  ASSERT_EQ(fsck.WriteBlock(&node_block, node_info.blk_addr), ZX_OK);
+  EXPECT_EQ(fsck.Run(), ZX_ERR_INTERNAL);
+}
+
 TEST(FsckTest, InvalidNextOffsetInCurseg) {
   std::unique_ptr<BcacheMapper> bc;
   FileTester::MkfsOnFakeDev(&bc);
