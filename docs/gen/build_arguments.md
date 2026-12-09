@@ -3099,7 +3099,7 @@ created at "$pw_external_chre".
 
 **Current value for `target_cpu = "arm64"`:** `"//third_party/chre/src"`
 
-From //.gn:153
+From //.gn:144
 
 **Overridden from the default:** `""`
 
@@ -3107,7 +3107,7 @@ From //third_party/pigweed/src/third_party/chre/chre.gni:19
 
 **Current value for `target_cpu = "riscv64"`:** `"//third_party/chre/src"`
 
-From //.gn:153
+From //.gn:144
 
 **Overridden from the default:** `""`
 
@@ -3115,7 +3115,7 @@ From //third_party/pigweed/src/third_party/chre/chre.gni:19
 
 **Current value for `target_cpu = "x64"`:** `"//third_party/chre/src"`
 
-From //.gn:153
+From //.gn:144
 
 **Overridden from the default:** `""`
 
@@ -3128,7 +3128,7 @@ source code.
 
 **Current value for `target_cpu = "arm64"`:** `"//third_party/github.com/google/emboss/src"`
 
-From //.gn:120
+From //.gn:111
 
 **Overridden from the default:** `""`
 
@@ -3136,7 +3136,7 @@ From //third_party/pigweed/src/third_party/emboss/emboss.gni:20
 
 **Current value for `target_cpu = "riscv64"`:** `"//third_party/github.com/google/emboss/src"`
 
-From //.gn:120
+From //.gn:111
 
 **Overridden from the default:** `""`
 
@@ -3144,7 +3144,7 @@ From //third_party/pigweed/src/third_party/emboss/emboss.gni:20
 
 **Current value for `target_cpu = "x64"`:** `"//third_party/github.com/google/emboss/src"`
 
-From //.gn:120
+From //.gn:111
 
 **Overridden from the default:** `""`
 
@@ -3157,7 +3157,7 @@ mirror of the few Fuchsia source files it uses.
 
 **Current value for `target_cpu = "arm64"`:** `"//"`
 
-From //.gn:114
+From //.gn:105
 
 **Overridden from the default:** `"//third_party/pigweed/src/third_party/fuchsia/repo"`
 
@@ -3165,7 +3165,7 @@ From //third_party/pigweed/src/third_party/fuchsia/fuchsia.gni:20
 
 **Current value for `target_cpu = "riscv64"`:** `"//"`
 
-From //.gn:114
+From //.gn:105
 
 **Overridden from the default:** `"//third_party/pigweed/src/third_party/fuchsia/repo"`
 
@@ -3173,7 +3173,7 @@ From //third_party/pigweed/src/third_party/fuchsia/fuchsia.gni:20
 
 **Current value for `target_cpu = "x64"`:** `"//"`
 
-From //.gn:114
+From //.gn:105
 
 **Overridden from the default:** `"//third_party/pigweed/src/third_party/fuchsia/repo"`
 
@@ -3214,7 +3214,7 @@ protobuf library is created at "$pw_external_protobuf".
 
 **Current value for `target_cpu = "arm64"`:** `"//third_party/protobuf/src"`
 
-From //.gn:141
+From //.gn:132
 
 **Overridden from the default:** `""`
 
@@ -3222,7 +3222,7 @@ From //third_party/pigweed/src/third_party/protobuf/protobuf.gni:19
 
 **Current value for `target_cpu = "riscv64"`:** `"//third_party/protobuf/src"`
 
-From //.gn:141
+From //.gn:132
 
 **Overridden from the default:** `""`
 
@@ -3230,7 +3230,7 @@ From //third_party/pigweed/src/third_party/protobuf/protobuf.gni:19
 
 **Current value for `target_cpu = "x64"`:** `"//third_party/protobuf/src"`
 
-From //.gn:141
+From //.gn:132
 
 **Overridden from the default:** `""`
 
@@ -3596,25 +3596,25 @@ From //build/images/args.gni:100
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:220
+From //third_party/perfetto/gn/perfetto.gni:224
 
 ### enable_perfetto_benchmarks
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:230
+From //third_party/perfetto/gn/perfetto.gni:234
 
 ### enable_perfetto_etm_importer
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:435
+From //third_party/perfetto/gn/perfetto.gni:439
 
 ### enable_perfetto_fuzzers
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:233
+From //third_party/perfetto/gn/perfetto.gni:237
 
 ### enable_perfetto_grpc
 
@@ -3625,7 +3625,7 @@ enable this by default.
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:429
+From //third_party/perfetto/gn/perfetto.gni:433
 
 ### enable_perfetto_heapprofd
 
@@ -3637,7 +3637,7 @@ From //third_party/perfetto/gn/perfetto.gni:181
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:217
+From //third_party/perfetto/gn/perfetto.gni:221
 
 ### enable_perfetto_ipc
 
@@ -3649,7 +3649,7 @@ From //third_party/perfetto/gn/perfetto.gni:174
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:423
+From //third_party/perfetto/gn/perfetto.gni:427
 
 ### enable_perfetto_llvm_symbolizer
 
@@ -3657,7 +3657,7 @@ Enables the use of the LLVM symbolizer in trace_processor.
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:439
+From //third_party/perfetto/gn/perfetto.gni:443
 
 ### enable_perfetto_lockfree_taskrunner
 
@@ -3673,7 +3673,7 @@ perfetto_flags.aconfig)
 
 **Current value (from the default):** `true`
 
-From //third_party/perfetto/gn/perfetto.gni:313
+From //third_party/perfetto/gn/perfetto.gni:317
 
 ### enable_perfetto_merged_protos_check
 
@@ -3683,7 +3683,7 @@ can take a couple of minutes).
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:464
+From //third_party/perfetto/gn/perfetto.gni:468
 
 ### enable_perfetto_pcre2
 
@@ -3694,7 +3694,7 @@ fall back to the std::regex backend.
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:412
+From //third_party/perfetto/gn/perfetto.gni:416
 
 ### enable_perfetto_platform_services
 
@@ -3708,7 +3708,7 @@ Enables the protovm_compiler tool.
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:450
+From //third_party/perfetto/gn/perfetto.gni:454
 
 ### enable_perfetto_re2
 
@@ -3716,85 +3716,85 @@ Enables RE2 support.
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:415
+From //third_party/perfetto/gn/perfetto.gni:419
 
 ### enable_perfetto_rt_mutex
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:294
+From //third_party/perfetto/gn/perfetto.gni:298
 
 ### enable_perfetto_sock_inotify
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:301
+From //third_party/perfetto/gn/perfetto.gni:305
 
 ### enable_perfetto_stderr_crash_dump
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:271
+From //third_party/perfetto/gn/perfetto.gni:275
 
 ### enable_perfetto_system_consumer
 
 **Current value (from the default):** `true`
 
-From //third_party/perfetto/gn/perfetto.gni:320
+From //third_party/perfetto/gn/perfetto.gni:324
 
 ### enable_perfetto_tools
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:211
+From //third_party/perfetto/gn/perfetto.gni:215
 
 ### enable_perfetto_trace_processor
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:197
+From //third_party/perfetto/gn/perfetto.gni:201
 
 ### enable_perfetto_trace_processor_httpd
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:382
+From //third_party/perfetto/gn/perfetto.gni:386
 
 ### enable_perfetto_trace_processor_json
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:367
+From //third_party/perfetto/gn/perfetto.gni:371
 
 ### enable_perfetto_trace_processor_linenoise
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:361
+From //third_party/perfetto/gn/perfetto.gni:365
 
 ### enable_perfetto_trace_processor_mac_instruments
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:373
+From //third_party/perfetto/gn/perfetto.gni:377
 
 ### enable_perfetto_trace_processor_percentile
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:357
+From //third_party/perfetto/gn/perfetto.gni:361
 
 ### enable_perfetto_trace_processor_sqlite
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:349
+From //third_party/perfetto/gn/perfetto.gni:353
 
 ### enable_perfetto_traceconv
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:454
+From //third_party/perfetto/gn/perfetto.gni:458
 
 ### enable_perfetto_traced_perf
 
@@ -3806,7 +3806,7 @@ From //third_party/perfetto/gn/perfetto.gni:189
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:337
+From //third_party/perfetto/gn/perfetto.gni:341
 
 ### enable_perfetto_traced_relay
 
@@ -3815,55 +3815,55 @@ TODO(chinglinyu) check if we can enable on Windows.
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:341
+From //third_party/perfetto/gn/perfetto.gni:345
 
 ### enable_perfetto_ui
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:458
+From //third_party/perfetto/gn/perfetto.gni:462
 
 ### enable_perfetto_unittests
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:213
+From //third_party/perfetto/gn/perfetto.gni:217
 
 ### enable_perfetto_version_gen
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:239
+From //third_party/perfetto/gn/perfetto.gni:243
 
 ### enable_perfetto_watchdog
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:206
+From //third_party/perfetto/gn/perfetto.gni:210
 
 ### enable_perfetto_winscope
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:444
+From //third_party/perfetto/gn/perfetto.gni:448
 
 ### enable_perfetto_x64_cpu_opt
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:279
+From //third_party/perfetto/gn/perfetto.gni:283
 
 ### enable_perfetto_zlib
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:390
+From //third_party/perfetto/gn/perfetto.gni:394
 
 ### enable_perfetto_zstd
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:404
+From //third_party/perfetto/gn/perfetto.gni:408
 
 ### enable_python_forkserver
 
@@ -4312,7 +4312,7 @@ Valid values: "cpp", "rust"
 
 **Current value (from the default):** `"cpp"`
 
-From //src/ui/input/drivers/goodix-gt92xx/BUILD.gn:16
+From //src/ui/input/drivers/goodix-gt92xx/BUILD.gn:14
 
 ### grpc_use_static_linking
 
@@ -4781,7 +4781,7 @@ tools/run_android_sdk_host_test from $JAVA_HOME.
 
 **Current value (from the default):** `""`
 
-From //third_party/perfetto/gn/perfetto.gni:228
+From //third_party/perfetto/gn/perfetto.gni:232
 
 ### jtrace_enabled
 
@@ -5283,7 +5283,7 @@ From //third_party/mini_chromium/src/build/platform.gni:31
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:250
+From //third_party/perfetto/gn/perfetto.gni:254
 
 ### msd_arm_enable_all_cores
 
@@ -5920,7 +5920,7 @@ to off; the consumer opts in via perfetto_sdk_config.h (see build_config.h).
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:504
+From //third_party/perfetto/gn/perfetto.gni:508
 
 ### perfetto_build_with_android
 
@@ -5937,7 +5937,7 @@ From //third_party/perfetto/gn/perfetto.gni:90
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:326
+From //third_party/perfetto/gn/perfetto.gni:330
 
 ### perfetto_force_dcheck
 
@@ -5952,7 +5952,7 @@ See base/logging.h for the implementation of all this.
 
 **Current value (from the default):** `""`
 
-From //third_party/perfetto/gn/perfetto.gni:265
+From //third_party/perfetto/gn/perfetto.gni:269
 
 ### perfetto_force_dlog
 
@@ -5962,7 +5962,7 @@ console.
 
 **Current value (from the default):** `""`
 
-From //third_party/perfetto/gn/perfetto.gni:255
+From //third_party/perfetto/gn/perfetto.gni:259
 
 ### perfetto_http_additional_cors_origins
 
@@ -5977,7 +5977,16 @@ From //third_party/perfetto/gn/perfetto.gni:103
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:284
+From //third_party/perfetto/gn/perfetto.gni:288
+
+### perfetto_unwinder_backend
+
+Unwinder backend used by heapprofd and traced_perf:
+"libunwindstack" (default).
+
+**Current value (from the default):** `"libunwindstack"`
+
+From //third_party/perfetto/gn/perfetto.gni:195
 
 ### perfetto_use_pkgconfig
 
@@ -5989,7 +5998,7 @@ Note: that if this is enabled `perfetto_use_system_protobuf` should be also.
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:474
+From //third_party/perfetto/gn/perfetto.gni:478
 
 ### perfetto_use_system_expat
 
@@ -5998,7 +6007,7 @@ from pkg-config instead of the hermetic one.
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:478
+From //third_party/perfetto/gn/perfetto.gni:482
 
 ### perfetto_use_system_linenoise
 
@@ -6007,7 +6016,7 @@ from pkg-config instead of the hermetic one.
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:482
+From //third_party/perfetto/gn/perfetto.gni:486
 
 ### perfetto_use_system_protobuf
 
@@ -6016,7 +6025,7 @@ from /usr/include instead of the hermetic one.
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:486
+From //third_party/perfetto/gn/perfetto.gni:490
 
 ### perfetto_use_system_re2
 
@@ -6025,7 +6034,7 @@ from pkg-config instead of the hermetic one.
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:490
+From //third_party/perfetto/gn/perfetto.gni:494
 
 ### perfetto_use_system_sqlite
 
@@ -6034,13 +6043,13 @@ from /usr/include instead of the hermetic one.
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:494
+From //third_party/perfetto/gn/perfetto.gni:498
 
 ### perfetto_use_system_zlib
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:496
+From //third_party/perfetto/gn/perfetto.gni:500
 
 ### perfetto_use_system_zstd
 
@@ -6049,13 +6058,13 @@ from pkg-config instead of the hermetic one.
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:500
+From //third_party/perfetto/gn/perfetto.gni:504
 
 ### perfetto_verbose_logs_enabled
 
 **Current value (from the default):** `true`
 
-From //third_party/perfetto/gn/perfetto.gni:345
+From //third_party/perfetto/gn/perfetto.gni:349
 
 ### persistent_ram_allocation_granularity
 
@@ -6197,7 +6206,7 @@ Backend for the pw_assert module's CHECK facade.
 
 **Current value for `target_cpu = "arm64"`:** `"//third_party/pigweed/backends/pw_assert"`
 
-From //.gn:86
+From //.gn:77
 
 **Overridden from the default:** `""`
 
@@ -6205,7 +6214,7 @@ From //third_party/pigweed/src/pw_assert/backend.gni:19
 
 **Current value for `target_cpu = "riscv64"`:** `"//third_party/pigweed/backends/pw_assert"`
 
-From //.gn:86
+From //.gn:77
 
 **Overridden from the default:** `""`
 
@@ -6213,7 +6222,7 @@ From //third_party/pigweed/src/pw_assert/backend.gni:19
 
 **Current value for `target_cpu = "x64"`:** `"//third_party/pigweed/backends/pw_assert"`
 
-From //.gn:86
+From //.gn:77
 
 **Overridden from the default:** `""`
 
@@ -6367,7 +6376,7 @@ libraries such as pw_assert.
 
 **Current value for `target_cpu = "arm64"`:** `["//third_party/pigweed/src/pw_assert:impl", "//third_party/pigweed/src/pw_log:impl"]`
 
-From //.gn:108
+From //.gn:99
 
 **Overridden from the default:** `[]`
 
@@ -6375,7 +6384,7 @@ From //third_party/pigweed/src/pw_build/gn_internal/build_target.gni:26
 
 **Current value for `target_cpu = "riscv64"`:** `["//third_party/pigweed/src/pw_assert:impl", "//third_party/pigweed/src/pw_log:impl"]`
 
-From //.gn:108
+From //.gn:99
 
 **Overridden from the default:** `[]`
 
@@ -6383,7 +6392,7 @@ From //third_party/pigweed/src/pw_build/gn_internal/build_target.gni:26
 
 **Current value for `target_cpu = "x64"`:** `["//third_party/pigweed/src/pw_assert:impl", "//third_party/pigweed/src/pw_log:impl"]`
 
-From //.gn:108
+From //.gn:99
 
 **Overridden from the default:** `[]`
 
@@ -6417,7 +6426,7 @@ Default gn build virtualenv target.
 
 **Current value for `target_cpu = "arm64"`:** `"//third_party/pigweed:fuchsia_pigweed_python_venv"`
 
-From //.gn:136
+From //.gn:127
 
 **Overridden from the default:** `"//third_party/pigweed/src/pw_env_setup:pigweed_build_venv"`
 
@@ -6425,7 +6434,7 @@ From //third_party/pigweed/src/pw_build/python_gn_args.gni:23
 
 **Current value for `target_cpu = "riscv64"`:** `"//third_party/pigweed:fuchsia_pigweed_python_venv"`
 
-From //.gn:136
+From //.gn:127
 
 **Overridden from the default:** `"//third_party/pigweed/src/pw_env_setup:pigweed_build_venv"`
 
@@ -6433,7 +6442,7 @@ From //third_party/pigweed/src/pw_build/python_gn_args.gni:23
 
 **Current value for `target_cpu = "x64"`:** `"//third_party/pigweed:fuchsia_pigweed_python_venv"`
 
-From //.gn:136
+From //.gn:127
 
 **Overridden from the default:** `"//third_party/pigweed/src/pw_env_setup:pigweed_build_venv"`
 
@@ -6586,7 +6595,7 @@ The configuration for building CHRE.
 
 **Current value for `target_cpu = "arm64"`:** `"//third_party/chre:chre_config"`
 
-From //.gn:154
+From //.gn:145
 
 **Overridden from the default:** `"//third_party/chre:default_chre_config"`
 
@@ -6594,7 +6603,7 @@ From //third_party/pigweed/src/third_party/chre/chre.gni:22
 
 **Current value for `target_cpu = "riscv64"`:** `"//third_party/chre:chre_config"`
 
-From //.gn:154
+From //.gn:145
 
 **Overridden from the default:** `"//third_party/chre:default_chre_config"`
 
@@ -6602,7 +6611,7 @@ From //third_party/pigweed/src/third_party/chre/chre.gni:22
 
 **Current value for `target_cpu = "x64"`:** `"//third_party/chre:chre_config"`
 
-From //.gn:154
+From //.gn:145
 
 **Overridden from the default:** `"//third_party/chre:default_chre_config"`
 
@@ -6650,7 +6659,7 @@ CHRE's platform backend implementation. The default is the Pigweed backend.
 
 **Current value for `target_cpu = "arm64"`:** `"//third_party/pigweed/src/pw_chre:chre_backend"`
 
-From //.gn:155
+From //.gn:146
 
 **Overridden from the default:** `"//pw_chre:chre_backend"`
 
@@ -6658,7 +6667,7 @@ From //third_party/pigweed/src/third_party/chre/chre.gni:28
 
 **Current value for `target_cpu = "riscv64"`:** `"//third_party/pigweed/src/pw_chre:chre_backend"`
 
-From //.gn:155
+From //.gn:146
 
 **Overridden from the default:** `"//pw_chre:chre_backend"`
 
@@ -6666,7 +6675,7 @@ From //third_party/pigweed/src/third_party/chre/chre.gni:28
 
 **Current value for `target_cpu = "x64"`:** `"//third_party/pigweed/src/pw_chre:chre_backend"`
 
-From //.gn:155
+From //.gn:146
 
 **Overridden from the default:** `"//pw_chre:chre_backend"`
 
@@ -6678,7 +6687,7 @@ CHRE's platform backend headers. The default is the Pigweed backend.
 
 **Current value for `target_cpu = "arm64"`:** `"//third_party/pigweed/src/pw_chre:chre_backend_headers"`
 
-From //.gn:157
+From //.gn:148
 
 **Overridden from the default:** `"//pw_chre:chre_backend_headers"`
 
@@ -6686,7 +6695,7 @@ From //third_party/pigweed/src/third_party/chre/chre.gni:25
 
 **Current value for `target_cpu = "riscv64"`:** `"//third_party/pigweed/src/pw_chre:chre_backend_headers"`
 
-From //.gn:157
+From //.gn:148
 
 **Overridden from the default:** `"//pw_chre:chre_backend_headers"`
 
@@ -6694,7 +6703,7 @@ From //third_party/pigweed/src/third_party/chre/chre.gni:25
 
 **Current value for `target_cpu = "x64"`:** `"//third_party/pigweed/src/pw_chre:chre_backend_headers"`
 
-From //.gn:157
+From //.gn:148
 
 **Overridden from the default:** `"//pw_chre:chre_backend_headers"`
 
@@ -6712,7 +6721,7 @@ Backend for the pw_chrono module's system_clock.
 
 **Current value for `target_cpu = "arm64"`:** `"//third_party/pigweed/src/pw_chrono_stl:system_clock"`
 
-From //.gn:88
+From //.gn:79
 
 **Overridden from the default:** `""`
 
@@ -6720,7 +6729,7 @@ From //third_party/pigweed/src/pw_chrono/backend.gni:17
 
 **Current value for `target_cpu = "riscv64"`:** `"//third_party/pigweed/src/pw_chrono_stl:system_clock"`
 
-From //.gn:88
+From //.gn:79
 
 **Overridden from the default:** `""`
 
@@ -6728,7 +6737,7 @@ From //third_party/pigweed/src/pw_chrono/backend.gni:17
 
 **Current value for `target_cpu = "x64"`:** `"//third_party/pigweed/src/pw_chrono_stl:system_clock"`
 
-From //.gn:88
+From //.gn:79
 
 **Overridden from the default:** `""`
 
@@ -6740,7 +6749,7 @@ Backend for the pw_chrono module's system_timer.
 
 **Current value for `target_cpu = "arm64"`:** `"//third_party/pigweed/src/pw_chrono_stl:system_timer"`
 
-From //.gn:90
+From //.gn:81
 
 **Overridden from the default:** `""`
 
@@ -6748,7 +6757,7 @@ From //third_party/pigweed/src/pw_chrono/backend.gni:20
 
 **Current value for `target_cpu = "riscv64"`:** `"//third_party/pigweed/src/pw_chrono_stl:system_timer"`
 
-From //.gn:90
+From //.gn:81
 
 **Overridden from the default:** `""`
 
@@ -6756,7 +6765,7 @@ From //third_party/pigweed/src/pw_chrono/backend.gni:20
 
 **Current value for `target_cpu = "x64"`:** `"//third_party/pigweed/src/pw_chrono_stl:system_timer"`
 
-From //.gn:90
+From //.gn:81
 
 **Overridden from the default:** `""`
 
@@ -7050,7 +7059,7 @@ Backend for the pw_log module.
 
 **Current value for `target_cpu = "arm64"`:** `"//third_party/pigweed/backends/pw_log"`
 
-From //.gn:91
+From //.gn:82
 
 **Overridden from the default:** `""`
 
@@ -7058,7 +7067,7 @@ From //third_party/pigweed/src/pw_log/backend.gni:17
 
 **Current value for `target_cpu = "riscv64"`:** `"//third_party/pigweed/backends/pw_log"`
 
-From //.gn:91
+From //.gn:82
 
 **Overridden from the default:** `""`
 
@@ -7066,7 +7075,7 @@ From //third_party/pigweed/src/pw_log/backend.gni:17
 
 **Current value for `target_cpu = "x64"`:** `"//third_party/pigweed/backends/pw_log"`
 
-From //.gn:91
+From //.gn:82
 
 **Overridden from the default:** `""`
 
@@ -7143,7 +7152,7 @@ to be available on the PATH.
 
 **Current value for `target_cpu = "arm64"`:** `false`
 
-From //.gn:150
+From //.gn:141
 
 **Overridden from the default:** `true`
 
@@ -7151,7 +7160,7 @@ From //third_party/pigweed/src/pw_protobuf_compiler/toolchain.gni:40
 
 **Current value for `target_cpu = "riscv64"`:** `false`
 
-From //.gn:150
+From //.gn:141
 
 **Overridden from the default:** `true`
 
@@ -7159,7 +7168,7 @@ From //third_party/pigweed/src/pw_protobuf_compiler/toolchain.gni:40
 
 **Current value for `target_cpu = "x64"`:** `false`
 
-From //.gn:150
+From //.gn:141
 
 **Overridden from the default:** `true`
 
@@ -7190,7 +7199,7 @@ root_build_dir, to the protoc binary.
 
 **Current value for `target_cpu = "arm64"`:** `"host_x64/protoc"`
 
-From //.gn:140
+From //.gn:131
 
 **Overridden from the default:** `""`
 
@@ -7198,7 +7207,7 @@ From //third_party/pigweed/src/pw_protobuf_compiler/proto.gni:59
 
 **Current value for `target_cpu = "riscv64"`:** `"host_x64/protoc"`
 
-From //.gn:140
+From //.gn:131
 
 **Overridden from the default:** `""`
 
@@ -7206,7 +7215,7 @@ From //third_party/pigweed/src/pw_protobuf_compiler/proto.gni:59
 
 **Current value for `target_cpu = "x64"`:** `"host_x64/protoc"`
 
-From //.gn:140
+From //.gn:131
 
 **Overridden from the default:** `""`
 
@@ -7218,7 +7227,7 @@ Optional Python package dependencies to include when running protoc.
 
 **Current value for `target_cpu = "arm64"`:** `["//third_party/pigweed/backends/pw_protobuf_compiler:protoc_python_package"]`
 
-From //.gn:144
+From //.gn:135
 
 **Overridden from the default:** `[]`
 
@@ -7226,7 +7235,7 @@ From //third_party/pigweed/src/pw_protobuf_compiler/proto.gni:42
 
 **Current value for `target_cpu = "riscv64"`:** `["//third_party/pigweed/backends/pw_protobuf_compiler:protoc_python_package"]`
 
-From //.gn:144
+From //.gn:135
 
 **Overridden from the default:** `[]`
 
@@ -7234,7 +7243,7 @@ From //third_party/pigweed/src/pw_protobuf_compiler/proto.gni:42
 
 **Current value for `target_cpu = "x64"`:** `["//third_party/pigweed/backends/pw_protobuf_compiler:protoc_python_package"]`
 
-From //.gn:144
+From //.gn:135
 
 **Overridden from the default:** `[]`
 
@@ -7247,7 +7256,7 @@ the protobuf compiler.
 
 **Current value for `target_cpu = "arm64"`:** `"//third_party/protobuf:protoc"`
 
-From //.gn:139
+From //.gn:130
 
 **Overridden from the default:** `""`
 
@@ -7255,7 +7264,7 @@ From //third_party/pigweed/src/pw_protobuf_compiler/proto.gni:39
 
 **Current value for `target_cpu = "riscv64"`:** `"//third_party/protobuf:protoc"`
 
-From //.gn:139
+From //.gn:130
 
 **Overridden from the default:** `""`
 
@@ -7263,7 +7272,7 @@ From //third_party/pigweed/src/pw_protobuf_compiler/proto.gni:39
 
 **Current value for `target_cpu = "x64"`:** `"//third_party/protobuf:protoc"`
 
-From //.gn:139
+From //.gn:130
 
 **Overridden from the default:** `""`
 
@@ -7355,7 +7364,7 @@ Backend for the pw_sync module's binary semaphore.
 
 **Current value for `target_cpu = "arm64"`:** `"//third_party/pigweed/src/pw_sync_stl:binary_semaphore_backend"`
 
-From //.gn:93
+From //.gn:84
 
 **Overridden from the default:** `""`
 
@@ -7363,7 +7372,7 @@ From //third_party/pigweed/src/pw_sync/backend.gni:17
 
 **Current value for `target_cpu = "riscv64"`:** `"//third_party/pigweed/src/pw_sync_stl:binary_semaphore_backend"`
 
-From //.gn:93
+From //.gn:84
 
 **Overridden from the default:** `""`
 
@@ -7371,7 +7380,7 @@ From //third_party/pigweed/src/pw_sync/backend.gni:17
 
 **Current value for `target_cpu = "x64"`:** `"//third_party/pigweed/src/pw_sync_stl:binary_semaphore_backend"`
 
-From //.gn:93
+From //.gn:84
 
 **Overridden from the default:** `""`
 
@@ -7399,7 +7408,7 @@ Backend for the pw_sync module's interrupt spin lock.
 
 **Current value for `target_cpu = "arm64"`:** `"//third_party/pigweed/src/pw_sync_stl:interrupt_spin_lock"`
 
-From //.gn:95
+From //.gn:86
 
 **Overridden from the default:** `""`
 
@@ -7407,7 +7416,7 @@ From //third_party/pigweed/src/pw_sync/backend.gni:35
 
 **Current value for `target_cpu = "riscv64"`:** `"//third_party/pigweed/src/pw_sync_stl:interrupt_spin_lock"`
 
-From //.gn:95
+From //.gn:86
 
 **Overridden from the default:** `""`
 
@@ -7415,7 +7424,7 @@ From //third_party/pigweed/src/pw_sync/backend.gni:35
 
 **Current value for `target_cpu = "x64"`:** `"//third_party/pigweed/src/pw_sync_stl:interrupt_spin_lock"`
 
-From //.gn:95
+From //.gn:86
 
 **Overridden from the default:** `""`
 
@@ -7427,7 +7436,7 @@ Backend for the pw_sync module's mutex.
 
 **Current value for `target_cpu = "arm64"`:** `"//third_party/pigweed/src/pw_sync_stl:mutex_backend"`
 
-From //.gn:96
+From //.gn:87
 
 **Overridden from the default:** `""`
 
@@ -7435,7 +7444,7 @@ From //third_party/pigweed/src/pw_sync/backend.gni:26
 
 **Current value for `target_cpu = "riscv64"`:** `"//third_party/pigweed/src/pw_sync_stl:mutex_backend"`
 
-From //.gn:96
+From //.gn:87
 
 **Overridden from the default:** `""`
 
@@ -7443,7 +7452,7 @@ From //third_party/pigweed/src/pw_sync/backend.gni:26
 
 **Current value for `target_cpu = "x64"`:** `"//third_party/pigweed/src/pw_sync_stl:mutex_backend"`
 
-From //.gn:96
+From //.gn:87
 
 **Overridden from the default:** `""`
 
@@ -7473,7 +7482,7 @@ Backend for the pw_sync module's thread notification.
 
 **Current value for `target_cpu = "arm64"`:** `"//third_party/pigweed/src/pw_sync:binary_semaphore_thread_notification_backend"`
 
-From //.gn:97
+From //.gn:88
 
 **Overridden from the default:** `""`
 
@@ -7481,7 +7490,7 @@ From //third_party/pigweed/src/pw_sync/backend.gni:38
 
 **Current value for `target_cpu = "riscv64"`:** `"//third_party/pigweed/src/pw_sync:binary_semaphore_thread_notification_backend"`
 
-From //.gn:97
+From //.gn:88
 
 **Overridden from the default:** `""`
 
@@ -7489,7 +7498,7 @@ From //third_party/pigweed/src/pw_sync/backend.gni:38
 
 **Current value for `target_cpu = "x64"`:** `"//third_party/pigweed/src/pw_sync:binary_semaphore_thread_notification_backend"`
 
-From //.gn:97
+From //.gn:88
 
 **Overridden from the default:** `""`
 
@@ -7509,7 +7518,7 @@ Backend for the pw_sync module's timed thread notification.
 
 **Current value for `target_cpu = "arm64"`:** `"//third_party/pigweed/src/pw_sync:binary_semaphore_timed_thread_notification_backend"`
 
-From //.gn:98
+From //.gn:89
 
 **Overridden from the default:** `""`
 
@@ -7517,7 +7526,7 @@ From //third_party/pigweed/src/pw_sync/backend.gni:41
 
 **Current value for `target_cpu = "riscv64"`:** `"//third_party/pigweed/src/pw_sync:binary_semaphore_timed_thread_notification_backend"`
 
-From //.gn:98
+From //.gn:89
 
 **Overridden from the default:** `""`
 
@@ -7525,7 +7534,7 @@ From //third_party/pigweed/src/pw_sync/backend.gni:41
 
 **Current value for `target_cpu = "x64"`:** `"//third_party/pigweed/src/pw_sync:binary_semaphore_timed_thread_notification_backend"`
 
-From //.gn:98
+From //.gn:89
 
 **Overridden from the default:** `""`
 
@@ -7540,7 +7549,7 @@ use Pigweed's boringssl exclusively.
 
 **Current value for `target_cpu = "arm64"`:** `"//third_party/boringssl"`
 
-From //.gn:117
+From //.gn:108
 
 **Overridden from the default:** `""`
 
@@ -7548,7 +7557,7 @@ From //third_party/pigweed/src/third_party/boringssl/boringssl.gni:25
 
 **Current value for `target_cpu = "riscv64"`:** `"//third_party/boringssl"`
 
-From //.gn:117
+From //.gn:108
 
 **Overridden from the default:** `""`
 
@@ -7556,7 +7565,7 @@ From //third_party/pigweed/src/third_party/boringssl/boringssl.gni:25
 
 **Current value for `target_cpu = "x64"`:** `"//third_party/boringssl"`
 
-From //.gn:117
+From //.gn:108
 
 **Overridden from the default:** `""`
 
@@ -7577,7 +7586,7 @@ TODO(b/449017056): Remove this flag when downstream users have migrated.
 
 **Current value for `target_cpu = "arm64"`:** `"true"`
 
-From //.gn:121
+From //.gn:112
 
 **Overridden from the default:** `"false"`
 
@@ -7585,7 +7594,7 @@ From //third_party/pigweed/src/third_party/emboss/emboss.gni:30
 
 **Current value for `target_cpu = "riscv64"`:** `"true"`
 
-From //.gn:121
+From //.gn:112
 
 **Overridden from the default:** `"false"`
 
@@ -7593,7 +7602,7 @@ From //third_party/pigweed/src/third_party/emboss/emboss.gni:30
 
 **Current value for `target_cpu = "x64"`:** `"true"`
 
-From //.gn:121
+From //.gn:112
 
 **Overridden from the default:** `"false"`
 
@@ -7606,7 +7615,7 @@ to its label. Incompatible with dir_pw_third_party_googletest definition.
 
 **Current value for `target_cpu = "arm64"`:** `"//third_party/googletest:gmock_no_testonly"`
 
-From //.gn:166
+From //.gn:157
 
 **Overridden from the default:** `""`
 
@@ -7614,7 +7623,7 @@ From //third_party/pigweed/src/third_party/googletest/googletest.gni:24
 
 **Current value for `target_cpu = "riscv64"`:** `"//third_party/googletest:gmock_no_testonly"`
 
-From //.gn:166
+From //.gn:157
 
 **Overridden from the default:** `""`
 
@@ -7622,7 +7631,7 @@ From //third_party/pigweed/src/third_party/googletest/googletest.gni:24
 
 **Current value for `target_cpu = "x64"`:** `"//third_party/googletest:gmock_no_testonly"`
 
-From //.gn:166
+From //.gn:157
 
 **Overridden from the default:** `""`
 
@@ -7692,7 +7701,7 @@ Backend for the pw_thread module's pw::thread::sleep_{for,until}.
 
 **Current value for `target_cpu = "arm64"`:** `"//third_party/pigweed/src/pw_thread_stl:sleep"`
 
-From //.gn:100
+From //.gn:91
 
 **Overridden from the default:** `""`
 
@@ -7700,7 +7709,7 @@ From //third_party/pigweed/src/pw_thread/backend.gni:22
 
 **Current value for `target_cpu = "riscv64"`:** `"//third_party/pigweed/src/pw_thread_stl:sleep"`
 
-From //.gn:100
+From //.gn:91
 
 **Overridden from the default:** `""`
 
@@ -7708,7 +7717,7 @@ From //third_party/pigweed/src/pw_thread/backend.gni:22
 
 **Current value for `target_cpu = "x64"`:** `"//third_party/pigweed/src/pw_thread_stl:sleep"`
 
-From //.gn:100
+From //.gn:91
 
 **Overridden from the default:** `""`
 
@@ -7947,7 +7956,7 @@ Usage: toolchain-controlled only
 
 **Current value for `target_cpu = "arm64"`:** `"//third_party/pigweed/src/pw_unit_test:googletest"`
 
-From //.gn:161
+From //.gn:152
 
 **Overridden from the default:** `"//third_party/pigweed/src/pw_unit_test:light"`
 
@@ -7955,7 +7964,7 @@ From //third_party/pigweed/src/pw_unit_test/test.gni:31
 
 **Current value for `target_cpu = "riscv64"`:** `"//third_party/pigweed/src/pw_unit_test:googletest"`
 
-From //.gn:161
+From //.gn:152
 
 **Overridden from the default:** `"//third_party/pigweed/src/pw_unit_test:light"`
 
@@ -7963,7 +7972,7 @@ From //third_party/pigweed/src/pw_unit_test/test.gni:31
 
 **Current value for `target_cpu = "x64"`:** `"//third_party/pigweed/src/pw_unit_test:googletest"`
 
-From //.gn:161
+From //.gn:152
 
 **Overridden from the default:** `"//third_party/pigweed/src/pw_unit_test:light"`
 
@@ -8005,7 +8014,7 @@ Usage: toolchain-controlled only
 
 **Current value for `target_cpu = "arm64"`:** `"//src/lib/fxl/test:gtest_main"`
 
-From //.gn:159
+From //.gn:150
 
 **Overridden from the default:** `"//third_party/pigweed/src/pw_unit_test:simple_printing_main"`
 
@@ -8013,7 +8022,7 @@ From //third_party/pigweed/src/pw_unit_test/test.gni:38
 
 **Current value for `target_cpu = "riscv64"`:** `"//src/lib/fxl/test:gtest_main"`
 
-From //.gn:159
+From //.gn:150
 
 **Overridden from the default:** `"//third_party/pigweed/src/pw_unit_test:simple_printing_main"`
 
@@ -8021,7 +8030,7 @@ From //third_party/pigweed/src/pw_unit_test/test.gni:38
 
 **Current value for `target_cpu = "x64"`:** `"//src/lib/fxl/test:gtest_main"`
 
-From //.gn:159
+From //.gn:150
 
 **Overridden from the default:** `"//third_party/pigweed/src/pw_unit_test:simple_printing_main"`
 
@@ -8068,7 +8077,7 @@ compatibility.
 
 **Current value for `target_cpu = "arm64"`:** `true`
 
-From //.gn:162
+From //.gn:153
 
 **Overridden from the default:** `false`
 
@@ -8076,7 +8085,7 @@ From //third_party/pigweed/src/pw_unit_test/test.gni:107
 
 **Current value for `target_cpu = "riscv64"`:** `true`
 
-From //.gn:162
+From //.gn:153
 
 **Overridden from the default:** `false`
 
@@ -8084,7 +8093,7 @@ From //third_party/pigweed/src/pw_unit_test/test.gni:107
 
 **Current value for `target_cpu = "x64"`:** `true`
 
-From //.gn:162
+From //.gn:153
 
 **Overridden from the default:** `false`
 
@@ -8167,7 +8176,7 @@ From //build/board.gni:42
 
 **Current value for `target_cpu = "arm64"`:** `["//third_party/pigweed/src/pw_build:reduced_size"]`
 
-From //.gn:175
+From //.gn:166
 
 **Overridden from the default:** `[]`
 
@@ -8175,7 +8184,7 @@ From //third_party/pigweed/src/pw_build/gn_internal/defaults.gni:36
 
 **Current value for `target_cpu = "riscv64"`:** `["//third_party/pigweed/src/pw_build:reduced_size"]`
 
-From //.gn:175
+From //.gn:166
 
 **Overridden from the default:** `[]`
 
@@ -8183,7 +8192,7 @@ From //third_party/pigweed/src/pw_build/gn_internal/defaults.gni:36
 
 **Current value for `target_cpu = "x64"`:** `["//third_party/pigweed/src/pw_build:reduced_size"]`
 
-From //.gn:175
+From //.gn:166
 
 **Overridden from the default:** `[]`
 
@@ -8822,7 +8831,7 @@ Skip buildtools dependency checks (needed for ChromeOS).
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:467
+From //third_party/perfetto/gn/perfetto.gni:471
 
 ### smp_max_cpus
 
