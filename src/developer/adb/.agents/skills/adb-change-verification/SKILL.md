@@ -53,7 +53,7 @@ LUCI build URL):
 ./src/tests/end_to_end/usb/run_all_usb_tests_at_desk.sh --test-remote -b <builder> --adb -m 5
 # usb-adb-function driver:
 ./src/tests/end_to_end/usb/run_all_usb_tests_at_desk.sh --test-remote -b <builder> --adb --usb -m 5
-# ADB throughput changes: add -p (selects adb_throughput_test / adb_throughput_large_test)
+# Bulk TX/RX throughput changes (run on change and parent): add -p (selects adb_throughput_test / adb_throughput_large_test)
 ```
 
 Pass `-y` (`--yes`) in non-interactive shells to forward `--auto-confirm` to `fx
@@ -75,24 +75,35 @@ fx -t <device> test --e2e \
 
 When editing `android_device.py`, also run
 `//src/testing/end_to_end/honeydew/honeydew/device_classes/tests/functional_tests:android_device_test`.
-Add `-p` (`--adb -p`) for ADB throughput changes (`--adb` runs all ADB stress
-and restart stress suites; `-s` omits the two restart stress tests and also runs
-unrelated USB stress suites).
+Add `-p` (`--adb -p`) for changes on bulk TX or RX paths (`adb`,
+`usb-adb-function`, or FunctionFS), running on both the change and its parent to
+confirm throughput does not regress. Because `--adb -p` also runs all five ADB
+stress and restart-stress suites, you can run `--test adb_throughput_test --test
+adb_throughput_large_test` alone for the parent baseline (`-s` omits the two
+restart stress tests and also runs unrelated USB stress suites).
 
 ## Record verification evidence
 
-Record the command and outcome on the `Test:` line of the commit message (for
-`--test-remote`, confirm the LUCI build succeeded first and include the
-Buildbucket URL):
+For on-device runs, `--test-remote` runs, and tryjobs, inspect device syslog and
+serial logs against baseline for **any changes** in `WARN`/`ERROR` behavior (not
+just pass/fail and not only newly introduced log lines), checking whether
+existing warnings/errors fire more often, shift signatures or severity, cause
+noisy retry bursts, or accidentally drop a fault log that should remain visible.
+Record the command, log comparison, and outcome on the `Test:` line of the
+commit message (for `--test-remote`, confirm the LUCI build succeeded first and
+include the Buildbucket URL):
 
 ```text
 # Infra (--test-remote):
-Test: run_all_usb_tests_at_desk.sh --test-remote -b <builder> --adb -m 5, all passed:
+Test: run_all_usb_tests_at_desk.sh --test-remote -b <builder> --adb -m 5, all passed (no WARN/ERROR regressions in syslog/serial):
   https://ci.chromium.org/b/<build-id>
 
 # At desk:
 Test: fx -t <device> test --e2e //src/testing/end_to_end/honeydew/honeydew/transports/adb/tests/functional_tests:adb_test
-  and run_all_usb_tests_at_desk.sh -t <device> --adb (all passed)
+  and run_all_usb_tests_at_desk.sh -t <device> --adb (all passed; no WARN/ERROR regressions in syslog/serial)
+
+# Bulk TX/RX throughput (change vs. parent):
+Test: run_all_usb_tests_at_desk.sh -t <device> --adb -p: change <MB/s> vs parent <MB/s> (all passed; no WARN/ERROR regressions in syslog/serial)
 ```
 
 ## Common pitfalls
@@ -106,7 +117,9 @@ Test: fx -t <device> test --e2e //src/testing/end_to_end/honeydew/honeydew/trans
 
 ## Further reading
 
+- [adb-guidelines](/src/developer/adb/.agents/skills/adb-guidelines/SKILL.md)
 - [usb-change-verification](/src/devices/usb/.agents/skills/usb-change-verification/SKILL.md)
+- [usb-review-test-evidence](/src/devices/usb/.agents/skills/usb-review-test-evidence/SKILL.md)
 - [fx-test-remote](/.agents/skills/fx-test-remote/SKILL.md)
 - [Commit message
   options](/docs/development/source_code/commit_message_options.md)

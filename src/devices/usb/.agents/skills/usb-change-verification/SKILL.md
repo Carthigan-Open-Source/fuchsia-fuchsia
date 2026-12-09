@@ -33,6 +33,10 @@ The shared peripheral path also requires ADB tests because the ADB function
 shares the peripheral controller and PHY with CDC Ethernet, VSOCK, and other
 functions. See
 [adb-change-verification](/src/developer/adb/.agents/skills/adb-change-verification/SKILL.md).
+For USB-VSOCK and FFX-over-USB changes, when no dedicated FFX/VSOCK E2E target
+is enabled for the changed component, run `--usb` (including
+`usb_config_switch_test`) and record what FFX/VSOCK unit or manual verification
+ran on `Test:`.
 
 Pure documentation, comment, `OWNERS`, or unit-test-only changes need no
 on-device run.
@@ -54,7 +58,7 @@ LUCI build URL):
 ./src/tests/end_to_end/usb/run_all_usb_tests_at_desk.sh --test-remote -b <builder> --usb -m 5
 # Shared peripheral path:
 ./src/tests/end_to_end/usb/run_all_usb_tests_at_desk.sh --test-remote -b <builder> --usb --adb -m 5
-# USB-VSOCK / FFX-over-USB (add targeted FFX/VSOCK E2E suites):
+# USB-VSOCK / FFX-over-USB (add --test <ffx-vsock-target> when a dedicated E2E target is enabled):
 ./src/tests/end_to_end/usb/run_all_usb_tests_at_desk.sh --test-remote -b <builder> --usb --test <ffx-vsock-target> -m 5
 ```
 
@@ -106,17 +110,22 @@ Record which of these ran on the `Test:` line.
 
 ## Record verification evidence
 
-Record the command and outcome on the `Test:` line of the commit message (for
-`--test-remote`, confirm the LUCI build succeeded first and include the
-Buildbucket URL):
+For on-device runs, `--test-remote` runs, and tryjobs, inspect device syslog and
+serial logs against baseline for **any changes** in `WARN`/`ERROR` behavior (not
+just pass/fail and not only newly introduced log lines), checking whether
+existing warnings/errors fire more often, shift signatures or severity, cause
+noisy retry bursts, or accidentally drop a fault log that should remain visible.
+Record the command, log comparison, and outcome on the `Test:` line of the
+commit message (for `--test-remote`, confirm the LUCI build succeeded first and
+include the Buildbucket URL):
 
 ```text
 # Infra (--test-remote):
-Test: run_all_usb_tests_at_desk.sh --test-remote -b <builder> --usb -m 5, all passed:
+Test: run_all_usb_tests_at_desk.sh --test-remote -b <builder> --usb -m 5, all passed (no WARN/ERROR regressions in syslog/serial):
   https://ci.chromium.org/b/<build-id>
 
 # At desk:
-Test: run_all_usb_tests_at_desk.sh -t <device> --usb (all passed)
+Test: run_all_usb_tests_at_desk.sh -t <device> --usb (all passed; no WARN/ERROR regressions in syslog/serial)
 
 # Host-mode:
 Test: fx test usb-hid-test-package (all passed); verified lsusb enumeration at desk
@@ -146,6 +155,8 @@ Test: fx test usb-hid-test-package (all passed); verified lsusb enumeration at d
 
 ## Further reading
 
+- [usb-guidelines](/src/devices/usb/.agents/skills/usb-guidelines/SKILL.md)
+- [usb-review-test-evidence](/src/devices/usb/.agents/skills/usb-review-test-evidence/SKILL.md)
 - [adb-change-verification](/src/developer/adb/.agents/skills/adb-change-verification/SKILL.md)
 - [fx-test-remote](/.agents/skills/fx-test-remote/SKILL.md)
 - [Commit message
