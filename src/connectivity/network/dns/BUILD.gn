@@ -2,22 +2,19 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/components.gni")
+import("//build/bazel/bazel_fuchsia_package.gni")
 
-# Kept in GN because `:bin` transitively depends on dual-built `rustc_dylib`
-# `//src/storage/lib/vfs/rust:vfs_dylib`, and GN targets subpackage `:package`.
-fuchsia_package("package") {
+# TODO(https://fxbug.dev/570694755): Remove `bazel_fuchsia_package` bridges once
+# GN subpackage callers migrate to Bazel.
+bazel_fuchsia_package("package") {
   package_name = "dns-resolver"
-  deps = [ ":component" ]
+  bazel_config = "fuchsia_platform"
 }
 
-# Kept in GN because `:bin_with_fake_time` transitively depends on dual-built
-# `rustc_dylib` `//src/storage/lib/vfs/rust:vfs_dylib`, and GN targets
-# subpackage `:package_with_fake_time`.
-fuchsia_package("package_with_fake_time") {
-  package_name = "dns-resolver-with-fake-time"
-  deps = [ ":component_with_fake_time" ]
+bazel_fuchsia_package("package_with_fake_time") {
   testonly = true
+  package_name = "dns-resolver-with-fake-time"
+  bazel_config = "fuchsia_platform"
 }
 
 group("tests") {
@@ -143,8 +140,8 @@ fuchsia_test_package("dns-tests-ns3_package") {
 
 rustc_binary("bin") {
   sources = [ "src/main.rs" ]
-  output_name = "dns_resolver"
   configs += [ "//build/config/rust/lints:deny_unused_results" ]
+  output_name = "dns_resolver"
   edition = "2024"
   deps = [
     ":lib",

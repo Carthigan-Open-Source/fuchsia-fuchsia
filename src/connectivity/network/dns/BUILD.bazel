@@ -116,8 +116,8 @@ fx_test(
 rustc_binary(
     name = "bin",
     srcs = ["src/main.rs"],
-    binary_name = "dns_resolver",
     build_flags = ["//build/config/rust/lints:deny_unused_results"],
+    crate_name = "dns_resolver",
     edition = "2024",
     deps = [
         ":lib",
@@ -228,6 +228,13 @@ fx_component(
     deps = [":bin_packaged"],
 )
 
+fx_package(
+    name = "package",
+    package_name = "dns-resolver",
+    components = [":component"],
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
 fx_packaged_binary(
     name = "bin_with_fake_time_packaged",
     testonly = True,
@@ -251,4 +258,11 @@ fx_component(
     testonly = True,
     compiled_manifest = ":component_with_fake_time_manifest",
     deps = [":bin_with_fake_time_packaged"],
+)
+
+fx_package(
+    name = "package_with_fake_time",
+    package_name = "dns-resolver-with-fake-time",
+    testonly = True,
+    components = [":component_with_fake_time"],
 )

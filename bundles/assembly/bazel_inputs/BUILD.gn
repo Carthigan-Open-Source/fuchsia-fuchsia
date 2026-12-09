@@ -636,10 +636,7 @@ group("network_realm") {
 }
 
 group("network_realm_packages") {
-  deps = [
-    "//bundles/assembly/bazel_inputs/src/connectivity/network/dns:package",
-    "//bundles/assembly/bazel_inputs/src/connectivity/policy/reachability:package",
-  ]
+  deps = [ "//bundles/assembly/bazel_inputs/src/connectivity/policy/reachability:package" ]
 }
 
 group("core_realm_eng") {
