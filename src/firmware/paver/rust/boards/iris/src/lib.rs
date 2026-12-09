@@ -7,4 +7,7 @@
 pub mod boot_manager;
 pub mod devinfo;
 pub mod partition;
+pub mod paver;
 pub mod ufs;
+
+pub use paver::new_paver;

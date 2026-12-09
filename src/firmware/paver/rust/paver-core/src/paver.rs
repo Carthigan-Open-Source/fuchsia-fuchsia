@@ -19,14 +19,14 @@ use fidl_next_fuchsia_process_lifecycle as fprocess_lifecycle;
 use fuchsia_async as fasync;
 use std::rc::Rc;
 
-const BLOCK_DIR_PATH: &str = "/block";
+const OTA_BLOCK_DIR_PATH: &str = "/block/ota";
 
-/// Opens the paver component's `/block` directory for legacy [`DataSink`] and `DynamicDataSink`
-/// connections.
+/// Opens the paver component's `/block/ota` directory for legacy [`DataSink`] and
+/// `DynamicDataSink` connections.
 fn open_block_dir() -> Result<fidl_next::ClientEnd<fio::Directory>, zx::Status> {
     let (block_dir, server_end) = fidl_next::fuchsia::create_channel::<fio::Directory>();
     fdio::open(
-        BLOCK_DIR_PATH,
+        OTA_BLOCK_DIR_PATH,
         fidl_fuchsia_io::Flags::PROTOCOL_DIRECTORY | fidl_fuchsia_io::PERM_READABLE,
         server_end.into_untyped(),
     )?;
@@ -45,7 +45,7 @@ pub trait Paver: 'static {
         Ok(())
     }
 
-    /// Opens the `/block` directory passed to [`DataSink`] by [`Self::find_data_sink`] and
+    /// Opens the `/block/ota` directory passed to [`DataSink`] by [`Self::find_data_sink`] and
     /// [`Self::find_partition_table_manager`].
     fn open_block_dir(&self) -> Result<fidl_next::ClientEnd<fio::Directory>, zx::Status> {
         open_block_dir()
@@ -244,7 +244,35 @@ mod tests {
     use async_trait::async_trait;
     use fidl_next::Responder;
     use fidl_next_fuchsia_paver::{boot_manager, sysconfig};
+    use fuchsia_component::server::ServiceFs;
+    use futures::StreamExt as _;
     use std::cell::Cell;
+
+    /// Serializes tests that observe or bind `OTA_BLOCK_DIR_PATH` in the process namespace.
+    static OTA_BLOCK_DIR_LOCK: futures::lock::Mutex<()> = futures::lock::Mutex::new(());
+
+    /// RAII guard that unbinds a test path from the process `fdio::Namespace` when dropped.
+    struct NamespaceBindGuard(&'static str);
+
+    impl NamespaceBindGuard {
+        fn bind(
+            path: &'static str,
+            dir: fidl::endpoints::ClientEnd<fidl_fuchsia_io::DirectoryMarker>,
+        ) -> Self {
+            let ns = fdio::Namespace::installed().expect("installed namespace");
+            let _ = ns.unbind(path);
+            ns.bind(path, dir).expect("bind test namespace path");
+            Self(path)
+        }
+    }
+
+    impl Drop for NamespaceBindGuard {
+        fn drop(&mut self) {
+            if let Ok(ns) = fdio::Namespace::installed() {
+                let _ = ns.unbind(self.0);
+            }
+        }
+    }
 
     struct EmptyBoardPartitions;
 
@@ -428,17 +456,20 @@ mod tests {
             serve_paver(paver_clone, paver_server, scope_handle).await.expect("serve_paver");
         });
 
-        // Without `/block` in the namespace, FindDataSink closes with NOT_FOUND.
-        let (missing_ds_client, missing_ds_server) =
-            fidl_next::fuchsia::create_channel::<fpaver::DataSink>();
-        let missing_ds_client = missing_ds_client.spawn();
-        paver_client.find_data_sink(missing_ds_server).await.expect("find_data_sink");
-        assert!(matches!(
-            missing_ds_client.flush().await,
-            Err(fidl_next::Error::Protocol(fidl_next::ProtocolError::PeerClosedWithEpitaph(
-                epitaph
-            ))) if zx::Status::err_from_raw(epitaph) == zx::Status::NOT_FOUND
-        ));
+        // Without `/block/ota` in the namespace, FindDataSink closes with NOT_FOUND.
+        {
+            let _ota_lock = OTA_BLOCK_DIR_LOCK.lock().await;
+            let (missing_ds_client, missing_ds_server) =
+                fidl_next::fuchsia::create_channel::<fpaver::DataSink>();
+            let missing_ds_client = missing_ds_client.spawn();
+            paver_client.find_data_sink(missing_ds_server).await.expect("find_data_sink");
+            assert!(matches!(
+                missing_ds_client.flush().await,
+                Err(fidl_next::Error::Protocol(fidl_next::ProtocolError::PeerClosedWithEpitaph(
+                    epitaph
+                ))) if zx::Status::err_from_raw(epitaph) == zx::Status::NOT_FOUND
+            ));
+        }
 
         // With `open_block_dir` succeeding, FindDataSink and FindPartitionTableManager spawn
         // DataSink / DynamicDataSink tasks.
@@ -597,5 +628,25 @@ mod tests {
         drop(bm_client);
         drop(sc_client);
         scope.cancel().await;
+    }
+
+    /// Verifies that [`open_block_dir`] opens `/block/ota` from the component namespace.
+    #[fuchsia::test]
+    async fn test_open_block_dir_opens_block_ota() {
+        let _ota_lock = OTA_BLOCK_DIR_LOCK.lock().await;
+
+        let mut ota_fs = ServiceFs::new_local();
+        ota_fs.add_service_at("probe", |chan: zx::Channel| Some(chan));
+        let (ota_client, ota_server) =
+            fidl::endpoints::create_endpoints::<fidl_fuchsia_io::DirectoryMarker>();
+        ota_fs.serve_connection(ota_server).expect("serve /block/ota");
+        let _ota_guard = NamespaceBindGuard::bind(OTA_BLOCK_DIR_PATH, ota_client);
+
+        let block_dir = open_block_dir().expect("open /block/ota");
+        let (_client_chan, server_chan) = zx::Channel::create();
+        fdio::service_connect_at(block_dir.as_ref().into_untyped(), "probe", server_chan)
+            .expect("connect to /block/ota/probe");
+
+        assert!(ota_fs.next().await.is_some());
     }
 }
