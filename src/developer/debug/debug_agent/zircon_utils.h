@@ -7,12 +7,14 @@
 
 #include <lib/zx/job.h>
 #include <lib/zx/process.h>
+#include <lib/zx/result.h>
 #include <lib/zx/thread.h>
 #include <zircon/syscalls/object.h>
 #include <zircon/types.h>
 
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace debug_agent {
@@ -50,6 +52,29 @@ struct SharedAspaceInfo {
 // Inspects ZX_INFO_MAPS_TYPE_ASPACE entries in |maps| and returns the shared aspace entry (if any)
 // along with whether this process is its owner or a restricted-mode child.
 SharedAspaceInfo FindSharedAspace(std::span<const zx_info_maps_t> maps);
+
+// Queries a variable-length zx_object_get_info() topic into a vector.
+template <typename T>
+zx::result<std::vector<T>> GetInfoVector(const zx::object_base& obj, zx_object_info_topic_t topic) {
+  size_t actual = 0;
+  size_t avail = 0;
+  zx_status_t status = zx_object_get_info(obj.get(), topic, nullptr, 0, &actual, &avail);
+  if (status != ZX_OK) {
+    return zx::error(status);
+  }
+  std::vector<T> out;
+  if (avail == 0) {
+    return zx::ok(std::move(out));
+  }
+  out.resize(avail);
+  status =
+      zx_object_get_info(obj.get(), topic, out.data(), out.size() * sizeof(T), &actual, &avail);
+  if (status != ZX_OK) {
+    return zx::error(status);
+  }
+  out.resize(actual);
+  return zx::ok(std::move(out));
+}
 
 }  // namespace zircon
 }  // namespace debug_agent
