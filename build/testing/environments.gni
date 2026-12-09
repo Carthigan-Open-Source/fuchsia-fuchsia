@@ -59,6 +59,13 @@ _all_named_fuchsia_envs += [
   },
 ]
 
+aemu_x64_env = {
+  dimensions = {
+    device_type = device_types.aemu
+    cpu = "x64"
+  }
+}
+
 # An AEMU environment with external internet access enabled, mirrored by
 # `aemu_internet_env` in //build/testing/environments/BUILD.bazel. Only AEMU on
 # x64 is supported and tested so far, so there are no equivalents for other
@@ -457,6 +464,28 @@ qemu_1cpu_env = {
   }
 }
 
+qemu_arm64_env = {
+  dimensions = {
+    device_type = device_types.qemu
+    cpu = "arm64"
+    host_device_type = host_device_types.gcp_c4a_highmem_96_bm
+  }
+}
+
+qemu_riscv64_env = {
+  dimensions = {
+    device_type = device_types.qemu
+    cpu = "riscv64"
+  }
+}
+
+qemu_x64_env = {
+  dimensions = {
+    device_type = device_types.qemu
+    cpu = "x64"
+  }
+}
+
 sherlock_env = {
   dimensions = {
     device_type = device_types.sherlock
@@ -492,6 +521,13 @@ _all_named_fuchsia_envs += [
     env = gce_env
   },
 ]
+
+gce_arm64_env = {
+  dimensions = {
+    device_type = device_types.gce
+    cpu = "arm64"
+  }
+}
 
 atlas_env = {
   dimensions = {

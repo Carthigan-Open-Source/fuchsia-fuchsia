@@ -43,6 +43,15 @@ fx_test_environment(
     visibility = ["//visibility:public"],
 )
 
+fx_test_environment(
+    name = "aemu_x64_env",
+    dimensions = {
+        "cpu": "x64",
+        "device_type": device_types.aemu,
+    },
+    visibility = ["//zircon/system/utest/device-enumeration:__pkg__"],
+)
+
 # An AEMU environment with external internet access. Only AEMU on x64 is
 # supported and tested so far. Internet access is strictly opt-in, so this isn't
 # public: new users are reviewed here.
@@ -393,6 +402,34 @@ fx_test_environment(
 )
 
 fx_test_environment(
+    name = "qemu_arm64_env",
+    dimensions = {
+        "cpu": "arm64",
+        "device_type": device_types.qemu,
+        "host_device_type": host_device_types.gcp_c4a_highmem_96_bm,
+    },
+    visibility = ["//zircon/system/utest/device-enumeration:__pkg__"],
+)
+
+fx_test_environment(
+    name = "qemu_riscv64_env",
+    dimensions = {
+        "cpu": "riscv64",
+        "device_type": device_types.qemu,
+    },
+    visibility = ["//zircon/system/utest/device-enumeration:__pkg__"],
+)
+
+fx_test_environment(
+    name = "qemu_x64_env",
+    dimensions = {
+        "cpu": "x64",
+        "device_type": device_types.qemu,
+    },
+    visibility = ["//zircon/system/utest/device-enumeration:__pkg__"],
+)
+
+fx_test_environment(
     name = "sherlock_env",
     dimensions = {"device_type": device_types.sherlock},
     visibility = ["//visibility:public"],
@@ -411,6 +448,15 @@ fx_test_environment(
         "//src/developer:__subpackages__",
         "//src/starnix:__subpackages__",
     ],
+)
+
+fx_test_environment(
+    name = "gce_arm64_env",
+    dimensions = {
+        "cpu": "arm64",
+        "device_type": device_types.gce,
+    },
+    visibility = ["//zircon/system/utest/device-enumeration:__pkg__"],
 )
 
 fx_test_environment(
