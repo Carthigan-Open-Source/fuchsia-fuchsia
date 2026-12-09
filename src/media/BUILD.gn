@@ -43,5 +43,12 @@ bazel_test_suite("bazel_tests") {
     # //bundles/buildbot/media:hardware_encoders currently runs only the GN
     # copy; wire up the Bazel target there.
     "//src/media/codec/factory:codec_detect_hw_encode_test_test",
+
+    # Bridged via bazel_test_suite in //src/media/audio/drivers/tests
+    # for remaining GN callers; :admin and :realtime also require products
+    # without audio_device_registry or audio_core.
+    "//src/media/audio/drivers/tests:admin_test",
+    "//src/media/audio/drivers/tests:basic_test",
+    "//src/media/audio/drivers/tests:realtime_test",
   ]
 }
