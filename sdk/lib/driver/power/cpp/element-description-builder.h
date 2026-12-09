@@ -22,13 +22,11 @@ struct ElementDesc {
   PowerElementConfiguration element_config;
   TokenMap tokens;
   zx::event assertive_token;
-  fidl::ServerEnd<fuchsia_power_broker::Lessor> lessor_server;
   fidl::ServerEnd<fuchsia_power_broker::ElementControl> element_control_server;
   std::optional<fidl::ClientEnd<fuchsia_power_broker::ElementRunner>> element_runner_client;
   std::optional<fidl::ServerEnd<fuchsia_power_broker::ElementRunner>> element_runner_server;
 
-  // The below are created if the caller did not supply their corresponding server end
-  std::optional<fidl::ClientEnd<fuchsia_power_broker::Lessor>> lessor_client;
+  // Created if the caller did not supply the corresponding server end.
   std::optional<fidl::ClientEnd<fuchsia_power_broker::ElementControl>> element_control_client;
 
   // If `element_config.initial_level` is non-zero (or `SetInitialLeaseToken` is called), an
@@ -49,18 +47,14 @@ class ElementDescBuilder {
   ///
   /// If the assertive token is not set, a `zx::event` object will be created.
   ///
-  /// If the lessor channel is not set, it is created.  The `fidl::ClientEnd` of this channel is
-  /// placed in the `lessor_client_` field of the `ElementDesc` object returned.
-  /// Similarly, if element runner is not set, the channels will be created and placed in the
-  /// `element_runner_` field.
+  /// If element control is not set, a channel is created and placed in `element_control_client`
+  /// and `element_control_server`. Similarly, if element runner is not set, a channel is created
+  /// and placed in `element_runner_client` and `element_runner_server`.
   ElementDesc Build();
 
   /// Sets the assertive token to associate with this element by duplicating
   /// the token passed in.
   ElementDescBuilder& SetAssertiveToken(const zx::unowned_event& assertive_token);
-
-  /// Sets the channel to use for the Lessor protocol.
-  ElementDescBuilder& SetLessor(fidl::ServerEnd<fuchsia_power_broker::Lessor> lessor);
 
   /// Sets the channel to use for the ElementControl protocol.
   ElementDescBuilder& SetElementControl(
@@ -80,7 +74,6 @@ class ElementDescBuilder {
   PowerElementConfiguration element_config;
   TokenMap tokens_;
   std::optional<zx::event> assertive_token_;
-  std::optional<fidl::ServerEnd<fuchsia_power_broker::Lessor>> lessor_;
   std::optional<fidl::ServerEnd<fuchsia_power_broker::ElementControl>> element_control_;
   std::optional<fidl::ClientEnd<fuchsia_power_broker::ElementRunner>> element_runner_;
   std::optional<fuchsia_power_broker::LeaseToken> initial_lease_token_;

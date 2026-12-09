@@ -617,7 +617,7 @@ fit::result<Error> AddElement(fidl::ClientEnd<fuchsia_power_broker::Topology>& p
             description.element_control_client->borrow());
   }
   return AddElement(power_broker, description.element_config, std::move(description.tokens),
-                    description.assertive_token.borrow(), std::move(description.lessor_server),
+                    description.assertive_token.borrow(), /*lessor=*/std::nullopt,
                     std::move(description.element_control_server), element_control_client,
                     std::move(description.element_runner_client),
                     std::exchange(description.initial_lease_token_broker, std::nullopt),

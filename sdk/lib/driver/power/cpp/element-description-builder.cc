@@ -25,16 +25,6 @@ ElementDesc ElementDescBuilder::Build() {
     zx::event::create(0, &to_return.assertive_token);
   }
 
-  if (this->lessor_.has_value()) {
-    to_return.lessor_server = std::move(this->lessor_.value());
-  } else {
-    // make a channel instead, include it in output
-    fidl::Endpoints<fuchsia_power_broker::Lessor> endpoints =
-        fidl::CreateEndpoints<fuchsia_power_broker::Lessor>().value();
-    to_return.lessor_client = std::move(endpoints.client);
-    to_return.lessor_server = std::move(endpoints.server);
-  }
-
   if (this->element_control_.has_value()) {
     to_return.element_control_server = std::move(this->element_control_.value());
   } else {
@@ -73,12 +63,6 @@ ElementDescBuilder& ElementDescBuilder::SetAssertiveToken(
   zx::event dupe;
   assertive_token->duplicate(ZX_RIGHT_SAME_RIGHTS, &dupe);
   assertive_token_ = std::move(dupe);
-  return *this;
-}
-
-ElementDescBuilder& ElementDescBuilder::SetLessor(
-    fidl::ServerEnd<fuchsia_power_broker::Lessor> lessor) {
-  lessor_ = std::move(lessor);
   return *this;
 }
 

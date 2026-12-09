@@ -34,13 +34,9 @@ TEST_F(ElementBuilderTests, ElementBuilderElementRunnerFilledOut) {
   fdf_power::PowerElementConfiguration config;
   fdf_power::TokenMap tokens;
 
-  zx_handle_t active, passive;
+  zx_handle_t active;
   zx_event_create(0, &active);
-  zx_event_create(0, &passive);
   zx::event active_event(active);
-  zx::event passive_event(passive);
-  fidl::Endpoints<fuchsia_power_broker::Lessor> lessor =
-      fidl::CreateEndpoints<fuchsia_power_broker::Lessor>().value();
   fidl::Endpoints<fuchsia_power_broker::ElementControl> element_control =
       fidl::CreateEndpoints<fuchsia_power_broker::ElementControl>().value();
   fidl::Endpoints<fuchsia_power_broker::ElementRunner> element_runner =
@@ -48,21 +44,17 @@ TEST_F(ElementBuilderTests, ElementBuilderElementRunnerFilledOut) {
 
   fdf_power::ElementDesc desc = fdf_power::ElementDescBuilder(config, std::move(tokens))
                                     .SetAssertiveToken(active_event.borrow())
-                                    .SetLessor(std::move(lessor.server))
                                     .SetElementControl(std::move(element_control.server))
                                     .SetElementRunner(std::move(element_runner.client))
                                     .Build();
 
-  ASSERT_TRUE(desc.lessor_server.is_valid());
   ASSERT_TRUE(desc.element_control_server.is_valid());
   ASSERT_TRUE(desc.element_runner_client->is_valid());
 
   ASSERT_TRUE(desc.assertive_token.is_valid());
 
-  ASSERT_EQ(desc.lessor_client, std::nullopt);
   ASSERT_EQ(desc.element_control_client, std::nullopt);
 
-  check_channels_peered(lessor.client.handle()->get(), desc.lessor_server.handle()->get());
   check_channels_peered(element_control.client.handle()->get(),
                         desc.element_control_server.handle()->get());
   check_channels_peered(element_runner.server.handle()->get(),
@@ -76,10 +68,8 @@ TEST_F(ElementBuilderTests, ElementBuilderMin) {
   fdf_power::TokenMap tokens;
   fdf_power::ElementDesc desc = fdf_power::ElementDescBuilder(config, std::move(tokens)).Build();
 
-  ASSERT_NE(desc.lessor_client, std::nullopt);
   ASSERT_NE(desc.element_control_client, std::nullopt);
 
-  ASSERT_TRUE(desc.lessor_server.is_valid());
   ASSERT_TRUE(desc.element_control_server.is_valid());
 
   ASSERT_TRUE(desc.assertive_token.is_valid());
