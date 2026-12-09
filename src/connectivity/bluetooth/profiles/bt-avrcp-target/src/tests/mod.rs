@@ -14,7 +14,7 @@ use futures::task::Poll;
 use futures::{StreamExt, TryStreamExt};
 use std::pin::pin;
 
-use crate::avrcp_handler::handle_target_requests;
+use crate::avrcp_handler::{AvrcpHandlerInspect, handle_target_requests};
 use crate::media::media_sessions::MediaSessionId;
 use crate::media::media_state::tests::*;
 
@@ -268,7 +268,10 @@ async fn setup(
 
     // Spawn the AVRCP request task.
     fasync::Task::spawn(async move {
-        let _ = handle_target_requests(target_request_stream, media_sessions_copy).await;
+        let mut avrcp_inspect = AvrcpHandlerInspect::default();
+        let _ =
+            handle_target_requests(target_request_stream, media_sessions_copy, &mut avrcp_inspect)
+                .await;
     })
     .detach();
 
