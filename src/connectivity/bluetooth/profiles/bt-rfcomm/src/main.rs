@@ -7,7 +7,6 @@
 use anyhow::{Context as _, Error};
 use fidl_fuchsia_bluetooth_bredr::ProfileMarker;
 use fuchsia_component::server::ServiceFs;
-use fuchsia_inspect_derive::Inspect;
 use futures::channel::mpsc;
 use futures::future;
 use log::{debug, info, warn};
@@ -46,9 +45,7 @@ pub async fn main() -> Result<(), Error> {
     let services = pin!(run_services(fs, service_sender)?);
 
     let mut profile_registrar = ProfileRegistrar::new(profile_svc);
-    if let Err(e) = profile_registrar.iattach(inspect.root(), "rfcomm_server") {
-        warn!("Failed to attach to inspect: {}", e);
-    }
+    profile_registrar.attach_inspect(inspect.root(), "rfcomm_server");
     let profile_registrar_fut = profile_registrar.start(service_receiver);
     debug!("RFCOMM component running");
     match future::select(services, profile_registrar_fut).await {

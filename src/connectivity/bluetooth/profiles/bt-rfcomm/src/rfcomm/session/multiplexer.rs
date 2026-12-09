@@ -7,12 +7,11 @@ use bt_rfcomm::frame::mux_commands::DEFAULT_INITIAL_CREDITS;
 use bt_rfcomm::{DLCI, RfcommError, Role};
 use fidl_fuchsia_bluetooth as fidl_bt;
 use fuchsia_bluetooth::types::{Channel, ConnectionBackendType};
-use fuchsia_inspect as inspect;
-use fuchsia_inspect_derive::{AttachError, Inspect};
 use futures::channel::mpsc;
 use log::{info, trace, warn};
 use std::collections::HashMap;
 
+use crate::rfcomm::diagnostics::Diagnostics;
 use crate::rfcomm::inspect::SessionMultiplexerInspect;
 use crate::rfcomm::session::channel::{
     ChannelRunner, Credits, FlowControlMode, FlowControlledData, SessionChannel,
@@ -76,7 +75,7 @@ impl ParameterNegotiationState {
 /// been established. RFCOMM 5.5.3 states that renegotiation of parameters is optional - this
 /// multiplexer will simply echo the current parameters in the event a negotiation request is
 /// received after the first DLC is opened and established.
-pub struct SessionMultiplexer {
+pub struct SessionMultiplexer<D: Diagnostics> {
     /// The role for the multiplexer.
     role: Role,
     /// The maximum RFCOMM packet size that can be sent over the underlying transport. This is the
@@ -85,22 +84,14 @@ pub struct SessionMultiplexer {
     /// The parameters for the multiplexer.
     parameters: ParameterNegotiationState,
     /// Local opened RFCOMM channels for this session.
-    channels: HashMap<DLCI, SessionChannel>,
+    channels: HashMap<DLCI, SessionChannel<D>>,
     /// The inspect node for this object.
-    inspect: SessionMultiplexerInspect<inspect::Node>,
+    inspect: SessionMultiplexerInspect<D>,
     /// The backend type of the underlying L2CAP channel.
     backend_type: ConnectionBackendType,
 }
 
-impl Inspect for &mut SessionMultiplexer {
-    fn iattach(self, parent: &inspect::Node, name: impl AsRef<str>) -> Result<(), AttachError> {
-        let max_packet_size = self.max_rfcomm_packet_size;
-        self.set_inspect(SessionMultiplexerInspect::new(parent, name.as_ref(), max_packet_size));
-        Ok(())
-    }
-}
-
-impl SessionMultiplexer {
+impl<D: Diagnostics> SessionMultiplexer<D> {
     pub fn create(max_rfcomm_packet_size: u16, backend_type: ConnectionBackendType) -> Self {
         if backend_type == ConnectionBackendType::FidlServer {
             warn!("RFCOMM SessionMultiplexer initialized with unexpected FidlServer backend type");
@@ -115,7 +106,9 @@ impl SessionMultiplexer {
         }
     }
 
-    pub fn set_inspect(&mut self, inspect: SessionMultiplexerInspect<inspect::Node>) {
+    /// Records the state of this multiplexer in `inspect`. Channels created before this call are
+    /// not attached.
+    pub fn attach_inspect(&mut self, inspect: SessionMultiplexerInspect<D>) {
         self.inspect = inspect;
     }
 
@@ -285,16 +278,16 @@ impl SessionMultiplexer {
     }
 
     #[cfg(test)]
-    fn get_session_channel(&self, dlci: DLCI) -> Option<&SessionChannel> {
+    fn get_session_channel(&self, dlci: DLCI) -> Option<&SessionChannel<D>> {
         self.channels.get(&dlci)
     }
 
     /// Finds or initializes a new SessionChannel for the provided `dlci`. Returns a mutable
     /// reference to the channel.
-    fn find_or_create_session_channel(&mut self, dlci: DLCI) -> &mut SessionChannel {
+    fn find_or_create_session_channel(&mut self, dlci: DLCI) -> &mut SessionChannel<D> {
         let channel = self.channels.entry(dlci).or_insert_with(|| {
             let mut channel = SessionChannel::new(dlci, self.role);
-            channel.set_inspect(self.inspect.create_channel_inspect(dlci));
+            channel.attach_inspect(self.inspect.create_channel_inspect(dlci));
             channel
         });
         channel
@@ -386,6 +379,7 @@ mod tests {
     use async_utils::PollExt;
     use bt_rfcomm::frame::{FrameData, UIHData, UserData};
     use diagnostics_assertions::assert_data_tree;
+    use fuchsia_inspect as inspect;
     use futures::StreamExt;
 
     use crate::rfcomm::inspect::CREDIT_FLOW_CONTROL;
@@ -396,7 +390,7 @@ mod tests {
     #[fuchsia::test]
     fn negotiate_session_parameters(backend_type: ConnectionBackendType) {
         const DEFAULT_MAX_TX: u16 = 900;
-        let mut multiplexer = SessionMultiplexer::create(DEFAULT_MAX_TX, backend_type);
+        let mut multiplexer = SessionMultiplexer::<()>::create(DEFAULT_MAX_TX, backend_type);
         assert!(!multiplexer.parameters_negotiated());
 
         let new_parameters = SessionParameters { credit_based_flow: true };
@@ -410,7 +404,7 @@ mod tests {
     #[fuchsia::test]
     fn renegotiate_parameters_after_channel_closed(backend_type: ConnectionBackendType) {
         let mut exec = fuchsia_async::TestExecutor::new();
-        let mut multiplexer = SessionMultiplexer::create(900, backend_type);
+        let mut multiplexer = SessionMultiplexer::<()>::create(900, backend_type);
         let dlci = DLCI::try_from(8).unwrap();
 
         // Negotiate initial parameters.
@@ -459,7 +453,7 @@ mod tests {
     #[test_case(ConnectionBackendType::FidlClient; "fidl")]
     #[fuchsia::test]
     fn negotiate_multiple_channels_and_renegotiation(backend_type: ConnectionBackendType) {
-        let mut multiplexer = SessionMultiplexer::create(900, backend_type);
+        let mut multiplexer = SessionMultiplexer::<()>::create(900, backend_type);
         let dlci1 = DLCI::try_from(8).unwrap();
         let dlci2 = DLCI::try_from(9).unwrap();
 
@@ -502,7 +496,7 @@ mod tests {
         backend_type: ConnectionBackendType,
     ) {
         let _exec = fuchsia_async::TestExecutor::new();
-        let mut multiplexer = SessionMultiplexer::create(900, backend_type);
+        let mut multiplexer = SessionMultiplexer::<()>::create(900, backend_type);
         let dlci = DLCI::try_from(8).unwrap();
 
         // Establish a channel.
@@ -530,7 +524,7 @@ mod tests {
         backend_type: ConnectionBackendType,
     ) {
         let _exec = fuchsia_async::TestExecutor::new();
-        let mut multiplexer = SessionMultiplexer::create(900, backend_type);
+        let mut multiplexer = SessionMultiplexer::<()>::create(900, backend_type);
         let dlci = DLCI::try_from(8).unwrap();
 
         // Negotiate initial parameters and establish the channel.
@@ -566,7 +560,7 @@ mod tests {
     fn negotiate_channel_parameters_ignores_credits_if_flow_control_disabled(
         backend_type: ConnectionBackendType,
     ) {
-        let mut multiplexer = SessionMultiplexer::create(900, backend_type);
+        let mut multiplexer = SessionMultiplexer::<()>::create(900, backend_type);
         let dlci = DLCI::try_from(8).unwrap();
 
         // Negotiate NO credit-based flow control.
@@ -590,7 +584,7 @@ mod tests {
     #[test_case(ConnectionBackendType::FidlClient; "fidl")]
     #[fuchsia::test]
     fn negotiate_channel_parameters_respects_max_frame_size(backend_type: ConnectionBackendType) {
-        let mut multiplexer = SessionMultiplexer::create(900, backend_type);
+        let mut multiplexer = SessionMultiplexer::<()>::create(900, backend_type);
         let dlci = DLCI::try_from(8).unwrap();
 
         // Request larger than preferred
@@ -618,7 +612,7 @@ mod tests {
     #[test_case(ConnectionBackendType::FidlClient; "fidl")]
     #[fuchsia::test]
     fn negotiate_channel_parameters_caps_large_peer_mtu(backend_type: ConnectionBackendType) {
-        let mut multiplexer = SessionMultiplexer::create(32767, backend_type);
+        let mut multiplexer = SessionMultiplexer::<()>::create(32767, backend_type);
         let dlci = DLCI::try_from(8).unwrap();
 
         // Peer attempts to negotiate a super large max frame size.
@@ -636,7 +630,7 @@ mod tests {
     #[fuchsia::test]
     fn start_multiplexer_multiple_times_is_error(backend_type: ConnectionBackendType) {
         const DEFAULT_MAX_TX: u16 = 900;
-        let mut multiplexer = SessionMultiplexer::create(DEFAULT_MAX_TX, backend_type);
+        let mut multiplexer = SessionMultiplexer::<()>::create(DEFAULT_MAX_TX, backend_type);
         multiplexer.start(Role::Initiator).expect("can start the multiplexer");
         assert!(multiplexer.started());
         let err_result = multiplexer.start(Role::Responder);
@@ -648,7 +642,7 @@ mod tests {
     #[fuchsia::test]
     async fn start_multiplexer_and_establish_dlci(backend_type: ConnectionBackendType) {
         const DEFAULT_MAX_TX: u16 = 900;
-        let mut multiplexer = SessionMultiplexer::create(DEFAULT_MAX_TX, backend_type);
+        let mut multiplexer = SessionMultiplexer::<()>::create(DEFAULT_MAX_TX, backend_type);
         multiplexer.start(Role::Initiator).expect("can start the multiplexer");
         assert!(multiplexer.started());
         assert!(!multiplexer.any_dlc_established());
@@ -695,7 +689,11 @@ mod tests {
 
         // Setup multiplexer with inspect.
         let mut multiplexer = SessionMultiplexer::create(600, backend_type);
-        multiplexer.iattach(inspect.root(), "multiplexer").expect("should attach to inspect tree");
+        multiplexer.attach_inspect(SessionMultiplexerInspect::new(
+            inspect.root(),
+            "multiplexer",
+            600,
+        ));
         // Default inspect tree.
         assert_data_tree!(@executor exec, inspect, root: {
             multiplexer: {
@@ -753,6 +751,34 @@ mod tests {
                 },
             },
         });
+
+        // Resetting replaces the multiplexer node with a fresh one in the initial state.
+        multiplexer.start(Role::Initiator).expect("can start multiplexer");
+        multiplexer.reset();
+        multiplexer.attach_inspect(SessionMultiplexerInspect::new(
+            inspect.root(),
+            "multiplexer",
+            600,
+        ));
+        assert_data_tree!(@executor exec, inspect, root: {
+            multiplexer: {
+                role: "Unassigned",
+                default_max_packet_size: 600u64,
+            },
+        });
+
+        // Channels created after a reset are still recorded.
+        let dlci3 = DLCI::try_from(12).unwrap();
+        let _ = multiplexer.find_or_create_session_channel(dlci3);
+        assert_data_tree!(@executor exec, inspect, root: {
+            multiplexer: {
+                role: "Unassigned",
+                default_max_packet_size: 600u64,
+                channel_2: contains {
+                    dlci: 12u64,
+                },
+            },
+        });
     }
 
     #[test_case(ConnectionBackendType::Socket; "socket")]
@@ -761,7 +787,7 @@ mod tests {
     async fn establish_unnegotiated_channel_inherits_non_credit_session_flow_control(
         backend_type: ConnectionBackendType,
     ) {
-        let mut multiplexer = SessionMultiplexer::create(900, backend_type);
+        let mut multiplexer = SessionMultiplexer::<()>::create(900, backend_type);
         multiplexer.start(Role::Initiator).expect("can start multiplexer");
 
         // Negotiate non-credit-based flow control for the session.
@@ -802,7 +828,7 @@ mod tests {
     fn subsequent_pn_cannot_change_negotiated_session_flow_control(
         backend_type: ConnectionBackendType,
     ) {
-        let mut multiplexer = SessionMultiplexer::create(900, backend_type);
+        let mut multiplexer = SessionMultiplexer::<()>::create(900, backend_type);
 
         // First PN sets session-wide credit-based flow control to true.
         let first =

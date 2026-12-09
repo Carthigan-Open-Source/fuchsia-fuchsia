@@ -7,7 +7,7 @@
 /// Diagnostics are organized as nested scopes, each holding named properties and byte streams.
 /// A child scope or property stays recorded until the returned value is dropped, while values
 /// passed to the `record_*` methods live as long as the scope itself. The default value is a
-/// detached scope that records nothing.
+/// detached scope that records nothing, and the `()` implementation records nothing.
 // TODO(https://fxbug.dev/594839655): Move Diagnostics into a shared platform-agnostic crate.
 pub trait Diagnostics: Default + Send + Sync + 'static {
     type Uint: UintProperty;
@@ -40,4 +40,33 @@ pub trait StringProperty: Send + Sync + 'static {
 /// A stream of transferred bytes owned by a [`Diagnostics`] scope.
 pub trait DataStream: Send + 'static {
     fn record_transferred(&mut self, bytes: usize);
+}
+
+impl Diagnostics for () {
+    type Uint = ();
+    type Str = ();
+    type DataStream = ();
+
+    fn create_child(&self, _name: &str) -> Self {}
+    fn create_uint(&self, _name: &str, _value: u64) -> Self::Uint {}
+    fn create_string(&self, _name: &str, _value: &str) -> Self::Str {}
+    fn record_uint(&self, _name: &str, _value: u64) {}
+    fn record_string(&self, _name: &str, _value: &str) {}
+    fn create_data_stream(&self, _name: &str) -> Self::DataStream {}
+
+    fn unique_name(prefix: &str) -> String {
+        prefix.to_string()
+    }
+}
+
+impl UintProperty for () {
+    fn set(&self, _value: u64) {}
+}
+
+impl StringProperty for () {
+    fn set(&self, _value: &str) {}
+}
+
+impl DataStream for () {
+    fn record_transferred(&mut self, _bytes: usize) {}
 }

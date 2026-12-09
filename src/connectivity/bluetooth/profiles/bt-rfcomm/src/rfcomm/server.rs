@@ -11,8 +11,6 @@ use fidl_fuchsia_bluetooth_bredr as bredr;
 use fidl_fuchsia_bluetooth_rfcomm_test::RfcommTestRequest;
 use fuchsia_bluetooth::profile::{SecurityRequirements, security_requirements_satisfied};
 use fuchsia_bluetooth::types::{Channel, PeerId};
-use fuchsia_inspect as inspect;
-use fuchsia_inspect_derive::{AttachError, Inspect};
 use futures::FutureExt;
 use futures::future::FusedFuture;
 use futures::lock::Mutex;
@@ -23,37 +21,43 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
+use crate::rfcomm::diagnostics::Diagnostics;
 use crate::rfcomm::inspect::{ChannelRegistrationInspect, ClientsInspect, RfcommServerInspect};
 use crate::rfcomm::session::{Session, SessionRunner};
 use crate::rfcomm::types::status_to_rls_error;
 use crate::types::ConnectionReceiverClient;
 
 /// An RFCOMM client that is registered with the RFCOMM server.
-struct RegisteredClient {
+struct RegisteredClient<D: Diagnostics> {
     /// The proxy used to relay RFCOMM channels to the client.
     connection_receiver: ConnectionReceiverClient,
     /// The security requirements associated with the client's registration.
     security_requirements: Option<SecurityRequirements>,
     /// The inspect entry for this registration.
-    _inspect: ChannelRegistrationInspect<inspect::Node>,
+    _inspect: ChannelRegistrationInspect<D>,
 }
 
 /// Manages the current clients of the RFCOMM server. Provides an API for registering,
 /// unregistering, and relaying RFCOMM channels to clients.
-#[derive(Clone)]
-pub struct Clients {
-    inner: Arc<Mutex<ClientsInner>>,
+pub struct Clients<D: Diagnostics> {
+    inner: Arc<Mutex<ClientsInner<D>>>,
 }
 
-pub struct ClientsInner {
+impl<D: Diagnostics> Clone for Clients<D> {
+    fn clone(&self) -> Self {
+        Self { inner: self.inner.clone() }
+    }
+}
+
+pub struct ClientsInner<D: Diagnostics> {
     /// The currently registered clients. Each registered client is identified by a unique
     /// ServerChannel and can be inspected.
-    channel_receivers: HashMap<ServerChannel, RegisteredClient>,
+    channel_receivers: HashMap<ServerChannel, RegisteredClient<D>>,
     /// The inspect node for the set of clients.
-    inspect: ClientsInspect<inspect::Node>,
+    inspect: ClientsInspect<D>,
 }
 
-impl Clients {
+impl<D: Diagnostics> Clients<D> {
     pub fn new() -> Self {
         Self {
             inner: Arc::new(Mutex::new(ClientsInner {
@@ -64,7 +68,7 @@ impl Clients {
     }
 
     /// Records the registered clients in `inspect`.
-    fn set_inspect(&self, inspect: ClientsInspect<inspect::Node>) {
+    fn attach_inspect(&self, inspect: ClientsInspect<D>) {
         if let Some(mut inner) = self.inner.try_lock() {
             inner.inspect = inspect;
         }
@@ -153,12 +157,23 @@ impl Clients {
 #[must_use = "SessionFuture must be polled to drive the RFCOMM session"]
 pub struct SessionFuture {
     runner: SessionRunner,
-    detached_session: Option<DetachableWeak<PeerId, Session>>,
+    /// Removes the peer's session entry from `RfcommServer`. Boxed so that `SessionFuture` is not
+    /// generic over the server's `Diagnostics` type.
+    detach_session: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl SessionFuture {
+    fn new<D: Diagnostics>(
+        runner: SessionRunner,
+        session: DetachableWeak<PeerId, Session<D>>,
+    ) -> Self {
+        Self { runner, detach_session: Some(Box::new(move || session.detach())) }
+    }
 }
 
 impl std::fmt::Debug for SessionFuture {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SessionFuture").field("active", &self.detached_session.is_some()).finish()
+        f.debug_struct("SessionFuture").field("active", &self.detach_session.is_some()).finish()
     }
 }
 
@@ -168,9 +183,9 @@ impl Future for SessionFuture {
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let res = self.runner.poll_unpin(cx);
         if res.is_ready()
-            && let Some(session) = self.detached_session.take()
+            && let Some(detach) = self.detach_session.take()
         {
-            session.detach();
+            detach();
         }
         res
     }
@@ -178,47 +193,45 @@ impl Future for SessionFuture {
 
 impl FusedFuture for SessionFuture {
     fn is_terminated(&self) -> bool {
-        self.detached_session.is_none()
+        self.detach_session.is_none()
     }
 }
 
 impl Drop for SessionFuture {
     fn drop(&mut self) {
-        if let Some(session) = self.detached_session.take() {
-            session.detach();
+        if let Some(detach) = self.detach_session.take() {
+            detach();
         }
     }
 }
 
 /// The RfcommServer handles connection requests from profiles clients and remote peers.
-pub struct RfcommServer {
+pub struct RfcommServer<D: Diagnostics> {
     /// The currently registered profile clients of the RFCOMM server.
-    clients: Clients,
+    clients: Clients<D>,
 
     /// Active sessions between us and a remote peer. Each Session will multiplex
     /// RFCOMM connections over a single L2CAP channel.
     /// There can only be one session per remote peer. See RFCOMM Section 5.2.
-    sessions: DetachableMap<PeerId, Session>,
+    sessions: DetachableMap<PeerId, Session<D>>,
 
     /// Inspect node for Sessions to attach to.
-    inspect: RfcommServerInspect<inspect::Node>,
+    inspect: RfcommServerInspect<D>,
 }
 
-impl Inspect for &mut RfcommServer {
-    fn iattach(self, parent: &inspect::Node, name: impl AsRef<str>) -> Result<(), AttachError> {
-        self.inspect = RfcommServerInspect::new(parent, name.as_ref());
-        self.clients.set_inspect(self.inspect.create_clients_inspect());
-        Ok(())
-    }
-}
-
-impl RfcommServer {
+impl<D: Diagnostics> RfcommServer<D> {
     pub fn new() -> Self {
         Self {
             clients: Clients::new(),
             sessions: DetachableMap::new(),
             inspect: RfcommServerInspect::default(),
         }
+    }
+
+    /// Records the state of this server under `parent` as `name`.
+    pub fn attach_inspect(&mut self, parent: &D, name: &str) {
+        self.inspect = RfcommServerInspect::new(parent, name);
+        self.clients.attach_inspect(self.inspect.create_clients_inspect());
     }
 
     /// Returns true if a session identified by `id` exists and is currently
@@ -317,13 +330,13 @@ impl RfcommServer {
             .boxed()
         });
         let (session, runner) = Session::create(peer_id, l2cap, channel_opened_callback);
-        session.set_inspect(self.inspect.create_session_inspect(peer_id));
+        session.attach_inspect(self.inspect.create_session_inspect(peer_id));
         if self.sessions.insert(peer_id, session).is_some() {
             debug!(peer_id:%; "Overwriting existing RFCOMM session");
         }
 
         let detached_session = self.sessions.get(&peer_id).expect("just inserted");
-        Ok(SessionFuture { runner, detached_session: Some(detached_session) })
+        Ok(SessionFuture::new(runner, detached_session))
     }
 
     /// Handles a `RfcommTest` FIDL request.
@@ -374,6 +387,7 @@ mod tests {
     use fidl::endpoints::{create_proxy, create_proxy_and_stream};
     use fidl_fuchsia_bluetooth_bredr::ConnectionReceiver2Marker;
     use fuchsia_async as fasync;
+    use fuchsia_inspect as inspect;
     use futures::task::Poll;
     use futures::{SinkExt, StreamExt};
     use std::pin::pin;
@@ -381,7 +395,7 @@ mod tests {
 
     use crate::rfcomm::test_util::{expect_frame_received_by_peer, send_peer_frame};
 
-    fn setup_rfcomm_manager() -> (fasync::TestExecutor, RfcommServer) {
+    fn setup_rfcomm_manager() -> (fasync::TestExecutor, RfcommServer<()>) {
         let exec = fasync::TestExecutor::new();
         let rfcomm = RfcommServer::new();
         (exec, rfcomm)
@@ -389,7 +403,7 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_allocate_server_channel() {
-        let mut rfcomm = RfcommServer::new();
+        let mut rfcomm = RfcommServer::<()>::new();
 
         let expected_free_channels = ServerChannel::all().count();
         assert_eq!(rfcomm.available_server_channels().await, expected_free_channels);
@@ -520,7 +534,7 @@ mod tests {
     fn test_register_and_deliver_inbound_channel_to_clients(transport: Transport) {
         let mut exec = fasync::TestExecutor::new();
         exec.run_singlethreaded(async move {
-            let clients = Clients::new();
+            let clients = Clients::<()>::new();
 
             // Initial capacity is the range of all valid Server Channels (1..30).
             let mut expected_space = 30;
@@ -582,7 +596,7 @@ mod tests {
     async fn clients_inspect_tree() {
         let inspect = inspect::Inspector::default();
         let clients = Clients::new();
-        clients.set_inspect(ClientsInspect::new(inspect.root(), "advertised_channels"));
+        clients.attach_inspect(ClientsInspect::new(inspect.root(), "advertised_channels"));
 
         // Default inspect tree.
         assert_data_tree!(inspect, root: {
@@ -736,9 +750,10 @@ mod tests {
     #[test_case(Transport::Fidl ; "fidl")]
     #[fuchsia::test]
     fn test_server_inspect_hierarchy(transport: Transport) {
-        let (mut exec, mut rfcomm) = setup_rfcomm_manager();
+        let mut exec = fasync::TestExecutor::new();
         let inspect = inspect::Inspector::default();
-        rfcomm.iattach(inspect.root(), "rfcomm_server").expect("should attach");
+        let mut rfcomm = RfcommServer::new();
+        rfcomm.attach_inspect(inspect.root(), "rfcomm_server");
 
         // Start up a session with remote peer.
         let id = PeerId(1);

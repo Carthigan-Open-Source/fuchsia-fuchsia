@@ -16,7 +16,6 @@ use fuchsia_bluetooth::profile::{
     l2cap_connect_parameters_with_security, psm_from_protocol,
 };
 use fuchsia_bluetooth::types::PeerId;
-use fuchsia_inspect_derive::Inspect;
 use futures::channel::mpsc;
 use futures::select;
 use futures::stream::{BoxStream, FusedStream, Stream, StreamExt};
@@ -131,7 +130,6 @@ fn advertise_response(services: Vec<bredr::ServiceDefinition>) -> bredr::Profile
 /// together all the services, and re-register.
 /// The ProfileRegistrar also manages the `RfcommServer` - which is responsible for handling
 /// connections over the RFCOMM PSM.
-#[derive(Inspect)]
 pub struct ProfileRegistrar {
     /// A connection to the upstream provider of the `bredr.Profile` service. Typically bt-host.
     profile_upstream: bredr::ProfileProxy,
@@ -147,8 +145,7 @@ pub struct ProfileRegistrar {
     registered_services: Services,
     /// The server that handles allocating RFCOMM server channels, incoming/outgoing connections,
     /// and multiplexing client channels over the RFCOMM L2CAP PSM.
-    #[inspect(forward)]
-    rfcomm_server: RfcommServer,
+    rfcomm_server: RfcommServer<fuchsia_inspect::Node>,
     /// Scope owning the background driver tasks for active RFCOMM sessions so dropping the
     /// registrar cancels them.
     session_tasks: fasync::Scope,
@@ -164,6 +161,11 @@ impl ProfileRegistrar {
             rfcomm_server: RfcommServer::new(),
             session_tasks: fasync::Scope::new(),
         }
+    }
+
+    /// Records the state of the RFCOMM server under `parent` as `name`.
+    pub fn attach_inspect(&mut self, parent: &fuchsia_inspect::Node, name: &str) {
+        self.rfcomm_server.attach_inspect(parent, name);
     }
 
     /// Creates and returns a Task representing the running server. The returned task will process
