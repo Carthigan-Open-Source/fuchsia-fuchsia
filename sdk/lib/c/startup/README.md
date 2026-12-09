@@ -51,7 +51,7 @@ entry point than the program loader:
 
 ```
 [[noreturn]] void(zx_handle_t bootstrap, const void* vdso,
-                  zx_handle_t svc_server_end);
+                  zx_handle_t svc_server_end, zx_handle_t ldsvc_client_end);
 ```
 
 This is fully compatible because all the arguments fit into the standard
@@ -66,8 +66,9 @@ from that entry point via only directly-linked pure PIC paths (no use of PLT,
 GOT, or other RELRO).  (Later sections describe how the statically-linked C
 library's startup code achieves this.)
 
-The third argument register always starts as zero, so the `svc_server_end`
-argument is seen as ZX_HANDLE_INVALID.  From the perspective of the entry point
+The third and fourth argument registers always start as zero, so the
+`svc_server_end` and `ldsvc_client_end` arguments are seen as
+ZX_HANDLE_INVALID.  From the perspective of the entry point
 per se, there's no immediate distinction between being a static PIE and being
 started via a dynamic linker.
 
@@ -103,7 +104,8 @@ The arguments after the first two will always be zero from `zx_process_start`,
 since there is never anything like instrumentation data from the startup
 dynamic linker to be published via `svc_server_end` (if the remote dynamic
 linker service has instrumentation data to publish, that's elsewhere in a
-different process).
+different process), and no `fuchsia.ldsvc` session handed off via
+`ldsvc_client_end`.
 
 The "root" VMAR handle used for memory allocation and the like by the C
 library, or other capabilities from the process bootstrap protocol, might be

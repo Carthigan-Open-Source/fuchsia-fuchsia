@@ -8,9 +8,9 @@
 // ```
 // [[noreturn]] void _start(...) { __libc_start_main(..., &main); }
 // ```
-// Currently the `...` is three arguments: the zx_handle_t and vDSO address
-// passed to zx_process_start, plus another zx_handle_t possibly added by
-// the startup dynamic linker.
+// Currently the `...` is four arguments: the zx_handle_t and vDSO address
+// passed to zx_process_start, plus another two zx_handle_t arguments possibly
+// added by the startup dynamic linker.
 //
 // That is, _start just calls __libc_start_main with the arguments it got, plus
 // an additional argument that's the address of the main function.  (Note we
@@ -84,8 +84,8 @@
 .function _start, global, callgraph=direct
   .prologue.fp
 
-  // Three argument registers are accepted by _start and passed through
-  // to __libc_start_main, with &main (or proxy for it) in the fourth.
+  // Four argument registers are accepted by _start and passed through
+  // to __libc_start_main, with &main (or proxy for it) in the fifth.
 
 #if defined(__aarch64__)
 
@@ -101,7 +101,7 @@
   // pure tail call.  Since that trampoline is right below, a single `adr` is
   // always sufficient (whereas `adrp` + add would always be required for
   // either a PLT entry or an RODATA word).
-  adr x3, 0f
+  adr x4, 0f
   callgraph.call __libc_start_main
 
   // __libc_start_main is declared [[noreturn]] and cannot return.  This
@@ -126,7 +126,7 @@
   // hidden behind assembler pseudo-instructions.  The `lla` here will produce
   // multiple instructions for the general case of the distance to the 0: label
   // but it should be relaxed down at link time to only two.
-  lla a3, 0f
+  lla a4, 0f
   callgraph.call __libc_start_main
   unimp
 0:callgraph.tail main
@@ -149,7 +149,7 @@
   // and in the case where main is in a shared library but dynamic linking was
   // already done an extra bounce through the PLT doesn't hurt much (less than
   // the double bounce on the other machines where PLT32 is harder to use).
-  lea main@PLT(%rip), %rcx
+  lea main@PLT(%rip), %r8
   callgraph.call __libc_start_main
   ud2
 
