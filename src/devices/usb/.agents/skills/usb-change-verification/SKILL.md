@@ -26,7 +26,7 @@ affected hardware E2E tests before sending a USB CL for review.
 | USB-VSOCK and FFX-over-USB (`src/developer/remote-control/usb/`, `src/developer/lib/usb_vsock/`, `src/developer/ffx/` USB/VSOCK paths, `src/lib/usb_rs/`, USB changes in `honeydew/transports/ffx/`) | Peripheral | USB **and** FFX/VSOCK E2E |
 | Honeydew USB/fastboot (`affordances/usb/`, `transports/fastboot/`, `auxiliary_devices/usb_power_hub/`) | Peripheral | USB E2E |
 | [`src/tests/end_to_end/usb/`](/src/tests/end_to_end/usb/) (non-ADB tests and libs) | Peripheral | USB E2E |
-| Host stack and class drivers: `xhci`, `usb-bus`, `usb-hub`, `usb-composite`, `usb-mass-storage`, `usb-hid`, `usb-audio`, `usb_video`, `usb-cdc-ecm`, `usb-cdc-acm`, `rndis-host` | Host | [Host-mode verification](#verify-host-mode-changes) |
+| Host stack and class drivers: `xhci`, `usb-bus`, `usb-hub`, `usb-composite`, `usb-mass-storage`, `usb-hid`, `usb-audio`, `usb_video`, `usb-cdc-ecm`, `usb-cdc-acm` | Host | [Host-mode verification](#verify-host-mode-changes) |
 | Vendor USB, PHY, and TCPC drivers | Either | Same as matching row above |
 
 The shared peripheral path also requires ADB tests because the ADB function

@@ -13,7 +13,6 @@ group("drivers") {
     "drivers/gvnic",
     "drivers/realtek-8211f",
     "drivers/rndis-function",
-    "drivers/rndis-host:driver",
     "drivers/usb-cdc-ecm",
     "drivers/usb-cdc-function",
     "drivers/virtio:virtio_netdevice",

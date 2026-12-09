@@ -130,7 +130,6 @@ inline constexpr std::string_view kCreateThreadSymbolsDriversAllowlist[] = {
     "#meta/ramdisk.cm",
     "#meta/realtek-audio-codec.cm",
     "#meta/rndis-function.cm",
-    "#meta/rndis-host.cm",
     "#meta/sdhci.cm",
     "#meta/selina_radar.cm",
     "#meta/sherlock-camera-controller_driver_component.cm",

@@ -45,7 +45,6 @@ DEPRECATED_LEGACY_DFV1_PACKAGES = [
     "//src/connectivity/ethernet/drivers/realtek-8111",
     "//src/connectivity/ethernet/drivers/realtek-8211f",
     "//src/connectivity/ethernet/drivers/rndis-function",
-    "//src/connectivity/ethernet/drivers/rndis-host",
     "//src/connectivity/ethernet/drivers/third_party/igc",
     "//src/connectivity/ethernet/drivers/usb-cdc-ecm",
     "//src/connectivity/ethernet/drivers/usb-cdc-function",
