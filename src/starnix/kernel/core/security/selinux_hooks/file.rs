@@ -451,16 +451,20 @@ fn file_map_prot_check(
     mapping_options: MappingOptions,
 ) -> Result<(), Errno> {
     // This function checks:
-    // * `execmem` when mapping with `PROT_EXEC` an anonymous mapping.
+    // * `execmem` when mapping with `PROT_EXEC` without a non-private `fs_node` (anonymous
+    //   mappings, private inodes, and non-file mappings such as ashmem).
+    //   TODO(https://fxbug.dev/593123067): Track backing ashmem mappings with a labeled `FsNode` so
+    //   `mmap_file()` and `file_mprotect()` enforce device/file checks (`chr_file`/`tmpfs` `execute`,
+    //   `write`, and `execmod`) matching Linux instead of relying solely on `execmem`.
     // * `execmem` when mapping with `PROT_EXEC` a writable private mapping.
     // * `read` when mapping a file.
     // * `write` when mapping a shared file with `PROT_WRITE`.
     // * `execute` when mapping a file with `PROT_EXEC`.
     if prot.contains(ProtectionFlags::EXEC) {
-        let anonymous_mapping = mapping_options.contains(MappingOptions::ANONYMOUS);
+        let anonymous_or_private_node = fs_node.is_none();
         let private_writable_mapping = !mapping_options.contains(MappingOptions::SHARED)
             && prot.contains(ProtectionFlags::WRITE);
-        if anonymous_mapping || private_writable_mapping {
+        if anonymous_or_private_node || private_writable_mapping {
             let current_sid = current_task_state(current_task).current_sid;
             check_permission(
                 &build_permission_check(current_task, security_server),
@@ -498,4 +502,229 @@ fn file_map_prot_check(
         )?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mm::memory::MemoryObject;
+    use crate::mm::{
+        MappingBacking, MappingBackingMemory, MappingFlags, MappingMode, MappingName, PAGE_SIZE,
+    };
+    use crate::security::selinux_hooks::testing::mutate_attrs_for_test;
+    use crate::vfs::MemoryRegularFile;
+    use starnix_uapi::error;
+    use std::future::Future;
+    use std::sync::Arc;
+
+    const BINARY_POLICY: &[u8] = include_bytes!(
+        "../../../../lib/selinux/testdata/policies/prebuilt/bounded_transition_policy"
+    );
+    const NO_EXECMEM_CONTEXT: &[u8] = b"test_u:test_r:bounded_t:s0";
+    const UNCONFINED_CONTEXT: &[u8] = b"system_u:unconfined_r:unconfined_t:s0";
+
+    fn spawn_kernel_with_bounded_transition_policy_and_run<F>(
+        callback: F,
+    ) -> impl Future<Output = ()>
+    where
+        F: FnOnce(&mut CurrentTask, &SecurityServer) + Send + Sync + 'static,
+    {
+        crate::testing::spawn_kernel_with_selinux_and_run(async |current_task, security_server| {
+            security_server.set_enforcing(true);
+            crate::security::selinuxfs_load_policy(current_task, BINARY_POLICY.to_vec())
+                .expect("load policy");
+            callback(current_task, security_server);
+        })
+    }
+
+    fn set_current_sid(
+        current_task: &CurrentTask,
+        security_server: &SecurityServer,
+        context: &[u8],
+    ) {
+        let sid = security_server.security_context_to_sid(context.into()).unwrap();
+        mutate_attrs_for_test(current_task, |attrs| {
+            attrs.current_sid = sid;
+        });
+    }
+
+    fn make_test_mapping(
+        base: UserAddress,
+        memory: Arc<MemoryObject>,
+        options: MappingOptions,
+        name: MappingName,
+    ) -> Mapping {
+        Mapping::with_name(
+            MappingBacking::Memory(MappingBackingMemory::new(base, memory, 0)),
+            MappingFlags::from_access_flags_and_options(
+                ProtectionFlags::READ | ProtectionFlags::WRITE,
+                options,
+            ),
+            name,
+            MappingMode::Eager,
+        )
+    }
+
+    #[fuchsia::test]
+    async fn file_mprotect_ashmem_requires_execmem() {
+        spawn_kernel_with_bounded_transition_policy_and_run(|current_task, security_server| {
+            let page_size = *PAGE_SIZE as usize;
+            let base = UserAddress::from(0x10000);
+            let range = base..(base + page_size).unwrap();
+            let mm = current_task.mm().unwrap();
+            let memory = Arc::new(MemoryObject::from(zx::Vmo::create(page_size as u64).unwrap()));
+
+            for options in [MappingOptions::SHARED, MappingOptions::empty()] {
+                let mapping = make_test_mapping(
+                    base,
+                    memory.clone(),
+                    options,
+                    MappingName::Ashmem("region".into()),
+                );
+
+                // Without `execmem`, making an ashmem mapping executable via `mprotect()` is
+                // denied even when `PROT_WRITE` is dropped and `ANONYMOUS` is not set.
+                set_current_sid(current_task, security_server, NO_EXECMEM_CONTEXT);
+                assert_eq!(
+                    file_mprotect(
+                        security_server,
+                        current_task,
+                        &mm.state.read(),
+                        &range,
+                        &mapping,
+                        ProtectionFlags::READ | ProtectionFlags::EXEC,
+                    ),
+                    error!(EACCES),
+                );
+                assert_eq!(
+                    file_mprotect(
+                        security_server,
+                        current_task,
+                        &mm.state.read(),
+                        &range,
+                        &mapping,
+                        ProtectionFlags::READ | ProtectionFlags::WRITE,
+                    ),
+                    Ok(()),
+                );
+
+                // With `execmem`, making the same ashmem mapping executable succeeds.
+                set_current_sid(current_task, security_server, UNCONFINED_CONTEXT);
+                assert_eq!(
+                    file_mprotect(
+                        security_server,
+                        current_task,
+                        &mm.state.read(),
+                        &range,
+                        &mapping,
+                        ProtectionFlags::READ | ProtectionFlags::EXEC,
+                    ),
+                    Ok(()),
+                );
+            }
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn private_fs_node_mmap_and_mprotect_require_execmem() {
+        spawn_kernel_with_bounded_transition_policy_and_run(|current_task, security_server| {
+            let page_size = *PAGE_SIZE as usize;
+            let base = UserAddress::from(0x10000);
+            let range = base..(base + page_size).unwrap();
+            let mm = current_task.mm().unwrap();
+            let memory = Arc::new(MemoryObject::from(zx::Vmo::create(page_size as u64).unwrap()));
+
+            set_current_sid(current_task, security_server, NO_EXECMEM_CONTEXT);
+            let private_file = MemoryRegularFile::new_private_file(
+                current_task,
+                memory.clone(),
+                OpenFlags::RDWR,
+                "[test_private]",
+            );
+            assert!(NonPrivateFsNode::new(private_file.node()).is_none());
+
+            for options in [MappingOptions::SHARED, MappingOptions::empty()] {
+                assert_eq!(
+                    mmap_file(
+                        security_server,
+                        current_task,
+                        Some(&private_file),
+                        ProtectionFlags::READ | ProtectionFlags::EXEC,
+                        options,
+                    ),
+                    error!(EACCES),
+                );
+                assert_eq!(
+                    mmap_file(
+                        security_server,
+                        current_task,
+                        Some(&private_file),
+                        ProtectionFlags::READ | ProtectionFlags::WRITE,
+                        options,
+                    ),
+                    Ok(()),
+                );
+
+                let mapping = make_test_mapping(
+                    base,
+                    memory.clone(),
+                    options,
+                    MappingName::File(private_file.to_mapping(None).unwrap()),
+                );
+                assert_eq!(
+                    file_mprotect(
+                        security_server,
+                        current_task,
+                        &mm.state.read(),
+                        &range,
+                        &mapping,
+                        ProtectionFlags::READ | ProtectionFlags::EXEC,
+                    ),
+                    error!(EACCES),
+                );
+            }
+
+            set_current_sid(current_task, security_server, UNCONFINED_CONTEXT);
+            // Create a fresh file under `UNCONFINED_CONTEXT` so `FileObjectState::sid` matches
+            // `UNCONFINED_CONTEXT` and `mmap_file()` does not fail the `fd { use }` check against
+            // `bounded_t`, which lacks `file_like_a` in `bounded_transition_policy`.
+            let unconfined_private_file = MemoryRegularFile::new_private_file(
+                current_task,
+                memory.clone(),
+                OpenFlags::RDWR,
+                "[test_private_unconfined]",
+            );
+            for options in [MappingOptions::SHARED, MappingOptions::empty()] {
+                assert_eq!(
+                    mmap_file(
+                        security_server,
+                        current_task,
+                        Some(&unconfined_private_file),
+                        ProtectionFlags::READ | ProtectionFlags::EXEC,
+                        options,
+                    ),
+                    Ok(()),
+                );
+                let mapping = make_test_mapping(
+                    base,
+                    memory.clone(),
+                    options,
+                    MappingName::File(unconfined_private_file.to_mapping(None).unwrap()),
+                );
+                assert_eq!(
+                    file_mprotect(
+                        security_server,
+                        current_task,
+                        &mm.state.read(),
+                        &range,
+                        &mapping,
+                        ProtectionFlags::READ | ProtectionFlags::EXEC,
+                    ),
+                    Ok(()),
+                );
+            }
+        })
+        .await;
+    }
 }

@@ -686,6 +686,28 @@ TEST(MProtectTest, ExecHeapMergedAfterRename) {
   }));
 }
 
+// Checks that calling `mprotect(..., PROT_READ | PROT_EXEC)` on `[vdso]` (a non-`ANONYMOUS`
+// mapping with no backing `fs_node`) still enforces `execmem`.
+TEST(MProtectTest, VdsoRequiresExecMem) {
+  auto enforce = ScopedEnforcement::SetEnforcing();
+  auto check_vdso = [](bool expect_success) {
+    std::string maps;
+    ASSERT_TRUE(files::ReadFileToString("/proc/self/maps", &maps));
+    auto vdso_mapping = test_helper::find_memory_mapping(
+        [](const test_helper::MemoryMapping &mapping) { return mapping.pathname == "[vdso]"; },
+        maps);
+    ASSERT_TRUE(vdso_mapping.has_value());
+    void *vdso_addr = reinterpret_cast<void *>(vdso_mapping->start);
+    const size_t vdso_size = vdso_mapping->end - vdso_mapping->start;
+    EXPECT_THAT(mprotect(vdso_addr, vdso_size, PROT_READ | PROT_EXEC),
+                SyscallSucceedsOrFailsWithErrno(expect_success, EACCES));
+  };
+
+  ASSERT_TRUE(RunSubprocessAs(kExecmodNoTestLabel, [&] { check_vdso(/*expect_success=*/false); }));
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_mprotect_execmem_t:s0",
+                              [&] { check_vdso(/*expect_success=*/true); }));
+}
+
 struct VmaNameParam {
   const char *test_name;
   // Passed to `prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, ...)`; `nullptr` clears the VMA name.

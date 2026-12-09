@@ -1375,6 +1375,12 @@
             ]
         },
         {
+            "name": "MProtectTest.VdsoRequiresExecMem",
+            "audit_expectations": [
+                "avc:  denied  { execmem } for scontext=test_u:test_r:test_mprotect_execmod_no_t:s0 tcontext=test_u:test_r:test_mprotect_execmod_no_t:s0 tclass=process permissive=0"
+            ]
+        },
+        {
             "name": "MProtectTest/ExecheapOverridesExecmod.CowFileMappingInBrk/ExecheapDenied",
             "audit_expectations": [
                 "avc:  denied  { execheap } for scontext=test_u:test_r:test_mprotect_execmod_yes_t:s0 tcontext=test_u:test_r:test_mprotect_execmod_yes_t:s0 tclass=process permissive=0"
