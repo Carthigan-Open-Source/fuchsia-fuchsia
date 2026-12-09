@@ -330,12 +330,6 @@ class ScopedSocketPair {
     eintr_wrapper_result;                                   \
   })
 
-void waitForChildSucceeds(unsigned int waitFlag, int cloneFlags, int (*childRunFunction)(void *),
-                          int (*parentRunFunction)(void *));
-
-void waitForChildFails(unsigned int waitFlag, int cloneFlags, int (*childRunFunction)(void *),
-                       int (*parentRunFunction)(void *));
-
 std::string get_tmp_path();
 
 // Returns the path to the system dynamic linker requested by /proc/self/exe.

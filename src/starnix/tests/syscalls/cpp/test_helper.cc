@@ -560,36 +560,6 @@ fit::result<int, ScopedSocketPair> ScopedSocketPair::Create(int domain, int type
   return fit::ok(ScopedSocketPair(fbl::unique_fd(raw_fds[0]), fbl::unique_fd(raw_fds[1])));
 }
 
-void waitForChildSucceeds(unsigned int waitFlag, int cloneFlags, int (*childRunFunction)(void *),
-                          int (*parentRunFunction)(void *)) {
-  CloneHelper cloneHelper;
-  int expectedWaitPid = cloneHelper.runInClonedChild(cloneFlags, childRunFunction);
-
-  parentRunFunction(nullptr);
-
-  int expectedWaitStatus = 0;
-  int expectedErrno = 0;
-  int actualWaitStatus;
-  int actualWaitPid = waitpid(expectedWaitPid, &actualWaitStatus, waitFlag);
-  EXPECT_EQ(actualWaitPid, expectedWaitPid);
-  EXPECT_EQ(actualWaitStatus, expectedWaitStatus);
-  EXPECT_EQ(errno, expectedErrno);
-}
-
-void waitForChildFails(unsigned int waitFlag, int cloneFlags, int (*childRunFunction)(void *),
-                       int (*parentRunFunction)(void *)) {
-  CloneHelper cloneHelper;
-  int pid = cloneHelper.runInClonedChild(cloneFlags, childRunFunction);
-
-  parentRunFunction(nullptr);
-
-  int expectedWaitPid = -1;
-  int actualWaitPid = waitpid(pid, nullptr, waitFlag);
-  EXPECT_EQ(actualWaitPid, expectedWaitPid);
-  EXPECT_EQ(errno, ECHILD);
-  errno = 0;
-}
-
 std::string get_tmp_path() {
   static std::string tmp_path = [] {
     const char *tmp = getenv("TEST_TMPDIR");
