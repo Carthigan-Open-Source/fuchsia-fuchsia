@@ -3,7 +3,9 @@
 // found in the LICENSE file.
 
 use crate::fuchsia::component::Component;
-use fidl::endpoints::{ClientEnd, Proxy, create_proxy, create_request_stream};
+use fidl::endpoints::{
+    ClientEnd, Proxy, ServerEnd, create_endpoints, create_proxy, create_request_stream,
+};
 use fidl_fuchsia_fs::AdminMarker;
 use fidl_fuchsia_fs_startup::{
     CheckOptions, CreateOptions, FormatOptions, MountOptions, StartOptions, StartupMarker,
@@ -11,10 +13,13 @@ use fidl_fuchsia_fs_startup::{
 };
 use fidl_fuchsia_fxfs::{CryptMarker, KeyPurpose};
 use fidl_fuchsia_io as fio;
+use fidl_fuchsia_storage_block::BlockMarker;
 use fuchsia_async as fasync;
 use fuchsia_component_client::{
     connect_to_named_protocol_at_dir_root, connect_to_protocol_at_dir_svc,
 };
+use futures::StreamExt as _;
+use futures::channel::mpsc;
 use fxfs_crypt::{CryptService, Services};
 use fxfs_insecure_crypto::{DATA_KEY, METADATA_KEY};
 use rand::rngs::SmallRng;
@@ -83,13 +88,64 @@ impl MountedVolume {
     }
 }
 
+// Runs `VmoBackedServer` on an isolated thread + executor so synchronous layer-pager faults
+// cannot starve the block driver when pager-backed layer files are in use.
+struct DedicatedBlockServer {
+    tx: mpsc::UnboundedSender<ServerEnd<BlockMarker>>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl DedicatedBlockServer {
+    fn from_vmo(vmo: zx::Vmo) -> Self {
+        let (tx, mut rx) = mpsc::unbounded::<ServerEnd<BlockMarker>>();
+        let join = std::thread::spawn(move || {
+            fasync::LocalExecutor::default().run_singlethreaded(async move {
+                let server = Arc::new(
+                    VmoBackedServer::from_vmo(BLOCK_SIZE, vmo).expect("VmoBackedServer failed"),
+                );
+                let scope = fasync::Scope::new();
+                while let Some(server_end) = rx.next().await {
+                    let server_clone = server.clone();
+                    scope.spawn(async move {
+                        let _ = server_clone.serve(server_end.into_stream()).await;
+                    });
+                }
+                scope.cancel().await;
+            });
+        });
+        Self { tx, join: Some(join) }
+    }
+
+    fn connect(&self) -> ClientEnd<BlockMarker> {
+        let (client, server_end) = create_endpoints::<BlockMarker>();
+        self.tx.unbounded_send(server_end).expect("block server thread stopped");
+        client
+    }
+
+    async fn stop(mut self) {
+        self.tx.close_channel();
+        if let Some(join) = self.join.take() {
+            fasync::unblock(move || join.join().expect("block server thread panicked")).await;
+        }
+    }
+}
+
+impl Drop for DedicatedBlockServer {
+    fn drop(&mut self) {
+        self.tx.close_channel();
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
 struct FidlFsHarness {
     vmo: zx::Vmo,
-    block_server: Arc<VmoBackedServer>,
     export_dir: fio::DirectoryProxy,
     lifecycle: fidl_fuchsia_process_lifecycle::LifecycleProxy,
     component_task: fasync::Task<()>,
     crypt: CryptHarness,
+    block_server: DedicatedBlockServer,
 }
 
 impl FidlFsHarness {
@@ -103,9 +159,7 @@ impl FidlFsHarness {
 
     fn from_vmo(vmo: zx::Vmo) -> Self {
         let vmo_dup = vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("duplicate VMO failed");
-        let block_server = Arc::new(
-            VmoBackedServer::from_vmo(BLOCK_SIZE, vmo_dup).expect("VmoBackedServer failed"),
-        );
+        let block_server = DedicatedBlockServer::from_vmo(vmo_dup);
         let (export_dir, server_end) = create_proxy::<fio::DirectoryMarker>();
         let (lifecycle, lifecycle_server) =
             create_proxy::<fidl_fuchsia_process_lifecycle::LifecycleMarker>();
@@ -117,11 +171,11 @@ impl FidlFsHarness {
         });
         Self {
             vmo,
-            block_server,
             export_dir,
             lifecycle,
             component_task,
             crypt: CryptHarness::new(),
+            block_server,
         }
     }
 
@@ -252,6 +306,7 @@ impl FidlFsHarness {
         let _ = fasync::OnSignals::new(&ch, zx::Signals::CHANNEL_PEER_CLOSED).await;
         drop(ch);
         self.component_task.await;
+        self.block_server.stop().await;
         self.vmo
     }
 }
