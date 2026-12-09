@@ -21,12 +21,56 @@ F2fs::FsyncInodeEntry *F2fs::GetFsyncInode(FsyncInodeList &inode_list, nid_t ino
   return &(*inode_entry);
 }
 
+zx::result<std::optional<block_t>> F2fs::GetNextBlkaddrOfFsyncChain(block_t blkaddr) {
+  if (!segment_manager_->IsValidMainBlockAddress(blkaddr)) {
+    return zx::ok(std::nullopt);
+  }
+  LockedPage page;
+  if (zx_status_t ret = GetMetaPage(blkaddr, &page); ret != ZX_OK) {
+    return zx::error(ret);
+  }
+  auto &node_page = page.GetPage<NodePage>();
+  if (superblock_info_->GetCheckpointVer(true) != node_page.CpverOfNode()) {
+    return zx::ok(std::nullopt);
+  }
+  return zx::ok(node_page.NextBlkaddrOfNode());
+}
+
+zx::result<> F2fs::CheckFsyncChain(block_t blkaddr) {
+  // It uses Floyd's cycle detection algorithm. |fast| moves two blocks while |slow| moves a
+  // block, and they meet only in a loop.
+  block_t slow = blkaddr;
+  block_t fast = blkaddr;
+  while (true) {
+    for (block_t *addr : {&fast, &fast, &slow}) {
+      zx::result next = GetNextBlkaddrOfFsyncChain(*addr);
+      if (next.is_error()) {
+        return next.take_error();
+      }
+      if (!*next) {
+        // The chain ends.
+        return zx::ok();
+      }
+      *addr = **next;
+    }
+    if (slow == fast) {
+      FX_LOGS(ERROR) << "the chain of fsynced node blocks has a loop at " << slow;
+      return zx::error(ZX_ERR_IO_DATA_INTEGRITY);
+    }
+  }
+}
+
 zx::result<F2fs::FsyncInodeList> F2fs::FindFsyncDnodes() {
   CursegInfo *curseg = segment_manager_->CURSEG_I(CursegType::kCursegWarmNode);
   // Get blkaddr from which it starts recovery
   block_t blkaddr = segment_manager_->StartBlock(curseg->segno) + curseg->next_blkoff;
   PageList inode_pages;
   FsyncInodeList inode_list;
+
+  // It checks the chain before the loop below changes any state for recovery.
+  if (zx::result ret = CheckFsyncChain(blkaddr); ret.is_error()) {
+    return ret.take_error();
+  }
 
   while (segment_manager_->IsValidMainBlockAddress(blkaddr)) {
     bool new_entry = false;

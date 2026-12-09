@@ -6,6 +6,7 @@
 #define SRC_STORAGE_F2FS_F2FS_H_
 
 #include <condition_variable>
+#include <optional>
 
 #include "src/storage/f2fs/bcache.h"
 #include "src/storage/f2fs/common.h"
@@ -199,6 +200,14 @@ class F2fs final {
       __TA_REQUIRES_SHARED(f2fs::GetGlobalLock());
   zx::result<pgoff_t> FlushDirtyNodePages(WritebackOperation &operation)
       __TA_REQUIRES(f2fs::GetGlobalLock());
+
+  // It returns the address of the node block following |blkaddr| in the chain of node blocks
+  // written after the last checkpoint. It returns std::nullopt when |blkaddr| is not a block in
+  // the chain.
+  zx::result<std::optional<block_t>> GetNextBlkaddrOfFsyncChain(block_t blkaddr)
+      __TA_REQUIRES_SHARED(f2fs::GetGlobalLock());
+  // It returns an error when the chain of node blocks starting from |blkaddr| has a loop.
+  zx::result<> CheckFsyncChain(block_t blkaddr) __TA_REQUIRES_SHARED(f2fs::GetGlobalLock());
 
   std::atomic_flag teardown_flag_ = ATOMIC_FLAG_INIT;
 

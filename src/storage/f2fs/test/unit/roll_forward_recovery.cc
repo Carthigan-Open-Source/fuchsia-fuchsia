@@ -1431,5 +1431,78 @@ TEST(RollForwardRecoveryTest, CorruptBlockAddressDuringRecovery) {
   // 7. Unmount
   FileTester::Unmount(std::move(fs), &bc);
 }
+
+// The parameter is the number of node blocks in a loop.
+class LoopedNodeChainTest : public testing::TestWithParam<size_t> {};
+
+TEST_P(LoopedNodeChainTest, SkipRecovery) {
+  async::Loop loop(&kAsyncLoopConfigAttachToCurrentThread);
+  MountOptions options;
+  std::unique_ptr<BcacheMapper> bc;
+  FileTester::MkfsOnFakeDev(&bc);
+
+  std::unique_ptr<F2fs> fs;
+  FileTester::MountWithOptions(loop.dispatcher(), options, &bc, &fs);
+
+  fbl::RefPtr<VnodeF2fs> root;
+  FileTester::CreateRoot(fs.get(), &root);
+  fbl::RefPtr<Dir> root_dir = fbl::RefPtr<Dir>::Downcast(std::move(root));
+
+  // 1. Create files, and fsync each of them to write its node block.
+  std::vector<std::string> names;
+  std::vector<block_t> node_blkaddrs;
+  for (size_t i = 0; i < GetParam(); ++i) {
+    names.push_back("file" + std::to_string(i));
+    fbl::RefPtr<fs::Vnode> vnode;
+    FileTester::CreateChild(root_dir.get(), S_IFREG, names.back());
+    FileTester::Lookup(root_dir.get(), names.back(), &vnode);
+    fbl::RefPtr<File> file = fbl::RefPtr<File>::Downcast(std::move(vnode));
+
+    char buf[kBlockSize];
+    std::memset(buf, 0xAA, sizeof(buf));
+    size_t out;
+    ASSERT_EQ(FileTester::Write(file.get(), buf, sizeof(buf), 0, &out), ZX_OK);
+    node_blkaddrs.push_back(fs->GetSegmentManager().NextFreeBlkAddr(CursegType::kCursegWarmNode));
+    ASSERT_EQ(file->SyncFile(false), ZX_OK);
+
+    ASSERT_EQ(file->Close(), ZX_OK);
+    file = nullptr;
+  }
+  ASSERT_EQ(root_dir->Close(), ZX_OK);
+  root_dir = nullptr;
+
+  // 2. Trigger SPO
+  FileTester::SuddenPowerOff(std::move(fs), &bc);
+
+  // 3. Every node block points to the next one. Make the last node block point to the first one.
+  BlockBuffer<Node> node_block;
+  for (size_t i = 0; i + 1 < node_blkaddrs.size(); ++i) {
+    ASSERT_EQ(bc->Readblk(node_blkaddrs[i], &node_block), ZX_OK);
+    ASSERT_EQ(LeToCpu(node_block->footer.next_blkaddr), node_blkaddrs[i + 1]);
+  }
+  ASSERT_EQ(bc->Readblk(node_blkaddrs.back(), &node_block), ZX_OK);
+  node_block->footer.next_blkaddr = CpuToLe(node_blkaddrs.front());
+  ASSERT_EQ(bc->Writeblk(node_blkaddrs.back(), &node_block), ZX_OK);
+
+  // 4. Remount with roll-forward recovery enabled. It finds the loop and recovers no files.
+  ASSERT_EQ(options.SetValue(MountOption::kDisableRollForward, 0), ZX_OK);
+  FileTester::MountWithOptions(loop.dispatcher(), options, &bc, &fs);
+
+  FileTester::CreateRoot(fs.get(), &root);
+  root_dir = fbl::RefPtr<Dir>::Downcast(std::move(root));
+  for (const auto &name : names) {
+    fbl::RefPtr<fs::Vnode> vnode;
+    ASSERT_EQ(root_dir->Lookup(name, &vnode), ZX_ERR_NOT_FOUND);
+  }
+  ASSERT_EQ(root_dir->Close(), ZX_OK);
+  root_dir = nullptr;
+
+  // 5. Unmount, and check that the filesystem has no change from the partial recovery.
+  FileTester::Unmount(std::move(fs), &bc);
+  EXPECT_EQ(Fsck(std::move(bc), FsckOptions{.repair = false}, &bc), ZX_OK);
+}
+
+INSTANTIATE_TEST_SUITE_P(LoopedNodeChainTest, LoopedNodeChainTest, testing::Values(1, 2));
+
 }  // namespace
 }  // namespace f2fs
