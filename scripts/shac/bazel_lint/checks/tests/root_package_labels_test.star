@@ -153,7 +153,6 @@ def test_policy_exempt_external_repository_files():
         "build/bazel/update-rustc-third-party/BUILD.bazel": 'cargo = "//:rust_toolchain/bin/cargo"\n',
         "build/bazel_sdk/bazel_rules_fuchsia/fuchsia/workspace/sdk_templates/fuchsia_sdk.BUILD.bazel": """
 manifest = "//:meta/manifest.json"
-sysroot = "//:arch/x64/sysroot"
 """,
     })
     asserts.eq(res.findings, ())

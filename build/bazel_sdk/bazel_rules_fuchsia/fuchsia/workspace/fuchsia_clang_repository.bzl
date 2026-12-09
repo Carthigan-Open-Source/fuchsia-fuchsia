@@ -258,9 +258,9 @@ archive file.
                   "Values should be labels pointing to filegroups covering all the headers that must appear in the sandbox of C++ compilation actions. " +
                   "See default value for example.",
             default = {
-                "aarch64": "@fuchsia_sdk//:fuchsia-sysroot-headers-aarch64",
-                "x86_64": "@fuchsia_sdk//:fuchsia-sysroot-headers-x86_64",
-                "riscv64": "@fuchsia_sdk//:fuchsia-sysroot-headers-riscv64",
+                "aarch64": "@fuchsia_sdk//arch:fuchsia-sysroot-headers-aarch64",
+                "x86_64": "@fuchsia_sdk//arch:fuchsia-sysroot-headers-x86_64",
+                "riscv64": "@fuchsia_sdk//arch:fuchsia-sysroot-headers-riscv64",
             },
         ),
         "sysroot_libs": attr.string_dict(
@@ -268,9 +268,9 @@ archive file.
                   "Values should be labels pointing to filegroups covering all the libraries that must appear in the sandbox of C++ linking actions. " +
                   "See default value for example.",
             default = {
-                "aarch64": "@fuchsia_sdk//:fuchsia-sysroot-libraries-aarch64",
-                "x86_64": "@fuchsia_sdk//:fuchsia-sysroot-libraries-x86_64",
-                "riscv64": "@fuchsia_sdk//:fuchsia-sysroot-libraries-riscv64",
+                "aarch64": "@fuchsia_sdk//arch:fuchsia-sysroot-libraries-aarch64",
+                "x86_64": "@fuchsia_sdk//arch:fuchsia-sysroot-libraries-x86_64",
+                "riscv64": "@fuchsia_sdk//arch:fuchsia-sysroot-libraries-riscv64",
             },
         ),
         "extra_target_compatible_with": attr.label_list(

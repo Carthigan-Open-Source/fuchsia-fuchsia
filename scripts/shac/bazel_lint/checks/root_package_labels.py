@@ -52,7 +52,6 @@ _EXTERNAL_REPO_LABEL_PREFIXES: dict[str, tuple[str, ...]] = {
     ),
     # Fuchsia SDK repository (@fuchsia_sdk) templates.
     "build/bazel_sdk/bazel_rules_fuchsia/fuchsia/workspace/sdk_templates/fuchsia_sdk.BUILD.bazel": (
-        "//:arch/",
         "//:meta/",
     ),
 }
