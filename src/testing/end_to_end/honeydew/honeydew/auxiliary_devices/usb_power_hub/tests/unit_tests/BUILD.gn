@@ -2,21 +2,9 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/python/python_host_test.gni")
-
-if (is_host) {
-  python_host_test("usb_power_hub_using_dmc_test") {
-    main_source = "usb_power_hub_using_dmc_test.py"
-    libraries = [
-      "//src/testing/end_to_end/honeydew",
-      "//third_party/parameterized",
-    ]
-    main_callable = "unittest.main"
-    extra_args = [ "-v" ]
-  }
-}
-
+# Intentionally empty: usb_power_hub_using_dmc_test has been migrated to Bazel
+# and is run via //src/testing:bazel_tests, while
+# //src/testing/end_to_end/honeydew:unit_tests still references this group.
 group("tests") {
   testonly = true
-  public_deps = [ ":usb_power_hub_using_dmc_test($host_toolchain)" ]
 }
