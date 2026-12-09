@@ -2513,8 +2513,9 @@ impl Mounts {
     /// Drops cached directory entries, backend caches across all mounted filesystems, and
     /// unreferenced blobs in the system-wide blob pager cache.
     ///
-    /// Callers must not hold VFS directory, cache, or mount locks, as triggering delayed releases
-    /// can execute deferred cleanups that acquire subsystem locks.
+    /// Callers must not hold VFS locks (such as `FileObjectOffset`, `FsNodeAppend`, directory,
+    /// cache, or mount locks), as purging dcaches and triggering delayed releases can execute
+    /// cleanups that acquire filesystem and subsystem locks.
     pub fn drop_caches(&self, current_task: &CurrentTask) {
         self.drop_caches_with(current_task, drop_blob_pager_caches);
     }

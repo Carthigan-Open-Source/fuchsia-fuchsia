@@ -140,9 +140,8 @@ pub trait FileOps: Send + Sync + AsAny + 'static {
     /// released.
     fn flush(&self, _file: &FileObject, _current_task: &CurrentTask) {}
 
-    /// Returns whether the file has meaningful seek offsets. Returning `false` is only
-    /// optimization and will makes `FileObject` never hold the offset lock when calling `read` and
-    /// `write`.
+    /// Returns whether the file has meaningful seek offsets. Returning `false` ensures
+    /// `FileObject` never holds the offset or append lock when calling `read` and `write`.
     fn has_persistent_offsets(&self) -> bool {
         self.is_seekable()
     }
@@ -156,7 +155,8 @@ pub trait FileOps: Send + Sync + AsAny + 'static {
     }
 
     /// Read from the file at an offset. If the file does not have persistent offsets (either
-    /// directly, or because it is not seekable), offset will be 0 and can be ignored.
+    /// directly, or because it is not seekable), `offset` is 0 for non-positioned operations;
+    /// positioned operations on seekable files pass the caller-supplied offset.
     /// Returns the number of bytes read.
     fn read(
         &self,
@@ -167,7 +167,8 @@ pub trait FileOps: Send + Sync + AsAny + 'static {
     ) -> Result<usize, Errno>;
 
     /// Write to the file with an offset. If the file does not have persistent offsets (either
-    /// directly, or because it is not seekable), offset will be 0 and can be ignored.
+    /// directly, or because it is not seekable), `offset` is 0 for non-positioned operations;
+    /// positioned operations on seekable files pass the caller-supplied offset.
     /// Returns the number of bytes written.
     fn write(
         &self,
@@ -178,8 +179,9 @@ pub trait FileOps: Send + Sync + AsAny + 'static {
     ) -> Result<usize, Errno>;
 
     /// Read from the file at an offset into a pipe during a `splice()` operation. If the file does
-    /// not have persistent offsets (either directly, or because it is not seekable), offset will
-    /// be 0 and can be ignored.
+    /// not have persistent offsets (either directly, or because it is not seekable), `offset` is 0
+    /// for non-positioned operations; positioned operations on seekable files pass the
+    /// caller-supplied offset.
     /// Returns the number of bytes read.
     fn splice_read(
         &self,
@@ -193,8 +195,9 @@ pub trait FileOps: Send + Sync + AsAny + 'static {
     }
 
     /// Write to the file with an offset from a pipe during a `splice()` operation. If the file
-    /// does not have persistent offsets (either directly, or because it is not seekable), offset
-    /// will be 0 and can be ignored.
+    /// does not have persistent offsets (either directly, or because it is not seekable), `offset`
+    /// is 0 for non-positioned operations; positioned operations on seekable files pass the
+    /// caller-supplied offset.
     /// Returns the number of bytes written.
     fn splice_write(
         &self,
@@ -219,8 +222,9 @@ pub trait FileOps: Send + Sync + AsAny + 'static {
     /// Returns the EOF offset used for non-positioned `O_APPEND` writes (`write`/`writev` on files
     /// with persistent offsets).
     ///
-    /// Positioned `O_APPEND` writes (`write_at`/`pwrite`/`pwritev`) continue to resolve EOF via
-    /// [`default_eof_offset`]. Defaults to `self.seek(file, current_task, 0, SeekTarget::End(0))`.
+    /// Positioned `O_APPEND` writes (`write_at`/`pwrite`/`pwritev`) on files with persistent
+    /// offsets continue to resolve EOF via [`default_eof_offset`]. Defaults to
+    /// `self.seek(file, current_task, 0, SeekTarget::End(0))`.
     fn append_eof_offset(
         &self,
         file: &FileObject,
@@ -2346,11 +2350,12 @@ impl FileObject {
 
     /// Shared implementation for `write`, `write_at`, `write*_without_sync`, and `splice_write`.
     ///
-    /// Runs `write` with `&mut data` and the resolved byte offset while holding `append_lock`
-    /// (and `FileObjectOffset` when using the file's persistent offset). After `append_lock` is
-    /// released, if `bytes_written > 0`, passes `data` and `bytes_written` to `after_write` before
-    /// syncing (when `sync` is true) and before committing the updated file offset. When `sync` is
-    /// true and bytes were written, emits `InotifyMask::MODIFY` after releasing the offset lock.
+    /// Runs `write` with `&mut data` and the resolved byte offset, holding `append_lock` (and
+    /// `FileObjectOffset` when using the file's persistent offset) when `has_persistent_offsets()`
+    /// is true. After `append_lock` is released, if `bytes_written > 0`, passes `data` and
+    /// `bytes_written` to `after_write` before syncing (when `sync` is true) and before committing
+    /// the updated file offset. When `sync` is true and bytes were written, emits
+    /// `InotifyMask::MODIFY` after releasing the offset lock.
     fn write_op<Data, WriteFn, AfterWriteFn>(
         &self,
         current_task: &CurrentTask,
@@ -2391,7 +2396,10 @@ impl FileObject {
             Ok(bytes_written)
         };
 
-        let bytes_written = if let Some(mut offset) = offset {
+        let bytes_written = if !self.ops().has_persistent_offsets() {
+            let bytes_written = write_common(&mut data, offset.unwrap_or(0))?;
+            finish_write(data, bytes_written)?
+        } else if let Some(mut offset) = offset {
             let bytes_written = if self.flags().contains(OpenFlags::APPEND) {
                 let _guard = self.node().append_lock.write(current_task)?;
                 // According to LTP test pwrite04:
@@ -2406,9 +2414,6 @@ impl FileObject {
                 let _guard = self.node().append_lock.read(current_task)?;
                 write_common(&mut data, offset)
             }?;
-            finish_write(data, bytes_written)?
-        } else if !self.ops().has_persistent_offsets() {
-            let bytes_written = write_common(&mut data, 0)?;
             finish_write(data, bytes_written)?
         } else {
             let mut offset = self.offset.copy();
@@ -3016,7 +3021,7 @@ where
 mod tests {
     use super::{
         AES256_KEY_SIZE, CloseFreeSafe, FSCRYPT_MAX_HW_WRAPPED_KEY_SIZE, FSCRYPT_MIN_KEY_SIZE,
-        FileObject, FileOps, ProxyFileOps, SeekTarget, default_mmap,
+        FileObject, FileOps, MAX_LFS_FILESIZE, ProxyFileOps, SeekTarget, default_mmap,
         enforce_and_strip_memory_rights,
     };
     use crate::device::mem::{DevNull, mem_device_init, new_null_file};
@@ -3055,7 +3060,9 @@ mod tests {
         vfs_cap_data__bindgen_ty_1,
     };
     use starnix_crypt::CryptService;
-    use starnix_sync::Mutex;
+    use starnix_sync::{
+        FileObjectOffset, FsNodeAppend, LockDepMutex, LockLevel, Mutex, TaskCredsLock,
+    };
     use starnix_syscalls::SUCCESS;
     use starnix_types::vfs::default_statfs;
     use starnix_uapi::auth::{CAP_FSETID, CAP_NET_RAW};
@@ -5856,6 +5863,98 @@ mod tests {
                 mmap_page(current_task, proxy_rw_fd, PROT_READ | PROT_EXEC, MAP_SHARED)
                     .expect("RX MAP_SHARED via ProxyFileOps");
             unmap_page(current_task, rw_exec_addr);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_seekless_write_and_write_at_do_not_hold_append_lock() {
+        const _: () = assert!(TaskCredsLock::LOCK_ID < FileObjectOffset::LOCK_ID);
+        const _: () = assert!(FileObjectOffset::LOCK_ID < FsNodeAppend::LOCK_ID);
+
+        struct SeeklessLockCheckFile {
+            lower_level_lock: LockDepMutex<(), TaskCredsLock>,
+            last_offset: Arc<Mutex<Option<usize>>>,
+        }
+
+        impl FileOps for SeeklessLockCheckFile {
+            fileops_impl_seekless!();
+            fileops_impl_noop_sync!();
+
+            fn read(
+                &self,
+                _file: &FileObject,
+                _current_task: &CurrentTask,
+                _offset: usize,
+                _data: &mut dyn OutputBuffer,
+            ) -> Result<usize, Errno> {
+                Ok(0)
+            }
+
+            fn write(
+                &self,
+                _file: &FileObject,
+                _current_task: &CurrentTask,
+                offset: usize,
+                data: &mut dyn InputBuffer,
+            ) -> Result<usize, Errno> {
+                // `TaskCredsLock` is ordered strictly before `FileObjectOffset` (and transitively
+                // `FsNodeAppend`), so acquiring it panics under LockDep if either lock is held.
+                let _guard = self.lower_level_lock.lock();
+                *self.last_offset.lock() = Some(offset);
+                Ok(data.drain())
+            }
+        }
+
+        spawn_kernel_and_run(async |current_task| {
+            let last_offset = Arc::new(Mutex::new(None));
+            let file = Anon::new_private_file(
+                &current_task,
+                Box::new(SeeklessLockCheckFile {
+                    lower_level_lock: LockDepMutex::new(()),
+                    last_offset: Arc::clone(&last_offset),
+                }),
+                OpenFlags::WRONLY,
+                "[seekless-test]",
+            );
+
+            assert_eq!(file.seek(&current_task, SeekTarget::Set(0)), Ok(0));
+            assert_eq!(file.write(&current_task, &mut VecInputBuffer::from(b"a".to_vec())), Ok(1));
+            assert_eq!(*last_offset.lock(), Some(0));
+            assert_eq!(
+                file.write_at(&current_task, 7, &mut VecInputBuffer::from(b"b".to_vec())),
+                Ok(1)
+            );
+            assert_eq!(*last_offset.lock(), Some(7));
+            assert_eq!(
+                file.write_at(
+                    &current_task,
+                    MAX_LFS_FILESIZE,
+                    &mut VecInputBuffer::from(b"c".to_vec()),
+                ),
+                Err(errno!(EINVAL))
+            );
+
+            let append_last_offset = Arc::new(Mutex::new(None));
+            let append_file = Anon::new_private_file(
+                &current_task,
+                Box::new(SeeklessLockCheckFile {
+                    lower_level_lock: LockDepMutex::new(()),
+                    last_offset: Arc::clone(&append_last_offset),
+                }),
+                OpenFlags::WRONLY | OpenFlags::APPEND,
+                "[seekless-append-test]",
+            );
+            assert_eq!(
+                append_file.write(&current_task, &mut VecInputBuffer::from(b"d".to_vec())),
+                Ok(1)
+            );
+            assert_eq!(*append_last_offset.lock(), Some(0));
+            assert_eq!(
+                append_file.write_at(&current_task, 3, &mut VecInputBuffer::from(b"e".to_vec())),
+                Ok(1)
+            );
+            assert_eq!(*append_last_offset.lock(), Some(3));
         })
         .await;
     }
