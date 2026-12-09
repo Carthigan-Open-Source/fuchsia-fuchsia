@@ -30,6 +30,12 @@ build --host_crosstool_top=@bazel_tools//tools/cpp:toolchain
 # to improve hermeticity and caching.
 build --incompatible_strict_action_env=true
 
+# Enforce explicit exports_files() declarations for Bazel 10 compatibility.
+# Use `common` so `bazel query` (used by run_tests.py for depfiles) shares
+# the same Starlark semantics and does not re-fetch repositories after
+# writing the stamp file.
+common --incompatible_no_implicit_file_export
+
 build --flag_alias=override_fuchsia_api_level=@fuchsia_sdk//flags:fuchsia_api_level
 build --flag_alias=default_fuchsia_api_level=@fuchsia_sdk//flags:repository_default_fuchsia_api_level
 
