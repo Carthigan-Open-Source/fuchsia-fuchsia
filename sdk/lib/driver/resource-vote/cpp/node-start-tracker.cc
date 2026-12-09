@@ -121,6 +121,12 @@ void NodeStartTracker::ReArm(std::string_view key) {
   }
 }
 
+void NodeStartTracker::ForceTrigger(std::string_view key, zx::time_monotonic arm_time) {
+  if (on_node_started_) {
+    on_node_started_(std::string(key), arm_time);
+  }
+}
+
 void NodeStartTracker::CheckAllNodesStarted() {
   if (all_nodes_started_fired_) {
     return;

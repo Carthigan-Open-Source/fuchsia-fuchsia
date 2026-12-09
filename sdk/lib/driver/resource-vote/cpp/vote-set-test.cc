@@ -883,5 +883,27 @@ TEST_F(BoolVoteSetTest, EpochTrackingClearsOldOrphansButPreservesNew) {
   EXPECT_EQ(votes_.orphan_count(), 1u);
   EXPECT_TRUE(votes_.enabled());
 }
+
+TEST_F(NodeStartTrackerTest, ForceTriggerInvokesCallback) {
+  std::vector<std::pair<std::string, zx::time_monotonic>> triggered;
+  uint32_t all_started_count = 0;
+  NodeStartTracker tracker(
+      loop_.dispatcher(),
+      [&](const std::string& key, zx::time_monotonic arm_time) {
+        triggered.emplace_back(key, arm_time);
+      },
+      [&]() { all_started_count++; });
+
+  const zx::time_monotonic expected_time(12345);
+  tracker.ForceTrigger("node-force", expected_time);
+
+  ASSERT_EQ(triggered.size(), 1u);
+  EXPECT_EQ(triggered[0].first, "node-force");
+  EXPECT_EQ(triggered[0].second, expected_time);
+  EXPECT_EQ(all_started_count, 0u);
+
+  NodeStartTracker empty_tracker(loop_.dispatcher(), nullptr, nullptr);
+  empty_tracker.ForceTrigger("node-empty", expected_time);
+}
 }  // namespace
 }  // namespace fdf_resource_vote

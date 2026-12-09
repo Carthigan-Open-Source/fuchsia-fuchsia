@@ -154,6 +154,12 @@ impl NodeStartTracker {
         }
     }
 
+    /// Forcibly fires the `on_node_started` callback for tests where the node controller
+    /// might be closed by the test harness prematurely.
+    pub fn force_trigger(&self, key: &str, arm_time: zx::MonotonicInstant) {
+        (self.on_node_started)(key, arm_time);
+    }
+
     fn check_all_nodes_started(&self) {
         let should_fire = {
             let mut state = self.state.lock();
@@ -278,5 +284,25 @@ mod tests {
 
         run_until_stalled().await;
         assert_eq!(*all_started.lock(), 1);
+    }
+
+    #[fuchsia::test]
+    async fn test_force_trigger() {
+        let triggered = Arc::new(Mutex::new(Vec::new()));
+        let all_started = Arc::new(Mutex::new(0u32));
+        let triggered_clone = triggered.clone();
+        let all_started_clone = all_started.clone();
+
+        let tracker = NodeStartTracker::new(
+            move |key, arm_time| triggered_clone.lock().push((key.to_string(), arm_time)),
+            move || *all_started_clone.lock() += 1,
+        );
+
+        let expected_time = zx::MonotonicInstant::from_nanos(12345);
+        tracker.force_trigger("node-force", expected_time);
+
+        let calls = triggered.lock().clone();
+        assert_eq!(calls, vec![("node-force".to_string(), expected_time)]);
+        assert_eq!(*all_started.lock(), 0);
     }
 }

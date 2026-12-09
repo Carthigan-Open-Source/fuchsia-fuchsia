@@ -38,6 +38,9 @@ class NodeStartTracker {
                fidl::ClientEnd<fuchsia_driver_framework::NodeController> controller);
   void ReArm(std::string_view key);
 
+  // Forces the `on_node_started` callback for tests where the proxy has closed.
+  void ForceTrigger(std::string_view key, zx::time_monotonic arm_time);
+
  private:
   class Node;
 
