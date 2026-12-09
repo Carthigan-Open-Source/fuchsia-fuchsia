@@ -114,7 +114,7 @@ pub fn do_mmap(
     // (e.g. binder or io_uring files), are still mapped, without `PROT_EXEC`.
     if prot_flags.contains(ProtectionFlags::READ)
         && read_implies_exec(current_task)
-        && file.as_ref().is_none_or(|file| file.can_map_executable())
+        && file.as_ref().is_none_or(|file| file.can_exec() && file.ops().can_map_executable())
     {
         prot_flags |= ProtectionFlags::EXEC;
     }
