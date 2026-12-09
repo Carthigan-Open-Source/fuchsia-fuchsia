@@ -818,6 +818,64 @@ TEST_F(BlockDriverTest, FlushWhenNotOffered) {
   EXPECT_EQ(submitted[1].sector, 1u);
 }
 
+TEST_F(BlockDriverTest, FlushDoesNotWaitForInFlightWrite) {
+  StartDriver();
+
+  zx::result write_client = CreateClient();
+  ASSERT_OK(write_client);
+  zx::result flush_client = CreateClient();
+  ASSERT_OK(flush_client);
+
+  zx::vmo vmo;
+  ASSERT_OK(zx::vmo::create(zx_system_get_page_size(), 0, &vmo));
+  storage::Vmoid owned_vmoid;
+  ASSERT_OK(write_client.value()->BlockAttachVmo(vmo, &owned_vmoid));
+  vmoid_t vmoid = owned_vmoid.TakeId();
+
+  // Hold the write completion so a write stays in-flight while the flush runs.
+  sync_completion_t write_submitted;
+  driver_test().RunInDriverContext(
+      [&](TestBlockDriver& driver) { driver.backend().HoldNextCompletions(1, &write_submitted); });
+
+  zx_status_t write_status = ZX_ERR_INTERNAL;
+  std::thread write_thread([&] {
+    BlockFifoRequest write_req = {
+        .command = {.opcode = BLOCK_OPCODE_WRITE},
+        .vmoid = vmoid,
+        .length = 1,
+        .vmo_offset = 0,
+        .dev_offset = 0,
+    };
+    write_status = write_client.value()->FifoTransaction(&write_req, 1);
+  });
+
+  EXPECT_OK(sync_completion_wait(&write_submitted, ZX_TIME_INFINITE));
+
+  // Flush only flushes already-completed requests and must not block on the in-flight write.
+  // Issue a second flush on the same session while the write is still held so we also verify the
+  // first flush's SubmitBlockServerRequest() returned instead of blocking after submission.
+  BlockFifoRequest flush_req = {.command = {.opcode = BLOCK_OPCODE_FLUSH}};
+  EXPECT_OK(flush_client.value()->FifoTransaction(&flush_req, 1));
+  EXPECT_OK(flush_client.value()->FifoTransaction(&flush_req, 1));
+
+  std::vector<SubmittedRequest> submitted;
+  driver_test().RunInDriverContext(
+      [&](TestBlockDriver& driver) { submitted = driver.backend().submitted_requests(); });
+
+  zx::result<> stop_result = StopDriver();
+  write_thread.join();
+  ASSERT_OK(stop_result);
+
+  ASSERT_EQ(submitted.size(), 3u);
+  EXPECT_EQ(submitted[0].type, uint32_t{VIRTIO_BLK_T_OUT});
+  EXPECT_EQ(submitted[0].sector, 0u);
+  EXPECT_EQ(submitted[1].type, uint32_t{VIRTIO_BLK_T_FLUSH});
+  EXPECT_EQ(submitted[2].type, uint32_t{VIRTIO_BLK_T_FLUSH});
+
+  EXPECT_STATUS(write_status, ZX_ERR_IO_NOT_PRESENT);
+  ASSERT_NO_FATAL_FAILURE(CheckInspectCounters({.flush_ops = 2}));
+}
+
 TEST_F(BlockDriverTest, ShutdownWhileRequestWaitsForRequestSlot) {
   StartDriver();
 

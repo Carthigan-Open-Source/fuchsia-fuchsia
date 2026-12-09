@@ -135,7 +135,6 @@ class BlockDevice : public virtio::Device, public block_server::DriverInterface 
   void FreeRequestContext(RequestContext& context) __TA_REQUIRES(txn_lock_, ring_lock_);
 
   void WatchdogThread();
-  zx::result<> FlushPendingTxns();
   void CleanUpPendingTxns();
 
   // Blocks until the request has been submitted to virtio, which may require waiting until another
