@@ -15,9 +15,11 @@
 #include <unistd.h>
 
 #include <array>
+#include <chrono>
 #include <memory>
 #include <optional>
 #include <set>
+#include <span>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -775,6 +777,11 @@ class Holder {
   explicit operator bool() const { return is_valid(); }
 
   void hold();
+
+  // Blocks until the peer pokes, closes the pipe, or `timeout` elapses. A zero or negative
+  // `timeout` performs a non-blocking check. Returns success if the peer poked, or a descriptive
+  // failure on invalid FD, `poll()` error, timeout, or peer hangup without poking.
+  testing::AssertionResult hold(std::chrono::milliseconds timeout);
 
  private:
   fbl::unique_fd pipe_read_side_;

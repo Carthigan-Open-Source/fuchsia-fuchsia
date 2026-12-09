@@ -15,10 +15,14 @@
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <atomic>
+#include <chrono>
 #include <cstring>
+#include <optional>
 #include <thread>
 #include <utility>
 
@@ -481,6 +485,71 @@ TEST(TestHelperTest, ScopedMMapLifecycleAndAccessors) {
   EXPECT_TRUE(mapped.is_valid());
 }
 
+TEST(TestHelperTest, ScopedPipeInvalidFlags) {
+  std::optional<test_helper::ScopedPipe> pipe;
+  EXPECT_NONFATAL_FAILURE(pipe.emplace(-1), std::strerror(EINVAL));
+  ASSERT_TRUE(pipe.has_value());
+  EXPECT_FALSE(pipe->ReadSide().is_valid());
+  EXPECT_FALSE(pipe->WriteSide().is_valid());
+}
+
+std::atomic<int> g_hold_sigalrm_count{0};
+static_assert(std::atomic<int>::is_always_lock_free);
+
+void HoldSigAlrmHandler(int) { g_hold_sigalrm_count.fetch_add(1, std::memory_order_relaxed); }
+
+TEST(TestHelperTest, RendezvousTimedHold) {
+  auto rendezvous = test_helper::MakeRendezvous();
+  EXPECT_NONFATAL_FAILURE(EXPECT_TRUE(rendezvous.holder.hold(std::chrono::milliseconds(-1))),
+                          "Timed out after 0ms");
+  EXPECT_NONFATAL_FAILURE(EXPECT_TRUE(rendezvous.holder.hold(std::chrono::milliseconds(1))),
+                          "Timed out after 1ms");
+  rendezvous.poker.poke();
+  EXPECT_TRUE(rendezvous.holder.hold(std::chrono::seconds(1)));
+  EXPECT_TRUE(rendezvous.holder.hold(std::chrono::milliseconds(0)));
+  EXPECT_TRUE(rendezvous.holder.hold(std::chrono::milliseconds::max()));
+
+  auto unpoked = test_helper::MakeRendezvous();
+  unpoked.poker = {};
+  EXPECT_NONFATAL_FAILURE(EXPECT_TRUE(unpoked.holder.hold(std::chrono::seconds(1))),
+                          "Peer closed pipe");
+
+  test_helper::Holder invalid;
+  EXPECT_NONFATAL_FAILURE(EXPECT_TRUE(invalid.hold(std::chrono::seconds(1))),
+                          "Holder pipe is invalid");
+  EXPECT_NONFATAL_FAILURE(invalid.hold(), "Holder pipe is invalid");
+}
+
+TEST(TestHelperTest, RendezvousTimedHoldRetriesOnEintr) {
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([] {
+    g_hold_sigalrm_count.store(0, std::memory_order_relaxed);
+    auto rendezvous = test_helper::MakeRendezvous();
+    // poll() always returns EINTR on signal delivery even with SA_RESTART (see signal(7)).
+    test_helper::ScopedSigAction sa(SIGALRM, HoldSigAlrmHandler, SA_RESTART);
+
+    struct itimerval timer = {};
+    timer.it_value.tv_usec = 5000;
+    timer.it_interval.tv_usec = 5000;
+    ASSERT_THAT(setitimer(ITIMER_REAL, &timer, nullptr), SyscallSucceeds());
+    auto disarm_timer = fit::defer([] {
+      struct itimerval zero = {};
+      setitimer(ITIMER_REAL, &zero, nullptr);
+      // Block late in-flight SIGALRM delivery before `sa` restores SIG_DFL on scope exit.
+      sigset_t set;
+      sigemptyset(&set);
+      sigaddset(&set, SIGALRM);
+      sigprocmask(SIG_BLOCK, &set, nullptr);
+    });
+
+    EXPECT_NONFATAL_FAILURE(EXPECT_TRUE(rendezvous.holder.hold(std::chrono::milliseconds(100))),
+                            "Timed out");
+    disarm_timer.call();
+    EXPECT_GT(g_hold_sigalrm_count.load(std::memory_order_relaxed), 0);
+  });
+  EXPECT_TRUE(helper.WaitForChildren());
+}
+
 TEST(CapabilitiesHelperTest, GetLastCap) {
   EXPECT_THAT(test_helper::GetLastCap(), SyscallResultIsOk(::testing::Gt(0)));
 }
@@ -544,9 +613,9 @@ TEST(CapabilitiesHelperTest, SwitchToUnprivilegedUser) {
     const gid_t groups[] = {1000};
     ASSERT_THAT(setgroups(1, groups), SyscallSucceeds());
     ASSERT_THAT(prctl(PR_SET_KEEPCAPS, 1UL, 0UL, 0UL, 0UL), SyscallSucceeds());
-    ASSERT_TRUE(test_helper::SwitchToUnprivilegedUser(65534, 65534, /*keep_caps=*/false));
+    ASSERT_TRUE(test_helper::SwitchToUnprivilegedUser(65533, 65534, /*keep_caps=*/false));
 
-    EXPECT_TRUE(test_helper::CheckResUid(65534u, 65534u, 65534u));
+    EXPECT_TRUE(test_helper::CheckResUid(65533u, 65533u, 65533u));
     EXPECT_TRUE(test_helper::CheckResGid(65534u, 65534u, 65534u));
     EXPECT_EQ(getgroups(0, nullptr), 0);
     EXPECT_EQ(prctl(PR_GET_KEEPCAPS, 0UL, 0UL, 0UL, 0UL), 0);
@@ -562,9 +631,9 @@ TEST(CapabilitiesHelperTest, SwitchToUnprivilegedUser) {
   });
 
   fork_helper.RunInForkedProcess([] {
-    ASSERT_TRUE(test_helper::SwitchToUnprivilegedUser(65534, 65534, /*keep_caps=*/true));
+    ASSERT_TRUE(test_helper::SwitchToUnprivilegedUser(65533, 65534, /*keep_caps=*/true));
 
-    EXPECT_TRUE(test_helper::CheckResUid(65534u, 65534u, 65534u));
+    EXPECT_TRUE(test_helper::CheckResUid(65533u, 65533u, 65533u));
     EXPECT_TRUE(test_helper::CheckResGid(65534u, 65534u, 65534u));
     EXPECT_EQ(getgroups(0, nullptr), 0);
     EXPECT_EQ(prctl(PR_GET_KEEPCAPS, 0UL, 0UL, 0UL, 0UL), 1);
