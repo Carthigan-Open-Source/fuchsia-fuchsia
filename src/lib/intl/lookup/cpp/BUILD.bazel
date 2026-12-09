@@ -17,7 +17,7 @@ icu_source_set(
     visibility = ["//:__subpackages__"],
     deps = [
         "//sdk/lib/fit-promise",
-        "//third_party/googletest:gtest_prod",
+        "@com_google_googletest//:gtest_prod",
     ],
 )
 
