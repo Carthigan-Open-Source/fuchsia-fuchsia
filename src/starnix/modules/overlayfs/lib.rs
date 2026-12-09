@@ -1948,11 +1948,12 @@ mod test {
     use fidl_fuchsia_io as fio;
     use fxfs_testing::{Hooks, TestFixture, TestFixtureOptions};
     use starnix_core::fs::fuchsia::RemoteFs;
-    use starnix_core::testing::spawn_kernel_and_run;
+    use starnix_core::task::KernelFeatures;
+    use starnix_core::testing::{spawn_kernel_and_run, spawn_kernel_with_features_and_run};
     use starnix_core::vfs::{
         FdFlags, LookupContext, Namespace, NamespaceNode, WhatToMount, fileops_impl_dataless,
-        fileops_impl_noop_sync, fileops_impl_unbounded_seek, fs_node_impl_dir_readonly,
-        fs_node_impl_not_dir,
+        fileops_impl_noop_sync, fileops_impl_seekless, fileops_impl_unbounded_seek,
+        fs_node_impl_dir_readonly, fs_node_impl_not_dir,
     };
     use starnix_uapi::auth::{CAP_FSETID, CAP_NET_RAW, CAP_SETFCAP, Capabilities};
     use starnix_uapi::mount_flags::MountpointFlags;
@@ -2013,21 +2014,108 @@ mod test {
         file
     }
 
-    #[::fuchsia::test]
-    async fn test_close_flushes_upper_file() {
-        let (fixture, remote, commits, _hooks) = new_fxfs().await;
-        spawn_kernel_and_run(async move |current_task| {
-            let root = Namespace::new(new_overlay(current_task, remote)).root();
-            let file = write_new_file(current_task, &root);
-            let fd = current_task.add_file(file, FdFlags::empty()).expect("add_file failed");
+    struct FlushCountingFile {
+        flushes: Arc<AtomicUsize>,
+    }
 
-            let commits_before = commits.load(Ordering::SeqCst);
-            current_task.files().close(fd).expect("close failed");
-            current_task.trigger_delayed_releaser();
-            assert!(commits.load(Ordering::SeqCst) > commits_before);
-        })
+    impl FileOps for FlushCountingFile {
+        fileops_impl_dataless!();
+        fileops_impl_noop_sync!();
+        fileops_impl_seekless!();
+
+        fn flush(&self, _file: &FileObject, current_task: &CurrentTask) {
+            assert_eq!(current_task.current_creds().euid, 0);
+            self.flushes.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    struct FlushCountingNode {
+        flushes: Arc<AtomicUsize>,
+    }
+
+    impl FsNodeOps for FlushCountingNode {
+        fs_node_impl_not_dir!();
+
+        fn create_file_ops(
+            &self,
+            _node: &FsNode,
+            _current_task: &CurrentTask,
+            _flags: OpenFlags,
+        ) -> Result<Box<dyn FileOps>, Errno> {
+            Ok(Box::new(FlushCountingFile { flushes: self.flushes.clone() }))
+        }
+    }
+
+    #[::fuchsia::test]
+    async fn test_close_does_not_flush_upper_file_until_syncfs() {
+        let (fixture, remote, commits, _hooks) = new_fxfs().await;
+        spawn_kernel_with_features_and_run(
+            async move |current_task| {
+                let overlay = new_overlay(current_task, remote);
+                let root = Namespace::new(overlay.clone()).root();
+                let file = write_new_file(current_task, &root);
+                let fd = current_task.add_file(file, FdFlags::empty()).expect("add_file failed");
+
+                let commits_before = commits.load(Ordering::SeqCst);
+                current_task.files().close(fd).expect("close failed");
+                current_task.trigger_delayed_releaser();
+                assert_eq!(commits.load(Ordering::SeqCst), commits_before);
+
+                overlay.sync(current_task).expect("syncfs failed");
+                assert!(commits.load(Ordering::SeqCst) > commits_before);
+            },
+            // Keep the DirEntry and RemoteNode cached across close(fd) (as in production
+            // containers) rather than immediately dropping the fuchsia.io/File channel and
+            // triggering Fxfs's PreClose flush.
+            KernelFeatures { dirent_cache_size: 16, ..Default::default() },
+        )
         .await;
         fixture.close().await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_close_forwards_flush_to_backing_file() {
+        spawn_kernel_and_run(async move |current_task| {
+            let flushes = Arc::new(AtomicUsize::new(0));
+            let lower = TmpFs::new_fs(current_task.kernel());
+            lower
+                .root()
+                .create_entry(current_task, &MountInfo::detached(), "file".into(), |dir, _, _| {
+                    Ok(dir.fs().create_node(
+                        dir.fs().allocate_ino(),
+                        FlushCountingNode { flushes: flushes.clone() },
+                        FsNodeInfo::new(mode!(IFREG, 0o666), FsCred::root()),
+                    ))
+                })
+                .expect("create_entry failed");
+
+            let overlay = OverlayStack::wrap_fs_in_writable_layer(current_task, lower)
+                .expect("wrap_fs_in_writable_layer");
+            let root = Namespace::new(overlay).root();
+            let file = root
+                .lookup_child(current_task, &mut LookupContext::default(), "file".into())
+                .expect("lookup failed")
+                .open(current_task, OpenFlags::RDONLY)
+                .expect("open failed");
+            let fd1 =
+                current_task.add_file(file.clone(), FdFlags::empty()).expect("add_file failed");
+            let fd2 = current_task.add_file(file, FdFlags::empty()).expect("add_file failed");
+
+            // Switch to non-root credentials before closing to verify OverlayFile::flush forwards
+            // under the mounter's credentials via as_mounter.
+            current_task.set_creds(Credentials::with_ids(1000, 1000));
+
+            assert_eq!(flushes.load(Ordering::SeqCst), 0);
+            // Closing fd1 while fd2 stays open exercises per-fd flush before final release.
+            current_task.files().close(fd1).expect("close fd1 failed");
+            current_task.trigger_delayed_releaser();
+            assert_eq!(flushes.load(Ordering::SeqCst), 1);
+
+            current_task.files().close(fd2).expect("close fd2 failed");
+            current_task.trigger_delayed_releaser();
+            assert_eq!(flushes.load(Ordering::SeqCst), 2);
+        })
+        .await;
     }
 
     // These rely on Fxfs flushing all file data on directory sync.

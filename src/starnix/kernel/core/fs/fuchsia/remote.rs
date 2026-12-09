@@ -54,7 +54,7 @@ use starnix_uapi::{
     mode, off_t, statfs,
 };
 use std::ops::ControlFlow;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock, Weak};
 use sync_io_client::{RemoteIo, SyncIo, SyncIoDirectory};
 use syncio::zxio::{
@@ -2124,39 +2124,12 @@ impl RemoteMemoryCache {
 }
 
 struct RemoteFileObject<I> {
-    /// Tracks whether data written through this open file description still needs a close-time
-    /// flush. Bit 0 is the dirty flag; the upper bits form a monotonic write generation so
-    /// `sync` and `flush` only clear the dirty bit if no concurrent write raced with them.
-    dirty_write_state: AtomicU64,
-
     _phantom: std::marker::PhantomData<fn() -> I>,
 }
 
 impl<I> Default for RemoteFileObject<I> {
     fn default() -> Self {
-        Self { dirty_write_state: AtomicU64::new(0), _phantom: std::marker::PhantomData }
-    }
-}
-
-impl<I> RemoteFileObject<I> {
-    const DIRTY_BIT: u64 = 1;
-    const GENERATION_STEP: u64 = 2;
-
-    fn mark_written(&self) {
-        let _ = self.dirty_write_state.try_update(Ordering::Release, Ordering::Relaxed, |state| {
-            Some(state.wrapping_add(Self::GENERATION_STEP) | Self::DIRTY_BIT)
-        });
-    }
-
-    fn clear_dirty_if_unchanged(&self, expected: u64) {
-        if expected & Self::DIRTY_BIT != 0 {
-            let _ = self.dirty_write_state.compare_exchange(
-                expected,
-                expected & !Self::DIRTY_BIT,
-                Ordering::Release,
-                Ordering::Relaxed,
-            );
-        }
+        Self { _phantom: std::marker::PhantomData }
     }
 }
 
@@ -2248,26 +2221,6 @@ impl<T: SyncIo> RemoteIoExt for T {
 impl<I: SyncIo> FileOps for RemoteFileObject<I> {
     fileops_impl_seekable!();
 
-    fn flush(&self, file: &FileObject, _current_task: &CurrentTask) {
-        let state = self.dirty_write_state.load(Ordering::Acquire);
-        if state & Self::DIRTY_BIT == 0 {
-            return;
-        }
-        if let Some(node) = file.node().downcast_ops::<RemoteNode<RemoteIo>>()
-            && let Ok(proxy) = node.node.io.clone_proxy()
-        {
-            let _ = proxy.close(zx::MonotonicInstant::INFINITE);
-        }
-        self.clear_dirty_if_unchanged(state);
-    }
-
-    fn sync(&self, file: &FileObject, current_task: &CurrentTask) -> Result<(), Errno> {
-        let state = self.dirty_write_state.load(Ordering::Acquire);
-        file.node().ops().sync(file.node(), current_task)?;
-        self.clear_dirty_if_unchanged(state);
-        Ok(())
-    }
-
     fn read(
         &self,
         file: &FileObject,
@@ -2293,7 +2246,6 @@ impl<I: SyncIo> FileOps for RemoteFileObject<I> {
             // truncated, then the size might not be accurate, but we track that separately and
             // `get_size` will fetch the file size from the remote end in that case.
             if written > 0 {
-                self.mark_written();
                 file.node().update_info(|info| {
                     if offset + written > info.size {
                         info.size = offset + written;
@@ -4884,7 +4836,6 @@ mod test {
         clone_count: AtomicU32,
         close_count: AtomicU32,
         sync_count: AtomicU32,
-        sync_status: Mutex<Option<zx::Status>>,
         file_size: AtomicUsize,
         write_offsets: Mutex<Vec<u64>>,
         open_paths: Mutex<Vec<String>>,
@@ -4893,7 +4844,6 @@ mod test {
         data: Mutex<Vec<u8>>,
         get_attrs_hook: Mutex<Option<futures::future::BoxFuture<'static, ()>>>,
         write_hook: Mutex<Option<futures::future::BoxFuture<'static, ()>>>,
-        sync_hook: Mutex<Option<futures::future::BoxFuture<'static, ()>>>,
         file_stream: Option<zx::Stream>,
         backing_memory_parent_vmo: Option<zx::Vmo>,
     }
@@ -5097,19 +5047,8 @@ mod test {
                             }
                         }
                         fio::FileRequest::Sync { responder } => {
-                            let self_clone = Arc::clone(&self);
-                            sub_tasks.push(fasync::Task::spawn(async move {
-                                self_clone.sync_count.fetch_add(1, Ordering::SeqCst);
-                                let hook = self_clone.sync_hook.lock().take();
-                                if let Some(hook) = hook {
-                                    hook.await;
-                                }
-                                let result = match self_clone.sync_status.lock().take() {
-                                    Some(status) => Err(status.into_raw()),
-                                    None => Ok(()),
-                                };
-                                responder.send(result).unwrap();
-                            }));
+                            self.sync_count.fetch_add(1, Ordering::SeqCst);
+                            responder.send(Ok(())).unwrap();
                         }
                         fio::FileRequest::Close { responder } => {
                             self.close_count.fetch_add(1, Ordering::SeqCst);
@@ -6533,9 +6472,7 @@ mod test {
     }
 
     #[::fuchsia::test]
-    async fn test_close_flushes_written_file() {
-        use crate::vfs::FdFlags;
-
+    async fn test_close_does_not_flush_written_file_until_syncfs() {
         let commits = Arc::new(AtomicUsize::new(0));
         let commits_clone = commits.clone();
         let (mut hooks, fs_hooks) = fxfs_testing::Hooks::new();
@@ -6551,191 +6488,43 @@ mod test {
         let (server, client) = zx::Channel::create();
         fixture.root().clone(server.into()).expect("clone failed");
 
-        spawn_kernel_and_run(async move |current_task| {
-            let fs = RemoteFs::new_fs(
-                current_task.kernel(),
-                client,
-                FileSystemOptions { source: FlyByteStr::new(b"/"), ..Default::default() },
-                fio::PERM_READABLE | fio::PERM_WRITABLE,
-            )
-            .expect("new_fs failed");
-            let ns = Namespace::new(fs);
-            let file = ns
-                .root()
-                .create_node(&current_task, "file".into(), mode!(IFREG, 0o666), DeviceId::NONE)
-                .expect("create_node failed")
-                .open(&current_task, OpenFlags::RDWR)
-                .expect("open failed");
-            file.write(&current_task, &mut VecInputBuffer::new(b"hello")).expect("write failed");
-            let fd = current_task.add_file(file, FdFlags::empty()).expect("add_file failed");
+        spawn_kernel_with_features_and_run(
+            async move |current_task| {
+                let fs = RemoteFs::new_fs(
+                    current_task.kernel(),
+                    client,
+                    FileSystemOptions { source: FlyByteStr::new(b"/"), ..Default::default() },
+                    fio::PERM_READABLE | fio::PERM_WRITABLE,
+                )
+                .expect("new_fs failed");
+                let ns = Namespace::new(fs.clone());
+                let file = ns
+                    .root()
+                    .create_node(&current_task, "file".into(), mode!(IFREG, 0o666), DeviceId::NONE)
+                    .expect("create_node failed")
+                    .open(&current_task, OpenFlags::RDWR)
+                    .expect("open failed");
+                file.write(&current_task, &mut VecInputBuffer::new(b"hello"))
+                    .expect("write failed");
+                let fd = current_task.add_file(file, FdFlags::empty()).expect("add_file failed");
 
-            // close(2), without fsync, should make Fxfs flush (commit) the file's data.
-            let commits_before_close = commits.load(Ordering::SeqCst);
-            current_task.files().close(fd).expect("close failed");
-            current_task.trigger_delayed_releaser();
-            assert!(commits.load(Ordering::SeqCst) > commits_before_close);
-        })
-        .await;
-        fixture.close().await;
-    }
+                // close(2) should not synchronously flush/commit buffered writes.
+                let commits_before_close = commits.load(Ordering::SeqCst);
+                current_task.files().close(fd).expect("close failed");
+                current_task.trigger_delayed_releaser();
+                assert_eq!(commits.load(Ordering::SeqCst), commits_before_close);
 
-    #[::fuchsia::test]
-    async fn test_close_after_sync_skips_extra_fxfs_commit() {
-        let commits = Arc::new(AtomicUsize::new(0));
-        let commits_clone = commits.clone();
-        let (mut hooks, fs_hooks) = fxfs_testing::Hooks::new();
-        hooks.set_pre_commit(move |_transaction| {
-            commits_clone.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        });
-        let fixture = TestFixture::open(
-            DeviceHolder::new(FakeDevice::new(16384, 512)),
-            TestFixtureOptions { hooks: Some(fs_hooks), ..Default::default() },
+                // syncfs(2) flushes the written data even after the file descriptor was closed.
+                fs.sync(&current_task).expect("syncfs failed");
+                assert!(commits.load(Ordering::SeqCst) > commits_before_close);
+            },
+            // Keep the DirEntry and RemoteNode cached across close(fd) (as in production
+            // containers) rather than immediately dropping the fuchsia.io/File channel and
+            // triggering Fxfs's PreClose flush.
+            KernelFeatures { dirent_cache_size: 16, ..Default::default() },
         )
         .await;
-        let (server, client) = zx::Channel::create();
-        fixture.root().clone(server.into()).expect("clone failed");
-
-        spawn_kernel_and_run(async move |current_task| {
-            let fs = RemoteFs::new_fs(
-                current_task.kernel(),
-                client,
-                FileSystemOptions { source: FlyByteStr::new(b"/"), ..Default::default() },
-                fio::PERM_READABLE | fio::PERM_WRITABLE,
-            )
-            .expect("new_fs failed");
-            let ns = Namespace::new(fs);
-            let file = ns
-                .root()
-                .create_node(&current_task, "file".into(), mode!(IFREG, 0o666), DeviceId::NONE)
-                .expect("create_node failed")
-                .open(&current_task, OpenFlags::RDWR)
-                .expect("open failed");
-            file.write(&current_task, &mut VecInputBuffer::new(b"hello")).expect("write failed");
-            file.sync(&current_task).expect("sync failed");
-            let fd = current_task.add_file(file, FdFlags::empty()).expect("add_file failed");
-
-            // Data was already flushed by fsync(2), so close(2) should not trigger another flush.
-            let commits_before_close = commits.load(Ordering::SeqCst);
-            current_task.files().close(fd).expect("close failed");
-            current_task.trigger_delayed_releaser();
-            assert_eq!(commits.load(Ordering::SeqCst), commits_before_close);
-        })
-        .await;
         fixture.close().await;
-    }
-
-    #[::fuchsia::test]
-    async fn test_remote_file_sync_clears_flush_state() {
-        let (client, stream) = create_request_stream::<fio::DirectoryMarker>();
-        let state = Arc::new(MockRemoteFs::default());
-        let server_task = fasync::Task::spawn(Arc::clone(&state).run(stream));
-
-        spawn_kernel_and_run(async move |current_task| {
-            let fs = RemoteFs::new_fs(
-                &current_task.kernel(),
-                client.into_channel(),
-                FileSystemOptions { source: FlyByteStr::new(b"."), ..Default::default() },
-                fio::PERM_READABLE | fio::PERM_WRITABLE,
-            )
-            .expect("failed to mount test remote FS");
-
-            let ns = Namespace::new(fs);
-            let root = ns.root();
-            let mut context = LookupContext::default();
-            let file_node = root
-                .lookup_child(current_task, &mut context, "file".into())
-                .expect("lookup failed");
-
-            // 1. write -> sync -> close skips Clone + Close.
-            let file = file_node.open(current_task, OpenFlags::RDWR).expect("open failed");
-            file.write(current_task, &mut VecInputBuffer::new(b"hello")).expect("write failed");
-            file.sync(current_task).expect("sync failed");
-            let fd = current_task.add_file(file, FdFlags::empty()).expect("add_file failed");
-            current_task.files().close(fd).expect("close failed");
-            current_task.trigger_delayed_releaser();
-            assert_eq!(state.sync_count.load(Ordering::SeqCst), 1);
-            assert_eq!(state.clone_count.load(Ordering::SeqCst), 0);
-            assert_eq!(state.close_count.load(Ordering::SeqCst), 0);
-
-            // 2. write -> data_sync -> close also skips Clone + Close.
-            let file = file_node.open(current_task, OpenFlags::RDWR).expect("open failed");
-            file.write(current_task, &mut VecInputBuffer::new(b"world")).expect("write failed");
-            file.data_sync(current_task).expect("data_sync failed");
-            let fd = current_task.add_file(file, FdFlags::empty()).expect("add_file failed");
-            current_task.files().close(fd).expect("close failed");
-            current_task.trigger_delayed_releaser();
-            assert_eq!(state.sync_count.load(Ordering::SeqCst), 2);
-            assert_eq!(state.clone_count.load(Ordering::SeqCst), 0);
-            assert_eq!(state.close_count.load(Ordering::SeqCst), 0);
-
-            // 3. write -> sync -> write -> close still flushes the post-sync write.
-            let file = file_node.open(current_task, OpenFlags::RDWR).expect("open failed");
-            file.write(current_task, &mut VecInputBuffer::new(b"first")).expect("write failed");
-            file.sync(current_task).expect("sync failed");
-            file.write(current_task, &mut VecInputBuffer::new(b"second")).expect("write failed");
-            let fd = current_task.add_file(file, FdFlags::empty()).expect("add_file failed");
-            current_task.files().close(fd).expect("close failed");
-            current_task.trigger_delayed_releaser();
-            assert_eq!(state.sync_count.load(Ordering::SeqCst), 3);
-            assert_eq!(state.clone_count.load(Ordering::SeqCst), 1);
-            assert_eq!(state.close_count.load(Ordering::SeqCst), 1);
-
-            // 4. A failed sync must not clear dirty state, so close still flushes.
-            let file = file_node.open(current_task, OpenFlags::RDWR).expect("open failed");
-            file.write(current_task, &mut VecInputBuffer::new(b"retry")).expect("write failed");
-            *state.sync_status.lock() = Some(zx::Status::IO);
-            assert_eq!(file.sync(current_task), error!(EIO));
-            let fd = current_task.add_file(file, FdFlags::empty()).expect("add_file failed");
-            current_task.files().close(fd).expect("close failed");
-            current_task.trigger_delayed_releaser();
-            assert_eq!(state.sync_count.load(Ordering::SeqCst), 4);
-            assert_eq!(state.clone_count.load(Ordering::SeqCst), 2);
-            assert_eq!(state.close_count.load(Ordering::SeqCst), 2);
-
-            // 5. A concurrent write racing with an in-flight sync must still be flushed on close.
-            let file = file_node.open(current_task, OpenFlags::RDWR).expect("open failed");
-            file.write(current_task, &mut VecInputBuffer::new(b"before")).expect("write failed");
-
-            let sync_entered = Arc::new(Barrier::new(2));
-            let release_sync = Arc::new(Barrier::new(2));
-            let sync_done = Arc::new(Barrier::new(2));
-            {
-                let sync_entered = Arc::clone(&sync_entered);
-                let release_sync = Arc::clone(&release_sync);
-                *state.sync_hook.lock() = Some(Box::pin(async move {
-                    sync_entered.async_wait().await;
-                    release_sync.async_wait().await;
-                }));
-            }
-
-            let file_for_sync = file.clone();
-            let sync_done_for_thread = Arc::clone(&sync_done);
-            current_task.kernel().kthreads.spawner().spawn_from_request(
-                SpawnRequestBuilder::new()
-                    .with_sync_closure(move |current_task| {
-                        file_for_sync.sync(current_task).expect("sync failed");
-                        drop(file_for_sync);
-                        sync_done_for_thread.wait();
-                    })
-                    .build(),
-            );
-
-            sync_entered.async_wait().await;
-            file.write(current_task, &mut VecInputBuffer::new(b"during")).expect("write failed");
-            release_sync.async_wait().await;
-            sync_done.async_wait().await;
-
-            let fd = current_task.add_file(file, FdFlags::empty()).expect("add_file failed");
-            current_task.files().close(fd).expect("close failed");
-            current_task.trigger_delayed_releaser();
-            assert_eq!(state.sync_count.load(Ordering::SeqCst), 5);
-            assert_eq!(state.clone_count.load(Ordering::SeqCst), 3);
-            assert_eq!(state.close_count.load(Ordering::SeqCst), 3);
-        })
-        .await;
-
-        server_task.await;
     }
 
     #[::fuchsia::test]
@@ -6760,8 +6549,8 @@ mod test {
                 .lookup_child(current_task, &mut context, "file".into())
                 .expect("lookup failed");
 
-            // O_SYNC triggers remote sync on non-zero write, skips 0-byte write, and clears dirty
-            // state so close skips extra Clone + Close.
+            // O_SYNC triggers remote sync on non-zero write, skips 0-byte write, and close does
+            // not trigger extra Clone + Close.
             let file = file_node
                 .open(current_task, OpenFlags::RDWR | OpenFlags::SYNC)
                 .expect("open failed");
@@ -6776,7 +6565,7 @@ mod test {
             assert_eq!(state.clone_count.load(Ordering::SeqCst), 0);
             assert_eq!(state.close_count.load(Ordering::SeqCst), 0);
 
-            // O_DSYNC also triggers remote sync on non-zero write and clears dirty state.
+            // O_DSYNC also triggers remote sync on non-zero write without close-time Clone + Close.
             let file = file_node
                 .open(current_task, OpenFlags::RDWR | OpenFlags::DSYNC)
                 .expect("open failed");
@@ -6788,10 +6577,24 @@ mod test {
             assert_eq!(state.clone_count.load(Ordering::SeqCst), 0);
             assert_eq!(state.close_count.load(Ordering::SeqCst), 0);
 
-            // Regular write without O_SYNC / O_DSYNC does not trigger sync.
+            // Regular write without O_SYNC / O_DSYNC does not trigger sync or close-time flush.
             let file = file_node.open(current_task, OpenFlags::RDWR).expect("open failed");
             file.write(current_task, &mut VecInputBuffer::new(b"plain")).expect("write failed");
             assert_eq!(state.sync_count.load(Ordering::SeqCst), 2);
+            let fd = current_task.add_file(file, FdFlags::empty()).expect("add_file failed");
+            current_task.files().close(fd).expect("close failed");
+            current_task.trigger_delayed_releaser();
+            assert_eq!(state.clone_count.load(Ordering::SeqCst), 0);
+            assert_eq!(state.close_count.load(Ordering::SeqCst), 0);
+
+            // Explicit fsync(2) / fdatasync(2) on a plain file still trigger remote sync.
+            let file = file_node.open(current_task, OpenFlags::RDWR).expect("open failed");
+            file.write(current_task, &mut VecInputBuffer::new(b"sync")).expect("write failed");
+            assert_eq!(state.sync_count.load(Ordering::SeqCst), 2);
+            file.sync(current_task).expect("sync failed");
+            assert_eq!(state.sync_count.load(Ordering::SeqCst), 3);
+            file.data_sync(current_task).expect("data_sync failed");
+            assert_eq!(state.sync_count.load(Ordering::SeqCst), 4);
         })
         .await;
 
