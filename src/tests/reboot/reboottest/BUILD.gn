@@ -1,19 +1,6 @@
-# Copyright 2022 The Fuchsia Authors. All rights reserved.
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
-
-import("//build/bazel/bazel_host_tool.gni")
-
-if (is_host) {
-  bazel_host_tool("extract-logs") {
-    bazel_target = ":extract-logs"
-    bazel_output_path = "{{BAZEL_TARGET_OUT_DIR}}/extract-logs"
-    visibility = [
-      ":*",
-      "//src/tests/disable_syscalls:*",
-    ]
-  }
-}
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
 #
@@ -39,3 +26,19 @@ if (is_host) {
 # rerun bazel2gn.
 
 import("//build/tools/bazel2gn/bazel_migration.gni")
+
+if (is_host) {
+  go_library("reboottest") {
+    testonly = true
+    sources = [ "reboottest.go" ]
+    visibility = [
+      ":*",
+      "//src/tests/reboot:*",
+      "//src/tests/reboot/power_reboot_bringup_test:*",
+    ]
+    deps = [
+      "//tools/emulator",
+      "//tools/emulator/emulatortest",
+    ]
+  }
+}
