@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+use crate::drop_event::DropEvent;
 use crate::errors::FxfsError;
 use crate::lsm_tree::merge::Merger;
 use crate::object_handle::{ObjectHandle, ReadObjectHandle};
@@ -16,6 +17,7 @@ use crate::object_store::{
 };
 use crate::range::RangeExt;
 use anyhow::{Error, anyhow, bail, ensure};
+use event_listener::EventListener;
 use fidl_fuchsia_io as fio;
 use fsverity_merkle::{
     FsVerityDescriptor, FsVerityDescriptorRaw, FsVerityHash, FsVerityHasher, FsVerityHasherOptions,
@@ -129,7 +131,10 @@ impl FsverityStateInner {
 
 impl<S: LocalHandleOwner> DataObjectHandle<S> {
     pub fn is_verified_file(&self) -> bool {
-        matches!(*self.state.lock(), DataObjectState::Verity(_))
+        matches!(
+            *self.state.lock(),
+            DataObjectState::Verity(_) | DataObjectState::VerityUnloaded(..)
+        )
     }
 
     /// Sets `self.state` to DataObjectState::VerityStarted. Called at the top of `enable_verity`.
@@ -141,7 +146,7 @@ impl<S: LocalHandleOwner> DataObjectHandle<S> {
     /// ongoing transaction holding the object lock (such as `allocate`) will proceed to commit
     /// its mutations to disk while `enable_verity` waits for the lock, and `will_apply_mutation`
     /// will continue to update the preserved `AllocatedRanges` in case `enable_verity` fails.
-    pub fn set_fsverity_state_started(&self) -> Result<(), Error> {
+    fn set_fsverity_state_started(&self) -> Result<(), Error> {
         let mut state = self.state.lock();
         match std::mem::replace(&mut *state, DataObjectState::Standard(AllocatedRanges::empty())) {
             DataObjectState::Standard(ranges) => {
@@ -152,7 +157,7 @@ impl<S: LocalHandleOwner> DataObjectHandle<S> {
                 *state = other;
                 Err(anyhow!(FxfsError::Unavailable))
             }
-            other @ DataObjectState::Verity(_) => {
+            other @ (DataObjectState::Verity(_) | DataObjectState::VerityUnloaded(..)) => {
                 *state = other;
                 Err(anyhow!(FxfsError::AlreadyExists))
             }
@@ -164,7 +169,7 @@ impl<S: LocalHandleOwner> DataObjectHandle<S> {
     /// # Panics
     ///
     /// Panics if the prior state was not `DataObjectState::VerityStarted(_)`.
-    pub fn set_fsverity_state_pending(&self, descriptor: FsverityStateInner) {
+    fn set_fsverity_state_pending(&self, descriptor: FsverityStateInner) {
         let mut state = self.state.lock();
         let old_state =
             std::mem::replace(&mut *state, DataObjectState::Standard(AllocatedRanges::empty()));
@@ -205,15 +210,18 @@ impl<S: LocalHandleOwner> DataObjectHandle<S> {
         }
     }
 
-    /// Sets `self.state` directly to Verity without going through the entire state machine.
-    /// Used to set `self.state` on open of a verified file. The merkle tree data is
-    /// verified against the root digest here, and will return an error if the tree is not correct.
+    /// Reads the on-disk fs-verity Merkle tree for `descriptor` and validates it against the root
+    /// digest.
     ///
-    /// # Panics
-    ///
-    /// Panics if the prior state was not `DataObjectState::Standard(_)`.
-    pub async fn set_fsverity_state_some(&self, descriptor: FsverityMetadata) -> Result<(), Error> {
-        let (metadata, hasher) = match &descriptor {
+    /// Returns:
+    /// - `Ok(FsverityStateInner)` if the Merkle tree was read and verified.
+    /// - `Err(_)` on I/O, missing encryption key (`FxfsError::NoKey`), inconsistency, or Merkle
+    ///   tree integrity errors (`FxfsError::IntegrityError`).
+    async fn load_fsverity_state(
+        &self,
+        descriptor: &FsverityMetadata,
+    ) -> Result<FsverityStateInner, Error> {
+        let (metadata, hasher) = match descriptor {
             FsverityMetadata::Internal(root_digest, salt) => {
                 let merkle_tree = self
                     .read_attr(AttributeId::FSVERITY_MERKLE)
@@ -223,7 +231,7 @@ impl<S: LocalHandleOwner> DataObjectHandle<S> {
                     root_digest: root_digest.clone(),
                     salt: salt.clone(),
                     merkle_tree,
-                    metadata: descriptor,
+                    metadata: descriptor.clone(),
                 };
                 let hasher = metadata.get_hasher_for_block_size(self.block_size());
                 (metadata, hasher)
@@ -241,7 +249,7 @@ impl<S: LocalHandleOwner> DataObjectHandle<S> {
                     .await?;
                 ensure!(expected_length == read, FxfsError::Inconsistent);
                 let data = buffer.as_ptr_slice().subslice(0..expected_length);
-                FsverityStateInner::from_ptr_slice(data, self.block_size(), descriptor)?
+                FsverityStateInner::from_ptr_slice(data, self.block_size(), descriptor.clone())?
             }
         };
         // Validate the merkle tree data against the root before applying it.
@@ -273,12 +281,73 @@ impl<S: LocalHandleOwner> DataObjectHandle<S> {
         };
 
         ensure!(root_hash == tree.root(), FxfsError::IntegrityError);
+        Ok(metadata)
+    }
 
+    /// Transitions a newly opened handle from `DataObjectState::Standard` to
+    /// `DataObjectState::VerityUnloaded`, deferring Merkle tree loading and validation until the
+    /// first data read or `get_descriptor` call so metadata and unlink operations (including on
+    /// locked fscrypt files) do not perform Merkle I/O or require the encryption key.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the prior state was not `DataObjectState::Standard(_)`.
+    pub(crate) fn set_fsverity_state_some(&self, descriptor: FsverityMetadata) {
         let mut state = self.state.lock();
         assert!(matches!(*state, DataObjectState::Standard(_)));
-        *state = DataObjectState::Verity(Box::new(metadata));
+        *state = DataObjectState::VerityUnloaded(Box::new(descriptor), None);
+    }
 
-        Ok(())
+    /// Loads and validates the fs-verity Merkle tree if this handle is in
+    /// `DataObjectState::VerityUnloaded`. Concurrent callers wait on the `Option<DropEvent>` while
+    /// a load is in flight rather than duplicating it; if the loading task fails or is cancelled,
+    /// the event is cleared and waiting callers are woken.
+    pub async fn ensure_fsverity_loaded(&self) -> Result<(), Error> {
+        enum Action {
+            Load(Box<FsverityMetadata>),
+            Wait(EventListener),
+        }
+        loop {
+            let action = {
+                let mut state = self.state.lock();
+                match &mut *state {
+                    DataObjectState::VerityUnloaded(descriptor, loading @ None) => {
+                        *loading = Some(DropEvent::new());
+                        Action::Load(descriptor.clone())
+                    }
+                    DataObjectState::VerityUnloaded(_, Some(event)) => Action::Wait(event.listen()),
+                    _ => return Ok(()),
+                }
+            };
+            match action {
+                Action::Wait(listener) => listener.await,
+                Action::Load(descriptor) => {
+                    let guard = scopeguard::guard((), |()| {
+                        let old_event = {
+                            let mut state = self.state.lock();
+                            match &mut *state {
+                                DataObjectState::VerityUnloaded(_, loading) => loading.take(),
+                                _ => None,
+                            }
+                        };
+                        drop(old_event);
+                    });
+                    let metadata = Box::pin(self.load_fsverity_state(&descriptor)).await?;
+                    let old = {
+                        let mut state = self.state.lock();
+                        let old = std::mem::replace(
+                            &mut *state,
+                            DataObjectState::Verity(Box::new(metadata)),
+                        );
+                        debug_assert!(matches!(old, DataObjectState::VerityUnloaded(_, Some(_))));
+                        old
+                    };
+                    scopeguard::ScopeGuard::into_inner(guard);
+                    drop(old);
+                    return Ok(());
+                }
+            }
+        }
     }
 
     /// Verifies contents of `buffer` against the corresponding hashes in the stored merkle tree.
@@ -288,7 +357,11 @@ impl<S: LocalHandleOwner> DataObjectHandle<S> {
     /// # Panics
     ///
     /// Panics if `offset` is not block-aligned.
-    pub fn verify_data(&self, mut offset: usize, buffer: PtrByteSlice<'_>) -> Result<(), Error> {
+    pub(super) fn verify_data(
+        &self,
+        mut offset: usize,
+        buffer: PtrByteSlice<'_>,
+    ) -> Result<(), Error> {
         let block_size = self.block_size();
         assert!(block_size.is_aligned(offset as u64));
         let state = self.state.lock();
@@ -298,6 +371,9 @@ impl<S: LocalHandleOwner> DataObjectHandle<S> {
             }
             DataObjectState::VerityStarted(_) | DataObjectState::VerityPending(..) => {
                 Err(anyhow!("Enable verity has not yet completed, state: {state:?}"))
+            }
+            DataObjectState::VerityUnloaded(..) => {
+                unreachable!("ensure_fsverity_loaded must be called before verify_data")
             }
             DataObjectState::Verity(metadata) => {
                 let hasher = metadata.get_hasher_for_block_size(block_size);
@@ -322,10 +398,13 @@ impl<S: LocalHandleOwner> DataObjectHandle<S> {
         }
     }
 
-    /// The cached value for `self.fsverity_state` is set either in `open_object` or on
-    /// `enable_verity`. If set, translates `self.fsverity_state.descriptor` into an
-    /// fio::VerificationOptions instance and a root hash. Otherwise, returns None.
-    pub fn get_descriptor(&self) -> Option<(fio::VerificationOptions, Vec<u8>)> {
+    /// Returns the fs-verity verification options and root hash for this file, or `Ok(None)` if
+    /// fs-verity is not enabled. If the handle is in `DataObjectState::VerityUnloaded`, lazily
+    /// loads and validates the Merkle tree first.
+    pub async fn get_descriptor(
+        &self,
+    ) -> Result<Option<(fio::VerificationOptions, Vec<u8>)>, Error> {
+        self.ensure_fsverity_loaded().await?;
         let state = self.state.lock();
         match &*state {
             DataObjectState::Verity(metadata) => {
@@ -347,9 +426,12 @@ impl<S: LocalHandleOwner> DataObjectHandle<S> {
                         root_hash.clone(),
                     ),
                 };
-                Some((options, root_hash))
+                Ok(Some((options, root_hash)))
             }
-            _ => None,
+            DataObjectState::VerityUnloaded(..) => {
+                unreachable!("ensure_fsverity_loaded must be called before get_descriptor")
+            }
+            _ => Ok(None),
         }
     }
 
@@ -539,17 +621,17 @@ impl<S: LocalHandleOwner> DataObjectHandle<S> {
         // such as `FxVolume::open_file_by_id` may already hold as a non-reentrant read lock).
         let metadata_size = {
             let state = self.state.lock();
-            match &*state {
-                DataObjectState::Verity(inner) => match &inner.metadata {
-                    FsverityMetadata::F2fs(range)
-                        if range.start == 0
-                            && range.end > 0
-                            && block_size.is_aligned(range.end) =>
-                    {
-                        range.end
-                    }
-                    _ => return Ok(None),
-                },
+            let metadata = match &*state {
+                DataObjectState::Verity(inner) => &inner.metadata,
+                DataObjectState::VerityUnloaded(metadata, _) => metadata.as_ref(),
+                _ => return Ok(None),
+            };
+            match metadata {
+                FsverityMetadata::F2fs(range)
+                    if range.start == 0 && range.end > 0 && block_size.is_aligned(range.end) =>
+                {
+                    range.end
+                }
                 _ => return Ok(None),
             }
         };
@@ -706,6 +788,7 @@ impl<S: LocalHandleOwner> DataObjectHandle<S> {
 
 #[cfg(test)]
 mod tests {
+    use crate::errors::FxfsError;
     use crate::filesystem::{FxFilesystem, FxFilesystemBuilder, OpenFxFilesystem};
     use crate::fsck::fsck;
     use crate::hooks::Hooks;
@@ -1077,7 +1160,7 @@ mod tests {
             })
             .await
             .expect("set verified file metadata failed");
-        let (verity_info, root_hash) = object.get_descriptor().unwrap();
+        let (verity_info, root_hash) = object.get_descriptor().await.unwrap().unwrap();
 
         let mut transaction = fs
             .root_store()
@@ -1211,12 +1294,20 @@ mod tests {
             object_id
         }; // Close object.
 
-        // Reopening the object should complain about the corrupted merkle tree.
-        assert!(
+        // Reopening succeeds (Merkle tree loading is deferred), and reading data or descriptor
+        // fails closed with `IntegrityError`.
+        let handle =
             ObjectStore::open_object(&fs.root_store(), object_id, HandleOptions::default())
                 .await
-                .is_err()
-        );
+                .expect("open_object failed");
+        assert!(handle.is_verified_file());
+        let mut buf = handle.allocate_buffer(fs.block_size().get() as usize).await;
+        let err = handle.read_aligned(0, buf.as_mut()).await.expect_err("read_aligned must fail");
+        assert!(FxfsError::IntegrityError.matches(&err), "unexpected read error: {err:?}");
+        let err = handle.get_descriptor().await.expect_err("get_descriptor must fail");
+        assert!(FxfsError::IntegrityError.matches(&err), "unexpected descriptor error: {err:?}");
+        drop(buf);
+        drop(handle);
         fs.close().await.expect("Close failed");
     }
 
@@ -1425,7 +1516,7 @@ mod tests {
         assert_eq!(info.size, 3 * block_size + 100);
         assert_eq!(info.metadata_size, 2 * block_size);
         assert!(info.raw_key.is_none());
-        let (verity_opts, root_hash) = reopened.get_descriptor().unwrap();
+        let (verity_opts, root_hash) = reopened.get_descriptor().await.unwrap().unwrap();
 
         let logical_ranges: Vec<_> =
             info.data_extents.iter().map(|ext| ext.logical_range()).collect();
@@ -1602,6 +1693,332 @@ mod tests {
             assert!(reopened_internal.fsverity_driver_info().await.unwrap().is_none());
         }
 
+        fs.close().await.expect("Close failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_open_locked_fscrypt_verity_file() {
+        let fs: OpenFxFilesystem = test_filesystem().await;
+        let crypt = Arc::new(new_insecure_crypt());
+        let store = root_volume(fs.clone())
+            .await
+            .expect("root_volume failed")
+            .new_volume(
+                "enc_locked_verity",
+                NewChildStoreOptions {
+                    options: StoreOptions { crypt: Some(crypt.clone()), ..StoreOptions::default() },
+                    ..NewChildStoreOptions::default()
+                },
+            )
+            .await
+            .expect("new_volume failed");
+
+        const USER_WRAPPING_KEY_ID: [u8; 16] = [7; 16];
+        crypt.add_wrapping_key(USER_WRAPPING_KEY_ID, [0x42; 32].into()).expect("add key failed");
+
+        let block_size = fs.block_size().get() as usize;
+        let payload: Vec<u8> = (0..(2 * block_size + 100)).map(|i| (i % 251) as u8).collect();
+        let verity_options = fio::VerificationOptions {
+            hash_algorithm: Some(fio::HashAlgorithm::Sha256),
+            salt: Some(vec![1, 2, 3, 4]),
+            ..Default::default()
+        };
+
+        let (object_id, expected_descriptor) = {
+            let mut transaction = store
+                .new_transaction(lock_keys![], Options::default())
+                .await
+                .expect("new_transaction failed");
+            let object = ObjectStore::create_object(
+                &store,
+                &mut transaction,
+                HandleOptions::default(),
+                Some(USER_WRAPPING_KEY_ID.into()),
+            )
+            .await
+            .expect("create_object failed");
+            transaction.commit().await.unwrap();
+
+            let mut buf = object.allocate_buffer(payload.len()).await;
+            buf.copy_from_slice(&payload);
+            object.write_or_append(Some(0), buf.as_ref()).await.expect("write failed");
+            object.enable_verity(verity_options.clone()).await.expect("enable_verity failed");
+            let expected_descriptor = object.get_descriptor().await.unwrap().unwrap();
+            (object.object_id(), expected_descriptor)
+        };
+
+        // Evict the user wrapping key and clear Fxfs's key manager cache so lazy loading will see
+        // `FxfsError::NoKey` when trying to decrypt `AttributeId::FSVERITY_MERKLE`.
+        crypt.forget_wrapping_key(&USER_WRAPPING_KEY_ID).expect("forget key failed");
+        store.key_manager().clear();
+
+        let locked_handle = ObjectStore::open_object(&store, object_id, HandleOptions::default())
+            .await
+            .expect("open_object on locked fscrypt verity file must succeed");
+        let locked_handle_for_descriptor =
+            ObjectStore::open_object(&store, object_id, HandleOptions::default())
+                .await
+                .expect("second open_object on locked fscrypt verity file must succeed");
+
+        assert!(locked_handle.is_verified_file());
+        assert_eq!(locked_handle.get_size(), payload.len() as u64);
+        assert_eq!(
+            locked_handle.get_properties().await.expect("get_properties").data_attribute_size,
+            payload.len() as u64
+        );
+
+        let err = locked_handle.allocate(0..block_size as u64).await.expect_err("allocate");
+        assert!(FxfsError::AccessDenied.matches(&err), "unexpected allocate error: {err:?}");
+        let err = locked_handle.truncate(0).await.expect_err("truncate");
+        assert!(FxfsError::AccessDenied.matches(&err), "unexpected truncate error: {err:?}");
+        let err = locked_handle.enable_verity(verity_options).await.expect_err("enable_verity");
+        assert!(FxfsError::AlreadyExists.matches(&err), "unexpected enable_verity error: {err:?}");
+
+        let mut aligned_buf = locked_handle.allocate_buffer(3 * block_size).await;
+        let err = locked_handle.read_aligned(0, aligned_buf.as_mut()).await.expect_err("read");
+        assert!(FxfsError::NoKey.matches(&err), "unexpected read_aligned error: {err:?}");
+        let err = locked_handle.read_bytes(0..payload.len() as u64).await.expect_err("read_bytes");
+        assert!(FxfsError::NoKey.matches(&err), "unexpected read_bytes error: {err:?}");
+        let err = locked_handle.get_descriptor().await.expect_err("get_descriptor");
+        assert!(FxfsError::NoKey.matches(&err), "unexpected get_descriptor error: {err:?}");
+        let err = locked_handle.fsverity_driver_info().await.expect_err("fsverity_driver_info");
+        assert!(FxfsError::NoKey.matches(&err), "unexpected fsverity_driver_info error: {err:?}");
+
+        // Unlock without reopening either handle: `fsverity_driver_info`, `read_aligned`,
+        // `read_bytes`, and `get_descriptor` should all lazily recover and validate verity state.
+        crypt.add_wrapping_key(USER_WRAPPING_KEY_ID, [0x42; 32].into()).expect("re-add key failed");
+
+        assert!(locked_handle.fsverity_driver_info().await.expect("driver info").is_some());
+        let read = locked_handle
+            .read_aligned(0, aligned_buf.as_mut())
+            .await
+            .expect("read_aligned after unlock failed");
+        assert_eq!(read, payload.len());
+        let mut actual = vec![0u8; payload.len()];
+        aligned_buf.subslice(0..payload.len()).copy_to_slice(&mut actual);
+        assert_eq!(actual, payload);
+        assert_eq!(
+            &*locked_handle.read_bytes(0..payload.len() as u64).await.expect("read_bytes"),
+            payload.as_slice()
+        );
+        assert_eq!(
+            locked_handle.get_descriptor().await.expect("get_descriptor").unwrap(),
+            expected_descriptor
+        );
+
+        assert_eq!(
+            locked_handle_for_descriptor
+                .get_descriptor()
+                .await
+                .expect("get_descriptor transitions VerityUnloaded")
+                .unwrap(),
+            expected_descriptor
+        );
+        assert_eq!(
+            &*locked_handle_for_descriptor
+                .read_bytes(0..payload.len() as u64)
+                .await
+                .expect("read_bytes after get_descriptor"),
+            payload.as_slice()
+        );
+
+        drop(aligned_buf);
+        drop(locked_handle);
+        drop(locked_handle_for_descriptor);
+        fsck(fs.clone()).await.expect("fsck failed");
+
+        // Corrupt the stored Merkle tree while unlocked, then verify that opening while locked
+        // succeeds and lazy loading after unlock fails closed with `IntegrityError`.
+        {
+            let unlocked = ObjectStore::open_object(&store, object_id, HandleOptions::default())
+                .await
+                .expect("open_object unlocked failed");
+            let mut merkle = unlocked
+                .read_attr(AttributeId::FSVERITY_MERKLE)
+                .await
+                .unwrap()
+                .expect("merkle attr missing");
+            merkle[0] = merkle[0].wrapping_add(1);
+            let mut transaction = unlocked.new_transaction().await.expect("new_transaction failed");
+            let mut buf = unlocked.allocate_buffer(merkle.len()).await;
+            buf.copy_from_slice(&merkle);
+            unlocked
+                .multi_write(
+                    &mut transaction,
+                    AttributeId::FSVERITY_MERKLE,
+                    &[0..merkle.len() as u64],
+                    buf.as_mut(),
+                )
+                .await
+                .expect("corrupt multi_write failed");
+            transaction.commit().await.expect("commit failed");
+        }
+        crypt.forget_wrapping_key(&USER_WRAPPING_KEY_ID).expect("forget key failed");
+        store.key_manager().clear();
+
+        let locked_corrupt = ObjectStore::open_object(&store, object_id, HandleOptions::default())
+            .await
+            .expect("open_object while locked must still succeed");
+        crypt.add_wrapping_key(USER_WRAPPING_KEY_ID, [0x42; 32].into()).expect("re-add key failed");
+
+        let mut corrupt_buf = locked_corrupt.allocate_buffer(3 * block_size).await;
+        let err = locked_corrupt
+            .read_aligned(0, corrupt_buf.as_mut())
+            .await
+            .expect_err("corrupt merkle read_aligned must fail");
+        assert!(FxfsError::IntegrityError.matches(&err), "unexpected read error: {err:?}");
+        let err = locked_corrupt
+            .get_descriptor()
+            .await
+            .expect_err("corrupt merkle get_descriptor must fail");
+        assert!(FxfsError::IntegrityError.matches(&err), "unexpected descriptor error: {err:?}");
+
+        drop(corrupt_buf);
+        drop(locked_corrupt);
+        fs.close().await.expect("Close failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_deferred_fsverity_load_coalescing_and_cancellation() {
+        let fs: OpenFxFilesystem = test_filesystem().await;
+        let crypt = Arc::new(new_insecure_crypt());
+        let store = root_volume(fs.clone())
+            .await
+            .expect("root_volume failed")
+            .new_volume(
+                "enc_coalesce_verity",
+                NewChildStoreOptions {
+                    options: StoreOptions { crypt: Some(crypt.clone()), ..StoreOptions::default() },
+                    ..NewChildStoreOptions::default()
+                },
+            )
+            .await
+            .expect("new_volume failed");
+
+        const USER_WRAPPING_KEY_ID: [u8; 16] = [9; 16];
+        crypt.add_wrapping_key(USER_WRAPPING_KEY_ID, [0x24; 32].into()).expect("add key failed");
+
+        let block_size = fs.block_size().get() as usize;
+        let payload: Vec<u8> = (0..(2 * block_size + 100)).map(|i| (i % 251) as u8).collect();
+        let verity_options = fio::VerificationOptions {
+            hash_algorithm: Some(fio::HashAlgorithm::Sha256),
+            salt: Some(vec![5, 6, 7, 8]),
+            ..Default::default()
+        };
+
+        let (object_id, expected_descriptor) = {
+            let mut transaction = store
+                .new_transaction(lock_keys![], Options::default())
+                .await
+                .expect("new_transaction failed");
+            let object = ObjectStore::create_object(
+                &store,
+                &mut transaction,
+                HandleOptions::default(),
+                Some(USER_WRAPPING_KEY_ID.into()),
+            )
+            .await
+            .expect("create_object failed");
+            transaction.commit().await.unwrap();
+
+            let mut buf = object.allocate_buffer(payload.len()).await;
+            buf.copy_from_slice(&payload);
+            object.write_or_append(Some(0), buf.as_ref()).await.expect("write failed");
+            object.enable_verity(verity_options.clone()).await.expect("enable_verity failed");
+            let expected_descriptor = object.get_descriptor().await.unwrap().unwrap();
+            (object.object_id(), expected_descriptor)
+        };
+
+        crypt.forget_wrapping_key(&USER_WRAPPING_KEY_ID).expect("forget key failed");
+        store.key_manager().clear();
+
+        let handle1 = ObjectStore::open_object(&store, object_id, HandleOptions::default())
+            .await
+            .expect("open_object handle1 while locked must succeed");
+        let handle2 = ObjectStore::open_object(&store, object_id, HandleOptions::default())
+            .await
+            .expect("open_object handle2 while locked must succeed");
+        crypt.add_wrapping_key(USER_WRAPPING_KEY_ID, [0x24; 32].into()).expect("re-add key failed");
+
+        // 1. Concurrent callers coalesce on `VerityUnloaded`'s `DropEvent` while loading.
+        {
+            let merkle_lock = fs
+                .lock_manager()
+                .write_lock(lock_keys![LockKey::object_attribute(
+                    store.store_object_id(),
+                    object_id,
+                    AttributeId::FSVERITY_MERKLE,
+                )])
+                .await;
+            let mut fut1 = std::pin::pin!(handle1.get_descriptor());
+            assert!(futures::poll!(fut1.as_mut()).is_pending());
+            let mut fut2 = std::pin::pin!(handle1.read_bytes(0..payload.len() as u64));
+            assert!(futures::poll!(fut2.as_mut()).is_pending());
+
+            assert!(matches!(
+                &*handle1.state.lock(),
+                super::DataObjectState::VerityUnloaded(_, Some(event))
+                    if event.total_listeners() == 1
+            ));
+            assert!(handle1.is_verified_file());
+            assert!(handle1.fsverity_driver_info().await.expect("driver info").is_some());
+            let err = handle1
+                .enable_verity(verity_options.clone())
+                .await
+                .expect_err("enable_verity while loading verity must fail");
+            assert!(FxfsError::AlreadyExists.matches(&err), "unexpected error: {err:?}");
+
+            drop(merkle_lock);
+            let (desc_res, data_res) = futures::join!(fut1, fut2);
+            assert_eq!(desc_res.expect("fut1 failed").unwrap(), expected_descriptor);
+            assert_eq!(&*data_res.expect("fut2 failed"), payload.as_slice());
+            assert!(matches!(*handle1.state.lock(), super::DataObjectState::Verity(_)));
+        }
+
+        // 2. Cancelling the in-flight loader clears the `DropEvent` and wakes waiters so a
+        //    waiting caller takes over loading cleanly.
+        {
+            let merkle_lock = fs
+                .lock_manager()
+                .write_lock(lock_keys![LockKey::object_attribute(
+                    store.store_object_id(),
+                    object_id,
+                    AttributeId::FSVERITY_MERKLE,
+                )])
+                .await;
+            let mut fut1 = Box::pin(handle2.get_descriptor());
+            assert!(futures::poll!(fut1.as_mut()).is_pending());
+            let mut fut2 = std::pin::pin!(handle2.get_descriptor());
+            assert!(futures::poll!(fut2.as_mut()).is_pending());
+            assert!(matches!(
+                &*handle2.state.lock(),
+                super::DataObjectState::VerityUnloaded(_, Some(event))
+                    if event.total_listeners() == 1
+            ));
+
+            drop(fut1);
+            assert!(matches!(
+                *handle2.state.lock(),
+                super::DataObjectState::VerityUnloaded(_, None)
+            ));
+
+            assert!(futures::poll!(fut2.as_mut()).is_pending());
+            assert!(matches!(
+                *handle2.state.lock(),
+                super::DataObjectState::VerityUnloaded(_, Some(_))
+            ));
+
+            drop(merkle_lock);
+            assert_eq!(
+                fut2.await.expect("waiter should succeed after takeover").unwrap(),
+                expected_descriptor
+            );
+            assert!(matches!(*handle2.state.lock(), super::DataObjectState::Verity(_)));
+        }
+
+        drop(handle1);
+        drop(handle2);
+        fsck(fs.clone()).await.expect("fsck failed");
         fs.close().await.expect("Close failed");
     }
 }

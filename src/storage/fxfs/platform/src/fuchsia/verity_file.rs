@@ -112,7 +112,7 @@ pub(crate) async fn get_or_load_verity_descriptor<O: LocalHandleOwner>(
     let data_handle =
         ObjectStore::open_object(handle.owner(), handle.object_id(), HandleOptions::default())
             .await?;
-    let Some((options, root_hash)) = data_handle.get_descriptor() else {
+    let Some((options, root_hash)) = data_handle.get_descriptor().await? else {
         return Ok(None);
     };
     let _ = cache.set(Box::new((options.clone(), root_hash.clone().into_boxed_slice())));

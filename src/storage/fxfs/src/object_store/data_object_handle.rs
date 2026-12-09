@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+use crate::drop_event::DropEvent;
 use crate::errors::FxfsError;
 use crate::log::*;
 use crate::lsm_tree::Query;
@@ -12,7 +13,7 @@ use crate::object_handle::{
 use crate::object_store::extent_record::{ExtentMode, ExtentValue};
 use crate::object_store::object_manager::ObjectManager;
 use crate::object_store::object_record::{
-    AttributeKey, ObjectItem, ObjectKey, ObjectKeyData, ObjectValue, Timestamp,
+    AttributeKey, FsverityMetadata, ObjectItem, ObjectKey, ObjectKeyData, ObjectValue, Timestamp,
 };
 use crate::object_store::store_object_handle::{MaybeChecksums, NeedsTrim};
 use crate::object_store::transaction::{
@@ -100,12 +101,31 @@ impl FileExtent {
     }
 }
 
+/// Tracks the fs-verity lifecycle of a [`DataObjectHandle`]:
+///
+/// - Newly constructed handles start in `Standard`.
+/// - `enable_verity` transitions `Standard` -> `VerityStarted` -> `VerityPending` -> `Verity`
+///   (reverting to `Standard` if aborted or cancelled before commit).
+/// - Opening an already-verified file via `ObjectStore::open_object` calls
+///   `set_fsverity_state_some`, which unconditionally transitions `Standard` -> `VerityUnloaded`
+///   without performing I/O.
+/// - `VerityUnloaded` transitions to `Verity` on the first data read or `get_descriptor` call
+///   (via `ensure_fsverity_loaded`), coalescing concurrent callers on its `Option<DropEvent>`
+///   while a load is in flight (failing with [`FxfsError::NoKey`] if the encryption key is
+///   unavailable, or [`FxfsError::IntegrityError`] if the Merkle tree is corrupt).
 #[derive(Debug)]
 pub enum DataObjectState {
     Standard(AllocatedRanges),
     VerityStarted(AllocatedRanges),
     VerityPending(AllocatedRanges, Box<FsverityStateInner>),
     Verity(Box<FsverityStateInner>),
+    /// Initial state of an existing verified file when opened; Merkle tree loading and validation
+    /// are deferred until the first data read or `get_descriptor` call, and will fail with
+    /// [`FxfsError::NoKey`] if the key is unavailable or [`FxfsError::IntegrityError`] if corrupt.
+    ///
+    /// While a load is in flight, the `Option<DropEvent>` is `Some` and concurrent callers wait on
+    /// it instead of duplicating the load.
+    VerityUnloaded(Box<FsverityMetadata>, Option<DropEvent>),
 }
 
 #[derive(Debug, Default)]
@@ -1664,6 +1684,9 @@ impl<S: LocalHandleOwner> DataObjectHandle<S> {
         if range.is_empty() {
             return Ok(Box::default());
         }
+        // Load deferred fs-verity metadata before locking `AttributeId::DATA` so
+        // `AttributeId::FSVERITY_MERKLE` is never locked while holding the data attribute lock.
+        self.ensure_fsverity_loaded().await?;
         let fs = self.store().filesystem();
         let guard = fs
             .lock_manager()
@@ -1781,13 +1804,14 @@ impl<S: LocalHandleOwner> DataObjectHandle<S> {
     }
 
     /// Like [`Self::read_aligned`], but decrypts using the explicitly provided `cipher` instead of
-    /// looking up keys in `KeyManager`.
+    /// looking up keys in `KeyManager`. Verified files are not supported.
     pub async fn read_aligned_with_cipher(
         &self,
         offset: u64,
         buf: MutableBufferRef<'_>,
         cipher: &dyn Cipher,
     ) -> Result<usize, Error> {
+        ensure!(!self.is_verified_file(), FxfsError::NotSupported);
         self.read_aligned_with_optional_cipher(offset, buf, Some(cipher)).await
     }
 
@@ -1800,6 +1824,7 @@ impl<S: LocalHandleOwner> DataObjectHandle<S> {
         let block_size = self.block_size();
         ensure!(block_size.is_aligned(offset), FxfsError::InvalidArgs);
         ensure!(block_size.is_aligned(buf.len() as u64), FxfsError::InvalidArgs);
+        self.ensure_fsverity_loaded().await?;
         let fs = self.store().filesystem();
         let guard = fs
             .lock_manager()

@@ -719,6 +719,9 @@ impl<O: PagerOwner> PagedObjectHandle<O> {
     }
 
     pub async fn read_uncached(&self, range: std::ops::Range<u64>) -> Result<Buffer<'_>, Error> {
+        // Load fs-verity metadata before allocating the transfer buffer so concurrent page-ins
+        // cannot hold buffers while `load_fsverity_state` blocks allocating a Merkle buffer.
+        self.handle.ensure_fsverity_loaded().await?;
         let mut buffer = self.handle.allocate_buffer((range.end - range.start) as usize).await;
         let read = self.handle.read_aligned(range.start, buffer.as_mut()).await?;
         buffer.subslice_mut(read..).fill(0);
