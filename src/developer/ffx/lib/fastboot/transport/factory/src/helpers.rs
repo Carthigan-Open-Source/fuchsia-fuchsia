@@ -11,7 +11,7 @@ use fastboot::reply::Reply;
 use fastboot::{FastbootContext, send};
 use ffx_config::EnvironmentContext;
 use ffx_fastboot_interface::interface_factory::InterfaceFactoryError;
-use fuchsia_async::TimeoutExt;
+use fuchsia_async::{TimeoutExt, Timer};
 use futures::io::{AsyncRead, AsyncWrite};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -76,6 +76,12 @@ pub(crate) fn query_for_target_name(target_name: &str) -> discovery::query::Targ
     }
 }
 
+/// Returns true if `target_name` identifies a specific target (nodename or serial ID) rather
+/// than falling back to `TargetInfoQuery::First`.
+pub fn has_specific_target_query(target_name: &str) -> bool {
+    !matches!(query_for_target_name(target_name), discovery::query::TargetInfoQuery::First)
+}
+
 pub(crate) async fn rediscover_helper<F, U>(
     context: &EnvironmentContext,
     fastboot_file_path: &Option<PathBuf>,
@@ -117,6 +123,32 @@ where
     Ok(())
 }
 
+/// Waits `wait_duration` and optionally runs `rediscover` if another open attempt remains
+/// (`next_try <= max` or `open_retries` is `None`).
+///
+/// Skipping rediscovery after the final attempt avoids extra delay and preserves the failed
+/// address reported in `InterfaceFactoryError::ConnectionError`. Callers pass
+/// `should_rediscover = false` on connect errors when `target_name` lacks a stable nodename or
+/// serial ID so discovery cannot redirect to an unrelated fastboot target.
+pub async fn wait_and_rediscover<F, Fut>(
+    next_try: u64,
+    open_retries: Option<u64>,
+    wait_duration: Duration,
+    should_rediscover: bool,
+    rediscover: F,
+) where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<(), InterfaceFactoryError>>,
+{
+    if open_retries.is_none_or(|max| next_try <= max) {
+        Timer::new(wait_duration).await;
+        if should_rediscover {
+            // A remote fastboot proxy can close and rebind to a new ephemeral port after a reboot.
+            let _ = rediscover().await;
+        }
+    }
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
@@ -146,5 +178,57 @@ mod test {
             TargetInfoQuery::NodenameOrId(name) => assert_eq!(name, "fuchsia-5254-0063-5e7a"),
             other => panic!("Expected NodenameOrId, got {other:?}"),
         }
+    }
+
+    #[fuchsia::test]
+    fn test_has_specific_target_query() {
+        assert!(!has_specific_target_query(""));
+        assert!(!has_specific_target_query("id:"));
+        assert!(!has_specific_target_query("serial:"));
+        assert!(!has_specific_target_query("127.0.0.1:53027"));
+        assert!(!has_specific_target_query("[::1]:5554"));
+        assert!(has_specific_target_query("id:serial123"));
+        assert!(has_specific_target_query("serial:serial456"));
+        assert!(has_specific_target_query("fuchsia-5254-0063-5e7a"));
+    }
+
+    #[fuchsia::test]
+    async fn test_wait_and_rediscover_runs_when_retries_remain() {
+        let mut calls = 0;
+        wait_and_rediscover(2, Some(2), Duration::ZERO, true, || {
+            calls += 1;
+            async { Ok(()) }
+        })
+        .await;
+        assert_eq!(calls, 1);
+
+        wait_and_rediscover(99, None, Duration::ZERO, true, || {
+            calls += 1;
+            async { Ok(()) }
+        })
+        .await;
+        assert_eq!(calls, 2);
+
+        wait_and_rediscover(2, Some(2), Duration::ZERO, false, || {
+            calls += 1;
+            async { Ok(()) }
+        })
+        .await;
+        assert_eq!(calls, 2);
+    }
+
+    #[fuchsia::test]
+    async fn test_wait_and_rediscover_skips_after_last_attempt() {
+        let mut calls = 0;
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            wait_and_rediscover(2, Some(1), Duration::from_secs(60), true, || {
+                calls += 1;
+                async { Ok(()) }
+            }),
+        )
+        .await
+        .expect("must not sleep after the last allowed attempt");
+        assert_eq!(calls, 0);
     }
 }
