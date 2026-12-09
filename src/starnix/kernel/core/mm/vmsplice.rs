@@ -8,6 +8,7 @@ use crate::mm::private_anonymous_memory_manager::PrivateAnonymousMemoryManager;
 use crate::vfs::buffers::{InputBuffer, MessageData, OutputBuffer};
 use crate::vfs::with_iovec_segments;
 
+use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 use starnix_sync::{InflightVmsplicedPayloadsLock, LockDepMutex, VmspliceSegmentsLock};
 use starnix_uapi::errors::Errno;
@@ -16,6 +17,7 @@ use starnix_uapi::user_address::UserAddress;
 use starnix_uapi::{errno, error};
 use std::mem::MaybeUninit;
 use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
 /// A single segment of a `VmsplicePayload`.
@@ -85,15 +87,35 @@ impl VmsplicePayloadSegment {
 ///
 /// When a `VmsplicePayload` contains segments with `should_snapshot_on_unmap`
 /// set, it is registered in its associated memory manager's
-/// [`InflightVmsplicedPayloads`]. Entries are removed once dropped or once all
-/// segments have been snapshotted by `handle_unmapping`.
+/// [`InflightVmsplicedPayloads`]. Entries are removed on drop or once all
+/// segments have been snapshotted.
 #[derive(Debug, Default)]
 pub struct VmsplicePayload {
     /// Weak reference to the owning address space's tracker. Kept separate from
     /// `MemoryManager` so upgrading under `PipeLock` cannot drop a `MemoryManager`
     /// (whose teardown can acquire locks or block on AIO workers).
     inflight_payloads: Weak<InflightVmsplicedPayloads>,
+    /// Tracks whether this payload is still registered in `inflight_payloads` so
+    /// already-snapshotted and non-private payloads skip `InflightVmsplicedPayloadsLock`
+    /// on `Drop` and reads.
+    registered: AtomicBool,
     segments: LockDepMutex<SmallVec<[VmsplicePayloadSegment; 1]>, VmspliceSegmentsLock>,
+}
+
+/// Acquires `InflightVmsplicedPayloadsLock` when deregistering a still-registered payload.
+///
+/// The last `Arc<VmsplicePayload>` must not be dropped while holding
+/// `InflightVmsplicedPayloadsLock` of any `MemoryManager` (all instances share the same
+/// lock level) or any lock ordered after it.
+impl Drop for VmsplicePayload {
+    fn drop(&mut self) {
+        let Some(inflight) = self.upgrade_inflight() else {
+            return;
+        };
+        let mut payloads = inflight.payloads.lock();
+        payloads.remove(&(self as *const Self as usize));
+        InflightVmsplicedPayloads::shrink_if_idle(&mut payloads);
+    }
 }
 
 impl VmsplicePayload {
@@ -118,17 +140,26 @@ impl VmsplicePayload {
     fn new_with_locked_payloads(
         inflight_payloads: Weak<InflightVmsplicedPayloads>,
         segments: SmallVec<[VmsplicePayloadSegment; 1]>,
-        payloads: Option<&mut Vec<Weak<Self>>>,
+        payloads: Option<&mut FxHashMap<usize, Weak<Self>>>,
     ) -> Arc<Self> {
         let payloads = payloads.filter(|_| segments.iter().any(|s| s.should_snapshot_on_unmap));
+        let registered = payloads.is_some();
         let payload = Arc::new(Self {
-            inflight_payloads: if payloads.is_some() { inflight_payloads } else { Weak::new() },
+            inflight_payloads: if registered { inflight_payloads } else { Weak::new() },
+            registered: AtomicBool::new(registered),
             segments: segments.into(),
         });
         if let Some(payloads) = payloads {
-            payloads.push(Arc::downgrade(&payload));
+            payloads.insert(Arc::as_ptr(&payload) as usize, Arc::downgrade(&payload));
         }
         payload
+    }
+
+    fn upgrade_inflight(&self) -> Option<Arc<InflightVmsplicedPayloads>> {
+        if !self.registered.load(Ordering::Acquire) {
+            return None;
+        }
+        self.inflight_payloads.upgrade()
     }
 
     fn read_bytes(
@@ -170,7 +201,7 @@ impl MessageData for Arc<VmsplicePayload> {
 
     fn with_bytes<O, F: FnMut(&[u8]) -> Result<O, Errno>>(&self, mut f: F) -> Result<O, Errno> {
         let v = {
-            let inflight = self.inflight_payloads.upgrade();
+            let inflight = self.upgrade_inflight();
             self.read_bytes(inflight.as_deref(), usize::MAX)?
         };
         // Don't hold any locks because the callback may perform work which
@@ -189,7 +220,7 @@ impl MessageData for Arc<VmsplicePayload> {
         if limit >= self.len() {
             return None;
         }
-        let inflight = self.inflight_payloads.upgrade();
+        let inflight = self.upgrade_inflight();
         // Acquire `InflightVmsplicedPayloadsLock` before `VmspliceSegmentsLock` (which is a
         // terminal lock) and register the split-off payload before releasing either lock so a
         // concurrent `handle_unmapping` cannot miss the moved segments.
@@ -247,7 +278,7 @@ impl MessageData for Arc<VmsplicePayload> {
     }
 
     fn clone_at_most(&self, mut limit: usize) -> Self {
-        let inflight = self.inflight_payloads.upgrade();
+        let inflight = self.upgrade_inflight();
         // Acquire `InflightVmsplicedPayloadsLock` before `VmspliceSegmentsLock` (which is a
         // terminal lock) and register the cloned payload before releasing either lock so a
         // concurrent `handle_unmapping` cannot miss the cloned segments.
@@ -279,7 +310,7 @@ impl MessageData for Arc<VmsplicePayload> {
         // Stage unsnapshotted payloads under `InflightVmsplicedPayloadsLock` and release
         // both locks before writing to user memory so a pager fault on `data` cannot stall
         // concurrent `munmap`/`mremap`/`vmsplice` in the sender address space.
-        if let Some(inflight) = self.inflight_payloads.upgrade() {
+        if let Some(inflight) = self.upgrade_inflight() {
             let bytes = self.read_bytes(Some(&inflight), data.available())?;
             std::mem::drop(inflight);
             return data.write(&bytes);
@@ -336,6 +367,9 @@ impl MessageData for Arc<VmsplicePayload> {
     }
 }
 
+/// Maximum bucket capacity retained in [`InflightVmsplicedPayloads::payloads`] when idle.
+const MAX_IDLE_PAYLOADS_CAPACITY: usize = 64;
+
 /// Keeps track of inflight vmsplice-ed payloads.
 ///
 /// This is needed so that when a mapping is unmapped, inflight vmspliced payloads
@@ -343,40 +377,57 @@ impl MessageData for Arc<VmsplicePayload> {
 /// to the payload's backing `MemoryObject`.
 #[derive(Debug, Default)]
 pub struct InflightVmsplicedPayloads {
-    /// The inflight vmspliced payloads.
+    /// The inflight vmspliced payloads, keyed by `Arc::as_ptr(&payload) as usize`.
     ///
     /// Except when a [`VmsplicePayload`] is dropped, this is modified when the
     /// memory manager's read lock is held. To allow a `vmsplice` operation to a
     /// pipe to be performed without taking the memory manager's lock exclusively,
     /// this is protected by its own `Mutex` instead of relying on the memory
     /// manager's `RwLock`.
-    payloads: LockDepMutex<Vec<Weak<VmsplicePayload>>, InflightVmsplicedPayloadsLock>,
+    payloads: LockDepMutex<FxHashMap<usize, Weak<VmsplicePayload>>, InflightVmsplicedPayloadsLock>,
 }
 
 impl InflightVmsplicedPayloads {
+    fn shrink_if_idle(payloads: &mut FxHashMap<usize, Weak<VmsplicePayload>>) {
+        if payloads.is_empty() && payloads.capacity() > MAX_IDLE_PAYLOADS_CAPACITY {
+            payloads.shrink_to_fit();
+        }
+    }
+
     /// Iterates over live payloads in `payloads` (pruning dropped or fully-snapshotted entries),
     /// splits any unsnapshotted segment overlapping `range` in `target_memory` at `range`'s
     /// boundaries, and applies `update_segment` to each overlapping middle segment.
+    ///
+    /// All upgraded `Arc<VmsplicePayload>` instances are stored in `deferred_drops`, which the
+    /// caller must declare before acquiring `self.payloads.lock()` so `VmsplicePayload::drop`
+    /// never runs while `InflightVmsplicedPayloadsLock` is held.
     fn update_segments_in_range(
-        payloads: &mut Vec<Weak<VmsplicePayload>>,
+        payloads: &mut FxHashMap<usize, Weak<VmsplicePayload>>,
+        deferred_drops: &mut Vec<Arc<VmsplicePayload>>,
         target_memory: &Arc<MemoryObject>,
         range: &Range<UserAddress>,
         mut update_segment: impl FnMut(&mut VmsplicePayloadSegment) -> Result<(), Errno>,
     ) -> Result<(), Errno> {
-        let mut index = 0;
-        while index < payloads.len() {
-            let Some(payload) = payloads[index].upgrade() else {
-                payloads.swap_remove(index);
+        let mut to_remove = SmallVec::<[usize; 8]>::new();
+        let mut result = Ok(());
+
+        for (&key, weak) in payloads.iter() {
+            let Some(payload) = weak.upgrade() else {
+                to_remove.push(key);
                 continue;
             };
+            deferred_drops.push(payload);
+            let payload = deferred_drops.last().unwrap();
 
             let mut segments = payload.segments.lock();
             if !segments.iter().any(|s| s.should_snapshot_on_unmap) {
                 std::mem::drop(segments);
-                payloads.swap_remove(index);
+                payload.registered.store(false, Ordering::Release);
+                to_remove.push(key);
                 continue;
             }
             let mut new_segments = SmallVec::new();
+            let mut segment_result = Ok(());
 
             for segment in segments.iter() {
                 let mut segment = segment.clone();
@@ -407,7 +458,10 @@ impl InflightVmsplicedPayloads {
                 // Keep the tail after `range`.
                 let tail = segment.split_off(segment.length - (segment_range.end - overlap.end));
 
-                update_segment(&mut segment)?;
+                if let Err(err) = update_segment(&mut segment) {
+                    segment_result = Err(err);
+                    break;
+                }
                 new_segments.push(segment);
 
                 if let Some(tail) = tail {
@@ -415,18 +469,28 @@ impl InflightVmsplicedPayloads {
                 }
             }
 
+            if let Err(err) = segment_result {
+                std::mem::drop(segments);
+                result = Err(err);
+                break;
+            }
+
             *segments = new_segments;
             let has_unsnapshotted = segments.iter().any(|s| s.should_snapshot_on_unmap);
             std::mem::drop(segments);
 
-            if has_unsnapshotted {
-                index += 1;
-            } else {
-                payloads.swap_remove(index);
+            if !has_unsnapshotted {
+                payload.registered.store(false, Ordering::Release);
+                to_remove.push(key);
             }
         }
 
-        Ok(())
+        for key in to_remove {
+            payloads.remove(&key);
+        }
+        Self::shrink_if_idle(payloads);
+
+        result
     }
 
     pub fn handle_unmapping(
@@ -434,33 +498,42 @@ impl InflightVmsplicedPayloads {
         unmapped_memory: &Arc<MemoryObject>,
         unmapped_range: &Range<UserAddress>,
     ) -> Result<(), Errno> {
+        // Declared before `payloads` so any upgraded `Arc<VmsplicePayload>` drops only after
+        // `InflightVmsplicedPayloadsLock` is released, preventing self-deadlock in `Drop`.
+        let mut deferred_drops = Vec::new();
         let mut payloads = self.payloads.lock();
-        Self::update_segments_in_range(&mut payloads, unmapped_memory, unmapped_range, |segment| {
-            // Snapshot the middle, actually unmapped, region. Non-snapshotted segments (such
-            // as file-backed mappings, which keep referencing the shared VMO so subsequent
-            // writes remain visible) were already skipped above.
-            //
-            // NB: we can't use `zx_vmo_transfer_data` because
-            // there may be multiple vmsplice payloads mapped
-            // to the same VMO region.
-            let page_offset = segment.memory_offset % *PAGE_SIZE;
-            let snapshot_offset = segment.memory_offset - page_offset;
-            let snapshot_size =
-                page_offset.checked_add(segment.length as u64).ok_or_else(|| errno!(EFAULT))?;
-            let memory = segment
-                .memory
-                .create_child(
-                    zx::VmoChildOptions::SNAPSHOT_MODIFIED | zx::VmoChildOptions::NO_WRITE,
-                    snapshot_offset,
-                    snapshot_size,
-                )
-                .map_err(|_| errno!(EFAULT))?;
+        Self::update_segments_in_range(
+            &mut payloads,
+            &mut deferred_drops,
+            unmapped_memory,
+            unmapped_range,
+            |segment| {
+                // Snapshot the middle, actually unmapped, region. Non-snapshotted segments (such
+                // as file-backed mappings, which keep referencing the shared VMO so subsequent
+                // writes remain visible) were already skipped above.
+                //
+                // NB: we can't use `zx_vmo_transfer_data` because
+                // there may be multiple vmsplice payloads mapped
+                // to the same VMO region.
+                let page_offset = segment.memory_offset % *PAGE_SIZE;
+                let snapshot_offset = segment.memory_offset - page_offset;
+                let snapshot_size =
+                    page_offset.checked_add(segment.length as u64).ok_or_else(|| errno!(EFAULT))?;
+                let memory = segment
+                    .memory
+                    .create_child(
+                        zx::VmoChildOptions::SNAPSHOT_MODIFIED | zx::VmoChildOptions::NO_WRITE,
+                        snapshot_offset,
+                        snapshot_size,
+                    )
+                    .map_err(|_| errno!(EFAULT))?;
 
-            segment.memory = Arc::new(memory);
-            segment.memory_offset = page_offset;
-            segment.should_snapshot_on_unmap = false;
-            Ok(())
-        })
+                segment.memory = Arc::new(memory);
+                segment.memory_offset = page_offset;
+                segment.should_snapshot_on_unmap = false;
+                Ok(())
+            },
+        )
     }
 
     /// Moves `source_range` to `dest_addr` in `private_anonymous` and retargets any in-flight
@@ -479,10 +552,14 @@ impl InflightVmsplicedPayloads {
         // `move_pages()` is infallible and cannot abort mid-update with moved pages still
         // referencing source offsets.
         let _ = (dest_addr + source_len)?;
+        // Declared before `payloads` so any upgraded `Arc<VmsplicePayload>` drops only after
+        // `InflightVmsplicedPayloadsLock` is released, preventing self-deadlock in `Drop`.
+        let mut deferred_drops = Vec::new();
         let mut payloads = self.payloads.lock();
         private_anonymous.move_pages(source_range, dest_addr)?;
         Self::update_segments_in_range(
             &mut payloads,
+            &mut deferred_drops,
             &private_anonymous.backing,
             source_range,
             |segment| {
@@ -562,11 +639,7 @@ mod tests {
 
             std::mem::drop(payload);
 
-            // Run the unmapping again to ensure payload is dropped.
-            mm.inflight_vmspliced_payloads
-                .handle_unmapping(&memory, &(UserAddress::NULL..page_size.into()))
-                .unwrap();
-
+            // Dropping the payload deregisters it immediately without waiting for an unmap.
             assert!(mm.inflight_vmspliced_payloads.payloads.lock().is_empty());
         })
         .await;
@@ -779,6 +852,120 @@ mod tests {
             let mut got = VecOutputBuffer::new(page_len);
             payload.copy_to_user(&mut got).unwrap();
             assert_eq!(got.data(), &page_a);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn drop_deregisters_payloads() {
+        spawn_kernel_and_run(async |current_task| {
+            let page_size = *PAGE_SIZE;
+            let mm = current_task.mm().unwrap();
+            let memory = Arc::new(MemoryObject::from(zx::Vmo::create(page_size).unwrap()));
+
+            // Repeated create + drop without unmap keeps the tracker empty with bounded capacity.
+            for _ in 0..256 {
+                let payload = VmsplicePayload::new(
+                    &mm.inflight_vmspliced_payloads,
+                    VmsplicePayloadSegment {
+                        addr_offset: UserAddress::NULL,
+                        length: page_size as usize,
+                        memory: Arc::clone(&memory),
+                        memory_offset: 0,
+                        should_snapshot_on_unmap: true,
+                    },
+                );
+                assert_eq!(mm.inflight_vmspliced_payloads.payloads.lock().len(), 1);
+                std::mem::drop(payload);
+                assert!(mm.inflight_vmspliced_payloads.payloads.lock().is_empty());
+            }
+            assert!(
+                mm.inflight_vmspliced_payloads.payloads.lock().capacity()
+                    <= MAX_IDLE_PAYLOADS_CAPACITY
+            );
+
+            // A large burst grows the map past `MAX_IDLE_PAYLOADS_CAPACITY`, and dropping all
+            // payloads shrinks the idle map back down.
+            let burst_count = MAX_IDLE_PAYLOADS_CAPACITY * 4;
+            let mut burst = Vec::with_capacity(burst_count);
+            for _ in 0..burst_count {
+                burst.push(VmsplicePayload::new(
+                    &mm.inflight_vmspliced_payloads,
+                    VmsplicePayloadSegment {
+                        addr_offset: UserAddress::NULL,
+                        length: page_size as usize,
+                        memory: Arc::clone(&memory),
+                        memory_offset: 0,
+                        should_snapshot_on_unmap: true,
+                    },
+                ));
+            }
+            {
+                let payloads = mm.inflight_vmspliced_payloads.payloads.lock();
+                assert_eq!(payloads.len(), burst_count);
+                assert!(payloads.capacity() > MAX_IDLE_PAYLOADS_CAPACITY);
+            }
+            std::mem::drop(burst);
+            {
+                let payloads = mm.inflight_vmspliced_payloads.payloads.lock();
+                assert!(payloads.is_empty());
+                assert!(payloads.capacity() <= MAX_IDLE_PAYLOADS_CAPACITY);
+            }
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn drop_during_handle_unmapping_does_not_deadlock() {
+        spawn_kernel_and_run(async |current_task| {
+            let page_size = *PAGE_SIZE;
+            let mm = current_task.mm().unwrap();
+            let private_anon = PrivateAnonymousMemoryManager::new(4 * page_size);
+            let other_memory = Arc::new(MemoryObject::from(zx::Vmo::create(page_size).unwrap()));
+
+            for iter in 0..128 {
+                let mut payloads = Vec::with_capacity(8);
+                for _ in 0..8 {
+                    payloads.push(VmsplicePayload::new(
+                        &mm.inflight_vmspliced_payloads,
+                        VmsplicePayloadSegment {
+                            addr_offset: UserAddress::NULL,
+                            length: page_size as usize,
+                            memory: Arc::clone(&private_anon.backing),
+                            memory_offset: 0,
+                            should_snapshot_on_unmap: true,
+                        },
+                    ));
+                }
+
+                let barrier = Arc::new(std::sync::Barrier::new(2));
+                let worker_barrier = Arc::clone(&barrier);
+                let handle = std::thread::spawn(move || {
+                    worker_barrier.wait();
+                    // Drop the last external strong refs concurrently with the tracker walk so
+                    // `deferred_drops` can end up holding the final `Arc<VmsplicePayload>`.
+                    std::mem::drop(payloads);
+                });
+
+                barrier.wait();
+                if iter % 2 == 0 {
+                    // Unmapping a non-matching memory keeps `registered == true`, exercising the
+                    // `Drop` lock-acquisition path on `deferred_drops`.
+                    mm.inflight_vmspliced_payloads
+                        .handle_unmapping(&other_memory, &(UserAddress::NULL..page_size.into()))
+                        .unwrap();
+                } else {
+                    mm.inflight_vmspliced_payloads
+                        .handle_remapping(
+                            &private_anon,
+                            &(UserAddress::NULL..page_size.into()),
+                            UserAddress::from(page_size),
+                        )
+                        .unwrap();
+                }
+                handle.join().unwrap();
+                assert!(mm.inflight_vmspliced_payloads.payloads.lock().is_empty());
+            }
         })
         .await;
     }
