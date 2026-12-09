@@ -1,66 +1,47 @@
 # Driver binding
 
-Caution: This page may contain information that is specific to the legacy
-version of the driver framework (DFv1).
-
 For writing bind rules, refer to the [Bind Rules Tutorial](/docs/development/drivers/tutorials/bind-rules-tutorial.md).
 
-In Fuchsia, the driver framework maintains a tree of drivers and devices in the system. In this
-tree, a device represents access to some hardware available to the OS. A driver both publishes and
-binds to devices. For example, a USB driver might bind to a PCI device (its parent) and publish an
-ethernet device (its child). In order to determine which devices a driver can bind to, each driver
-has a bind rule and each device has a set of properties. The bind rule defines a condition
-that matches the properties of devices that it wants to bind to.
+In Fuchsia, the driver framework maintains a tree of nodes representing
+hardware or virtual devices in the system. A driver binds to a parent node and
+may add child nodes. For example, a USB driver might bind to a PCI node (its
+parent) and add an ethernet node (its child). To determine which nodes a driver
+can bind to, each driver has bind rules and each node has a set of properties.
+A bind rule defines a condition that matches the properties of the nodes the
+driver can bind to.
 
-Bind rules and the conditions they refer to are defined by a domain specific language. The bind
-compiler consumes this language and produces bytecode for bind rules. The language has two
-kinds of source files: rules, and libraries. Libraries are used to share property definitions
-between drivers and bind rules. The compiler also produces FIDL files from bind libraries so
-that drivers may refer to device properties in code.
-
-Note: Driver binding is under active development and this document describes the current state.
-Not all drivers use this form of bind rules but a migration is under way to convert them all.
-
-One thing to note about this stage of the migration is that there is no support for defining device
-property keys in bind libraries (see below). Instead, the keys from the old driver binding system
-([lib/ddk/binding.h](/src/lib/ddk/include/lib/ddk/binding.h)) are available to be extended.
-These keys are hardcoded into the bind compiler and are available under the `fuchsia` namespace.
-For example, the protocol key is `fuchsia.BIND_PROTOCOL`. Eventually the hardcoded keys will be
-removed from this namespace and all node property keys will be defined in bind libraries.
-
+Bind rules and the conditions they refer to are defined by a domain-specific
+language. The bind compiler (`bindc`) consumes this language and produces
+bytecode for bind rules. The language has two kinds of source files: rules and
+libraries. Libraries are used to share node property definitions between
+drivers and bind rules. The compiler also produces C++ and Rust bindings from
+bind libraries so that drivers can refer to node properties in code.
 
 ## The compiler
 
-The compiler takes a list of library sources, and one rule source. For example:
+The compiler takes a list of library sources and one rule source, and compiles
+the bind rules into bytecode (`.bindbc`). For example:
 
-```
+```posix-terminal
 fx bindc compile \
   --include src/devices/bind/fuchsia.usb/fuchsia.usb.bind \
-  --output tools/bindc/examples/gizmo.h \
+  --output gizmo.bindbc \
   tools/bindc/examples/gizmo.bind
 ```
 
-Currently, it produces a C header file that may be included by a driver. The header file defines a
-macro:
-
-```
-ZIRCON_DRIVER(Driver, Ops, VendorName, Version);
-```
-
- - `Driver` is the name of the driver.
- - `Ops` is a `zx_driver_ops`, which are the driver operation hooks
- - `VendorName` is a string representing the name of the driver vendor.
- - `Version` is a string representing the version of the driver.
-
-For more details, see
-[the driver development documentation](/docs/development/drivers/developer_guide/driver-development.md).
+The compiled `.bindbc` file is packaged in the driver component and referenced
+by the `bind` field of the `program` block in the driver's component manifest
+(`.cml`). See the [driver runner documentation](/docs/concepts/components/v2/driver_runner.md)
+and [driver development documentation](/docs/development/drivers/developer_guide/driver-development.md)
+for details.
 
 ## Bind rules {#bind-rules}
 
-A bind rule defines the conditions to call a driver's `bind()` hook. Each statement in the bind
-rule is a condition over the properties of the device that must hold true in order for the
-driver to bind. If the bind rules finish executing and all conditions are true, then the device
-coordinator will call the driver's `bind()` hook.
+A bind rule defines the conditions for the driver index to match a driver to a
+node. Each statement in the bind rule is a condition over the properties of the
+node that must hold true for the driver to bind. If all conditions evaluate to
+true, the driver manager binds the driver to the node and starts the driver
+component.
 
 A bind rule should be thought of as a declarative expression of the conditions under which a
 driver should bind. As such, the order of execution of condition expressions is not relevant to its
@@ -169,13 +150,18 @@ lines delimited by `/*` and `*/`.
 
 ### Composite Bind
 
-In addition to binding drivers to devices, drivers in Fuchsia can use bind rules
-to create a composite device from nodes. The bind rules follow the same language
-specification as non-composite bind, but separated into parents that contain a
-name and set of statements.
+In addition to binding drivers to single nodes, drivers in Fuchsia can use
+composite bind rules to bind to a composite node formed from multiple parent
+nodes. For details on creating composite nodes with composite node
+specifications, see
+[Create a composite node](/docs/development/drivers/developer_guide/create-a-composite-node.md).
+The bind rules follow the same language specification as non-composite bind
+rules, separated into parent blocks that each contain a name and set of
+statements.
 
-There must be exactly one primary parent in the bind rules. The composite driver will
-be started in the same driver host as the primary parent.
+There must be exactly one primary parent in the bind rules. If the composite
+driver sets `colocate: "true"`, it is started in the same driver host as the
+primary parent.
 
 An example composite bind rule file can be found at
 [//tools/bindc/examples/composite-gizmo.bind](/tools/bindc/examples/composite-gizmo.bind).
