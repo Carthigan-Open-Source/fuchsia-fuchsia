@@ -71,7 +71,6 @@ if (is_fuchsia) {
     deps = [
       "//sdk/fidl/fuchsia.bluetooth:fuchsia.bluetooth_rust",
       "//sdk/fidl/fuchsia.bluetooth.bredr:fuchsia.bluetooth.bredr_rust",
-      "//sdk/fidl/fuchsia.bluetooth.gatt:fuchsia.bluetooth.gatt_rust",
       "//sdk/fidl/fuchsia.bluetooth.host:fuchsia.bluetooth.host_rust",
       "//sdk/fidl/fuchsia.bluetooth.le:fuchsia.bluetooth.le_rust",
       "//sdk/fidl/fuchsia.bluetooth.snoop:fuchsia.bluetooth.snoop_rust",

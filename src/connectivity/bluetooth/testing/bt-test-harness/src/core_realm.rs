@@ -5,7 +5,6 @@
 use crate::emulator::EMULATOR_COMPONENT_URL;
 use anyhow::{Error, format_err};
 use fidl_fuchsia_bluetooth_bredr as fbredr;
-use fidl_fuchsia_bluetooth_gatt as fbgatt;
 use fidl_fuchsia_bluetooth_le as fble;
 use fidl_fuchsia_bluetooth_snoop::SnoopMarker;
 use fidl_fuchsia_bluetooth_sys as fbsys;
@@ -169,7 +168,6 @@ impl CoreRealm {
         builder
             .add_route(
                 Route::new()
-                    .capability(Capability::protocol::<fbgatt::Server_Marker>())
                     .capability(Capability::protocol::<fble::CentralMarker>())
                     .capability(Capability::protocol::<fble::PeripheralMarker>())
                     .capability(Capability::protocol::<fbsys::AccessMarker>())
