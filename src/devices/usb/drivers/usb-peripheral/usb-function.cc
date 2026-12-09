@@ -68,6 +68,10 @@ zx::result<> UsbFunction::AddChild(fidl::UnownedClientEnd<fuchsia_driver_framewo
     // interface to make sure that resources are not used after they've been
     // released.
     self->CloseFunctionInterface();
+    if (self->alloc_in_progress_) {
+      self->alloc_in_progress_ = false;
+      ++self->alloc_generation_;
+    }
     self->peripheral_->ReleaseResources(self->index_);
   });
 
@@ -140,6 +144,7 @@ zx::result<> UsbFunction::AddChild(fidl::UnownedClientEnd<fuchsia_driver_framewo
 }
 
 UsbFunction::~UsbFunction() {
+  remove_task_.Cancel();
   if (deconfigure_completer_.has_value()) {
     deconfigure_completer_->Reply(fit::ok());
     deconfigure_completer_.reset();
@@ -192,12 +197,16 @@ void UsbFunction::ConnectToEndpoint(ConnectToEndpointRequest& request,
     completer.Reply(fit::as_error(ZX_ERR_NOT_FOUND));
     return;
   }
-  auto status = peripheral_->ConnectToEndpoint(request.ep_addr(), std::move(request.ep()));
-  if (status != ZX_OK) {
-    completer.Reply(fit::as_error(status));
-    return;
-  }
-  completer.Reply(fit::ok());
+  auto async_completer = completer.ToAsync();
+  peripheral_->ConnectToEndpoint(
+      request.ep_addr(), std::move(request.ep()),
+      [async_completer = std::move(async_completer)](zx_status_t status) mutable {
+        if (status != ZX_OK) {
+          async_completer.Reply(fit::as_error(status));
+          return;
+        }
+        async_completer.Reply(fit::ok());
+      });
 }
 
 void UsbFunction::DisconnectEndpoint(DisconnectEndpointRequest& request,
@@ -208,41 +217,63 @@ void UsbFunction::DisconnectEndpoint(DisconnectEndpointRequest& request,
     completer.Reply(fit::as_error(ZX_ERR_NOT_FOUND));
     return;
   }
-  zx_status_t status = peripheral_->DisconnectEndpoint(ep_address);
-  if (status != ZX_OK) {
-    if (status != ZX_ERR_NOT_SUPPORTED) {
-      fdf::error("Failed to disconnect endpoint 0x{:02x}: {}", ep_address,
-                 zx_status_get_string(status));
-    }
-    completer.Reply(fit::as_error(status));
-    return;
-  }
-  peripheral_->dci_inspect().RecordEvent(std::format("endpoint 0x{:02x} disconnected", ep_address));
-  completer.Reply(fit::ok());
+  auto async_completer = completer.ToAsync();
+  peripheral_->DisconnectEndpoint(
+      ep_address, [weak_this = weak_from_this(), ep_address,
+                   async_completer = std::move(async_completer)](zx_status_t status) mutable {
+        if (status != ZX_OK) {
+          if (status != ZX_ERR_NOT_SUPPORTED && status != ZX_ERR_CANCELED) {
+            fdf::error("Failed to disconnect endpoint 0x{:02x}: {}", ep_address,
+                       zx_status_get_string(status));
+          }
+          async_completer.Reply(fit::as_error(status));
+          return;
+        }
+        std::shared_ptr self = weak_this.lock();
+        if (!self) {
+          fdf::warn("UsbFunction destroyed while DisconnectEndpoint was pending.");
+          async_completer.Reply(fit::as_error(ZX_ERR_PEER_CLOSED));
+          return;
+        }
+        self->peripheral_->dci_inspect().RecordEvent(
+            std::format("endpoint 0x{:02x} disconnected", ep_address));
+        async_completer.Reply(fit::ok());
+      });
 }
 
 void UsbFunction::AllocResources(AllocResourcesRequest& request,
                                  AllocResourcesCompleter::Sync& completer) {
   TRACE_DURATION("usb-peripheral", __func__);
-  if (function_intf_.is_valid()) {
-    fdf::error("AllocResources failed: already configured");
+  if (function_intf_.is_valid() || alloc_in_progress_) {
+    fdf::error("AllocResources failed: {}",
+               alloc_in_progress_ ? "allocation already in progress" : "already configured");
     completer.Reply(fit::as_error(ZX_ERR_BAD_STATE));
     return;
   }
 
-  zx::result result = peripheral_->AllocResources(index_, request.interface_count(),
-                                                  request.endpoints(), request.strings());
-  if (result.is_error()) {
-    completer.Reply(fit::as_error(result.error_value()));
-    return;
-  }
+  alloc_in_progress_ = true;
+  const uint64_t alloc_gen = ++alloc_generation_;
+  auto async_completer = completer.ToAsync();
+  peripheral_->AllocResources(
+      index_, request.interface_count(), std::move(request.endpoints()),
+      std::move(request.strings()),
+      [weak_this = weak_from_this(), alloc_gen, async_completer = std::move(async_completer)](
+          zx::result<UsbPeripheral::ResourceAllocations> result) mutable {
+        if (std::shared_ptr self = weak_this.lock(); self && self->alloc_generation_ == alloc_gen) {
+          self->alloc_in_progress_ = false;
+        }
+        if (result.is_error()) {
+          async_completer.Reply(fit::as_error(result.error_value()));
+          return;
+        }
 
-  ffunction::UsbFunctionAllocResourcesResponse response;
-  response.interface_nums(std::move(result->interface_nums));
-  response.endpoint_addrs(std::move(result->endpoint_addrs));
-  response.string_indices(std::move(result->string_indices));
+        ffunction::UsbFunctionAllocResourcesResponse response;
+        response.interface_nums(std::move(result->interface_nums));
+        response.endpoint_addrs(std::move(result->endpoint_addrs));
+        response.string_indices(std::move(result->string_indices));
 
-  completer.Reply(fit::ok(std::move(response)));
+        async_completer.Reply(fit::ok(std::move(response)));
+      });
 }
 
 void UsbFunction::EndpointSetStall(EndpointSetStallRequest& request,
@@ -259,12 +290,21 @@ void UsbFunction::EndpointSetStall(EndpointSetStallRequest& request,
     return;
   }
 
-  zx_status_t status = peripheral_->UsbDciEndpointSetStall(ep_address);
-  if (status != ZX_OK) {
-    completer.Reply(fit::as_error(status));
-    return;
-  }
-  completer.Reply(fit::ok());
+  peripheral_->UsbDciEndpointSetStall(
+      ep_address, [weak_this = weak_from_this(),
+                   async_completer = completer.ToAsync()](zx_status_t status) mutable {
+        std::shared_ptr self = weak_this.lock();
+        if (!self) {
+          fdf::warn("UsbFunction destroyed while EndpointSetStall was pending.");
+          async_completer.Reply(fit::as_error(ZX_ERR_PEER_CLOSED));
+          return;
+        }
+        if (status != ZX_OK) {
+          async_completer.Reply(fit::as_error(status));
+          return;
+        }
+        async_completer.Reply(fit::ok());
+      });
 }
 
 void UsbFunction::EndpointClearStall(EndpointClearStallRequest& request,
@@ -281,13 +321,23 @@ void UsbFunction::EndpointClearStall(EndpointClearStallRequest& request,
     return;
   }
 
-  zx_status_t status = peripheral_->UsbDciEndpointClearStall(ep_address);
-  if (status != ZX_OK) {
-    fdf::error("EndpointClearStall(0x{:02x}) failed: {}", ep_address, zx_status_get_string(status));
-    completer.Reply(fit::as_error(status));
-    return;
-  }
-  completer.Reply(fit::ok());
+  peripheral_->UsbDciEndpointClearStall(
+      ep_address, [weak_this = weak_from_this(), ep_address,
+                   async_completer = completer.ToAsync()](zx_status_t status) mutable {
+        std::shared_ptr self = weak_this.lock();
+        if (!self) {
+          fdf::warn("UsbFunction destroyed while EndpointClearStall was pending.");
+          async_completer.Reply(fit::as_error(ZX_ERR_PEER_CLOSED));
+          return;
+        }
+        if (status != ZX_OK) {
+          fdf::error("EndpointClearStall(0x{:02x}) failed: {}", ep_address,
+                     zx_status_get_string(status));
+          async_completer.Reply(fit::as_error(status));
+          return;
+        }
+        async_completer.Reply(fit::ok());
+      });
 }
 
 void UsbFunction::ConfigureEndpoint(ConfigureEndpointRequest& request,
@@ -329,19 +379,35 @@ void UsbFunction::ConfigureEndpoint(ConfigureEndpointRequest& request,
             htole16(endpoint_configuration.super_speed_companion()->w_bytes_per_interval()),
     };
   }
-  auto result = peripheral_->dci().buffer(arena)->ConfigureEndpoint(fep_desc, fss_comp_desc);
-  if (!result.ok()) {
-    fdf::error("Failed to send ConfigureEndpoint request: {}", result.status_string());
-    completer.Reply(fit::as_error(result.status()));
-    return;
-  }
-  if (result->is_error()) {
-    fdf::error("Failed to configure endpoint: {}", zx_status_get_string(result->error_value()));
-    completer.Reply(fit::as_error(result->error_value()));
-    return;
-  }
-  peripheral_->dci_inspect().RecordEvent(std::format("endpoint 0x{:02x} configured", ep_address));
-  completer.Reply(fit::ok());
+  peripheral_->dci()
+      .buffer(arena)
+      ->ConfigureEndpoint(fep_desc, fss_comp_desc)
+      .Then([weak_this = weak_from_this(), ep_address, async_completer = completer.ToAsync()](
+                fidl::WireUnownedResult<fuchsia_hardware_usb_dci::UsbDci::ConfigureEndpoint>&
+                    result) mutable {
+        if (!result.ok()) {
+          if (!result.is_canceled()) {
+            fdf::error("Failed to send ConfigureEndpoint request: {}", result.status_string());
+          }
+          async_completer.Reply(fit::as_error(result.status()));
+          return;
+        }
+        std::shared_ptr self = weak_this.lock();
+        if (!self) {
+          fdf::warn("UsbFunction destroyed while ConfigureEndpoint was pending.");
+          async_completer.Reply(fit::as_error(ZX_ERR_PEER_CLOSED));
+          return;
+        }
+        if (result->is_error()) {
+          fdf::error("Failed to configure endpoint: {}",
+                     zx_status_get_string(result->error_value()));
+          async_completer.Reply(fit::as_error(result->error_value()));
+          return;
+        }
+        self->peripheral_->dci_inspect().RecordEvent(
+            std::format("endpoint 0x{:02x} configured", ep_address));
+        async_completer.Reply(fit::ok());
+      });
 }
 
 void UsbFunction::DisableEndpoint(DisableEndpointRequest& request,
@@ -370,18 +436,33 @@ void UsbFunction::DisableEndpoint(DisableEndpointRequest& request,
     return;
   }
 
-  zx_status_t status = peripheral_->UsbDciDisableEndpoint(ep_address);
-  if (status != ZX_OK) {
-    completer.Reply(fit::as_error(status));
-    return;
-  }
-  completer.Reply(fit::ok());
+  peripheral_->UsbDciDisableEndpoint(
+      ep_address, [weak_this = weak_from_this(),
+                   async_completer = completer.ToAsync()](zx_status_t status) mutable {
+        std::shared_ptr self = weak_this.lock();
+        if (!self) {
+          fdf::warn("UsbFunction destroyed while DisableEndpoint was pending.");
+          async_completer.Reply(fit::as_error(ZX_ERR_PEER_CLOSED));
+          return;
+        }
+        if (status != ZX_OK) {
+          async_completer.Reply(fit::as_error(status));
+          return;
+        }
+        async_completer.Reply(fit::ok());
+      });
 }
 
 void UsbFunction::Configure(ConfigureRequest& request, ConfigureCompleter::Sync& completer) {
   TRACE_DURATION("usb-peripheral", __func__);
   if (peripheral_->IsPeripheralStopping() || state_ == FunctionState::kCleared) {
     fdf::warn("Configure rejected: Peripheral is stopping or function is cleared.");
+    completer.Reply(fit::as_error(ZX_ERR_BAD_STATE));
+    return;
+  }
+
+  if (alloc_in_progress_) {
+    fdf::error("Configure rejected: AllocResources is still in progress.");
     completer.Reply(fit::as_error(ZX_ERR_BAD_STATE));
     return;
   }
@@ -419,19 +500,32 @@ void UsbFunction::Configure(ConfigureRequest& request, ConfigureCompleter::Sync&
                       std::make_unique<FunctionEventHandler>(this, bind_gen));
   registered_.store(true, std::memory_order_relaxed);
   state_ = FunctionState::kBound;
-  zx_status_t status = peripheral_->FunctionRegistered();
 
-  if (status != ZX_OK) {
-    completer.Reply(fit::as_error(status));
-    fdf::error("FunctionRegistered failed: {}", zx_status_get_string(status));
-    function_intf_ = {};
-    registered_.store(false, std::memory_order_relaxed);
-    state_ = FunctionState::kWaitingForBind;
-    ClearDescriptors();
-    return;
-  }
-
-  completer.Reply(fit::ok());
+  auto async_completer = completer.ToAsync();
+  peripheral_->FunctionRegistered(
+      [weak_this = weak_from_this(), bind_gen,
+       async_completer = std::move(async_completer)](zx_status_t status) mutable {
+        if (status != ZX_OK) {
+          fdf::error("FunctionRegistered failed: {}", zx_status_get_string(status));
+          std::optional<DeconfigureCompleter::Async> deconf_completer;
+          if (std::shared_ptr self = weak_this.lock(); self && self->bind_generation_ == bind_gen) {
+            ++self->bind_generation_;
+            self->function_intf_ = {};
+            self->registered_.store(false, std::memory_order_relaxed);
+            self->ClearDescriptors();
+            self->inspect_.UpdateConfiguration(0, false);
+            deconf_completer = std::move(self->deconfigure_completer_);
+            self->deconfigure_completer_.reset();
+            self->CompletePendingUnconfigures(ZX_OK);
+          }
+          if (deconf_completer.has_value()) {
+            deconf_completer->Reply(fit::ok());
+          }
+          async_completer.Reply(fit::as_error(status));
+          return;
+        }
+        async_completer.Reply(fit::ok());
+      });
 }
 
 void UsbFunction::Deconfigure(DeconfigureCompleter::Sync& completer) {
@@ -542,25 +636,30 @@ void UsbFunction::CloseFunctionInterface() {
 }
 
 void UsbFunction::RequestRemoval() {
-  async::PostTask(dispatcher_, [this, self = shared_from_this()]() {
-    if (state_ == FunctionState::kCleared) {
-      return;
-    }
-    if (!child_.is_valid()) {
-      // If there is no child, we're already effectively cleared. Since child_ is invalid,
-      // active_functions_count_ was either never incremented or already decremented.
-      state_ = FunctionState::kCleared;
-      peripheral_->FunctionCleared(function_index(), config_generation());
-      return;
-    }
+  if (!remove_task_.is_pending()) {
+    remove_task_.Post(dispatcher_);
+  }
+}
 
-    fdf::debug("UsbFunction: Sending Remove() to node Controller for {}.", name_);
-    fidl::Status result = child_->Remove();
-    if (!result.ok()) {
-      fdf::error("UsbFunction: Failed to send Remove request to child node {}: {}", name_,
-                 result.FormatDescription());
-    }
-  });
+void UsbFunction::HandleRemoval() {
+  std::shared_ptr<UsbFunction> self = shared_from_this();
+  if (state_ == FunctionState::kCleared) {
+    return;
+  }
+  if (!child_.is_valid()) {
+    // If there is no child, we're already effectively cleared. Since child_ is invalid,
+    // active_functions_count_ was either never incremented or already decremented.
+    state_ = FunctionState::kCleared;
+    peripheral_->FunctionCleared(function_index(), config_generation());
+    return;
+  }
+
+  fdf::debug("UsbFunction: Sending Remove() to node Controller for {}.", name_);
+  fidl::Status result = child_->Remove();
+  if (!result.ok()) {
+    fdf::error("UsbFunction: Failed to send Remove request to child node {}: {}", name_,
+               result.FormatDescription());
+  }
 }
 
 void UsbFunction::OnNodeControllerUnbound(fidl::UnbindInfo info) {

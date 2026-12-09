@@ -79,6 +79,15 @@ inline fuchsia_hardware_usb_endpoint::wire::EndpointInfo InterruptEpInfo(fidl::A
 
 class FakeDevice : public fidl::WireServer<fdci::UsbDci> {
  public:
+  using StartControllerCompleterAsync = StartControllerCompleter::Async;
+  using StopControllerCompleterAsync = StopControllerCompleter::Async;
+  using AllocEndpointCompleterAsync = AllocEndpointCompleter::Async;
+  using ConnectToEndpointCompleterAsync = ConnectToEndpointCompleter::Async;
+  using EndpointClearStallCompleterAsync = EndpointClearStallCompleter::Async;
+  using CancelAllCompleterAsync = CancelAllCompleter::Async;
+  using SetInterfaceCompleterAsync = SetInterfaceCompleter::Async;
+  using GetHardwareInfoCompleterAsync = GetHardwareInfoCompleter::Async;
+
   FakeDevice() = default;
 
   fdci::UsbDciService::InstanceHandler GetHandler() {
@@ -108,6 +117,17 @@ class FakeDevice : public fidl::WireServer<fdci::UsbDci> {
   // fdci::UsbDci protocol.
   void ConnectToEndpoint(ConnectToEndpointRequestView req,
                          ConnectToEndpointCompleter::Sync& completer) override {
+    std::function<void(uint8_t, fidl::ServerEnd<fendpoint::Endpoint>,
+                       ConnectToEndpointCompleterAsync)>
+        on_async;
+    {
+      std::lock_guard lock(lock_);
+      on_async = on_connect_to_endpoint_async_;
+    }
+    if (on_async) {
+      on_async(req->ep_addr, std::move(req->ep), completer.ToAsync());
+      return;
+    }
     if (fail_already_bound_.load()) {
       completer.ReplyError(ZX_ERR_ALREADY_BOUND);
       return;
@@ -134,13 +154,37 @@ class FakeDevice : public fidl::WireServer<fdci::UsbDci> {
   }
 
   void SetInterface(SetInterfaceRequestView req, SetInterfaceCompleter::Sync& completer) override {
-    fidl::Arena arena;
+    std::function<void(fidl::ClientEnd<fdci::UsbDciInterface>, SetInterfaceCompleterAsync)>
+        on_async;
+    {
+      std::lock_guard lock(lock_);
+      on_async = on_set_interface_async_;
+    }
+    if (on_async) {
+      on_async(std::move(req->interface), completer.ToAsync());
+      return;
+    }
     client_.emplace(std::move(req->interface));
+    if (zx_status_t status = fail_set_interface_status_.load(); status != ZX_OK) {
+      completer.ReplyError(status);
+      set_interface_called_.Signal();
+      return;
+    }
+    fidl::Arena arena;
     completer.buffer(arena).ReplySuccess();
     set_interface_called_.Signal();
   }
 
   void StartController(StartControllerCompleter::Sync& completer) override {
+    std::function<void(StartControllerCompleterAsync)> on_async;
+    {
+      std::lock_guard lock(lock_);
+      on_async = on_start_controller_async_;
+    }
+    if (on_async) {
+      on_async(completer.ToAsync());
+      return;
+    }
     if (fail_start_.load()) {
       completer.ReplyError(ZX_ERR_IO_NOT_PRESENT);
       return;
@@ -153,6 +197,19 @@ class FakeDevice : public fidl::WireServer<fdci::UsbDci> {
   }
 
   void StopController(StopControllerCompleter::Sync& completer) override {
+    std::function<void(StopControllerCompleterAsync)> on_async;
+    {
+      std::lock_guard lock(lock_);
+      on_async = on_stop_controller_async_;
+    }
+    if (on_async) {
+      on_async(completer.ToAsync());
+      return;
+    }
+    if (zx_status_t status = fail_stop_status_.load(); status != ZX_OK) {
+      completer.ReplyError(status);
+      return;
+    }
     if (fail_stop_.load()) {
       completer.ReplyError(ZX_ERR_IO);
       return;
@@ -217,6 +274,15 @@ class FakeDevice : public fidl::WireServer<fdci::UsbDci> {
 
   void EndpointClearStall(EndpointClearStallRequestView req,
                           EndpointClearStallCompleter::Sync& completer) override {
+    std::function<void(uint8_t, EndpointClearStallCompleterAsync)> on_async;
+    {
+      std::lock_guard lock(lock_);
+      on_async = on_endpoint_clear_stall_async_;
+    }
+    if (on_async) {
+      on_async(req->ep_address, completer.ToAsync());
+      return;
+    }
     if (fail_stall_.load()) {
       completer.ReplyError(ZX_ERR_IO_NOT_PRESENT);
       return;
@@ -233,9 +299,15 @@ class FakeDevice : public fidl::WireServer<fdci::UsbDci> {
   }
 
   void CancelAll(CancelAllRequestView req, CancelAllCompleter::Sync& completer) override {
+    std::function<void(uint8_t, CancelAllCompleterAsync)> on_async;
     {
       std::lock_guard lock(lock_);
       cancelled_endpoints_.push_back(req->ep_address);
+      on_async = on_cancel_all_async_;
+    }
+    if (on_async) {
+      on_async(req->ep_address, completer.ToAsync());
+      return;
     }
     if (zx_status_t status = fail_cancel_all_status_.load(); status != ZX_OK) {
       completer.ReplyError(status);
@@ -245,6 +317,19 @@ class FakeDevice : public fidl::WireServer<fdci::UsbDci> {
   }
 
   void GetHardwareInfo(GetHardwareInfoCompleter::Sync& completer) override {
+    std::function<void(GetHardwareInfoCompleterAsync)> on_async;
+    {
+      std::lock_guard lock(lock_);
+      on_async = on_get_hardware_info_async_;
+    }
+    if (on_async) {
+      on_async(completer.ToAsync());
+      return;
+    }
+    if (zx_status_t status = fail_get_hardware_info_status_.load(); status != ZX_OK) {
+      completer.ReplyError(status);
+      return;
+    }
     std::vector<EndpointCaps> caps;
     bool supports_dynamic = false;
     bool has_caps = false;
@@ -301,6 +386,15 @@ class FakeDevice : public fidl::WireServer<fdci::UsbDci> {
 
   void AllocEndpoint(AllocEndpointRequestView req,
                      AllocEndpointCompleter::Sync& completer) override {
+    std::function<void(fdescriptor::wire::EndpointDirection, AllocEndpointCompleterAsync)> on_async;
+    {
+      std::lock_guard lock(lock_);
+      on_async = on_alloc_endpoint_async_;
+    }
+    if (on_async) {
+      on_async(req->direction(), completer.ToAsync());
+      return;
+    }
     zx_status_t status = ZX_OK;
     uint8_t allocated_ep = 0;
     {
@@ -365,6 +459,57 @@ class FakeDevice : public fidl::WireServer<fdci::UsbDci> {
   void set_on_stop_controller(std::function<void()> on_stop_controller) {
     std::lock_guard lock(lock_);
     on_stop_controller_ = std::move(on_stop_controller);
+  }
+  void set_on_start_controller_async(std::function<void(StartControllerCompleterAsync)> cb) {
+    std::lock_guard lock(lock_);
+    on_start_controller_async_ = std::move(cb);
+  }
+  void set_on_stop_controller_async(std::function<void(StopControllerCompleterAsync)> cb) {
+    std::lock_guard lock(lock_);
+    on_stop_controller_async_ = std::move(cb);
+  }
+  void set_on_alloc_endpoint_async(
+      std::function<void(fdescriptor::wire::EndpointDirection, AllocEndpointCompleterAsync)> cb) {
+    std::lock_guard lock(lock_);
+    on_alloc_endpoint_async_ = std::move(cb);
+  }
+  void set_on_connect_to_endpoint_async(
+      std::function<void(uint8_t, fidl::ServerEnd<fendpoint::Endpoint>,
+                         ConnectToEndpointCompleterAsync)>
+          cb) {
+    std::lock_guard lock(lock_);
+    on_connect_to_endpoint_async_ = std::move(cb);
+  }
+  void set_on_endpoint_clear_stall_async(
+      std::function<void(uint8_t, EndpointClearStallCompleterAsync)> cb) {
+    std::lock_guard lock(lock_);
+    on_endpoint_clear_stall_async_ = std::move(cb);
+  }
+  void set_on_cancel_all_async(std::function<void(uint8_t, CancelAllCompleterAsync)> cb) {
+    std::lock_guard lock(lock_);
+    on_cancel_all_async_ = std::move(cb);
+  }
+  void set_on_set_interface_async(
+      std::function<void(fidl::ClientEnd<fdci::UsbDciInterface>, SetInterfaceCompleterAsync)> cb) {
+    std::lock_guard lock(lock_);
+    on_set_interface_async_ = std::move(cb);
+  }
+  void set_on_get_hardware_info_async(std::function<void(GetHardwareInfoCompleterAsync)> cb) {
+    std::lock_guard lock(lock_);
+    on_get_hardware_info_async_ = std::move(cb);
+  }
+  void set_fail_stop_status(zx_status_t status) { fail_stop_status_.store(status); }
+  void set_fail_set_interface_status(zx_status_t status) {
+    fail_set_interface_status_.store(status);
+  }
+  void set_fail_get_hardware_info_status(zx_status_t status) {
+    fail_get_hardware_info_status_.store(status);
+  }
+  void ResetDynamicEpAllocator() {
+    std::lock_guard lock(lock_);
+    next_in_ep_ = 0x81;
+    next_out_ep_ = 0x01;
+    alloc_count_ = 0;
   }
 
   fidl::ServerEnd<fendpoint::Endpoint> TakeEndpoint(uint8_t addr) {
@@ -455,11 +600,26 @@ class FakeDevice : public fidl::WireServer<fdci::UsbDci> {
 
  private:
   std::atomic<zx_status_t> fail_disconnect_status_{ZX_OK};
+  std::atomic<zx_status_t> fail_stop_status_{ZX_OK};
+  std::atomic<zx_status_t> fail_set_interface_status_{ZX_OK};
+  std::atomic<zx_status_t> fail_get_hardware_info_status_{ZX_OK};
   mutable std::mutex lock_;
   bool controller_started_ = false;
   libsync::Completion set_interface_called_;
   libsync::Completion* stop_completion_ = nullptr;
   std::function<void()> on_stop_controller_;
+  std::function<void(StartControllerCompleterAsync)> on_start_controller_async_;
+  std::function<void(StopControllerCompleterAsync)> on_stop_controller_async_;
+  std::function<void(fdescriptor::wire::EndpointDirection, AllocEndpointCompleterAsync)>
+      on_alloc_endpoint_async_;
+  std::function<void(uint8_t, fidl::ServerEnd<fendpoint::Endpoint>,
+                     ConnectToEndpointCompleterAsync)>
+      on_connect_to_endpoint_async_;
+  std::function<void(uint8_t, EndpointClearStallCompleterAsync)> on_endpoint_clear_stall_async_;
+  std::function<void(uint8_t, CancelAllCompleterAsync)> on_cancel_all_async_;
+  std::function<void(fidl::ClientEnd<fdci::UsbDciInterface>, SetInterfaceCompleterAsync)>
+      on_set_interface_async_;
+  std::function<void(GetHardwareInfoCompleterAsync)> on_get_hardware_info_async_;
   fidl::ServerBindingGroup<fdci::UsbDci> bindings_;
   std::optional<fidl::ClientEnd<fdci::UsbDciInterface>> client_;
   std::map<uint8_t, fidl::ServerEnd<fendpoint::Endpoint>> endpoints_;
@@ -696,6 +856,7 @@ class FakeEvents : public fidl::WireServer<fperipheral::Events> {
   ~FakeEvents() { Unbind(); }
 
   void FunctionRegistered(FunctionRegisteredCompleter::Sync& completer) override {
+    registered_count_.fetch_add(1);
     completer.Reply();
   }
   void FunctionsCleared(FunctionsClearedCompleter::Sync& completer) override {
@@ -703,6 +864,11 @@ class FakeEvents : public fidl::WireServer<fperipheral::Events> {
   }
   void handle_unknown_method(fidl::UnknownMethodMetadata<fperipheral::Events> metadata,
                              fidl::UnknownMethodCompleter::Sync& completer) override {}
+
+  void WaitUntilRegistered(fdf_testing::DriverRuntime& runtime, size_t expected_count = 1) {
+    runtime.RunUntil([&]() { return registered_count_.load() >= expected_count; });
+  }
+  size_t registered_count() const { return registered_count_.load(); }
 
   void WaitUntilCleared(fdf_testing::DriverRuntime& runtime) {
     runtime.RunUntil([&]() { return cleared_called_; });
@@ -722,6 +888,7 @@ class FakeEvents : public fidl::WireServer<fperipheral::Events> {
   }
 
  private:
+  std::atomic<size_t> registered_count_{0};
   bool cleared_called_ = false;
   std::optional<fidl::ServerBindingRef<fperipheral::Events>> binding_;
 };
@@ -972,6 +1139,32 @@ class UsbPeripheralHarness : public ::testing::Test {
     ASSERT_EQ(status_res->value()->read.size(), 2u);
     EXPECT_EQ(status_res->value()->read[0], expected_halted ? 0x01u : 0x00u);
     EXPECT_EQ(status_res->value()->read[1], 0x00u);
+  }
+
+  void WaitForUnconfigureAllCount(uint64_t expected_count) {
+    dut().runtime().RunUntil([&]() {
+      uint64_t count = 0;
+      dut().RunInDriverContext([&](UsbPeripheral& peripheral) {
+        auto hierarchy = usb_inspect::ReadHierarchyFromInspector(peripheral.inspector());
+        const auto* periph_state = hierarchy.GetByPath({"usb-peripheral", "peripheral_state"});
+        if (periph_state == nullptr) {
+          return;
+        }
+        const auto* prop =
+            periph_state->node().get_property<inspect::UintPropertyValue>("unconfigure_all_count");
+        if (prop != nullptr) {
+          count = prop->value();
+        }
+      });
+      return count >= expected_count;
+    });
+  }
+
+  zx::result<> StopAndDestroyDriverForTesting() {
+    started_driver_ = false;
+    zx::result<> res = driver_test_.StopDriver();
+    driver_test_.ShutdownAndDestroyDriver();
+    return res;
   }
 
   fdf_testing::BackgroundDriverTest<UsbPeripheralTestConfig>& dut() { return driver_test_; }

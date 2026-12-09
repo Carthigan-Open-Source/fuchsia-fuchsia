@@ -8,6 +8,7 @@
 #include <fidl/fuchsia.boot.metadata/cpp/fidl.h>
 #include <fidl/fuchsia.hardware.usb.function/cpp/fidl.h>
 #include <fidl/fuchsia.hardware.usb.peripheral/cpp/fidl.h>
+#include <lib/async/cpp/task.h>
 #include <lib/async/cpp/wait.h>
 #include <lib/component/outgoing/cpp/outgoing_directory.h>
 #include <lib/driver/compat/cpp/compat.h>
@@ -186,6 +187,7 @@ class UsbFunction : public fidl::Server<fuchsia_hardware_usb_function::UsbFuncti
   };
 
   void CloseFunctionInterface();
+  void HandleRemoval();
   void StartUnconfigure(fuchsia_hardware_usb_descriptor::wire::UsbSpeed speed);
   void CompletePendingUnconfigures(zx_status_t status);
   void SendSetConfiguredTrue(fuchsia_hardware_usb_descriptor::wire::UsbSpeed speed,
@@ -235,6 +237,8 @@ class UsbFunction : public fidl::Server<fuchsia_hardware_usb_function::UsbFuncti
     fit::callback<void(zx_status_t)> completer;
   };
   FunctionState state_ = FunctionState::kWaitingForBind;
+  bool alloc_in_progress_ = false;
+  uint64_t alloc_generation_ = 0;
   uint64_t bind_generation_ = 0;
   uint64_t rpc_generation_ = 0;
   fit::callback<void(zx_status_t)> active_configure_completer_;
@@ -274,6 +278,7 @@ class UsbFunction : public fidl::Server<fuchsia_hardware_usb_function::UsbFuncti
   std::atomic<uint64_t> unconfigure_error_count_{0};
 
   usb_inspect::FunctionInspect inspect_;
+  async::TaskClosureMethod<UsbFunction, &UsbFunction::HandleRemoval> remove_task_{this};
 };
 
 }  // namespace usb_peripheral
