@@ -48,7 +48,10 @@ ffx_tool(
     binary_name = "ffx-self-test",
     description = "Execute the ffx self-test (e2e) suite",
     edition = "2024",
-    visibility = ["//src/developer/ffx/frontends/ffx:__pkg__"],
+    visibility = [
+        "//src/developer/ffx/frontends/ffx:__pkg__",
+        "//src/developer/ffx/tests/help-json:__pkg__",
+    ],
     deps = [
         ":ffx_selftest_suite",
         "//src/lib/fuchsia-async",

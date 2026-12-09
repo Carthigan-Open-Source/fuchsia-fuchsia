@@ -6,7 +6,6 @@ group("tests") {
   deps = [
     "cli-goldens:tests",
     "connection:tests",
-    "help-json:tests",
     "mw-goldens:tests",
     "target:tests",
   ]
