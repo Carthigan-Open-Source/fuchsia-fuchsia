@@ -761,6 +761,125 @@ configs: {
                 vendor_lacewing_resolved.get(skill), expected_vendor_lacewing
             )
 
+        lacewing_framework_skill = (
+            "src/testing/end_to_end/.agents/skills/"
+            "lacewing-framework-guidelines/SKILL.md"
+        )
+        lacewing_e2e_skill = (
+            "src/testing/end_to_end/.agents/skills/"
+            "lacewing-e2e-guidelines/SKILL.md"
+        )
+        for rel_skill in (lacewing_framework_skill, lacewing_e2e_skill):
+            self.assertFalse(
+                os.path.islink(os.path.join(root, rel_skill)),
+                msg=f"CRACS skill path must not be a symlink: {rel_skill}",
+            )
+            self.assertTrue(
+                os.path.isfile(os.path.join(root, rel_skill)),
+                msg=f"missing resolved skill: {rel_skill}",
+            )
+
+        lacewing_split_fuchsia_files = (
+            "build/bazel/rules/host_tests/python_mobly_test.bzl",
+            "build/python/python_mobly_test.gni",
+            "src/connectivity/wlan/tests/core/ConnectToApTest.py",
+            "src/testing/end_to_end/driver_stress_test/BUILD.gn",
+            "src/testing/end_to_end/examples/test_hello_world/"
+            "test_hello_world.py",
+            "src/testing/end_to_end/honeydew/BUILD.bazel",
+            "src/testing/end_to_end/honeydew/honeydew/affordances/connectivity/"
+            "netstack/tests/functional_tests.py",
+            "src/testing/end_to_end/honeydew/honeydew/affordances/usb/usb.py",
+            "src/testing/end_to_end/honeydew/honeydew/affordances/usb/tests/"
+            "functional_tests/test_usb.py",
+            "src/testing/end_to_end/mobly_controller/fuchsia_device.py",
+            "src/tests/end_to_end/battery/battery_test.py",
+            "src/tests/end_to_end/power/BUILD.bazel",
+            "testing/lacewing/ghoneydew/BUILD.gn",
+            "tests/end_to_end/battery/only_in_vendor.py",
+        )
+        lacewing_split_fuchsia_resolved = {
+            os.path.relpath(r["skill_path"], root): r["files"]
+            for r in resolve_skills.resolve(
+                text, lacewing_split_fuchsia_files, root, project="fuchsia"
+            )
+        }
+        self.assertSequenceEqual(
+            lacewing_split_fuchsia_resolved.get(lacewing_framework_skill, ()),
+            (
+                "build/bazel/rules/host_tests/python_mobly_test.bzl",
+                "build/python/python_mobly_test.gni",
+                "src/testing/end_to_end/driver_stress_test/BUILD.gn",
+                "src/testing/end_to_end/honeydew/BUILD.bazel",
+                "src/testing/end_to_end/honeydew/honeydew/affordances/usb/"
+                "usb.py",
+                "src/testing/end_to_end/mobly_controller/fuchsia_device.py",
+            ),
+        )
+        self.assertSequenceEqual(
+            lacewing_split_fuchsia_resolved.get(lacewing_e2e_skill, ()),
+            (
+                "src/connectivity/wlan/tests/core/ConnectToApTest.py",
+                "src/testing/end_to_end/examples/test_hello_world/"
+                "test_hello_world.py",
+                "src/testing/end_to_end/honeydew/honeydew/affordances/"
+                "connectivity/netstack/tests/functional_tests.py",
+                "src/testing/end_to_end/honeydew/honeydew/affordances/usb/"
+                "tests/functional_tests/test_usb.py",
+                "src/tests/end_to_end/battery/battery_test.py",
+                "src/tests/end_to_end/power/BUILD.bazel",
+            ),
+        )
+        for on_demand_skill in (
+            "src/testing/end_to_end/.agents/skills/"
+            "ffx-to-honeydew-affordance/SKILL.md",
+            "src/testing/end_to_end/.agents/skills/"
+            "fidl-to-honeydew-affordance/SKILL.md",
+        ):
+            self.assertNotIn(on_demand_skill, lacewing_split_fuchsia_resolved)
+
+        lacewing_split_vendor_files = (
+            "build/bazel/rules/host_tests/python_mobly_test.bzl",
+            "build/python/python_mobly_test.gni",
+            "src/testing/end_to_end/honeydew/BUILD.gn",
+            "src/tests/end_to_end/battery/battery_test.py",
+            "testing/lacewing/examples/hello_world/test.py",
+            "testing/lacewing/ghoneydew/BUILD.gn",
+            "testing/lacewing/ghoneydew/ghoneydew/affordances/oobe/oobe.py",
+            "testing/lacewing/ghoneydew/ghoneydew/affordances/oobe/tests/"
+            "functional_tests.py",
+            "testing/lacewing/ghoneydew/ghoneydew/affordances/oobe/tests/"
+            "functional_tests/test_oobe.py",
+            "tests/end_to_end/usb/usb_test.py",
+        )
+        lacewing_split_vendor_resolved = {
+            os.path.relpath(r["skill_path"], root): r["files"]
+            for r in resolve_skills.resolve(
+                text,
+                lacewing_split_vendor_files,
+                root,
+                project="vendor/google",
+            )
+        }
+        self.assertSequenceEqual(
+            lacewing_split_vendor_resolved.get(lacewing_framework_skill, ()),
+            (
+                "testing/lacewing/ghoneydew/BUILD.gn",
+                "testing/lacewing/ghoneydew/ghoneydew/affordances/oobe/oobe.py",
+            ),
+        )
+        self.assertSequenceEqual(
+            lacewing_split_vendor_resolved.get(lacewing_e2e_skill, ()),
+            (
+                "testing/lacewing/examples/hello_world/test.py",
+                "testing/lacewing/ghoneydew/ghoneydew/affordances/oobe/tests/"
+                "functional_tests.py",
+                "testing/lacewing/ghoneydew/ghoneydew/affordances/oobe/tests/"
+                "functional_tests/test_oobe.py",
+                "tests/end_to_end/usb/usb_test.py",
+            ),
+        )
+
     def test_filter_skipped_files_defaults_and_custom(self):
         retained, skipped = resolve_skills.filter_skipped_files(
             [

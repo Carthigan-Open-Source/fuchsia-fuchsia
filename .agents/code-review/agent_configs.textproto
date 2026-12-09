@@ -161,6 +161,46 @@ configs: {
 }
 
 configs: {
+  id: "fuchsia-lacewing-framework-guidelines"
+  display_name: "Fuchsia Lacewing Framework Guidelines"
+  description: "Honeydew, gHoneydew, FuchsiaBaseTest, Mobly Driver, FuchsiaDevice Mobly controller, and python_mobly_test.gni/.bzl code placement (affordances, transports, device classes, auxiliary devices, and Mobly controllers), sync-by-default rules, and Honeydew conventions."
+  automatic: true
+  skills: "src/testing/end_to_end/.agents/skills/lacewing-framework-guidelines"
+  include_filters: {
+    project: "fuchsia"
+    path_regex: "src/testing/end_to_end/.*\\.(py|gn|gni|bazel|bzl)"
+    path_regex: "build/python/python_mobly_test\\.gni"
+    path_regex: "build/bazel/rules/host_tests/python_mobly_test\\.bzl"
+  }
+  include_filters: {
+    project: "vendor/google"
+    path_regex: "testing/lacewing/.*\\.(py|gn|gni|bazel|bzl)"
+  }
+  exclude_filters: {
+    path_regex: "(.*/)?(functional_tests(/.*|\\.py)|examples/.*)"
+  }
+}
+
+configs: {
+  id: "fuchsia-lacewing-e2e-guidelines"
+  display_name: "Fuchsia Lacewing E2E Guidelines"
+  description: "Guidelines for authoring and reviewing Fuchsia end-to-end tests written with the Lacewing framework."
+  automatic: true
+  skills: "src/testing/end_to_end/.agents/skills/lacewing-e2e-guidelines"
+  include_filters: {
+    project: "fuchsia"
+    path_regex: "src/tests/end_to_end/.*\\.(py|gn|gni|bazel|bzl)"
+    path_regex: "src/testing/end_to_end/(.*/)?(functional_tests\\.py|(functional_tests|examples)/.*\\.(py|gn|gni|bazel|bzl))"
+    path_regex: "src/connectivity/wlan/tests/.*\\.(py|gn|gni|bazel|bzl)"
+  }
+  include_filters: {
+    project: "vendor/google"
+    path_regex: "tests/end_to_end/.*\\.(py|gn|gni|bazel|bzl)"
+    path_regex: "testing/lacewing/(.*/)?(functional_tests\\.py|(functional_tests|examples)/.*\\.(py|gn|gni|bazel|bzl))"
+  }
+}
+
+configs: {
   id: "fuchsia-doc-style"
   display_name: "Fuchsia Documentation Style"
   description: "Official Fuchsia documentation style guide and Markdown formatting standards."
@@ -512,7 +552,14 @@ configs: {
   id: "fuchsia-honeydew-affordances"
   display_name: "Fuchsia Honeydew Affordances"
   description: "Honeydew FFX and FIDL affordance architecture and GN wiring."
-  automatic: true
+  # Keep automatic: false (on-demand only): fuchsia-lacewing-framework-guidelines
+  # is the calibrated automatic review rubric for all Honeydew CLs. These two
+  # skills are long step-by-step authoring templates without review severity or
+  # "Do not flag" guardrails; enabling automatic: true would run two extra
+  # subagents on every Honeydew CL (including bug fixes, refactors, and
+  # transports), adding review latency, false positives, and duplicate comments.
+  # Both skills remain intact for interactive authoring and manual review.
+  automatic: false
   skills: "src/testing/end_to_end/.agents/skills/ffx-to-honeydew-affordance"
   skills: "src/testing/end_to_end/.agents/skills/fidl-to-honeydew-affordance"
   include_filters: {

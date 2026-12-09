@@ -53,7 +53,7 @@ are summarized below:
 | Aspect | Affordance | Transport | Auxiliary Device |
 | :--- | :--- | :--- | :--- |
 | **Directory** | `honeydew/affordances/<name>/` | `honeydew/transports/<name>/` | `honeydew/auxiliary_devices/<name>/` |
-| **Base class** | [Affordance](../honeydew/affordances/affordance.py) (or `AsyncLazyReady` for async FIDL affordances) | [Transport](../honeydew/transports/transport.py) | `abc.ABC` (when `<Name>` ABC exists) or standalone class |
+| **Base class** | [Affordance](../honeydew/affordances/affordance.py) (plus `AsyncLazyReady` as a mixin when async setup or lazy `@ensure_ready` FIDL proxy lifecycle is needed) | [Transport](../honeydew/transports/transport.py) | `abc.ABC` (when `<Name>` ABC exists) or standalone class |
 | **`verify_supported()`** | Required (called in `__init__()`) | Required (called in `__init__()`) | Not applicable (external lab hardware) |
 | **How `FuchsiaDevice` exposes it** | `@properties.Affordance` property on [FuchsiaDevice](../honeydew/fuchsia_device/fuchsia_device.py) or [device_classes](../honeydew/device_classes/) | `@properties.Transport` property on [FuchsiaDevice](../honeydew/fuchsia_device/fuchsia_device.py) or [device_classes](../honeydew/device_classes/) | `@property def <name>` and `set_<name>()` on [FuchsiaDevice](../honeydew/fuchsia_device/fuchsia_device.py) (or [USB](../honeydew/affordances/usb/usb.py) for `UsbPowerHub`), initialized automatically via `<Name>.from_config()` (`set_<name>()` is only needed for runtime overrides or dynamic fallback injection) |
 | **Multi-impl selection** | `honeydew_config` (`config["affordances"]["<name>"]["implementation"]`) on `FuchsiaDevice`, or overridden in [device_classes](../honeydew/device_classes/) | Selected on `FuchsiaDevice` or overridden in [device_classes](../honeydew/device_classes/) | Strictly config-driven via `<Name>.from_config(device_config)` reading `config["auxiliary_devices"]["<name>"]` (populated by [mobly_driver/driver/infra.py](../../mobly_driver/mobly_driver/driver/infra.py) when `DMC_PATH` is set in infra, or forwarded from Mobly testbed `auxiliary_devices.<name>` by [mobly_controller/fuchsia_device.py](../../mobly_controller/fuchsia_device.py)) |
@@ -220,8 +220,9 @@ examples):
 
 5. Inherit from the appropriate base class:
    * **Affordance**: inherit from
-     [Affordance](../honeydew/affordances/affordance.py) (or `AsyncLazyReady`
-     for asynchronous FIDL affordances).
+     [Affordance](../honeydew/affordances/affordance.py) (plus `AsyncLazyReady`
+     as a mixin when async setup or lazy `@ensure_ready` FIDL proxy lifecycle is
+     needed).
    * **Transport**: inherit from
      [Transport](../honeydew/transports/transport.py).
    * **Auxiliary device**: inherit from `<Name>(abc.ABC)` when an ABC contract
