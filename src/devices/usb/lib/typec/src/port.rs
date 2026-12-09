@@ -47,9 +47,15 @@ const T_ERROR_RECOVERY_MIN: zx::BootDuration = zx::BootDuration::from_millis(25)
 /// reliably observe a detach.
 pub(crate) const DEFAULT_T_ERROR_RECOVERY: zx::BootDuration = zx::BootDuration::from_millis(100);
 
-/// Default safety bound on a VBUS discharge that never reaches `vSafe0V`: 650ms, matching
-/// `tVBUSOFF` and `tVsafe0V` (R2.5 Table 4-32).
+/// Default bound on a VBUS discharge that never reaches `vSafe0V`: 650ms, matching `tVBUSOFF` and
+/// the `tVsafe0V` maximum `AttachWait.SRC` has to load VBUS down to `vSafe0V` (R2.5 Table 4-32,
+/// §4.5.2.2.8.1).
 pub(crate) const DEFAULT_DISCHARGE_TIMEOUT: zx::BootDuration = zx::BootDuration::from_millis(650);
+
+/// Default `tBulkDischarge` (275ms; R2.5 Table 4-32, §4.5.2.2.8.2): how long `AttachWait.SRC`
+/// waits in `Held(SupplyLost)` for Source VBUS bulk capacitance to decay before exiting via
+/// `ErrorRecovery`.
+pub(crate) const DEFAULT_T_BULK_DISCHARGE: zx::BootDuration = zx::BootDuration::from_millis(275);
 
 /// Default post-`vSafe0V` debounce duration (`0ms`; configurable via
 /// [`TypecPort::with_vsafe0v_debounce`]).
@@ -83,8 +89,9 @@ pub enum TypecState {
     /// [`Some(crate::Accessory::DebugAccessorySnk)`].
     DebugAccessorySnk,
     /// `AttachWait.SRC`: debouncing a Sink's `Rd` (`tCCDebounce`) and waiting for `vSafe0V`. Also
-    /// holds an unsupported `Rd/Rd` or `Ra/Ra` partner until its terminations change.
-    /// A partner whose attach failed is held the same way.
+    /// holds an unsupported `Rd/Rd` or `Ra/Ra` partner until its terminations change. A partner
+    /// whose attach failed is held the same way. So is a Sink partner after a VBUS fault, a lost
+    /// supply while this port sourced it, or repeated `vSafe0V` discharge timeouts.
     AttachWaitSrc,
     /// `Attached.SRC`: attached to a Sink (R2.5 §4.5.2.2.9).
     /// The only state in which [`crate::TypecPort`] enables VBUS sourcing.
@@ -220,7 +227,12 @@ impl DebounceDirection {
 /// Maximum left-shift exponent when computing exponential recovery backoff delays.
 const MAX_RECOVERY_BACKOFF_SHIFT: u32 = 16;
 
-/// Bounded exponential-backoff retry policy for automatic [`TypecPort`] recovery.
+/// Bounded exponential-backoff retry policy for automatic [`TypecPort`] recovery
+/// ([`TypecPort::with_detection_retry`] and [`TypecPort::with_self_disable_recovery`]).
+///
+/// Self-disable recovery (`VbusSourceStuck`) duplicates and holds the triggering turn's wake lease
+/// across recovery timers until recovery succeeds or `max_attempts` exhausts; `Unattached`
+/// detection retries run without holding a wake lease across backoff.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct RecoveryConfig {
@@ -238,6 +250,13 @@ impl RecoveryConfig {
         initial_delay: zx::BootDuration::ZERO,
         max_delay: zx::BootDuration::ZERO,
         max_attempts: 0,
+    };
+
+    /// Standard bounded exponential backoff (`25ms -> 50ms -> 100ms -> 200ms -> 200ms`).
+    pub const DEFAULT: Self = Self {
+        initial_delay: zx::BootDuration::from_millis(25),
+        max_delay: zx::BootDuration::from_millis(200),
+        max_attempts: 5,
     };
 
     /// Creates a bounded exponential-backoff recovery policy.
@@ -285,15 +304,20 @@ pub(crate) struct PortConfig {
     /// Post-`vSafe0V` debounce applied by [`crate::TypecExt::handle_vbus_change`] before
     /// re-verifying [`crate::PortController::is_vbus_safe0v`] and disarming VBUS discharge.
     pub(crate) vsafe0v_debounce: zx::BootDuration,
-    /// `tErrorRecovery`, the time CC stays open after a disable.
+    /// `tErrorRecovery`, the time CC stays open in `ErrorRecovery` or after a disable.
     pub(crate) error_recovery: zx::BootDuration,
     /// Settle delay before re-sampling `CC_STATUS` after changing a static (`DRP = 0`)
     /// `ROLE_CONTROL`.
     pub(crate) role_control_settle: zx::BootDuration,
     /// Bound on a VBUS discharge that never reaches `vSafe0V` (`INFINITE` disables it).
     pub(crate) discharge_timeout: zx::BootDuration,
+    /// Bound `tBulkDischarge` on `AttachWait.SRC` (`Held(SupplyLost)`) before entering
+    /// `ErrorRecovery` (`INFINITE` disables it).
+    pub(crate) bulk_discharge_timeout: zx::BootDuration,
     /// Bounded retry policy for failed `Unattached` `ROLE_CONTROL` or `Look4Connection` writes.
     pub(crate) detection_retry: RecoveryConfig,
+    /// Retry policy when VBUS sourcing cannot be cut ([`crate::DisableReason::VbusSourceStuck`]).
+    pub(crate) self_disable_recovery: RecoveryConfig,
 }
 
 /// USB Type-C Port state container embedded in a driver implementing [`crate::Typec`].
@@ -344,7 +368,9 @@ impl fmt::Debug for TypecPort {
             .field("error_recovery", &self.config.error_recovery)
             .field("role_control_settle", &self.config.role_control_settle)
             .field("discharge_timeout", &self.config.discharge_timeout)
-            .field("detection_retry", &self.config.detection_retry);
+            .field("bulk_discharge_timeout", &self.config.bulk_discharge_timeout)
+            .field("detection_retry", &self.config.detection_retry)
+            .field("self_disable_recovery", &self.config.self_disable_recovery);
         if let Some(last_updated_time) = last_updated_time {
             debug.field("last_updated_time", &last_updated_time);
         }
@@ -355,8 +381,9 @@ impl fmt::Debug for TypecPort {
 impl TypecPort {
     /// Creates a new [`PortType::Sink`] [`TypecPort`] with USB Type-C timing (`tCCDebounce`
     /// 170ms, `tPDDebounce` 20ms, `tSRCDisconnect` 0ms, `tRpValueChange` 15ms, `tErrorRecovery`
-    /// 100ms), a 650ms discharge bound, bounded detection retries (3 attempts: 250ms, 500ms, 1s),
-    /// no `vSafe0V` debounce, and `DebugAccessory.SNK` disabled.
+    /// 100ms), a 650ms discharge bound, a 275ms bulk-discharge bound, bounded detection retries (3
+    /// attempts: 250ms, 500ms, 1s), no `vSafe0V` debounce, `DebugAccessory.SNK` disabled, and
+    /// automatic self-disable recovery disabled.
     ///
     /// Cancelling `scope` aborts in-flight runner tasks and timers without invoking detach
     /// callbacks (whereas closing `scope` blocks new actor spawns and timers while letting an
@@ -374,7 +401,9 @@ impl TypecPort {
                 error_recovery: DEFAULT_T_ERROR_RECOVERY,
                 role_control_settle: DEFAULT_ROLE_CONTROL_SETTLE,
                 discharge_timeout: DEFAULT_DISCHARGE_TIMEOUT,
+                bulk_discharge_timeout: DEFAULT_T_BULK_DISCHARGE,
                 detection_retry: DEFAULT_DETECTION_RETRY,
+                self_disable_recovery: RecoveryConfig::DISABLED,
             },
             state: Mutex::new(PortState::new()),
             #[cfg(test)]
@@ -462,12 +491,25 @@ impl TypecPort {
 
     /// Configures how long VBUS discharge may run without reaching `vSafe0V` (defaults to 650ms,
     /// matching `tVBUSOFF` and `tVsafe0V` in R2.5 Table 4-32 as a safety bound). On expiry
-    /// [`TypecPort`] stops discharge.
+    /// [`TypecPort`] stops discharge; in `AttachWait.SRC` it exits through `ErrorRecovery` on the
+    /// first consecutive timeout and holds an attachable Sink partner until unplug on the second
+    /// (falling back to `ErrorRecovery` if no attachable Sink remains; R2.5 §4.5.2.2.8.2).
     ///
     /// `zx::BootDuration::INFINITE` disables the bound, which unit tests use to keep discharge
     /// armed without a real-time timer.
     pub const fn with_discharge_timeout(mut self, discharge_timeout: zx::BootDuration) -> Self {
         self.config.discharge_timeout = discharge_timeout;
+        self
+    }
+
+    /// Configures `tBulkDischarge` (defaults to 275ms; R2.5 Table 4-32, §4.5.2.2.8.2): how long
+    /// `AttachWait.SRC` (`Held(SupplyLost)`) waits for bulk VBUS capacitance decay before exiting
+    /// via `ErrorRecovery`. `zx::BootDuration::INFINITE` disables the timeout.
+    pub const fn with_bulk_discharge_timeout(
+        mut self,
+        bulk_discharge_timeout: zx::BootDuration,
+    ) -> Self {
+        self.config.bulk_discharge_timeout = bulk_discharge_timeout;
         self
     }
 
@@ -479,6 +521,14 @@ impl TypecPort {
     /// `enable_failure_count`.
     pub const fn with_detection_retry(mut self, detection_retry: RecoveryConfig) -> Self {
         self.config.detection_retry = detection_retry;
+        self
+    }
+
+    /// Configures automatic recovery after [`crate::DisableReason::VbusSourceStuck`] self-disable
+    /// (defaults to [`RecoveryConfig::DISABLED`]), duplicating and holding the triggering wake lease
+    /// until recovery succeeds or exhausts.
+    pub const fn with_self_disable_recovery(mut self, recovery: RecoveryConfig) -> Self {
+        self.config.self_disable_recovery = recovery;
         self
     }
 

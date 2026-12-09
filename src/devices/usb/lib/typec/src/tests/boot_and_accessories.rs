@@ -407,8 +407,9 @@ async fn test_opt_in_sink_debug_and_unsupported_accessories() {
 
 /// Verifies that `CC_STATUS` read errors during `sync_initial_state` return `Err` in `Unattached`,
 /// Sink VBUS read errors return `Err` while falling back to `tCCDebounce` in `AttachWait.SNK`
-/// (recovering on transient failure and settling in `Unattached.SNK` on persistent failure), and a
-/// `vSafe0V` read error surfaces at the end of `tCCDebounce` and re-detects a Source partner.
+/// (recovering on transient failure and settling in `Unattached.SNK` on persistent failure), and
+/// `AttachWait.SRC` conservatively arms discharge on a `vSafe0V` read error before a later read
+/// error at `tCCDebounce` expiry runs `on_unattached` and re-detects the partner.
 #[fuchsia::test(logging = false)]
 async fn test_boot_attach_read_errors_fail_cleanly() {
     let scope = fasync::Scope::new();
@@ -450,12 +451,14 @@ async fn test_boot_attach_read_errors_fail_cleanly() {
     tcpc.set_vbus_present(true);
 
     tcpc.set_cc(src_cc2);
-    tcpc.set_vsafe0v(true);
-    let gate = tcpc.port.debounce_gate().lock().await;
+    tcpc.set_vsafe0v_err("vsafe0v read error");
     let before_unattached = tcpc.unattached_count.load(Ordering::SeqCst);
+    let gate = tcpc.port.debounce_gate().lock().await;
     tcpc.sync_initial_state(None).await.unwrap();
     assert_eq!(tcpc.typec_state(), TypecState::AttachWaitSrc);
-    tcpc.set_vsafe0v_err_once("vsafe0v read error");
+    assert!(tcpc.is_vbus_discharge_armed());
+    tcpc.set_vsafe0v(true);
+    tcpc.set_vsafe0v_err_once("vsafe0v read error at expiry");
     drop(gate);
     tcpc.wait_for_debounce().await;
     assert_eq!(tcpc.unattached_count.load(Ordering::SeqCst), before_unattached + 1);

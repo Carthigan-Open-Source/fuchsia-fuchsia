@@ -325,6 +325,7 @@ pub(in crate::tests) struct FakeTcpc {
     pub(in crate::tests) raw_cc: Mutex<CcStatus>,
     pub(in crate::tests) cc_err: Mutex<Option<&'static str>>,
     pub(in crate::tests) cc_err_once: Mutex<Option<&'static str>>,
+    cc_err_extra: AtomicUsize,
     pub(in crate::tests) presented_role: Mutex<RoleControl>,
     pub(in crate::tests) toggling: AtomicBool,
     pub(in crate::tests) vbus: Mutex<FakeVbus>,
@@ -441,6 +442,7 @@ impl FakeTcpc {
             raw_cc: Mutex::new(initial_cc),
             cc_err: Mutex::new(None),
             cc_err_once: Mutex::new(None),
+            cc_err_extra: AtomicUsize::new(0),
             presented_role: Mutex::new(initial_role),
             toggling: AtomicBool::new(initial_role.drp),
             vbus: Mutex::new(FakeVbus::new()),
@@ -503,7 +505,12 @@ impl FakeTcpc {
     }
 
     pub(in crate::tests) fn set_cc_err_once(&self, msg: &'static str) {
-        *self.cc_err_once.lock() = Some(msg);
+        self.set_cc_err_times(1, msg);
+    }
+
+    pub(in crate::tests) fn set_cc_err_times(&self, count: usize, msg: &'static str) {
+        *self.cc_err_once.lock() = (count > 0).then_some(msg);
+        self.cc_err_extra.store(count.saturating_sub(1), Ordering::SeqCst);
     }
 
     pub(in crate::tests) fn set_vsafe0v(&self, is_vsafe0v: bool) {
@@ -637,7 +644,19 @@ impl FakeTcpc {
 impl PortController for FakeTcpc {
     async fn read_cc_status(&self) -> Result<CcStatus> {
         self.cc_read_count.fetch_add(1, Ordering::SeqCst);
-        let sample = match self.cc_err_once.lock().take().or_else(|| *self.cc_err.lock()) {
+        let once_err = {
+            let mut once = self.cc_err_once.lock();
+            if self
+                .cc_err_extra
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+            {
+                *once
+            } else {
+                once.take()
+            }
+        };
+        let sample = match once_err.or_else(|| *self.cc_err.lock()) {
             Some(msg) => Err(msg),
             None => {
                 if self

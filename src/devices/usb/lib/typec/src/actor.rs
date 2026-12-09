@@ -4,7 +4,7 @@
 
 //! Per-port sequential FIFO actor loop and timers.
 
-use crate::port::{PortConfig, PortType, TypecPort};
+use crate::port::{PortConfig, PortType, RecoveryConfig, TypecPort};
 use crate::runner::{PortState, RunnerState};
 use crate::state::DebounceTimer;
 use crate::typec::Typec;
@@ -86,24 +86,24 @@ impl<'a, T: Typec> PortActor<'a, T> {
     }
 
     /// Arms or clears `kind`'s [`TimerSlot`] on `port.scope`: clears the slot when `kind` has no
-    /// active duration, retains an already-running countdown when `!kind.replaces_existing()`, or
-    /// spawns a new sleeping timer that enqueues [`Command::TimerExpired`] onto the actor.
+    /// active duration, preserves an active countdown for `Vsafe0v` / `DischargeTimeout`, or spawns
+    /// a new sleeping timer that enqueues [`Command::TimerExpired`] onto the actor.
     pub(crate) fn arm_timer(self, kind: TimerKind) {
         let port = self.port();
         let (id, abort_reg, duration) = {
             let mut state = self.state();
             let Some(duration) = kind.duration_for(&state, &port.config) else {
-                kind.slot_mut(&mut state.runner).clear();
+                kind.clear_slot(&mut state.runner);
                 state.wake_if_idle();
                 return;
             };
             if !kind.replaces_existing()
-                && kind.slot_mut(&mut state.runner).retain_active(self.wake_lease)
+                && kind.retain_active_slot(&mut state.runner, self.wake_lease)
             {
                 return;
             }
             let (abort, abort_reg) = AbortHandle::new_pair();
-            let id = kind.slot_mut(&mut state.runner).replace(abort, self.wake_lease);
+            let id = kind.replace_slot(&mut state.runner, abort, self.wake_lease);
             (id, abort_reg, duration)
         };
 
@@ -113,7 +113,7 @@ impl<'a, T: Typec> PortActor<'a, T> {
         let guard = Defer::new(move || {
             if let Some(driver) = guard_weak.upgrade() {
                 let mut state = driver.typec().state.lock();
-                if kind.slot_mut(&mut state.runner).take_if_id(id).is_some() {
+                if kind.take_if_id(&mut state.runner, id).is_some() {
                     if matches!(kind, TimerKind::EnableHold) {
                         state.cancel_enable_hold_on_abort();
                     }
@@ -146,6 +146,12 @@ pub(crate) enum Action {
     RefreshRoleControl,
     /// Switch the port between [`PortType::Sink`] and [`PortType::Drp`].
     SetPortType(PortType),
+    /// Tear down VBUS sourcing on an over-current or over-voltage fault.
+    VbusFault,
+    /// Tear down `Attached.SRC` when the VBUS source supply goes away.
+    SourceSupplyLost,
+    /// Retry a Source attach held after an earlier attach failure or supply loss.
+    RetrySourceAttach,
     /// Enable (`true`) or disable (`false`) port CC terminations.
     SetEnabled(bool),
     /// Restore port state after a controller register reset.
@@ -156,6 +162,14 @@ pub(crate) enum Action {
 pub(crate) enum Command {
     Action { action: Action, wake_lease: Option<zx::EventPair>, reply: oneshot::Sender<Result<()>> },
     TimerExpired { kind: TimerKind, id: u64 },
+}
+
+/// Whether [`TimerKind::DischargeTimeout`] is an initial timeout window or a single disarm-retry
+/// fallback after `write_vbus_discharge(false)` failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DischargeTimeoutKind {
+    Initial,
+    DisarmRetry { already_counted: bool },
 }
 
 /// Timer category spawned on `port.scope` and delivered through [`Command::TimerExpired`].
@@ -172,35 +186,120 @@ pub(crate) enum TimerKind {
     /// Post-`vSafe0V` noise filter (`vsafe0v_debounce`), keeping an active countdown across
     /// duplicate alerts.
     Vsafe0v,
-    /// Safety bound on an armed VBUS discharge (`discharge_timeout`), keeping an active deadline
-    /// across bounces back to `Unattached` and omitting [`PortState::is_busy`]; `allow_retry`
-    /// permits re-arming once if disarming fails.
-    DischargeTimeout { allow_retry: bool },
-    /// Bounded exponential backoff retrying failed `Unattached` `ROLE_CONTROL` or
-    /// `Look4Connection` writes without holding a wake lease across the backoff window.
-    DetectionRetry { attempt: u8 },
+    /// Safety bound on an armed VBUS discharge or `AttachWait.SRC` `vSafe0V` wait
+    /// (`discharge_timeout`), keeping an active deadline across bounces back to `Unattached` and
+    /// omitting [`PortState::is_busy`].
+    DischargeTimeout(DischargeTimeoutKind),
+    /// Bounded exponential backoff retrying stuck-source / self-disable recovery or failed
+    /// `Unattached` detection.
+    Backoff { kind: BackoffKind, attempt: u8 },
 }
 
-impl TimerKind {
-    fn slot(self, runner: &RunnerState) -> &TimerSlot {
+/// Category of bounded exponential-backoff retry managed by [`BackoffSlot`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BackoffKind {
+    SelfDisable,
+    Detection,
+}
+
+impl BackoffKind {
+    pub(crate) const fn config(self, config: &PortConfig) -> RecoveryConfig {
         match self {
-            Self::Debounce { .. } => &runner.timer,
-            Self::EnableHold => &runner.enable_hold_timer,
-            Self::ErrorRecovery => &runner.error_recovery_timer,
-            Self::Vsafe0v => &runner.vsafe0v_timer,
-            Self::DischargeTimeout { .. } => &runner.discharge_timer,
-            Self::DetectionRetry { .. } => &runner.detection_retry_timer,
+            Self::SelfDisable => config.self_disable_recovery,
+            Self::Detection => config.detection_retry,
         }
     }
 
-    fn slot_mut(self, runner: &mut RunnerState) -> &mut TimerSlot {
+    pub(crate) const fn holds_wake_lease(self) -> bool {
+        matches!(self, Self::SelfDisable)
+    }
+
+    pub(crate) const fn as_str(self) -> &'static str {
         match self {
-            Self::Debounce { .. } => &mut runner.timer,
-            Self::EnableHold => &mut runner.enable_hold_timer,
-            Self::ErrorRecovery => &mut runner.error_recovery_timer,
-            Self::Vsafe0v => &mut runner.vsafe0v_timer,
-            Self::DischargeTimeout { .. } => &mut runner.discharge_timer,
-            Self::DetectionRetry { .. } => &mut runner.detection_retry_timer,
+            Self::SelfDisable => "self_disable_recovery",
+            Self::Detection => "detection_retry",
+        }
+    }
+
+    fn can_fire(self, state: &PortState) -> bool {
+        match self {
+            Self::SelfDisable => state.can_retry_self_disable(),
+            Self::Detection => state.can_retry_detection(),
+        }
+    }
+}
+
+impl TimerKind {
+    /// Whether arming `self` replaces an already-running timer (`true`) or preserves its
+    /// countdown (`false`).
+    const fn replaces_existing(self) -> bool {
+        matches!(
+            self,
+            Self::Debounce { .. } | Self::EnableHold | Self::ErrorRecovery | Self::Backoff { .. }
+        )
+    }
+
+    fn has_id(self, runner: &RunnerState, id: u64) -> bool {
+        match self {
+            Self::Debounce { .. } => runner.timer.has_id(id),
+            Self::EnableHold => runner.enable_hold_timer.has_id(id),
+            Self::ErrorRecovery => runner.error_recovery_timer.has_id(id),
+            Self::Vsafe0v => runner.vsafe0v_timer.has_id(id),
+            Self::DischargeTimeout(..) => runner.discharge_timer.has_id(id),
+            Self::Backoff { .. } => runner.backoff.timer.has_id(id),
+        }
+    }
+
+    fn clear_slot(self, runner: &mut RunnerState) {
+        match self {
+            Self::Debounce { .. } => runner.timer.clear(),
+            Self::EnableHold => runner.enable_hold_timer.clear(),
+            Self::ErrorRecovery => runner.error_recovery_timer.clear(),
+            Self::Vsafe0v => runner.vsafe0v_timer.clear(),
+            Self::DischargeTimeout(..) => runner.discharge_timer.clear(),
+            Self::Backoff { .. } => runner.backoff.timer.clear(),
+        }
+    }
+
+    fn retain_active_slot(
+        self,
+        runner: &mut RunnerState,
+        wake_lease: Option<&zx::EventPair>,
+    ) -> bool {
+        match self {
+            Self::Debounce { .. } => runner.timer.retain_active(wake_lease),
+            Self::EnableHold => runner.enable_hold_timer.retain_active(wake_lease),
+            Self::ErrorRecovery => runner.error_recovery_timer.retain_active(wake_lease),
+            Self::Vsafe0v => runner.vsafe0v_timer.retain_active(wake_lease),
+            Self::DischargeTimeout(..) => runner.discharge_timer.retain_active(wake_lease),
+            Self::Backoff { .. } => runner.backoff.timer.retain_active(wake_lease),
+        }
+    }
+
+    fn replace_slot(
+        self,
+        runner: &mut RunnerState,
+        abort: AbortHandle,
+        wake_lease: Option<&zx::EventPair>,
+    ) -> u64 {
+        match self {
+            Self::Debounce { .. } => runner.timer.replace(abort, wake_lease, ()),
+            Self::EnableHold => runner.enable_hold_timer.replace(abort, wake_lease, ()),
+            Self::ErrorRecovery => runner.error_recovery_timer.replace(abort, wake_lease, ()),
+            Self::Vsafe0v => runner.vsafe0v_timer.replace(abort, wake_lease, ()),
+            Self::DischargeTimeout(kind) => runner.discharge_timer.replace(abort, wake_lease, kind),
+            Self::Backoff { .. } => runner.backoff.timer.replace(abort, wake_lease, ()),
+        }
+    }
+
+    fn take_if_id(self, runner: &mut RunnerState, id: u64) -> Option<Option<zx::EventPair>> {
+        match self {
+            Self::Debounce { .. } => runner.timer.take_if_id(id),
+            Self::EnableHold => runner.enable_hold_timer.take_if_id(id),
+            Self::ErrorRecovery => runner.error_recovery_timer.take_if_id(id),
+            Self::Vsafe0v => runner.vsafe0v_timer.take_if_id(id),
+            Self::DischargeTimeout(..) => runner.discharge_timer.take_if_id(id),
+            Self::Backoff { .. } => runner.backoff.timer.take_if_id(id),
         }
     }
 
@@ -215,8 +314,10 @@ impl TimerKind {
                     && state.machine.typec_state() == crate::port::TypecState::ErrorRecovery
             }
             Self::Vsafe0v => state.can_disarm_vsafe0v(),
-            Self::DischargeTimeout { .. } => state.runner.hw.vbus_discharge.is_enabled(),
-            Self::DetectionRetry { .. } => state.can_retry_detection(),
+            Self::DischargeTimeout(..) => {
+                state.runner.hw.vbus_discharge.is_enabled() || state.machine.needs_vsafe0v_bound()
+            }
+            Self::Backoff { kind, .. } => kind.can_fire(state),
         }
     }
 
@@ -225,17 +326,20 @@ impl TimerKind {
             return None;
         }
         match self {
-            Self::Debounce { .. } => state.machine.debounce_timer().map(|kind| match kind {
-                DebounceTimer::CcAttach => config.cc_debounce,
-                DebounceTimer::SnkExit => config.pd_debounce,
+            Self::Debounce { .. } => state.machine.debounce_timer().and_then(|kind| match kind {
+                DebounceTimer::CcAttach => Some(config.cc_debounce),
+                DebounceTimer::SnkExit => Some(config.pd_debounce),
                 DebounceTimer::SrcDisconnect => {
-                    if state.machine.cc_status.looking4connection {
+                    Some(if state.machine.cc_status.looking4connection {
                         config.src_disconnect.max(crate::port::APPLY_RC_SETTLE_FLOOR)
                     } else {
                         config.src_disconnect
-                    }
+                    })
                 }
-                DebounceTimer::RpValueChange => config.rp_value_change,
+                DebounceTimer::RpValueChange => Some(config.rp_value_change),
+                DebounceTimer::BulkDischarge => (config.bulk_discharge_timeout
+                    != zx::BootDuration::INFINITE)
+                    .then_some(config.bulk_discharge_timeout),
             }),
             Self::EnableHold => state.runner.pending_enable_until.map(|until| {
                 let now = fasync::BootInstant::now().into_zx();
@@ -245,34 +349,22 @@ impl TimerKind {
             }),
             Self::ErrorRecovery => Some(config.error_recovery),
             Self::Vsafe0v => Some(config.vsafe0v_debounce),
-            Self::DischargeTimeout { .. } => (config.discharge_timeout
-                != zx::BootDuration::INFINITE)
+            Self::DischargeTimeout(..) => (config.discharge_timeout != zx::BootDuration::INFINITE)
                 .then_some(config.discharge_timeout),
-            Self::DetectionRetry { attempt } => config.detection_retry.delay_for_attempt(attempt),
+            Self::Backoff { kind, attempt } => kind.config(config).delay_for_attempt(attempt),
         }
-    }
-
-    /// Whether arming `self` replaces an already-running timer (`true`) or preserves its
-    /// countdown (`false`).
-    const fn replaces_existing(self) -> bool {
-        matches!(
-            self,
-            Self::Debounce { .. }
-                | Self::EnableHold
-                | Self::ErrorRecovery
-                | Self::DetectionRetry { .. }
-        )
     }
 }
 
 /// Sleeping timer handle; aborted and any held wake lease released when dropped.
-struct TimerHandle {
+struct TimerHandle<M = ()> {
     id: u64,
     abort: AbortHandle,
     wake_lease: Option<zx::EventPair>,
+    meta: M,
 }
 
-impl Drop for TimerHandle {
+impl<M> Drop for TimerHandle<M> {
     fn drop(&mut self) {
         self.abort.abort();
     }
@@ -280,12 +372,12 @@ impl Drop for TimerHandle {
 
 /// Slot holding at most one active [`TimerHandle`]; replacing or clearing aborts the previous
 /// timer and advances the per-slot generation ID.
-pub(crate) struct TimerSlot {
-    active: Option<TimerHandle>,
+pub(crate) struct TimerSlot<M = ()> {
+    active: Option<TimerHandle<M>>,
     next_id: u64,
 }
 
-impl TimerSlot {
+impl<M> TimerSlot<M> {
     pub(crate) const fn new() -> Self {
         Self { active: None, next_id: 0 }
     }
@@ -298,6 +390,12 @@ impl TimerSlot {
         self.active = None;
     }
 
+    pub(crate) fn clear_if(&mut self, pred: impl FnOnce(&M) -> bool) {
+        if self.active.as_ref().is_some_and(|h| pred(&h.meta)) {
+            self.active = None;
+        }
+    }
+
     pub(crate) fn take_wake_lease_and_clear(&mut self) -> Option<zx::EventPair> {
         self.active.take().and_then(|mut h| h.wake_lease.take())
     }
@@ -306,7 +404,7 @@ impl TimerSlot {
         self.active.as_ref().is_some_and(|h| h.id == id)
     }
 
-    fn replace(&mut self, abort: AbortHandle, wake_lease: Option<&zx::EventPair>) -> u64 {
+    fn replace(&mut self, abort: AbortHandle, wake_lease: Option<&zx::EventPair>, meta: M) -> u64 {
         self.next_id = self.next_id.wrapping_add(1);
         let id = self.next_id;
         let wake_lease = wake_lease.and_then(|l| {
@@ -314,7 +412,7 @@ impl TimerSlot {
                 .inspect_err(|e| log::warn!("Failed to duplicate wake lease for timer: {e:?}"))
                 .ok()
         });
-        self.active = Some(TimerHandle { id, abort, wake_lease });
+        self.active = Some(TimerHandle { id, abort, wake_lease, meta });
         id
     }
 
@@ -335,6 +433,55 @@ impl TimerSlot {
     /// (`Some(None)` when it held no lease) or `None` if already cancelled or superseded.
     fn take_if_id(&mut self, id: u64) -> Option<Option<zx::EventPair>> {
         self.active.take_if(|h| h.id == id).map(|mut h| h.wake_lease.take())
+    }
+}
+
+/// Mutually exclusive bounded exponential-backoff timer and attempt counter shared between
+/// [`BackoffKind::SelfDisable`] and [`BackoffKind::Detection`].
+pub(crate) struct BackoffSlot {
+    pub(crate) timer: TimerSlot,
+    kind: Option<BackoffKind>,
+    attempts: u8,
+}
+
+impl BackoffSlot {
+    pub(crate) const fn new() -> Self {
+        Self { timer: TimerSlot::new(), kind: None, attempts: 0 }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.timer.clear();
+        self.kind = None;
+        self.attempts = 0;
+    }
+
+    pub(crate) fn clear_kind(&mut self, kind: BackoffKind) {
+        if self.kind == Some(kind) {
+            self.clear();
+        }
+    }
+
+    pub(crate) fn active_kind(&self) -> Option<BackoffKind> {
+        self.timer.is_active().then_some(self.kind).flatten()
+    }
+
+    pub(crate) fn is_exhausted(&self, kind: BackoffKind, cfg: RecoveryConfig) -> bool {
+        !cfg.is_enabled()
+            || (!self.timer.is_active()
+                && self.kind == Some(kind)
+                && self.attempts >= cfg.max_attempts)
+    }
+
+    pub(crate) fn next_attempt(&mut self, kind: BackoffKind, cfg: RecoveryConfig) -> Option<u8> {
+        if self.kind != Some(kind) {
+            self.clear();
+            self.kind = Some(kind);
+        }
+        if self.timer.is_active() || !cfg.is_enabled() || self.attempts >= cfg.max_attempts {
+            return None;
+        }
+        self.attempts += 1;
+        Some(self.attempts)
     }
 }
 
@@ -372,17 +519,27 @@ async fn execute_command<T: Typec>(driver: &Arc<T>, cmd: Command) -> CommandRepl
                 Action::SetPortType(port_type) => {
                     vec![(reply, actor.handle_set_port_type(port_type).await)]
                 }
+                Action::VbusFault => vec![(
+                    reply,
+                    actor.teardown_source_session(crate::source::SourceTeardown::VbusFault).await,
+                )],
+                Action::SourceSupplyLost => vec![(
+                    reply,
+                    actor.teardown_source_session(crate::source::SourceTeardown::SupplyLost).await,
+                )],
+                Action::RetrySourceAttach => vec![(reply, actor.retry_source_attach().await)],
                 Action::SetEnabled(true) => actor.enable_port(reply).await,
                 Action::SetEnabled(false) => actor.disable_port(reply).await,
                 Action::RecoverFromReset => vec![(reply, actor.recover_from_reset().await)],
             };
-            actor.maybe_arm_detection_retry();
+            actor.maybe_arm_backoff();
             replies
         }
         Command::TimerExpired { kind, id } => {
             let (wake_lease, debounce_timer) = {
-                let mut state = driver.typec().state.lock();
-                let Some(wake_lease) = kind.slot_mut(&mut state.runner).take_if_id(id) else {
+                let port = driver.typec();
+                let mut state = port.state.lock();
+                let Some(wake_lease) = kind.take_if_id(&mut state.runner, id) else {
                     return Vec::new();
                 };
                 if !kind.can_fire(&state) {
@@ -392,7 +549,7 @@ async fn execute_command<T: Typec>(driver: &Arc<T>, cmd: Command) -> CommandRepl
             };
             let actor = PortActor::new(driver, wake_lease.as_ref());
             let replies = actor.handle_timer_expired(kind, debounce_timer).await;
-            actor.maybe_arm_detection_retry();
+            actor.maybe_arm_backoff();
             replies
         }
     }
@@ -437,7 +594,7 @@ fn enqueue_command<T: Typec>(driver: &Arc<T>, cmd: Command) -> bool {
     }
     let mut state = port.state.lock();
     if let Command::TimerExpired { kind, id } = &cmd
-        && (!kind.slot(&state.runner).has_id(*id) || !kind.can_fire(&state))
+        && (!kind.has_id(&state.runner, *id) || !kind.can_fire(&state))
     {
         return false;
     }
@@ -488,7 +645,7 @@ fn capture_debounce_gate(_port: &TypecPort, _kind: TimerKind) {}
 async fn await_debounce_gate((): ()) {}
 
 #[cfg(test)]
-impl TimerSlot {
+impl<M> TimerSlot<M> {
     pub(crate) fn id(&self) -> Option<u64> {
         self.active.as_ref().map(|h| h.id)
     }

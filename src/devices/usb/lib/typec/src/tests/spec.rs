@@ -606,17 +606,25 @@ fn test_attach_wait_src_loads_residual_vbus_per_4_5_2_2_8_1() {
     assert!(h.tcpc.is_vbus_discharge_armed());
     assert!(!is_lease_closed(&observer));
 
-    // At `DEFAULT_DISCHARGE_TIMEOUT` (`tVsafe0V` = 650 ms), discharge stops cleanly without calling
-    // `on_vsafe0v` and releases the timeout wake lease.
+    // At `DEFAULT_DISCHARGE_TIMEOUT` (`tVsafe0V` = 650 ms), `AttachWait.SRC` exits via
+    // `ErrorRecovery` to `Unattached.SNK`, stopping discharge and releasing the timeout wake lease
+    // (R2.5 §4.5.2.2.8.2).
     let remaining_to_vsafe0v = DEFAULT_DISCHARGE_TIMEOUT - DEFAULT_T_CC_DEBOUNCE;
     h.advance_to_expiry(remaining_to_vsafe0v);
     assert!(!h.tcpc.is_vbus_discharge_armed());
     assert_eq!(*h.tcpc.hw_discharge.lock(), Some(false));
     assert_eq!(h.tcpc.port.state.lock().machine.telemetry.discharge_timeout_count, 1);
+    assert!(h.tcpc.typec_state().is_unattached());
     assert!(h.tcpc.events.lock().is_empty());
     assert!(is_lease_closed(&observer));
 
-    // Once VBUS reaches `vSafe0V`, `AttachWait.SRC` transitions to `Attached.SRC`.
+    // Re-entering `AttachWait.SRC` above `vSafe0V`, waiting `tCCDebounce`, and reaching `vSafe0V`
+    // before `tVsafe0V` transitions `AttachWait.SRC` directly to `Attached.SRC`.
+    h.cc_alert(SRC_CC1, None).unwrap();
+    assert_eq!(h.tcpc.typec_state(), TypecState::AttachWaitSrc);
+    assert!(h.tcpc.is_vbus_discharge_armed());
+    h.advance_to_expiry(DEFAULT_T_CC_DEBOUNCE);
+    assert_eq!(h.tcpc.typec_state(), TypecState::AttachWaitSrc);
     h.tcpc.set_vsafe0v(true);
     h.vbus_alert(None).unwrap();
     assert_eq!(h.tcpc.typec_state(), TypecState::AttachedSrc);

@@ -11,6 +11,7 @@ mod enable;
 mod fixture;
 mod inspect;
 mod source;
+mod source_failures;
 mod spec;
 mod vbus;
 mod vbus_discharge;

@@ -24,11 +24,15 @@ const INSPECTOR_PROP_ROLE_CONTROL_SYNCED: &str = "role_control_synced";
 const INSPECTOR_PROP_DISABLED_REASON: &str = "disabled_reason";
 const INSPECTOR_PROP_ROLE_CONTROL: &str = "role_control";
 const INSPECTOR_PROP_PENDING_TIMER: &str = "pending_timer";
+const INSPECTOR_PROP_PARTNER_HELD: &str = "partner_held";
+const INSPECTOR_PROP_PARTNER_HELD_REASON: &str = "partner_held_reason";
 const INSPECTOR_PROP_DETECTION_PENDING: &str = "detection_pending";
 const INSPECTOR_PROP_RP_CHANGE_COUNT: &str = "rp_change_count";
 const INSPECTOR_PROP_SINK_ATTACH_FAILURE_COUNT: &str = "sink_attach_failure_count";
 const INSPECTOR_PROP_SINK_ROLE_COMMIT_FAILURE_COUNT: &str = "sink_role_commit_failure_count";
 const INSPECTOR_PROP_SOURCE_ATTACH_FAILURE_COUNT: &str = "source_attach_failure_count";
+const INSPECTOR_PROP_VBUS_FAULT_COUNT: &str = "vbus_fault_count";
+const INSPECTOR_PROP_SOURCE_SUPPLY_LOST_COUNT: &str = "source_supply_lost_count";
 const INSPECTOR_PROP_VBUS_SOURCE_STUCK_COUNT: &str = "vbus_source_stuck_count";
 const INSPECTOR_PROP_DISABLE_FAILURE_COUNT: &str = "disable_failure_count";
 const INSPECTOR_PROP_ENABLE_FAILURE_COUNT: &str = "enable_failure_count";
@@ -73,6 +77,8 @@ pub(crate) fn record(port: &TypecPort, node: &fuchsia_inspect::Node) {
         None => node.record_string(INSPECTOR_PROP_ROLE_CONTROL, "unknown"),
     }
     node.record_string(INSPECTOR_PROP_PENDING_TIMER, state.pending_timer());
+    node.record_bool(INSPECTOR_PROP_PARTNER_HELD, machine.is_partner_held());
+    node.record_string(INSPECTOR_PROP_PARTNER_HELD_REASON, machine.partner_held_reason());
     node.record_bool(INSPECTOR_PROP_DETECTION_PENDING, state.is_detection_pending());
     let telemetry = &machine.telemetry;
     for (name, count) in [
@@ -83,6 +89,8 @@ pub(crate) fn record(port: &TypecPort, node: &fuchsia_inspect::Node) {
         (INSPECTOR_PROP_SINK_ATTACH_FAILURE_COUNT, telemetry.sink_attach_failure_count),
         (INSPECTOR_PROP_SINK_ROLE_COMMIT_FAILURE_COUNT, telemetry.sink_role_commit_failure_count),
         (INSPECTOR_PROP_SOURCE_ATTACH_FAILURE_COUNT, telemetry.source_attach_failure_count),
+        (INSPECTOR_PROP_VBUS_FAULT_COUNT, telemetry.vbus_fault_count),
+        (INSPECTOR_PROP_SOURCE_SUPPLY_LOST_COUNT, telemetry.source_supply_lost_count),
         (INSPECTOR_PROP_VBUS_SOURCE_STUCK_COUNT, telemetry.vbus_source_stuck_count),
         (INSPECTOR_PROP_DISABLE_FAILURE_COUNT, telemetry.disable_failure_count),
         (INSPECTOR_PROP_ENABLE_FAILURE_COUNT, telemetry.enable_failure_count),

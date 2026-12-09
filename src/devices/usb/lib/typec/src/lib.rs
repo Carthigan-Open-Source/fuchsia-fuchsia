@@ -18,6 +18,7 @@ mod inspect;
 mod port;
 mod power;
 mod runner;
+mod source;
 mod state;
 mod typec;
 

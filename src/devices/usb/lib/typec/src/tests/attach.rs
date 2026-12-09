@@ -167,6 +167,11 @@ async fn test_cc_read_errors_propagate_and_recover() {
     assert!(tcpc.sample_attachable_role().await.is_err());
     assert_eq!(tcpc.typec_state(), TypecState::UnattachedSnk);
 
+    // A single transient `CC_STATUS` read error during `handle_cc_status` is retried once.
+    tcpc.set_cc(CcStatus::default());
+    tcpc.set_cc_err_once("transient alert cc read error");
+    tcpc.handle_cc_status(None).await.unwrap();
+
     // A `handle_cc_status` call while disabled returns `Ok(())` without reading `CC_STATUS`.
     tcpc.port.state.lock().set_disabled(true);
     tcpc.handle_cc_status(None).await.unwrap();

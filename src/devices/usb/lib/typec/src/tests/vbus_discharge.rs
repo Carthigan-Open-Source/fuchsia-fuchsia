@@ -1285,10 +1285,10 @@ async fn test_persistent_discharge_disarm_failure_on_attach() {
 }
 
 /// Verifies that a controller whose `write_vbus_discharge(true)` returns `Ok(false)` (unsupported)
-/// stays disarmed across `Unattached` and `AttachWait.SRC`, arms no discharge timer, and releases
-/// the wake lease immediately.
+/// stays disarmed without timing or holding a wake lease in `Unattached`, while `AttachWait.SRC`
+/// still bounds its `vSafe0V` wait with `discharge_timeout` and holds the wake lease.
 #[fuchsia::test]
-async fn test_unsupported_vbus_discharge_stays_disarmed_without_holding_lease() {
+async fn test_unsupported_vbus_discharge_bounds_attach_wait_src_only() {
     let scope = fasync::Scope::new();
     let tcpc = FakeTcpc::new_drp_with_port(
         TypecPort::new(scope.to_handle())
@@ -1308,12 +1308,15 @@ async fn test_unsupported_vbus_discharge_stays_disarmed_without_holding_lease() 
     let (wait_lease, wait_observer) = zx::EventPair::create();
     tcpc.set_cc(SRC_CC1);
     tcpc.handle_cc_status(Some(wait_lease)).await.unwrap();
-    assert!(!tcpc.port.state.lock().runner.discharge_timer.is_active());
+    assert!(tcpc.port.state.lock().runner.discharge_timer.is_active());
     tcpc.wait_for_debounce().await;
     assert_eq!(tcpc.typec_state(), TypecState::AttachWaitSrc);
     assert!(!tcpc.is_vbus_discharge_armed());
-    assert_eq!(tcpc.port.state.lock().pending_timer(), "none");
-    assert!(is_lease_closed(&wait_observer));
+    // AttachWait.SRC bounds waiting for vSafe0V with `tVsafe0V` even when VBUS discharge hardware
+    // is unsupported (USB Type-C R2.5 Section 4.5.2.2.8.2).
+    assert!(tcpc.port.state.lock().runner.discharge_timer.is_active());
+    assert_eq!(tcpc.port.state.lock().pending_timer(), "discharge_timeout");
+    assert!(!is_lease_closed(&wait_observer));
     assert!(tcpc.discharge_writes.lock().is_empty());
 }
 

@@ -39,6 +39,10 @@ impl Phase {
             Self::AttachWait { stage: AttachWaitStage::DebouncingSnkExit, .. } => {
                 Some(DebounceTimer::SnkExit)
             }
+            Self::AttachWait {
+                role: PowerRole::Source,
+                stage: AttachWaitStage::Held(HoldReason::SupplyLost),
+            } => Some(DebounceTimer::BulkDischarge),
             Self::AttachedSrc { disconnecting: true, .. } => Some(DebounceTimer::SrcDisconnect),
             Self::AttachedSnk {
                 stage: SinkStage::DebouncingRpRise { .. } | SinkStage::DebouncingRpFall { .. },
@@ -61,9 +65,59 @@ enum AttachWaitStage {
     DebouncingSnkExit,
     /// Holding a partner in `AttachWait.{SNK,SRC}` without an active debounce timer until its CC
     /// terminations change: `SRC.Ra/SRC.Ra` or an unsupported Debug Accessory (`SRC.Rd/SRC.Rd`, or
-    /// `Rp/Rp` with `DebugAccessory.SNK` disabled).
-    /// A partner whose attach failed is held the same way.
-    Held,
+    /// `Rp/Rp` with `DebugAccessory.SNK` disabled), a failed attach, a failed Source disable, a
+    /// VBUS fault, a lost Source supply, or repeated `AttachWait.SRC` discharge timeouts.
+    Held(HoldReason),
+}
+
+/// Why a partner is held in [`AttachWaitStage::Held`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HoldReason {
+    /// Its terminations can never attach: `SRC.Ra/SRC.Ra` or an unsupported Debug Accessory.
+    UnsupportedAccessory,
+    /// Its attach callbacks failed; [`Machine::retry_held_source_attach`] retries a Source partner
+    /// held this way.
+    AttachFailed,
+    /// Disabling CC terminations (`ROLE_CONTROL` `FORCE_OPEN`) failed while sourcing VBUS; the
+    /// partner stays held until unplug or disable succeeds.
+    DisableFailed,
+    /// A VBUS fault tore down its Source session; it stays held until unplugged.
+    VbusFault,
+    /// The supply VBUS is sourced from went away; the attach may be retried once it returns.
+    SupplyLost,
+    /// Two consecutive `AttachWait.SRC` waits timed out before VBUS reached `vSafe0V`; the Sink
+    /// partner stays held until unplugged.
+    DischargeTimeout,
+}
+
+impl HoldReason {
+    /// Inspect label.
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::UnsupportedAccessory => "unsupported_accessory",
+            Self::AttachFailed => "attach_failed",
+            Self::DisableFailed => "disable_failed",
+            Self::VbusFault => "vbus_fault",
+            Self::SupplyLost => "supply_lost",
+            Self::DischargeTimeout => "discharge_timeout",
+        }
+    }
+}
+
+/// Whether `Disabled` came from a client request or stuck-source self-disable recovery.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DisableOrigin {
+    Client,
+    VbusSourceStuck,
+}
+
+impl DisableOrigin {
+    pub(crate) const fn should_recover(self, source_enabled: bool) -> bool {
+        match self {
+            Self::VbusSourceStuck => true,
+            Self::Client => source_enabled,
+        }
+    }
 }
 
 /// Inspect label describing why the port is disabled.
@@ -89,9 +143,9 @@ pub(crate) struct Machine {
     /// Most recent `CC_STATUS` sample; use [`Self::visible_cc_status`] to report `Open` while
     /// disabled.
     pub(crate) cc_status: CcStatus,
-    /// Whether port CC terminations are currently disabled.
-    pub(crate) disabled: bool,
-    /// Why the port is disabled, emitted as Inspect `disabled_reason` while `disabled` is true.
+    /// Disabled origin (`Some` iff the port is `Disabled`).
+    disabled: Option<DisableOrigin>,
+    /// Why the port is disabled, emitted as Inspect `disabled_reason` while disabled.
     pub(crate) disabled_reason: Option<DisabledReasonLabel>,
     /// Current connection lifecycle phase; [`Self::typec_state`] projects it onto [`TypecState`].
     phase: Phase,
@@ -104,6 +158,11 @@ pub(crate) struct Machine {
     /// started; [`Self::commit_attached`] commits both its CC pins and `Rp` when `Rp` rose during
     /// attach qualification and debounces the higher sample for `tRpValueChange` (R2.5 §4.5.2.3).
     sink_attach_base: Option<SinkAttachSample>,
+    /// Consecutive `AttachWait.SRC` `vSafe0V` timeouts since the last attach, `AttachWait.SNK`,
+    /// detach/abort, retry, disable, `Unattached` reset/open-CC/`vSafe0V`, or reset recovery.
+    /// Exiting to `ErrorRecovery` on the first timeout and holding a Sink partner until unplug
+    /// (`HoldReason::DischargeTimeout`) on the second is library policy under R2.5 §4.5.2.2.8.2.
+    consecutive_discharge_timeouts: u8,
     /// Inspect-only counters and timestamp.
     pub(crate) telemetry: Telemetry,
 }
@@ -112,19 +171,20 @@ impl Machine {
     pub(crate) const fn new() -> Self {
         Self {
             cc_status: CcStatus::new(CcPinState::Open, CcPinState::Open),
-            disabled: false,
+            disabled: None,
             disabled_reason: None,
             phase: Phase::Unattached(PowerRole::Sink),
             sink_debug_accessory_mode: false,
             port_type: PortType::Sink,
             sink_attach_base: None,
+            consecutive_discharge_timeouts: 0,
             telemetry: Telemetry::new(),
         }
     }
 
     /// Projects current phase and disabled state onto the public [`TypecState`].
     pub(crate) const fn typec_state(&self) -> TypecState {
-        if self.disabled {
+        if self.disabled.is_some() {
             return TypecState::Disabled;
         }
         match self.phase {
@@ -175,6 +235,10 @@ impl Machine {
     }
 
     pub(crate) const fn is_disabled(&self) -> bool {
+        self.disabled.is_some()
+    }
+
+    pub(crate) const fn disabled_origin(&self) -> Option<DisableOrigin> {
         self.disabled
     }
 
@@ -189,6 +253,58 @@ impl Machine {
         }
     }
 
+    /// Returns `true` while a partner is held in `AttachWait` until its terminations change.
+    pub(crate) const fn is_partner_held(&self) -> bool {
+        matches!(self.phase, Phase::AttachWait { stage: AttachWaitStage::Held(..), .. })
+    }
+
+    /// Returns `true` while a partner is held in `AttachWait` for `reason`.
+    #[cfg(test)]
+    pub(crate) fn is_held_for(&self, reason: HoldReason) -> bool {
+        matches!(self.phase, Phase::AttachWait { stage: AttachWaitStage::Held(r), .. } if r == reason)
+    }
+
+    /// Inspect label for why a partner is held, or `none` if no partner is held.
+    pub(crate) const fn partner_held_reason(&self) -> &'static str {
+        match self.phase {
+            Phase::AttachWait { stage: AttachWaitStage::Held(reason), .. } => reason.as_str(),
+            _ => "none",
+        }
+    }
+
+    /// Returns `true` when the port is in `Attached.SRC` or in `AttachWait.SRC` other than a
+    /// hold for an unsupported accessory, prior VBUS fault, failed disable, or discharge timeout.
+    pub(crate) const fn has_faultable_source_session(&self) -> bool {
+        if self.disabled.is_some() {
+            return false;
+        }
+        match self.phase {
+            Phase::AttachedSrc { .. } => true,
+            Phase::AttachWait { role: PowerRole::Source, stage } => !matches!(
+                stage,
+                AttachWaitStage::Held(
+                    HoldReason::VbusFault
+                        | HoldReason::UnsupportedAccessory
+                        | HoldReason::DisableFailed
+                        | HoldReason::DischargeTimeout
+                )
+            ),
+            _ => false,
+        }
+    }
+
+    /// Returns `true` when [`Self::cc_status`] currently matches an attachable Sink partner
+    /// (`PowerRole::Source` in host role).
+    pub(crate) fn has_attachable_source_cc(&self) -> bool {
+        self.classify(self.cc_status)
+            == Some(ClassifiedPartner { role: PowerRole::Source, attachable: true })
+    }
+
+    /// Returns `true` while consecutive `AttachWait.SRC` `vSafe0V` timeouts remain non-zero.
+    pub(crate) const fn has_pending_discharge_timeouts(&self) -> bool {
+        self.consecutive_discharge_timeouts > 0
+    }
+
     /// Returns `true` when `phase` is an attached state (`Attached.SNK`, `DebugAccessory.SNK`, or
     /// `Attached.SRC`).
     pub(crate) const fn is_attached_phase(&self) -> bool {
@@ -198,16 +314,16 @@ impl Machine {
     /// Returns `true` while a Sink partner is held in `AttachWait.SNK` until its terminations
     /// change.
     pub(crate) const fn is_held_sink(&self) -> bool {
-        !self.disabled
+        self.disabled.is_none()
             && matches!(
                 self.phase,
-                Phase::AttachWait { role: PowerRole::Sink, stage: AttachWaitStage::Held }
+                Phase::AttachWait { role: PowerRole::Sink, stage: AttachWaitStage::Held(..) }
             )
     }
 
     /// Returns the externally visible `CC_STATUS` (`Open` while disabled).
     pub(crate) fn visible_cc_status(&self) -> CcStatus {
-        if self.disabled { CcStatus::default() } else { self.cc_status }
+        if self.disabled.is_some() { CcStatus::default() } else { self.cc_status }
     }
 
     /// Returns the [`DebounceDirection`] of an uncommitted debounce phase in [`Self::phase`].
@@ -229,6 +345,9 @@ impl Machine {
 
     fn set_phase(&mut self, next_phase: Phase) {
         self.phase = next_phase;
+        if matches!(next_phase, Phase::AttachWait { role: PowerRole::Sink, .. }) {
+            self.consecutive_discharge_timeouts = 0;
+        }
         if !matches!(
             next_phase,
             Phase::AttachWait {
@@ -240,9 +359,21 @@ impl Machine {
         }
     }
 
+    /// Records an `AttachWait.SRC` `vSafe0V` timeout, returning `true` when repeated consecutive
+    /// timeouts require holding the partner (or resetting via `ErrorRecovery` if no Sink is on CC).
+    pub(crate) fn record_source_vsafe0v_timeout(&mut self) -> bool {
+        self.consecutive_discharge_timeouts = self.consecutive_discharge_timeouts.saturating_add(1);
+        self.consecutive_discharge_timeouts > 1
+    }
+
+    /// Clears the consecutive `AttachWait.SRC` `vSafe0V` timeout counter.
+    pub(crate) fn reset_discharge_timeouts(&mut self) {
+        self.consecutive_discharge_timeouts = 0;
+    }
+
     /// Returns the `CC_STATUS` that drives [`Self::orientation`] and [`Self::accessory`].
     fn active_cc(&self) -> Option<CcStatus> {
-        if self.disabled {
+        if self.disabled.is_some() {
             return None;
         }
         match self.phase {
@@ -256,7 +387,7 @@ impl Machine {
             Phase::Unattached(_)
             | Phase::ErrorRecovery
             | Phase::AttachWait {
-                stage: AttachWaitStage::DebouncingSnkExit | AttachWaitStage::Held,
+                stage: AttachWaitStage::DebouncingSnkExit | AttachWaitStage::Held(..),
                 ..
             } => None,
         }
@@ -284,19 +415,22 @@ impl Machine {
     /// §4.5.2.3). `None` unless attached as a Sink.
     pub(crate) fn sink_rp_level(&self) -> Option<RpValue> {
         match self.phase {
-            Phase::AttachedSnk { rp, .. } if !self.disabled => Some(rp),
+            Phase::AttachedSnk { rp, .. } if self.disabled.is_none() => Some(rp),
             _ => None,
         }
     }
 
-    /// Increments `attach_count` once `on_partner_attached` succeeds.
+    /// Increments `attach_count` and clears consecutive discharge timeouts once
+    /// `on_partner_attached` succeeds.
     pub(crate) fn record_attached(&mut self) {
         self.telemetry.attach_count += 1;
+        self.consecutive_discharge_timeouts = 0;
     }
 
     /// Rolls back a failed `Attached` commit for `role` and, if the port is still enabled in
     /// `Attached(role)`, holds the partner in `AttachWait` until its terminations change; returns
-    /// whether it entered the hold.
+    /// whether it entered the hold. A held Source partner may be retried through
+    /// [`Self::retry_held_source_attach`].
     pub(crate) fn hold_failed_attach(&mut self, role: PowerRole) -> bool {
         let failures = match role {
             PowerRole::Sink => &mut self.telemetry.sink_attach_failure_count,
@@ -308,8 +442,11 @@ impl Machine {
             (PowerRole::Sink, Phase::AttachedSnk { .. })
                 | (PowerRole::Source, Phase::AttachedSrc { .. })
         );
-        if is_attached_in_role && !self.disabled {
-            self.set_phase(Phase::AttachWait { role, stage: AttachWaitStage::Held });
+        if is_attached_in_role && self.disabled.is_none() {
+            self.set_phase(Phase::AttachWait {
+                role,
+                stage: AttachWaitStage::Held(HoldReason::AttachFailed),
+            });
             return true;
         }
         false
@@ -319,7 +456,10 @@ impl Machine {
     /// `ROLE_CONTROL` `FORCE_OPEN` disable stopped Source VBUS while `Rp` remained on CC.
     pub(crate) fn hold_detached_source(&mut self) {
         debug_assert!(matches!(self.phase, Phase::AttachedSrc { disconnecting: false, .. }));
-        self.set_phase(Phase::AttachWait { role: PowerRole::Source, stage: AttachWaitStage::Held });
+        self.set_phase(Phase::AttachWait {
+            role: PowerRole::Source,
+            stage: AttachWaitStage::Held(HoldReason::DisableFailed),
+        });
     }
 
     /// Clears `cc_status` and enters [`Phase::ErrorRecovery`].
@@ -334,11 +474,76 @@ impl Machine {
     /// Leaves [`Phase::ErrorRecovery`] for `Unattached.SNK` if still enabled in `ErrorRecovery`,
     /// returning whether the phase changed.
     pub(crate) fn exit_error_recovery(&mut self) -> bool {
-        if self.disabled || self.phase != Phase::ErrorRecovery {
+        if self.disabled.is_some() || self.phase != Phase::ErrorRecovery {
             return false;
         }
         self.set_phase(Phase::Unattached(PowerRole::Sink));
         true
+    }
+
+    /// Holds a Source partner in `AttachWait.SRC` after its session ended for `reason`; returns
+    /// whether `Attached.SRC` had an uncommitted `tSRCDisconnect` in flight.
+    pub(crate) fn hold_source_partner(&mut self, reason: HoldReason) -> bool {
+        if self.uncommitted_debounce_direction().is_some() {
+            self.telemetry.debounce_cancelled_count += 1;
+        }
+        let (was_disconnecting, committed_cc) = match self.phase {
+            Phase::AttachedSrc { cc_status, disconnecting } => (disconnecting, Some(cc_status)),
+            _ => (false, None),
+        };
+        if let Some(cc) = committed_cc {
+            self.cc_status = cc;
+        }
+        self.set_phase(Phase::AttachWait {
+            role: PowerRole::Source,
+            stage: AttachWaitStage::Held(reason),
+        });
+        was_disconnecting
+    }
+
+    /// Returns a partner held in `AttachWait.SRC` after a failed Source attach or a lost supply to
+    /// waiting for `vSafe0V`, so the attach is qualified again, returning the previous
+    /// [`HoldReason`] when it did. Partners held for unattachable terminations
+    /// (`SRC.Ra/SRC.Ra`, `SRC.Rd/SRC.Rd`), after a VBUS fault, after a failed disable, or after
+    /// repeated discharge timeouts stay held.
+    pub(crate) fn retry_held_source_attach(&mut self) -> Option<HoldReason> {
+        let Phase::AttachWait {
+            role: PowerRole::Source,
+            stage:
+                AttachWaitStage::Held(prev_reason @ (HoldReason::AttachFailed | HoldReason::SupplyLost)),
+        } = self.phase
+        else {
+            return None;
+        };
+        if self.disabled.is_some()
+            || self.classify(self.cc_status)
+                != Some(ClassifiedPartner { role: PowerRole::Source, attachable: true })
+        {
+            return None;
+        }
+        self.consecutive_discharge_timeouts = 0;
+        self.set_phase(Phase::AttachWait {
+            role: PowerRole::Source,
+            stage: AttachWaitStage::WaitingForVbus,
+        });
+        Some(prev_reason)
+    }
+
+    /// Re-holds a partner still in `AttachWait.SRC` (`WaitingForVbus`) under `reason` if
+    /// re-qualifying VBUS failed before transitioning out of `WaitingForVbus`.
+    pub(crate) fn rehold_waiting_source(&mut self, reason: HoldReason) -> bool {
+        if self.disabled.is_none()
+            && self.phase
+                == (Phase::AttachWait {
+                    role: PowerRole::Source,
+                    stage: AttachWaitStage::WaitingForVbus,
+                })
+        {
+            self.hold_source_partner(reason);
+            true
+        } else {
+            false
+        }
     }
 
     /// Enters `Phase::Unattached(role)`, clearing any pre-`Unattached` partner termination from
@@ -348,6 +553,7 @@ impl Machine {
         if resample_cc {
             self.cc_status = CcStatus::default();
         }
+        self.consecutive_discharge_timeouts = 0;
         self.set_phase(Phase::Unattached(role));
         Step::Advanced(Some(Effect::EnterUnattached { detached_from, resample_cc }))
     }
@@ -377,23 +583,47 @@ impl Machine {
             }
             Phase::AttachWait { .. } => {
                 self.cc_status = CcStatus::default();
+                self.consecutive_discharge_timeouts = 0;
                 self.set_phase(Phase::Unattached(PowerRole::Sink));
             }
         }
     }
 
-    /// Updates disabled state, returning `true` when changed.
-    pub(crate) fn set_disabled(&mut self, disabled: bool) -> bool {
-        if self.disabled == disabled {
+    /// Enters `Disabled` with `origin`, returning `true` if previously enabled.
+    pub(crate) fn enter_disabled(&mut self, origin: DisableOrigin) -> bool {
+        if self.disabled.is_some() {
             return false;
         }
-        if disabled {
-            self.cancel_debounce();
-        } else {
-            self.disabled_reason = None;
-        }
-        self.disabled = disabled;
+        self.cancel_debounce();
+        self.consecutive_discharge_timeouts = 0;
+        self.disabled = Some(origin);
+        self.disabled_reason = Some(match origin {
+            DisableOrigin::Client => DisabledReasonLabel::Requested,
+            DisableOrigin::VbusSourceStuck => DisabledReasonLabel::VbusSourceStuck,
+        });
         true
+    }
+
+    /// Exits `Disabled`, returning `true` if previously disabled.
+    pub(crate) fn exit_disabled(&mut self) -> bool {
+        if self.disabled.take().is_none() {
+            return false;
+        }
+        self.disabled_reason = None;
+        self.consecutive_discharge_timeouts = 0;
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_disabled(&mut self, disabled: bool) -> bool {
+        if disabled { self.enter_disabled(DisableOrigin::Client) } else { self.exit_disabled() }
+    }
+
+    /// Records client disable intent on an already-disabled port.
+    pub(crate) fn set_disabled_origin_client(&mut self) {
+        if self.disabled.is_some() {
+            self.disabled = Some(DisableOrigin::Client);
+        }
     }
 
     /// Resets the port to disconnected (`disabled` flag preserved) and cancels any uncommitted
@@ -403,6 +633,7 @@ impl Machine {
             self.telemetry.debounce_cancelled_count += 1;
         }
         self.cc_status = CcStatus::default();
+        self.consecutive_discharge_timeouts = 0;
         self.set_phase(Phase::Unattached(PowerRole::Sink));
     }
 
@@ -433,7 +664,7 @@ impl Machine {
     /// Returns `true` when the current [`Phase`] ignores `event` without updating
     /// [`Self::cc_status`] or touching any running debounce timer.
     const fn ignores_event(&self, event: Event) -> bool {
-        if self.disabled || matches!(self.phase, Phase::ErrorRecovery) {
+        if self.disabled.is_some() || matches!(self.phase, Phase::ErrorRecovery) {
             return true;
         }
         match event {
@@ -480,13 +711,16 @@ impl Machine {
                 };
                 self.enter_unattached(unattached_role, None)
             }
-            // A held partner stays held until its terminations change.
-            (AttachWaitStage::Held, Event::CcChanged(cc))
+            // A held partner stays held until its terminations change; unattachable accessory
+            // holds (`SRC.Ra/SRC.Ra`, unsupported DAM) absorb any unattachable termination in the
+            // same role, whereas fault/lost-supply holds stay distinct until the exact partner changes.
+            (AttachWaitStage::Held(reason), Event::CcChanged(cc))
                 if self.matches_partner(role, prev_cc, cc)
-                    || matches!(
-                        self.classify(cc),
-                        Some(ClassifiedPartner { role: r, attachable: false }) if r == role
-                    ) =>
+                    || (reason == HoldReason::UnsupportedAccessory
+                        && matches!(
+                            self.classify(cc),
+                            Some(ClassifiedPartner { role: r, attachable: false }) if r == role
+                        )) =>
             {
                 Step::Absorbed
             }
@@ -581,8 +815,11 @@ impl Machine {
     fn enter_attach_wait(&mut self, origin: WaitOrigin, cc: CcStatus) -> Step {
         match self.classify(cc) {
             Some(ClassifiedPartner { role, attachable }) => {
-                let stage =
-                    if attachable { AttachWaitStage::DebouncingCc } else { AttachWaitStage::Held };
+                let stage = if attachable {
+                    AttachWaitStage::DebouncingCc
+                } else {
+                    AttachWaitStage::Held(HoldReason::UnsupportedAccessory)
+                };
                 self.set_phase(Phase::AttachWait { role, stage });
                 // A new `tCCDebounce` starts, so an `Rp` change seen before it is already settled.
                 self.sink_attach_base = None;
@@ -648,7 +885,7 @@ impl Machine {
 
     /// Returns the [`VbusAction`] that VBUS change notifications should run in the current phase.
     pub(crate) const fn vbus_action(&self) -> VbusAction {
-        if self.disabled {
+        if self.disabled.is_some() {
             return VbusAction::NoTransition;
         }
         match self.phase {
@@ -718,7 +955,7 @@ impl Machine {
         vbus_ready: bool,
         allow_immediate_sink_attach: bool,
     ) -> Step {
-        if self.disabled {
+        if self.disabled.is_some() {
             return Step::Absorbed;
         }
         if allow_immediate_sink_attach
@@ -795,13 +1032,21 @@ impl Machine {
         }
     }
 
+    /// Returns `true` while the port is waiting in an unheld `AttachWait.SRC` whose `vSafe0V` wait
+    /// is bounded by `discharge_timeout`.
+    pub(crate) const fn needs_vsafe0v_bound(&self) -> bool {
+        self.disabled.is_none()
+            && !self.is_partner_held()
+            && matches!(self.phase, Phase::AttachWait { role: PowerRole::Source, .. })
+    }
+
     /// Returns `true` if the current phase permits disarming an armed VBUS discharge once
     /// `vSafe0V` is debounced (`Unattached`, including while `Disabled`, `AttachWait.SRC`, or
     /// `ErrorRecovery`, where residual VBUS from a prior session may still be decaying toward
     /// `vSafe0V`).
     pub(crate) const fn allows_vsafe0v_disarm(&self) -> bool {
         matches!(self.phase, Phase::Unattached(_))
-            || (!self.disabled
+            || (self.disabled.is_none()
                 && matches!(
                     self.phase,
                     Phase::AttachWait { role: PowerRole::Source, .. } | Phase::ErrorRecovery
@@ -811,7 +1056,7 @@ impl Machine {
     /// Returns `true` when the current phase must not keep VBUS discharge armed and is not
     /// debouncing a disconnect back to `Unattached`.
     pub(crate) const fn should_retry_failed_disarm(&self) -> bool {
-        !self.disabled
+        self.disabled.is_none()
             && !self.allows_vsafe0v_disarm()
             && !matches!(self.uncommitted_debounce_direction(), Some(DebounceDirection::Disconnect))
     }
@@ -884,6 +1129,8 @@ pub(crate) enum DebounceTimer {
     SrcDisconnect,
     /// `tRpValueChange` before reporting a new `Attached.SNK` `Rp` level.
     RpValueChange,
+    /// `tBulkDischarge` while `AttachWait.SRC` holds a partner for `HoldReason::SupplyLost`.
+    BulkDischarge,
 }
 
 impl DebounceTimer {
@@ -893,6 +1140,7 @@ impl DebounceTimer {
             Self::SnkExit => "snk_exit",
             Self::SrcDisconnect => "disconnect",
             Self::RpValueChange => "rp_value_change",
+            Self::BulkDischarge => "bulk_discharge",
         }
     }
 }
@@ -951,14 +1199,20 @@ pub(crate) struct Telemetry {
     /// Source attaches whose `ROLE_CONTROL` commit, discharge disarm, sink path close, VBUS source
     /// enable, or `on_partner_attached` failed, holding the partner.
     pub(crate) source_attach_failure_count: u64,
+    /// VBUS faults reported in `Attached.SRC`, `AttachWait.SRC` (unless held for
+    /// `unsupported_accessory`, `vbus_fault`, `disable_failed`, or `discharge_timeout`), or while
+    /// VBUS sourcing was on.
+    pub(crate) vbus_fault_count: u64,
+    /// Source sessions ended because the supply VBUS is sourced from went away.
+    pub(crate) source_supply_lost_count: u64,
     /// Times VBUS sourcing could not be cut, so the port disabled itself.
     pub(crate) vbus_source_stuck_count: u64,
     /// Failed `ROLE_CONTROL` `FORCE_OPEN` writes while disabling, entering `ErrorRecovery`, or
     /// recovering from reset.
     pub(crate) disable_failure_count: u64,
-    /// Failed active `ROLE_CONTROL`, `Look4Connection`, or stuck-source cut writes triggered by
-    /// lifecycle calls, transitions, or debounce timers (excluding alert- and timer-driven
-    /// background retries).
+    /// Failed `set_enabled(true)` (stopping VBUS source or restoring `ROLE_CONTROL`), active
+    /// `ROLE_CONTROL` / `Look4Connection` writes, `ErrorRecovery` exit or qualify-error recovery
+    /// rewrites, reset-recovery rewrites, or debounce-timer detection retries.
     pub(crate) enable_failure_count: u64,
     /// Controller register resets recovered through `recover_from_reset`.
     pub(crate) reset_recovery_count: u64,
@@ -977,20 +1231,14 @@ impl Telemetry {
             sink_attach_failure_count: 0,
             sink_role_commit_failure_count: 0,
             source_attach_failure_count: 0,
+            vbus_fault_count: 0,
+            source_supply_lost_count: 0,
             vbus_source_stuck_count: 0,
             disable_failure_count: 0,
             enable_failure_count: 0,
             reset_recovery_count: 0,
             discharge_timeout_count: 0,
         }
-    }
-}
-
-#[cfg(test)]
-impl Machine {
-    /// Returns `true` while a partner is held in `AttachWait` until its terminations change.
-    pub(crate) const fn is_partner_held(&self) -> bool {
-        matches!(self.phase, Phase::AttachWait { stage: AttachWaitStage::Held, .. })
     }
 }
 

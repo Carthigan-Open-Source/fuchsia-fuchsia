@@ -8,12 +8,13 @@ const CONCURRENT_INTERLEAVED_TASKS: usize = 16;
 const RANDOM_CONFIG_COMBINATIONS: usize = 32;
 const RANDOM_STEPS_PER_CONFIG: usize = 32;
 const RANDOM_OVERLAP_WINDOW: usize = 4;
-const RANDOM_CHOICE_COUNT: u64 = 11;
+const RANDOM_CHOICE_COUNT: u64 = 13;
 const RANDOM_VBUS_CHOICE_COUNT: u64 = 5;
 const RANDOM_CC_ERR_PERIOD: u64 = 8;
 const RANDOM_FAIL_ATTACH_PERIOD: u64 = 11;
 const RANDOM_FAIL_ROLE_PERIOD: u64 = 9;
 const RANDOM_FAIL_POWER_WRITE_PERIOD: u64 = 13;
+const RANDOM_FAIL_SOURCE_DISABLE_PERIOD: u64 = 7;
 const RANDOM_SEED: u64 = 0x5eed_cafe_d00d_beef;
 
 /// Verifies that dropping the driver mid-attach debounce frees the
@@ -404,7 +405,9 @@ async fn test_fifo_queued_commands_and_wake_leases() {
     assert!(poll!(&mut ok_turn).is_pending());
     assert_eq!(tcpc.port.state.lock().runner.queue.len(), 2);
 
-    tcpc.set_cc_err_once("queued cc read error");
+    // `handle_cc_status` retries a single transient CC read error once, so fail two consecutive
+    // reads so `err_turn` returns an error while `ok_turn` succeeds.
+    tcpc.set_cc_err_times(2, "queued cc read error");
     drop(cc_hold);
     in_flight.await.unwrap();
     let (e1, r2) = futures::join!(err_turn, ok_turn);
@@ -455,7 +458,8 @@ async fn test_concurrent_interleaved_operations() {
 }
 
 /// Verifies that state machine invariants and non-overlapping callbacks hold across seeded
-/// randomized CC, `vSafe0V`, error, disable/enable, and register-reset sequences.
+/// randomized CC, `vSafe0V`, error, disable/enable, port-type, VBUS fault, supply-loss, failed
+/// VBUS cut, and register-reset sequences.
 #[fuchsia::test(logging = false)]
 async fn test_randomized_state_machine_invariants() {
     let scope = fasync::Scope::new();
@@ -518,7 +522,7 @@ async fn test_randomized_state_machine_invariants() {
             tcpc.fail_source_write
                 .store(next_u64() % RANDOM_FAIL_POWER_WRITE_PERIOD == 0, Ordering::SeqCst);
             tcpc.fail_source_disable
-                .store(next_u64() % RANDOM_FAIL_POWER_WRITE_PERIOD == 0, Ordering::SeqCst);
+                .store(next_u64() % RANDOM_FAIL_SOURCE_DISABLE_PERIOD == 0, Ordering::SeqCst);
             tcpc.fail_discharge_write
                 .store(next_u64() % RANDOM_FAIL_POWER_WRITE_PERIOD == 0, Ordering::SeqCst);
 
@@ -547,6 +551,15 @@ async fn test_randomized_state_machine_invariants() {
                     let port_type =
                         if next_u64() & 1 == 0 { PortType::Sink } else { PortType::Drp };
                     let _ = tcpc.set_port_type(port_type, None).await;
+                }
+                10 => {
+                    let _ = tcpc.handle_vbus_fault(None).await;
+                }
+                11 => {
+                    let _ = tcpc.handle_source_supply_lost(None).await;
+                }
+                12 => {
+                    let _ = tcpc.retry_source_attach(None).await;
                 }
                 _ => {
                     let _ = tcpc.recover_from_reset(None).await;

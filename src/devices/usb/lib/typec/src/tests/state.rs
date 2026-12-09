@@ -33,6 +33,9 @@ fn test_typec_state_predicates() {
     assert!(!TypecState::AttachedSnk.is_sourcing_vbus());
     assert!(!TypecState::DebugAccessorySnk.is_sourcing_vbus());
     assert!(TypecState::AttachedSrc.is_sourcing_vbus());
+    assert!(!TypecState::ErrorRecovery.is_attached());
+    assert!(!TypecState::ErrorRecovery.is_unattached());
+    assert!(!TypecState::ErrorRecovery.is_sourcing_vbus());
 
     assert_eq!(TypecState::AttachedSnk.power_role(), Some(PowerRole::Sink));
     assert_eq!(TypecState::DebugAccessorySnk.power_role(), Some(PowerRole::Sink));
@@ -40,6 +43,7 @@ fn test_typec_state_predicates() {
     assert_eq!(TypecState::AttachWaitSnk.power_role(), None);
     assert_eq!(TypecState::UnattachedSnk.power_role(), None);
     assert_eq!(TypecState::UnattachedSrc.power_role(), None);
+    assert_eq!(TypecState::ErrorRecovery.power_role(), None);
 
     assert_eq!(DebounceDirection::Attach.as_str(), "attach");
     assert_eq!(DebounceDirection::Disconnect.as_str(), "disconnect");
@@ -67,11 +71,15 @@ fn test_typec_state_predicates() {
         Some(DebounceTimer::SnkExit)
     );
     assert_eq!(
-        Phase::AttachWait { role: PowerRole::Source, stage: AttachWaitStage::Held }
-            .debounce_timer(),
+        Phase::AttachWait {
+            role: PowerRole::Source,
+            stage: AttachWaitStage::Held(HoldReason::UnsupportedAccessory),
+        }
+        .debounce_timer(),
         None
     );
     assert_eq!(Phase::AttachedSrc { cc_status: cc, disconnecting: false }.debounce_timer(), None);
+    assert_eq!(Phase::ErrorRecovery.debounce_timer(), None);
     assert_eq!(
         Phase::AttachedSrc { cc_status: cc, disconnecting: true }.debounce_timer(),
         Some(DebounceTimer::SrcDisconnect)
@@ -108,6 +116,7 @@ fn test_typec_state_predicates() {
         (TypecState::AttachedSnk, "Attached.SNK"),
         (TypecState::AttachedSrc, "Attached.SRC"),
         (TypecState::DebugAccessorySnk, "DebugAccessory.SNK"),
+        (TypecState::ErrorRecovery, "ErrorRecovery"),
         (TypecState::Disabled, "Disabled"),
     ] {
         assert_eq!(state.as_str(), label);
@@ -346,7 +355,10 @@ fn test_transition_table_arms() {
             initial: Phase::Unattached(PowerRole::Sink),
             sink_debug: false,
             event: Event::CcChanged(ra_ra),
-            next: Phase::AttachWait { role: PowerRole::Source, stage: AttachWaitStage::Held },
+            next: Phase::AttachWait {
+                role: PowerRole::Source,
+                stage: AttachWaitStage::Held(HoldReason::UnsupportedAccessory),
+            },
             step: Step::Advanced(Some(Effect::EnterAttachWait(PowerRole::Source))),
             deltas: Deltas::NONE,
         },
@@ -354,7 +366,10 @@ fn test_transition_table_arms() {
             initial: Phase::Unattached(PowerRole::Sink),
             sink_debug: false,
             event: Event::CcChanged(src_dbg),
-            next: Phase::AttachWait { role: PowerRole::Source, stage: AttachWaitStage::Held },
+            next: Phase::AttachWait {
+                role: PowerRole::Source,
+                stage: AttachWaitStage::Held(HoldReason::UnsupportedAccessory),
+            },
             step: Step::Advanced(Some(Effect::EnterAttachWait(PowerRole::Source))),
             deltas: Deltas::NONE,
         },
@@ -396,7 +411,10 @@ fn test_transition_table_arms() {
             },
             sink_debug: false,
             event: Event::CcChanged(snk_dbg),
-            next: Phase::AttachWait { role: PowerRole::Sink, stage: AttachWaitStage::Held },
+            next: Phase::AttachWait {
+                role: PowerRole::Sink,
+                stage: AttachWaitStage::Held(HoldReason::UnsupportedAccessory),
+            },
             step: Step::Advanced(None),
             deltas: Deltas { cancelled: 1, ..Deltas::NONE },
         },
@@ -726,15 +744,24 @@ fn test_transition_table_arms() {
             deltas: Deltas { cancelled: 1, ..Deltas::NONE },
         },
         Case {
-            initial: Phase::AttachWait { role: PowerRole::Sink, stage: AttachWaitStage::Held },
+            initial: Phase::AttachWait {
+                role: PowerRole::Sink,
+                stage: AttachWaitStage::Held(HoldReason::UnsupportedAccessory),
+            },
             sink_debug: false,
             event: Event::CcChanged(snk_dbg_1a5),
-            next: Phase::AttachWait { role: PowerRole::Sink, stage: AttachWaitStage::Held },
+            next: Phase::AttachWait {
+                role: PowerRole::Sink,
+                stage: AttachWaitStage::Held(HoldReason::UnsupportedAccessory),
+            },
             step: Step::Absorbed,
             deltas: Deltas::NONE,
         },
         Case {
-            initial: Phase::AttachWait { role: PowerRole::Sink, stage: AttachWaitStage::Held },
+            initial: Phase::AttachWait {
+                role: PowerRole::Sink,
+                stage: AttachWaitStage::Held(HoldReason::UnsupportedAccessory),
+            },
             sink_debug: false,
             event: Event::CcChanged(snk_cc1_3a0),
             next: Phase::AttachWait { role: PowerRole::Sink, stage: AttachWaitStage::DebouncingCc },
@@ -742,7 +769,10 @@ fn test_transition_table_arms() {
             deltas: Deltas::NONE,
         },
         Case {
-            initial: Phase::AttachWait { role: PowerRole::Sink, stage: AttachWaitStage::Held },
+            initial: Phase::AttachWait {
+                role: PowerRole::Sink,
+                stage: AttachWaitStage::Held(HoldReason::UnsupportedAccessory),
+            },
             sink_debug: false,
             event: Event::CcChanged(open),
             next: Phase::AttachWait {
@@ -753,15 +783,24 @@ fn test_transition_table_arms() {
             deltas: Deltas::NONE,
         },
         Case {
-            initial: Phase::AttachWait { role: PowerRole::Source, stage: AttachWaitStage::Held },
+            initial: Phase::AttachWait {
+                role: PowerRole::Source,
+                stage: AttachWaitStage::Held(HoldReason::UnsupportedAccessory),
+            },
             sink_debug: false,
             event: Event::CcChanged(src_dbg),
-            next: Phase::AttachWait { role: PowerRole::Source, stage: AttachWaitStage::Held },
+            next: Phase::AttachWait {
+                role: PowerRole::Source,
+                stage: AttachWaitStage::Held(HoldReason::UnsupportedAccessory),
+            },
             step: Step::Absorbed,
             deltas: Deltas::NONE,
         },
         Case {
-            initial: Phase::AttachWait { role: PowerRole::Source, stage: AttachWaitStage::Held },
+            initial: Phase::AttachWait {
+                role: PowerRole::Source,
+                stage: AttachWaitStage::Held(HoldReason::UnsupportedAccessory),
+            },
             sink_debug: false,
             event: Event::CcChanged(src_cc1),
             next: Phase::AttachWait {
@@ -772,7 +811,10 @@ fn test_transition_table_arms() {
             deltas: Deltas::NONE,
         },
         Case {
-            initial: Phase::AttachWait { role: PowerRole::Source, stage: AttachWaitStage::Held },
+            initial: Phase::AttachWait {
+                role: PowerRole::Source,
+                stage: AttachWaitStage::Held(HoldReason::UnsupportedAccessory),
+            },
             sink_debug: false,
             event: Event::CcChanged(open),
             next: Phase::Unattached(PowerRole::Sink),
@@ -783,7 +825,10 @@ fn test_transition_table_arms() {
             deltas: Deltas::NONE,
         },
         Case {
-            initial: Phase::AttachWait { role: PowerRole::Source, stage: AttachWaitStage::Held },
+            initial: Phase::AttachWait {
+                role: PowerRole::Source,
+                stage: AttachWaitStage::Held(HoldReason::UnsupportedAccessory),
+            },
             sink_debug: false,
             event: Event::CcChanged(searching),
             next: Phase::Unattached(PowerRole::Sink),
@@ -921,6 +966,14 @@ fn test_transition_table_arms() {
             deltas: Deltas::NONE,
         },
         Case {
+            initial: Phase::ErrorRecovery,
+            sink_debug: false,
+            event: Event::CcChanged(src_cc1),
+            next: Phase::ErrorRecovery,
+            step: Step::Absorbed,
+            deltas: Deltas::NONE,
+        },
+        Case {
             initial: Phase::AttachedSrc { cc_status: src_cc2, disconnecting: false },
             sink_debug: false,
             event: Event::CcChanged(ra_cc1),
@@ -1008,12 +1061,16 @@ fn test_transition_table_arms() {
                 role: PowerRole::Sink,
                 stage: AttachWaitStage::DebouncingCc | AttachWaitStage::WaitingForVbus,
             } => snk_cc1,
-            Phase::AttachWait { role: PowerRole::Sink, stage: AttachWaitStage::Held } => snk_dbg,
+            Phase::AttachWait { role: PowerRole::Sink, stage: AttachWaitStage::Held(..) } => {
+                snk_dbg
+            }
             Phase::AttachWait {
                 role: PowerRole::Source,
                 stage: AttachWaitStage::DebouncingCc | AttachWaitStage::WaitingForVbus,
             } => src_cc1,
-            Phase::AttachWait { role: PowerRole::Source, stage: AttachWaitStage::Held } => ra_ra,
+            Phase::AttachWait { role: PowerRole::Source, stage: AttachWaitStage::Held(..) } => {
+                ra_ra
+            }
             _ => open,
         };
         machine.sink_debug_accessory_mode = case.sink_debug;
@@ -1213,7 +1270,10 @@ fn test_ignored_event_keeps_cc_status() {
     assert_eq!(machine.cc_status, snk_cc1);
 
     // An `Rp/Rp` Debug Accessory with Sink Debug Accessory Mode off is held in `AttachWait.SNK`.
-    let held = Phase::AttachWait { role: PowerRole::Sink, stage: AttachWaitStage::Held };
+    let held = Phase::AttachWait {
+        role: PowerRole::Sink,
+        stage: AttachWaitStage::Held(HoldReason::UnsupportedAccessory),
+    };
     let mut machine = Machine::new();
     assert_eq!(
         machine.transition(Event::CcChanged(snk_dbg)),
@@ -1567,4 +1627,128 @@ fn test_sink_port_ignores_source_and_source_accessories() {
         Step::Advanced(Some(Effect::EnterUnattached { detached_from: None, resample_cc: false }))
     );
     assert_eq!(machine.phase, Phase::Unattached(PowerRole::Sink));
+}
+
+/// Verifies that `hold_source_partner`, `retry_held_source_attach`, `rehold_waiting_source`,
+/// `enter_error_recovery`, `exit_error_recovery`, and their Source/vSafe0V phase predicates track
+/// hold reasons, debounce cancellation, and `ErrorRecovery` entry/exit.
+#[fuchsia::test]
+fn test_machine_source_failure_holds_and_error_recovery() {
+    let open = CcStatus::default();
+    let src_cc1 = CcStatus::new(CcPinState::SrcRd, CcPinState::Open);
+    let src_dbg = CcStatus::new(CcPinState::SrcRd, CcPinState::SrcRd);
+
+    // 1. Holding a disconnecting `AttachedSrc` partner for `VbusFault` cancels `tSRCDisconnect`,
+    // restores the committed `cc_status`, and stays un-retryable.
+    let mut machine = drp_machine();
+    machine.phase = Phase::AttachedSrc { cc_status: src_cc1, disconnecting: true };
+    machine.cc_status = open;
+    assert!(machine.hold_source_partner(HoldReason::VbusFault));
+    assert_eq!(machine.telemetry.debounce_cancelled_count, 1);
+    assert_eq!(machine.cc_status, src_cc1);
+    assert!(machine.is_held_for(HoldReason::VbusFault));
+    assert_eq!(machine.partner_held_reason(), "vbus_fault");
+    assert!(!machine.has_faultable_source_session());
+    assert!(!machine.needs_vsafe0v_bound());
+    assert_eq!(machine.retry_held_source_attach(), None);
+
+    // 2. Holding steady `AttachedSrc` for `SupplyLost` allows `retry_held_source_attach` ->
+    // `WaitingForVbus`, `rehold_waiting_source` while still waiting, and rejects disabled or
+    // unattachable states.
+    let mut machine = drp_machine();
+    machine.phase = Phase::AttachedSrc { cc_status: src_cc1, disconnecting: false };
+    machine.cc_status = src_cc1;
+    assert!(!machine.hold_source_partner(HoldReason::SupplyLost));
+    assert_eq!(machine.partner_held_reason(), "supply_lost");
+    assert_ne!(machine.typec_state(), TypecState::AttachedSrc);
+    assert!(machine.has_faultable_source_session());
+    assert!(machine.allows_vsafe0v_disarm());
+    assert!(!machine.allows_on_vsafe0v());
+
+    assert_eq!(machine.retry_held_source_attach(), Some(HoldReason::SupplyLost));
+    assert_eq!(
+        machine.phase,
+        Phase::AttachWait { role: PowerRole::Source, stage: AttachWaitStage::WaitingForVbus }
+    );
+    assert!(machine.needs_vsafe0v_bound());
+    assert!(machine.rehold_waiting_source(HoldReason::SupplyLost));
+    assert!(machine.is_held_for(HoldReason::SupplyLost));
+    assert!(!machine.rehold_waiting_source(HoldReason::SupplyLost));
+
+    // Holding a detached Source after a failed `FORCE_OPEN` disable tags `DisableFailed`, which
+    // rejects both `retry_held_source_attach` and `has_faultable_source_session`.
+    let mut disable_held = drp_machine();
+    disable_held.phase = Phase::AttachedSrc { cc_status: src_cc1, disconnecting: false };
+    disable_held.cc_status = src_cc1;
+    disable_held.hold_detached_source();
+    assert!(disable_held.is_held_for(HoldReason::DisableFailed));
+    assert_eq!(disable_held.partner_held_reason(), "disable_failed");
+    assert!(!disable_held.has_faultable_source_session());
+    assert_eq!(disable_held.retry_held_source_attach(), None);
+
+    machine.enter_disabled(DisableOrigin::Client);
+    assert_eq!(machine.retry_held_source_attach(), None);
+    machine.exit_disabled();
+    machine.cc_status = src_dbg;
+    assert_eq!(machine.retry_held_source_attach(), None);
+
+    // 3. `enter_error_recovery` cancels an in-flight debounce and clears `cc_status`;
+    // `exit_error_recovery` refuses disabled ports and transitions enabled ports to
+    // `Unattached.SNK`.
+    let mut machine = drp_machine();
+    machine.cc_status = src_cc1;
+    machine.phase =
+        Phase::AttachWait { role: PowerRole::Source, stage: AttachWaitStage::DebouncingCc };
+    machine.enter_error_recovery();
+    assert_eq!(machine.telemetry.debounce_cancelled_count, 1);
+    assert_eq!(machine.cc_status, open);
+    assert_eq!(machine.typec_state(), TypecState::ErrorRecovery);
+    assert_eq!(machine.session_role(), None);
+    assert!(machine.allows_vsafe0v_disarm());
+    assert!(!machine.allows_on_vsafe0v());
+
+    machine.enter_disabled(DisableOrigin::Client);
+    assert!(!machine.exit_error_recovery());
+    assert_eq!(machine.phase, Phase::ErrorRecovery);
+    machine.exit_disabled();
+    assert!(machine.exit_error_recovery());
+    assert_eq!(machine.phase, Phase::Unattached(PowerRole::Sink));
+
+    // Holding a Sink partner after repeated discharge timeouts tags `DischargeTimeout`, which
+    // rejects `retry_held_source_attach`, `has_faultable_source_session`, and active timers.
+    let mut dt_held = drp_machine();
+    dt_held.cc_status = src_cc1;
+    dt_held.phase =
+        Phase::AttachWait { role: PowerRole::Source, stage: AttachWaitStage::WaitingForVbus };
+    assert!(!dt_held.hold_source_partner(HoldReason::DischargeTimeout));
+    assert!(dt_held.is_held_for(HoldReason::DischargeTimeout));
+    assert_eq!(dt_held.partner_held_reason(), "discharge_timeout");
+    assert!(!dt_held.has_faultable_source_session());
+    assert_eq!(dt_held.retry_held_source_attach(), None);
+    assert_eq!(dt_held.debounce_timer(), None);
+    assert!(dt_held.has_attachable_source_cc());
+
+    // 4. `Held(VbusFault)` transitions into `Held(UnsupportedAccessory)` on `SRC.Ra/SRC.Ra`
+    // rather than absorbing `SRC.Ra/SRC.Ra` under `VbusFault`, and `Held(SupplyLost)` advertises
+    // `DebounceTimer::BulkDischarge` with `uncommitted_debounce_direction() == None`.
+    let src_ra_ra = CcStatus::new(CcPinState::SrcRa, CcPinState::SrcRa);
+    let mut machine = drp_machine();
+    machine.cc_status = src_cc1;
+    machine.phase = Phase::AttachWait {
+        role: PowerRole::Source,
+        stage: AttachWaitStage::Held(HoldReason::VbusFault),
+    };
+    let step = machine.transition(Event::CcChanged(src_ra_ra));
+    assert_eq!(step, Step::Advanced(None));
+    assert_eq!(machine.cc_status, src_ra_ra);
+    assert!(machine.is_held_for(HoldReason::UnsupportedAccessory));
+
+    let mut machine = drp_machine();
+    machine.cc_status = src_cc1;
+    machine.phase = Phase::AttachWait {
+        role: PowerRole::Source,
+        stage: AttachWaitStage::Held(HoldReason::SupplyLost),
+    };
+    assert_eq!(machine.debounce_timer(), Some(DebounceTimer::BulkDischarge));
+    assert_eq!(machine.uncommitted_debounce_direction(), None);
 }

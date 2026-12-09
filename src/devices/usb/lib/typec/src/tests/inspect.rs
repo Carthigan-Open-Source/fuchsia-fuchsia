@@ -162,6 +162,8 @@ async fn test_inspect_pending_timers_port_types_and_non_duplicable_lease() {
     settle_cc(&tcpc, CcStatus::new(CcPinState::SrcRa, CcPinState::SrcRa)).await;
     assert_data_tree!(inspect_snapshot(tcpc.as_ref()), root: contains {
         typec_state: "AttachWait.SRC",
+        partner_held: true,
+        partner_held_reason: "unsupported_accessory",
     });
 
     tcpc.set_enabled(false, None).await.unwrap();
@@ -185,6 +187,7 @@ async fn test_port_config_and_minimal_trait_impl() {
     assert_eq!(default_port.config.discharge_timeout, DEFAULT_DISCHARGE_TIMEOUT);
     assert_eq!(default_port.config.rp_value_change, DEFAULT_T_RP_VALUE_CHANGE);
     assert_eq!(default_port.config.detection_retry, DEFAULT_DETECTION_RETRY);
+    assert_eq!(default_port.config.self_disable_recovery, RecoveryConfig::DISABLED);
     assert!(!default_port.state.lock().machine.sink_debug_accessory_mode);
 
     const CUSTOM_SRC_DISCONNECT_DEBOUNCE: zx::BootDuration = zx::BootDuration::from_millis(5);
@@ -199,6 +202,7 @@ async fn test_port_config_and_minimal_trait_impl() {
         .with_detection_retry(RecoveryConfig::DISABLED)
         .with_error_recovery(zx::BootDuration::ZERO)
         .with_rp_value_change(zx::BootDuration::ZERO)
+        .with_self_disable_recovery(RecoveryConfig::DEFAULT)
         .with_sink_debug_accessory_mode(true);
     assert_eq!(custom_port.config.cc_debounce, zx::BootDuration::ZERO);
     assert_eq!(custom_port.config.pd_debounce, zx::BootDuration::ZERO);
@@ -208,11 +212,13 @@ async fn test_port_config_and_minimal_trait_impl() {
     assert_eq!(custom_port.config.detection_retry, RecoveryConfig::DISABLED);
     assert_eq!(custom_port.config.error_recovery, zx::BootDuration::ZERO);
     assert_eq!(custom_port.config.rp_value_change, zx::BootDuration::ZERO);
+    assert_eq!(custom_port.config.self_disable_recovery, RecoveryConfig::DEFAULT);
     assert!(custom_port.state.lock().machine.sink_debug_accessory_mode);
     assert!(format!("{default_port:?}").contains("TypecPort"));
     assert!(format!("{default_port:?}").contains("role_control_synced"));
     assert!(format!("{default_port:?}").contains("detection_pending: false"));
     assert!(format!("{default_port:?}").contains("detection_retry"));
+    assert!(format!("{default_port:?}").contains("self_disable_recovery"));
     {
         // Format from another thread: a same-thread `try_lock` while holding the lock is reported
         // as a lock cycle when `fuchsia_sync` lock-cycle detection is enabled (debug builds).
@@ -243,12 +249,16 @@ async fn test_port_config_and_minimal_trait_impl() {
         vbus_sink_enabled: false,
         role_control_synced: true,
         pending_timer: "none",
+        partner_held: false,
+        partner_held_reason: "none",
         role_control: "unknown",
         detection_pending: false,
         rp_change_count: 0u64,
         sink_attach_failure_count: 0u64,
         sink_role_commit_failure_count: 0u64,
         source_attach_failure_count: 0u64,
+        vbus_fault_count: 0u64,
+        source_supply_lost_count: 0u64,
         vbus_source_stuck_count: 0u64,
         disable_failure_count: 0u64,
         enable_failure_count: 0u64,

@@ -4,7 +4,7 @@
 
 //! VBUS sink/discharge tracking, `ROLE_CONTROL` presentation, and cached controller writes.
 
-use crate::actor::{PortActor, TimerKind};
+use crate::actor::{DischargeTimeoutKind, PortActor, TimerKind};
 use crate::cc::{CcTermination, PowerRole, RoleControl};
 use crate::port::{PortType, TypecState};
 use crate::runner::{PortState, retry_once};
@@ -413,7 +413,7 @@ impl<T: Typec> PortActor<'_, T> {
             Some(PowerRole::Sink) | None => {}
         }
         if !plan.arm_discharge && self.is_vbus_discharge_armed() {
-            self.arm_timer(TimerKind::DischargeTimeout { allow_retry: true });
+            self.arm_timer(TimerKind::DischargeTimeout(DischargeTimeoutKind::Initial));
         }
     }
 
@@ -472,10 +472,19 @@ impl<T: Typec> PortActor<'_, T> {
                 }
                 log::warn!("Failed to {action}: {e:?}");
             }
-            // Re-arm the safety bound whenever discharge remains armed or unconfirmed-enabled, even
-            // if this arm write failed after a prior `DischargeTimeout` expiry.
-            if arm && self.is_vbus_discharge_armed() {
-                self.arm_timer(TimerKind::DischargeTimeout { allow_retry: true });
+            // Re-arm the safety bound whenever discharge remains armed (or an `AttachWait.SRC`
+            // `vSafe0V` bound is active), even if this arm write failed or reported unsupported.
+            if arm && (self.is_vbus_discharge_armed() || self.state().machine.needs_vsafe0v_bound())
+            {
+                let mut state = self.state();
+                if state.machine.needs_vsafe0v_bound() {
+                    state
+                        .runner
+                        .discharge_timer
+                        .clear_if(|k| matches!(k, DischargeTimeoutKind::DisarmRetry { .. }));
+                }
+                drop(state);
+                self.arm_timer(TimerKind::DischargeTimeout(DischargeTimeoutKind::Initial));
             }
         }
 
@@ -558,8 +567,10 @@ impl<T: Typec> PortActor<'_, T> {
             .inspect_err(|e| log::error!("Failed to stop sourcing VBUS: {e:?}"))
     }
 
-    /// Bleeds residual VBUS on our own rail toward `vSafe0V`, returning `true` when VBUS was
-    /// above `vSafe0V`.
+    /// Bleeds residual VBUS on our own rail toward `vSafe0V` (`was_sourcing`, an already-armed
+    /// discharge across a controller reset, or `AttachWait.SRC`), bounding it with
+    /// `DischargeTimeout`; in `AttachWait.SRC` the bound runs even if the discharge write itself
+    /// fails or reports unsupported. Returns `true` when VBUS was still above `vSafe0V`.
     pub(crate) async fn arm_residual_vbus_discharge(self, context: &str) -> bool {
         if !self.should_bleed_residual_vbus(context).await {
             return false;
@@ -835,7 +846,8 @@ impl<T: Typec> PortActor<'_, T> {
         if self.is_vbus_discharge_armed() {
             // Keep any existing `discharge_timer` lease without extending an unrelated turn wake
             // lease across a `vSafe0V` bounce if `discharge_timer` already expired.
-            self.without_wake_lease().arm_timer(TimerKind::DischargeTimeout { allow_retry: true });
+            self.without_wake_lease()
+                .arm_timer(TimerKind::DischargeTimeout(DischargeTimeoutKind::Initial));
         }
     }
 

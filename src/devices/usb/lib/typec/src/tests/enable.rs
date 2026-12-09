@@ -334,6 +334,40 @@ async fn test_recover_from_reset_rewrites_role_control() {
     assert_eq!(tcpc.typec_state(), TypecState::AttachedSrc);
 }
 
+/// Verifies that register-reset recovery when VBUS sourcing cannot be stopped runs
+/// `on_partner_detached`, then `on_port_reset`, then disables the port (`on_port_disabled` with
+/// `FORCE_OPEN` and no `on_unattached`).
+#[fuchsia::test(logging = false)]
+async fn test_recover_from_reset_with_stuck_source_disables_port() {
+    let scope = fasync::Scope::new();
+    let tcpc = unattached_drp(&scope).await;
+    settle_cc(&tcpc, SRC_CC1).await;
+    assert_eq!(tcpc.typec_state(), TypecState::AttachedSrc);
+
+    let role_writes = tcpc.role_writes.lock().len();
+    let unattached = tcpc.unattached_count.load(Ordering::SeqCst);
+    tcpc.events.lock().clear();
+    tcpc.fail_source_disable.store(true, Ordering::SeqCst);
+    assert!(tcpc.recover_from_reset(None).await.is_err());
+
+    assert_eq!(tcpc.typec_state(), TypecState::Disabled);
+    assert!(tcpc.is_vbus_source_enabled());
+    assert_eq!(tcpc.role_control(), Some(RoleControl::FORCE_OPEN));
+    assert_eq!(tcpc.unattached_count.load(Ordering::SeqCst), unattached);
+    assert_eq!(
+        *tcpc.events.lock(),
+        vec![
+            "detached:lease=false".to_string(),
+            format!("port_reset:source=true:role_writes={role_writes}:lease=false"),
+            format!(
+                "port_disabled:{:?}:{:?}:lease=false",
+                DisableReason::VbusSourceStuck { detached_partner: true },
+                Some(RoleControl::FORCE_OPEN)
+            ),
+        ]
+    );
+}
+
 /// Verifies that a failed `ROLE_CONTROL` write during `set_enabled(true)` clears
 /// `is_role_control_synced()` so neither a disabled `set_enabled(false)` no-op nor
 /// `handle_cc_status` skips rewriting `FORCE_OPEN`.
@@ -591,6 +625,46 @@ async fn test_disable_discharges_only_vbus_it_was_sourcing() {
     assert!(tcpc.is_vbus_discharge_armed());
 }
 
+/// Verifies that a disable whose OTG-off write keeps failing returns the error but leaves the port
+/// disabled with CC open, since an unattached port must not drive VBUS, that both a repeated
+/// `set_enabled(false)` and `set_enabled(true)` retry the cut until it succeeds, and that a cut
+/// recovered by `set_enabled(false)` discharges the VBUS the port was sourcing.
+#[fuchsia::test(logging = false)]
+async fn test_disable_failure_when_vbus_source_stays_on() {
+    let scope = fasync::Scope::new();
+    let tcpc = unattached_drp(&scope).await;
+    settle_cc(&tcpc, SRC_CC1).await;
+    assert_eq!(tcpc.typec_state(), TypecState::AttachedSrc);
+
+    tcpc.fail_source_disable.store(true, Ordering::SeqCst);
+    assert!(tcpc.set_enabled(false, None).await.is_err());
+    assert_eq!(tcpc.typec_state(), TypecState::Disabled);
+    assert!(tcpc.is_vbus_source_enabled());
+    assert_eq!(tcpc.role_control(), Some(RoleControl::FORCE_OPEN));
+    assert_eq!(count_events(&tcpc, "port_enabling"), 0);
+    assert_eq!(count_events(&tcpc, "port_disabled"), 1);
+    {
+        let telemetry = &tcpc.port.state.lock().machine.telemetry;
+        assert_eq!((telemetry.disconnect_count, telemetry.vbus_source_stuck_count), (1, 1));
+    }
+    assert!(tcpc.set_enabled(false, None).await.is_err());
+    assert!(tcpc.is_vbus_source_enabled());
+    assert!(tcpc.set_enabled(true, None).await.is_err());
+    assert!(tcpc.is_disabled());
+
+    tcpc.fail_source_disable.store(false, Ordering::SeqCst);
+    tcpc.set_vsafe0v(false);
+    tcpc.set_enabled(false, None).await.unwrap();
+    assert!(!tcpc.is_vbus_source_enabled());
+    assert!(tcpc.is_vbus_discharge_armed());
+    tcpc.set_vsafe0v(true);
+    tcpc.set_enabled(true, None).await.unwrap();
+    assert!(!tcpc.is_vbus_source_enabled());
+    settle_cc(&tcpc, SRC_CC1).await;
+    assert_eq!(tcpc.typec_state(), TypecState::AttachedSrc);
+    assert_eq!(tcpc.port.state.lock().machine.telemetry.enable_failure_count, 1);
+}
+
 /// Verifies that a `PortType` change made while disabled takes effect when the port is enabled.
 #[fuchsia::test]
 async fn test_port_type_change_while_disabled_applies_on_enable() {
@@ -756,7 +830,8 @@ async fn test_disable_failure_in_attach_wait_preserves_debounce() {
 
 /// Verifies that VBUS discharge armed before or during disable still disarms and notifies
 /// `on_vsafe0v` when `handle_vbus_change` observes `vSafe0V` while the port is `Disabled` (or
-/// immediately from `set_enabled(false)` when VBUS is already at `vSafe0V`).
+/// immediately from `set_enabled(false)` when VBUS is already at `vSafe0V`), and that VBUS-fault /
+/// supply-loss notifications while disabled are ignored.
 #[fuchsia::test]
 async fn test_disable_allows_armed_discharge_to_finish_at_vsafe0v() {
     let scope = fasync::Scope::new();
@@ -769,6 +844,11 @@ async fn test_disable_allows_armed_discharge_to_finish_at_vsafe0v() {
     tcpc.set_enabled(false, None).await.unwrap();
     assert!(tcpc.is_disabled());
     assert!(tcpc.is_vbus_discharge_armed());
+
+    tcpc.handle_vbus_fault(None).await.unwrap();
+    tcpc.handle_source_supply_lost(None).await.unwrap();
+    assert_eq!(tcpc.port.state.lock().machine.telemetry.vbus_fault_count, 0);
+    assert_eq!(tcpc.port.state.lock().machine.telemetry.source_supply_lost_count, 0);
 
     tcpc.events.lock().clear();
     tcpc.set_vsafe0v(true);

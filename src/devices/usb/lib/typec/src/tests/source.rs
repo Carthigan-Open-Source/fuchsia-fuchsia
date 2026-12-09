@@ -93,6 +93,7 @@ async fn test_failed_source_attach_holds_partner_until_unplug() {
     tcpc.fail_source_disable.store(true, Ordering::SeqCst);
     settle_cc(&tcpc, SRC_CC1).await;
     assert_eq!(tcpc.typec_state(), TypecState::Disabled);
+    assert_eq!(tcpc.role_control(), Some(RoleControl::FORCE_OPEN));
     assert!(tcpc.is_vbus_source_enabled());
     assert_eq!(tcpc.port.state.lock().machine.telemetry.vbus_source_stuck_count, 1);
     tcpc.fail_source_write.store(false, Ordering::SeqCst);
@@ -116,6 +117,21 @@ async fn test_failed_source_attach_holds_partner_until_unplug() {
     assert_eq!(tcpc.port_type(), PortType::Drp);
     tcpc.fail_attach.store(false, Ordering::SeqCst);
     settle_cc(&tcpc, OPEN).await;
+    assert_eq!(tcpc.typec_state(), TypecState::UnattachedSnk);
+
+    // 4. VBUS enable fails without energizing and the recovery cut also fails (`Disabled`).
+    tcpc.source_writes.lock().clear();
+    tcpc.fail_source_write.store(true, Ordering::SeqCst);
+    tcpc.fail_source_disable.store(true, Ordering::SeqCst);
+    settle_cc(&tcpc, SRC_CC1).await;
+    assert_eq!(tcpc.typec_state(), TypecState::Disabled);
+    assert_eq!(tcpc.role_control(), Some(RoleControl::FORCE_OPEN));
+    assert!(tcpc.is_vbus_source_enabled());
+    assert_eq!(tcpc.port.state.lock().machine.telemetry.vbus_source_stuck_count, 2);
+    tcpc.fail_source_write.store(false, Ordering::SeqCst);
+    tcpc.fail_source_disable.store(false, Ordering::SeqCst);
+    tcpc.set_cc(OPEN);
+    tcpc.set_enabled(true, None).await.unwrap();
     assert_eq!(tcpc.typec_state(), TypecState::UnattachedSnk);
 
     // A new partner then attaches normally.
@@ -745,6 +761,8 @@ async fn test_sync_initial_state_cuts_bootloader_vbus_source() {
     boot_stuck.set_enabled(false, None).await.unwrap();
     assert!(!boot_stuck.is_vbus_source_enabled());
     assert!(boot_stuck.is_disabled());
+    boot_stuck.set_enabled(true, None).await.unwrap();
+    assert_eq!(boot_stuck.typec_state(), TypecState::AttachWaitSnk);
 }
 
 /// Verifies that a persistent `ROLE_CONTROL` commit failure on a DRP Source attach blocks
