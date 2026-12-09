@@ -2,18 +2,9 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/bazel/bazel_test_suite.gni")
-
-bazel_test_suite("bazel_tests") {
-  tests = [ "//src/virtualization/tests/virtio_input_test_util/..." ]
-}
-
 group("tests") {
   testonly = true
-  public_deps = [
-    ":bazel_tests",
-    ":virtio_input_test_util_test($host_toolchain)",
-  ]
+  public_deps = [ ":virtio_input_test_util_test($host_toolchain)" ]
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
