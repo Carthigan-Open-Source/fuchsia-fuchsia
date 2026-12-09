@@ -120,7 +120,6 @@ group("unit_tests") {
       "honeydew/affordances/power/system_power_state_controller/tests/unit_tests:tests",
       "honeydew/affordances/rtc/tests/unit_tests:tests",
       "honeydew/affordances/starnix/tests/unit_tests:tests",
-      "honeydew/affordances/trace_session/tests/unit_tests:tests",
       "honeydew/affordances/tracing/tests/unit_tests:tests",
       "honeydew/affordances/ui/screenshot/tests/unit_tests:tests",
       "honeydew/affordances/ui_navigation/tests/unit_tests:tests",
