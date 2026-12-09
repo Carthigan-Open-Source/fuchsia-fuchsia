@@ -26,8 +26,6 @@
 #include <string_view>
 #include <utility>
 
-#include <fbl/auto_lock.h>
-#include <fbl/mutex.h>
 #include <usb-inspect/usb-inspect.h>
 #include <usb-monitor-util/usb-monitor-util.h>
 #include <usb/request-cpp.h>
@@ -198,12 +196,9 @@ class UsbPeripheral : public fdf::DriverBase2,
   void Stop(fdf::StopCompleter completer) override;
 
   void UsbDciCancelAll(uint8_t ep_address, fit::callback<void(zx_status_t)> callback = {});
-  void UsbDciEndpointSetStall(uint8_t ep_address, fit::callback<void(zx_status_t)> callback = {})
-      __TA_EXCLUDES(lock_);
-  void UsbDciEndpointClearStall(uint8_t ep_address, fit::callback<void(zx_status_t)> callback = {})
-      __TA_EXCLUDES(lock_);
-  void UsbDciDisableEndpoint(uint8_t ep_address, fit::callback<void(zx_status_t)> callback = {})
-      __TA_EXCLUDES(lock_);
+  void UsbDciEndpointSetStall(uint8_t ep_address, fit::callback<void(zx_status_t)> callback = {});
+  void UsbDciEndpointClearStall(uint8_t ep_address, fit::callback<void(zx_status_t)> callback = {});
+  void UsbDciDisableEndpoint(uint8_t ep_address, fit::callback<void(zx_status_t)> callback = {});
 
   // fuchsia_hardware_usb_peripheral::Device protocol implementation.
   void SetConfiguration(SetConfigurationRequestView request,
@@ -233,20 +228,13 @@ class UsbPeripheral : public fdf::DriverBase2,
   void FunctionUnregistered(fit::callback<void()> on_complete = nullptr);
   void FunctionCleared(size_t function_index, uint64_t config_generation);
 
-  DeviceState SnapshotState() const {
-    fbl::AutoLock lock(&lock_);
-    return state_;
-  }
+  DeviceState SnapshotState() const { return state_; }
 
-  size_t active_functions_count() const {
-    fbl::AutoLock lock(&lock_);
-    return active_functions_count_;
-  }
+  size_t active_functions_count() const { return active_functions_count_; }
 
-  void IncrementActiveFunctionsLocked() __TA_REQUIRES(lock_) { active_functions_count_++; }
+  void IncrementActiveFunctions() { active_functions_count_++; }
 
   void DecrementActiveFunctions(uint64_t config_generation) {
-    fbl::AutoLock lock(&lock_);
     if (config_generation < config_generation_) {
       fdf::info(
           "UsbPeripheral: Discarding DecrementActiveFunctions from old config generation {} (current {})",
@@ -260,26 +248,15 @@ class UsbPeripheral : public fdf::DriverBase2,
     }
   }
 
-  bool IsPeripheralStopping() const __TA_EXCLUDES(lock_);
+  bool IsPeripheralStopping() const;
 
-  void SetStateLocked(DeviceState state) __TA_REQUIRES(lock_);
-  void SetState(DeviceState state) {
-    fbl::AutoLock lock(&lock_);
-    SetStateLocked(state);
-  }
+  void SetState(DeviceState state);
 
-  bool HasPendingSetConfiguration() const {
-    fbl::AutoLock lock(&lock_);
-    return pending_set_configuration_.has_value();
-  }
+  bool HasPendingSetConfiguration() const { return pending_set_configuration_.has_value(); }
 
-  fdescriptor::UsbMode SnapshotUsbMode() const {
-    fbl::AutoLock lock(&lock_);
-    return cur_usb_mode_;
-  }
+  fdescriptor::UsbMode SnapshotUsbMode() const { return cur_usb_mode_; }
 
   void SetUsbMode(fdescriptor::UsbMode mode) {
-    fbl::AutoLock lock(&lock_);
     cur_usb_mode_ = mode;
     dci_inspect_.UpdateUsbMode(mode);
   }
@@ -301,14 +278,13 @@ class UsbPeripheral : public fdf::DriverBase2,
                       std::vector<std::string> strings,
                       fit::callback<void(zx::result<ResourceAllocations>)> callback);
 
-  bool ValidateEndpoint(size_t function_index, uint8_t ep_address) const __TA_EXCLUDES(lock_);
+  bool ValidateEndpoint(size_t function_index, uint8_t ep_address) const;
 
-  void ReleaseResources(size_t function_index) __TA_EXCLUDES(lock_);
-  void ReleaseResourcesLocked(size_t function_index) __TA_REQUIRES(lock_);
+  void ReleaseResources(size_t function_index);
 
   // Returns currently allocated resources for the given function.
   // For testing purposes only.
-  ResourceAllocations GetResourceAllocations(size_t function_index) __TA_EXCLUDES(lock_);
+  ResourceAllocations GetResourceAllocations(size_t function_index);
 
   inline const fidl::WireClient<fuchsia_hardware_usb_dci::UsbDci>& dci() const { return dci_; }
 
@@ -319,14 +295,8 @@ class UsbPeripheral : public fdf::DriverBase2,
 
   const usb_device_descriptor_t& device_desc() { return device_desc_; }
   void SetBcdUsbForTesting(uint16_t bcd_usb) { device_desc_.bcd_usb = htole16(bcd_usb); }
-  bool HasActiveFunctionsForTesting() const {
-    fbl::AutoLock lock(&lock_);
-    return HasActiveFunctionsLocked();
-  }
-  size_t functions_count_for_testing() const {
-    fbl::AutoLock lock(&lock_);
-    return functions_.size();
-  }
+  bool HasActiveFunctionsForTesting() const { return HasActiveFunctions(); }
+  size_t functions_count_for_testing() const { return functions_.size(); }
 
   // Updates host connection status and, on disconnect, drains `UsbFunction::Unconfigure()` across
   // all functions before transitioning back to `kPeripheralReady`.
@@ -347,30 +317,6 @@ class UsbPeripheral : public fdf::DriverBase2,
   // Considered part of the private impl.
   friend class UsbDciInterfaceServer;
 
-  // Wrapper for Callbacks that must be invoked without holding a specific lock to prevent
-  // deadlocks.
-  class UnlockedCallback {
-   public:
-    UnlockedCallback(fit::callback<void()> cb, fbl::Mutex& lock)
-        : cb_(std::move(cb)), lock_(&lock) {}
-    UnlockedCallback() = default;
-
-    // Call the callback ensuring the associated lock is not held.
-    void operator()() __TA_EXCLUDES(*lock_) {
-      if (cb_) {
-        cb_();
-      }
-    }
-
-    explicit operator bool() const { return !!cb_; }
-
-   private:
-    fit::callback<void()> cb_;
-    fbl::Mutex* lock_ = nullptr;
-  };
-
-  bool OnDispatcher() const;
-  void RunOnDispatcher(fit::closure task);
   // Sequentially dispatches a control request to `functions` starting at `index`. When
   // `is_device_recipient` is true, advances to the next function if the current function does not
   // handle the request. `completer` is invoked once with the response data or an error status
@@ -386,15 +332,14 @@ class UsbPeripheral : public fdf::DriverBase2,
   // when delegated to `SetConfiguration`, `SetInterface`, or function drivers).
   void CommonControl(const fdescriptor::wire::UsbSetup& setup,
                      std::span<const uint8_t> write_buffer,
-                     fit::callback<void(zx::result<std::vector<uint8_t>>)> completer)
-      __TA_EXCLUDES(lock_);
+                     fit::callback<void(zx::result<std::vector<uint8_t>>)> completer);
   void InitializeDciAsync(usb_peripheral_config::Config config);
   void CompleteInit(usb_peripheral_config::Config config);
   void CompleteStart(zx::result<> status);
   void CompleteStop(zx::result<> status);
   void ClearEndpointStalls(std::vector<uint8_t> eps_to_clear,
                            std::set<uint8_t> previously_stalled_eps,
-                           fit::callback<void()> on_complete) __TA_EXCLUDES(lock_);
+                           fit::callback<void()> on_complete);
 
   // For mapping b_endpoint_address value to/from index in range 0 - 31.
   static_assert(USB_MAX_EPS == 32);
@@ -412,36 +357,32 @@ class UsbPeripheral : public fdf::DriverBase2,
   }
 
   // Returns the index of the function that was added.
-  zx::result<size_t> AddFunction(UsbConfiguration& config, FunctionDescriptor desc)
-      __TA_REQUIRES(lock_);
+  zx::result<size_t> AddFunction(UsbConfiguration& config, FunctionDescriptor desc);
   // Begins the process of clearing the functions. If provided, `callback` is invoked once all
   // function child nodes have been removed and `functions_` is empty. If `stopping_driver` is true,
-  // transitions to `kStoppingDriver` atomically under `lock_`.
+  // transitions to `kStoppingDriver`.
   void ClearFunctions(std::optional<fit::callback<void()>> callback = std::nullopt,
                       bool stopping_driver = false);
   void CheckAllFunctionsCleared();
   // Completes controller stop and child node removal after function teardown.
-  void CompleteFunctionsTeardown(std::vector<std::weak_ptr<UsbFunction>> to_teardown)
-      __TA_EXCLUDES(lock_);
+  void CompleteFunctionsTeardown(std::vector<std::weak_ptr<UsbFunction>> to_teardown);
 
   zx::result<std::string> GetSerialNumber();
   void UsbDciEndpointClearStallInternal(uint8_t ep_address, bool record_inspect_event,
-                                        fit::callback<void(zx_status_t)> callback)
-      __TA_EXCLUDES(lock_);
-  void ClearStalledEpLocked(uint8_t ep_address) __TA_REQUIRES(lock_) {
+                                        fit::callback<void(zx_status_t)> callback);
+  void ClearStalledEp(uint8_t ep_address) {
     stalled_eps_.erase(ep_address);
     if (std::optional<uint8_t> ep_index = TryEndpointAddressToIndex(ep_address)) {
       ep_stall_clear_seq_[*ep_index] = ++ep_stall_next_seq_[*ep_index];
     }
   }
-  void ClearAllStalledEpsLocked() __TA_REQUIRES(lock_) {
+  void ClearAllStalledEps() {
     stalled_eps_.clear();
     for (size_t i = 0; i < ep_stall_next_seq_.size(); ++i) {
       ep_stall_clear_seq_[i] = ++ep_stall_next_seq_[i];
     }
   }
-  void CompleteAsyncClearStallLocked(uint8_t ep_address, std::optional<uint8_t> ep_index,
-                                     uint64_t seq) __TA_REQUIRES(lock_) {
+  void CompleteAsyncClearStall(uint8_t ep_address, std::optional<uint8_t> ep_index, uint64_t seq) {
     if (!ep_index.has_value()) {
       stalled_eps_.erase(ep_address);
       return;
@@ -454,22 +395,20 @@ class UsbPeripheral : public fdf::DriverBase2,
     }
   }
 
-  zx_status_t AddFunctionDevices() __TA_REQUIRES(lock_);
+  zx_status_t AddFunctionDevices();
   zx_status_t GetDescriptor(uint8_t request_type, uint16_t value, uint16_t index, void* buffer,
                             size_t length, size_t* out_actual);
   // Selects `alt_setting` for `interface`. `completer` is invoked exactly once on `dispatcher()`
   // with ZX_OK or an error status once the target function's SetInterface() completes.
   void SetInterface(uint8_t interface, uint8_t alt_setting,
-                    fit::callback<void(zx_status_t)> completer) __TA_EXCLUDES(lock_);
+                    fit::callback<void(zx_status_t)> completer);
   // Applies `configuration` across all functions. `completer` is invoked exactly once (on
   // `dispatcher()`, or synchronously if rejected/canceled) with ZX_OK, ZX_ERR_CANCELED if
   // superseded or interrupted by disconnect/teardown, or the first function error encountered.
-  void SetConfiguration(uint8_t configuration, fit::callback<void(zx_status_t)> completer)
-      __TA_EXCLUDES(lock_);
+  void SetConfiguration(uint8_t configuration, fit::callback<void(zx_status_t)> completer);
   zx_status_t SetDefaultConfig(std::vector<FunctionDescriptor>& functions);
 
-  zx_status_t AllocInterfaceLocked(size_t function_index, uint8_t* out_intf_num)
-      __TA_REQUIRES(lock_);
+  zx_status_t AllocInterface(size_t function_index, uint8_t* out_intf_num);
   struct AllocContext {
     size_t function_index = 0;
     uint64_t config_generation = 0;
@@ -482,16 +421,16 @@ class UsbPeripheral : public fdf::DriverBase2,
     fit::callback<void(zx::result<ResourceAllocations>)> callback;
   };
 
-  uint64_t GetReleaseGenerationLocked(size_t function_index) const __TA_REQUIRES(lock_) {
+  uint64_t GetReleaseGeneration(size_t function_index) const {
     return function_index < resource_release_generations_.size()
                ? resource_release_generations_[function_index]
                : 0;
   }
-  bool IsAllocCanceledLocked(size_t function_index, uint64_t config_generation,
-                             uint64_t release_generation) const __TA_REQUIRES(lock_) {
-    return IsStoppingOrClearingLocked() || config_generation_ != config_generation ||
+  bool IsAllocCanceled(size_t function_index, uint64_t config_generation,
+                       uint64_t release_generation) const {
+    return IsStoppingOrClearing() || config_generation_ != config_generation ||
            function_index >= functions_.size() || functions_[function_index] == nullptr ||
-           GetReleaseGenerationLocked(function_index) != release_generation;
+           GetReleaseGeneration(function_index) != release_generation;
   }
 
   void AllocNextEndpoint(std::shared_ptr<AllocContext> ctx);
@@ -510,35 +449,28 @@ class UsbPeripheral : public fdf::DriverBase2,
   void ConnectNextEndpoint(std::shared_ptr<AllocContext> ctx);
   void RollbackAllocations(std::shared_ptr<AllocContext> ctx,
                            fit::callback<void()> on_complete = {});
-  std::vector<uint8_t> RollbackAllocationsLocked(std::shared_ptr<AllocContext> ctx)
-      __TA_REQUIRES(lock_);
+  std::vector<uint8_t> RollbackLocalAllocations(std::shared_ptr<AllocContext> ctx);
 
   // Allocates an endpoint by choosing the best fit from the static list of endpoints
   // reported by the DCI driver via GetHardwareInfo.
   // Used when DCI does not support dynamic sizing but provides hardware info.
-  zx_status_t AllocEndpointBestFitLocked(size_t function_index,
-                                         fdescriptor::EndpointDirection direction,
-                                         fuchsia_hardware_usb_endpoint::wire::EndpointInfo ep_info,
-                                         uint32_t max_packet_size, uint8_t* out_address)
-      __TA_REQUIRES(lock_);
+  zx_status_t AllocEndpointBestFit(size_t function_index, fdescriptor::EndpointDirection direction,
+                                   fuchsia_hardware_usb_endpoint::wire::EndpointInfo ep_info,
+                                   uint32_t max_packet_size, uint8_t* out_address);
 
   // Legacy sequential allocation. Assigns the next available endpoint number.
   // Used when DCI does not support GetHardwareInfo.
-  zx_status_t AllocEndpointLegacyLocked(size_t function_index,
-                                        fdescriptor::EndpointDirection direction,
-                                        uint8_t* out_address) __TA_REQUIRES(lock_);
-  zx_status_t AllocStringDescLocked(std::optional<size_t> function_index, std::string desc,
-                                    uint8_t* out_index) __TA_REQUIRES(lock_);
-  void FreeEndpointInternalLocked(uint8_t index, std::string_view context) __TA_REQUIRES(lock_);
-
+  zx_status_t AllocEndpointLegacy(size_t function_index, fdescriptor::EndpointDirection direction,
+                                  uint8_t* out_address);
   zx_status_t AllocStringDesc(std::optional<size_t> function_index, std::string desc,
-                              uint8_t* out_index) __TA_EXCLUDES(lock_);
+                              uint8_t* out_index);
+  void FreeEndpointInternal(uint8_t index, std::string_view context);
 
-  bool HasActiveFunctionsLocked() const __TA_REQUIRES(lock_);
-  bool AllFunctionsRegistered() const __TA_REQUIRES(lock_);
+  bool HasActiveFunctions() const;
+  bool AllFunctionsRegistered() const;
 
-  UsbFunction& GetFunction(size_t index) __TA_REQUIRES(lock_);
-  const UsbFunction& GetFunction(size_t index) const __TA_REQUIRES(lock_);
+  UsbFunction& GetFunction(size_t index);
+  const UsbFunction& GetFunction(size_t index) const;
 
   void Connect(fidl::ServerEnd<fuchsia_hardware_usb_peripheral::Device> request) {
     TRACE_DURATION("usb-peripheral", __func__);
@@ -555,39 +487,36 @@ class UsbPeripheral : public fdf::DriverBase2,
     uint8_t ep_address = 0;
     std::vector<DciSupportedEndpointInfo> supported_types;
   };
-  bool supports_dynamic_ep_sizing_ __TA_GUARDED(lock_) = false;
-  std::vector<DciEndpointInfo> dci_endpoints_ __TA_GUARDED(lock_);
+  bool supports_dynamic_ep_sizing_ = false;
+  std::vector<DciEndpointInfo> dci_endpoints_;
   bool has_dci_hardware_info_ = false;
   // USB device descriptor set via SetConfiguration()
   usb_device_descriptor_t device_desc_ = {};
   // Map from endpoint index to function index.
-  std::optional<size_t> endpoint_map_[USB_MAX_EPS] __TA_GUARDED(lock_);
+  std::optional<size_t> endpoint_map_[USB_MAX_EPS];
   // Strings for USB string descriptors.
-  std::vector<StringDescriptor> strings_ __TA_GUARDED(lock_);
+  std::vector<StringDescriptor> strings_;
   // List of usb_function_t.
-  std::vector<UsbConfiguration> configurations_ __TA_GUARDED(lock_);
-  // mutex for protecting our state
-  // mutable to allow locking in const methods (e.g. state())
-  mutable fbl::Mutex lock_;
+  std::vector<UsbConfiguration> configurations_;
   // Current USB mode.
-  fdescriptor::UsbMode cur_usb_mode_ __TA_GUARDED(lock_) = fdescriptor::UsbMode::kNone;
+  fdescriptor::UsbMode cur_usb_mode_ = fdescriptor::UsbMode::kNone;
   // True if we are connected to a host.
-  bool connected_ __TA_GUARDED(lock_) = false;
+  bool connected_ = false;
   // Current configuration number selected via StandardRequest::SET_CONFIGURATION
   // (will be 0 or 1 since we currently do not support multiple configurations).
   // 0 indicates that the device is unconfigured and should not accept USB requests
   // other than StandardRequest::SET_CONFIGURATION or requests targeting descriptors
-  uint8_t configuration_ __TA_GUARDED(lock_) = 0;
+  uint8_t configuration_ = 0;
   // USB connection speed.
-  usb_speed_t speed_ __TA_GUARDED(lock_) = 0;
+  usb_speed_t speed_ = 0;
 
   // Registered listener
   fidl::WireSharedClient<fuchsia_hardware_usb_peripheral::Events> listener_;
 
-  DeviceState state_ __TA_GUARDED(lock_) = DeviceState::kNoConfiguration;
-  bool start_in_progress_ __TA_GUARDED(lock_) = false;
-  bool stop_in_progress_ __TA_GUARDED(lock_) = false;
-  std::vector<fit::callback<void(zx_status_t)>> pending_stop_callbacks_ __TA_GUARDED(lock_);
+  DeviceState state_ = DeviceState::kNoConfiguration;
+  bool start_in_progress_ = false;
+  bool stop_in_progress_ = false;
+  std::vector<fit::callback<void(zx_status_t)>> pending_stop_callbacks_;
 
   UsbMonitor usb_monitor_;
 
@@ -599,12 +528,12 @@ class UsbPeripheral : public fdf::DriverBase2,
   // `kWaitForFunctionBind`. While this hardware teardown is in flight, the peripheral is actively
   // decommissioning endpoints and must reject incoming `SetConfiguration()` or `SetInterface()`
   // requests from the host.
-  bool IsStoppingOrClearingLocked() const __TA_REQUIRES(lock_) {
+  bool IsStoppingOrClearing() const {
     return state_ == DeviceState::kUnregisteringFunction ||
            state_ == DeviceState::kClearingFunctions || state_ == DeviceState::kStoppingDriver;
   }
 
-  // Registers `on_complete` with the active or newly-started unconfigure batch under `lock_`.
+  // Registers `on_complete` with the active or newly-started unconfigure batch.
   //
   // - If `prioritize_callback` is true (used by `OnHostConnectionChanged(false)`), `on_complete`
   //   is queued in `pending_disconnect_callbacks_` ahead of teardown callbacks so that incoming
@@ -613,37 +542,34 @@ class UsbPeripheral : public fdf::DriverBase2,
   // - If a batch is already in flight (`unconfiguring_functions_ == true`), returns an empty
   //   vector (`on_complete` will be invoked when the in-flight batch finishes).
   // - If no functions are present in `functions_`, moves all queued callbacks into
-  //   `*out_immediate_callbacks` to be invoked immediately after releasing `lock_`, and returns
-  //   an empty vector.
-  // - Otherwise, sets `unconfiguring_functions_ = true` atomically under `lock_` and returns the
-  //   active functions to pass to `ScheduleUnconfigureBatch()` after releasing `lock_`.
-  std::vector<std::shared_ptr<UsbFunction>> BeginUnconfigureFunctionsLocked(
+  //   `*out_immediate_callbacks` to be invoked immediately, and returns an empty vector.
+  // - Otherwise, sets `unconfiguring_functions_ = true` and returns the active functions to pass
+  //   to `ScheduleUnconfigureBatch()`.
+  std::vector<std::shared_ptr<UsbFunction>> BeginUnconfigureFunctions(
       fit::callback<void()> on_complete, bool prioritize_callback,
-      std::vector<fit::callback<void()>>* out_immediate_callbacks) __TA_REQUIRES(lock_);
+      std::vector<fit::callback<void()>>* out_immediate_callbacks);
 
   // Dispatches `UsbFunction::Unconfigure()` across `functions_to_unconfigure` (if non-empty) or
-  // invokes `immediate_callbacks` (if non-empty). Must be called after releasing `lock_` following
-  // `BeginUnconfigureFunctionsLocked()`.
+  // invokes `immediate_callbacks` (if non-empty).
   void ScheduleUnconfigureBatch(std::vector<std::shared_ptr<UsbFunction>> functions_to_unconfigure,
-                                std::vector<fit::callback<void()>> immediate_callbacks)
-      __TA_EXCLUDES(lock_);
+                                std::vector<fit::callback<void()>> immediate_callbacks);
 
   // Takes all queued callbacks from `pending_disconnect_callbacks_` followed by
   // `pending_unconfigure_callbacks_`.
-  std::vector<fit::callback<void()>> TakePendingUnconfigureCallbacksLocked() __TA_REQUIRES(lock_);
+  std::vector<fit::callback<void()>> TakePendingUnconfigureCallbacks();
   // Finalizes disconnect state transitions once all functions finish unconfiguring and invokes
   // `on_complete` (which replies to the held `SetConnected(false)` FIDL completer).
-  void OnDisconnectUnconfigureComplete(fit::callback<void()> on_complete) __TA_EXCLUDES(lock_);
+  void OnDisconnectUnconfigureComplete(fit::callback<void()> on_complete);
 
   void InitInspect();
 
-  std::vector<UnlockedCallback> on_all_functions_cleared_ __TA_GUARDED(lock_);
-  std::set<uint8_t> stalled_eps_ __TA_GUARDED(lock_);
+  std::vector<fit::callback<void()>> on_all_functions_cleared_;
+  std::set<uint8_t> stalled_eps_;
   // Per-endpoint issue/commit sequence numbers so async stall/clear/disable completions preserve
   // issue-order semantics and stale in-flight completions never clobber newer operations.
-  std::array<uint64_t, USB_MAX_EPS> ep_stall_next_seq_ __TA_GUARDED(lock_) = {};
-  std::array<uint64_t, USB_MAX_EPS> ep_stall_set_seq_ __TA_GUARDED(lock_) = {};
-  std::array<uint64_t, USB_MAX_EPS> ep_stall_clear_seq_ __TA_GUARDED(lock_) = {};
+  std::array<uint64_t, USB_MAX_EPS> ep_stall_next_seq_ = {};
+  std::array<uint64_t, USB_MAX_EPS> ep_stall_set_seq_ = {};
+  std::array<uint64_t, USB_MAX_EPS> ep_stall_clear_seq_ = {};
 
   UsbDciInterfaceServer intf_srv_{this};
 
@@ -651,39 +577,39 @@ class UsbPeripheral : public fdf::DriverBase2,
   fdf::OwnedChildNode child_;
   std::shared_ptr<fdf::Namespace> incoming_;
 
-  uint64_t unconfigure_all_count_ __TA_GUARDED(lock_) = 0;
-  uint64_t unconfigure_all_error_count_ __TA_GUARDED(lock_) = 0;
-  int64_t last_unconfigure_all_duration_ns_ __TA_GUARDED(lock_) = 0;
-  int64_t max_unconfigure_all_duration_ns_ __TA_GUARDED(lock_) = 0;
+  uint64_t unconfigure_all_count_ = 0;
+  uint64_t unconfigure_all_error_count_ = 0;
+  int64_t last_unconfigure_all_duration_ns_ = 0;
+  int64_t max_unconfigure_all_duration_ns_ = 0;
 
-  size_t active_functions_count_ __TA_GUARDED(lock_) = 0;
-  uint64_t config_generation_ __TA_GUARDED(lock_) = 0;
-  // Per-function generation bumped by `ReleaseResourcesLocked()` so in-flight `AllocResources`
+  size_t active_functions_count_ = 0;
+  uint64_t config_generation_ = 0;
+  // Per-function generation bumped by `ReleaseResources()` so in-flight `AllocResources`
   // chains abort and roll back cleanly when a `UsbFunction` client disconnects mid-allocation.
-  std::vector<uint64_t> resource_release_generations_ __TA_GUARDED(lock_);
+  std::vector<uint64_t> resource_release_generations_;
   // True while a batch of parallel `UsbFunction::Unconfigure()` FIDL calls is in flight.
   // Prevents re-entrant unconfiguration batches during disconnect storms or concurrent teardowns.
-  bool unconfiguring_functions_ __TA_GUARDED(lock_) = false;
+  bool unconfiguring_functions_ = false;
   // True while a `SetConfiguration()` batch is actively configuring/unconfiguring functions.
   // Serializes overlapping `SET_CONFIGURATION` requests from the host.
-  bool configuring_functions_ __TA_GUARDED(lock_) = false;
+  bool configuring_functions_ = false;
   // Disconnect completion callbacks from `OnHostConnectionChanged(false)` waiting for the
   // in-flight unconfiguration batch to finish. Drained before `pending_unconfigure_callbacks_` so
   // `UsbDciInterface::SetConnected(false)` replies before `StopController()` is called.
-  std::vector<fit::callback<void()>> pending_disconnect_callbacks_ __TA_GUARDED(lock_);
+  std::vector<fit::callback<void()>> pending_disconnect_callbacks_;
   // Teardown completion callbacks from `FunctionUnregistered()` and `ClearFunctions()` waiting for
   // the in-flight unconfiguration batch to finish before stopping DCI or removing child nodes.
-  std::vector<fit::callback<void()>> pending_unconfigure_callbacks_ __TA_GUARDED(lock_);
+  std::vector<fit::callback<void()>> pending_unconfigure_callbacks_;
 
   struct PendingSetConfiguration {
     uint8_t configuration;
     fit::callback<void(zx_status_t)> completer;
   };
-  std::optional<PendingSetConfiguration> pending_set_configuration_ __TA_GUARDED(lock_);
-  bool clear_in_progress_ __TA_GUARDED(lock_) = false;
+  std::optional<PendingSetConfiguration> pending_set_configuration_;
+  bool clear_in_progress_ = false;
 
   // Declare Inspect members after all driver state fields so lazy callbacks unregister during
-  // destruction before any state member or mutex is destroyed.
+  // destruction before any state member is destroyed.
   std::optional<inspect::ComponentInspector> inspector_;
   inspect::Node usb_peripheral_node_;
   usb_inspect::DciInspect dci_inspect_;
@@ -701,7 +627,7 @@ class UsbPeripheral : public fdf::DriverBase2,
   // `~dci_()` synchronously passivates `.Then()` lambda bodies, but reclaims `ResponseContext`
   // storage asynchronously on a teardown task; therefore `dci_` `.Then()` callbacks must not
   // capture owning `std::shared_ptr<UsbFunction>` handles.
-  std::vector<std::shared_ptr<UsbFunction>> functions_ __TA_GUARDED(lock_);
+  std::vector<std::shared_ptr<UsbFunction>> functions_;
 
   // Must be declared last so that `scope_`, `executor_`, and `dci_` are destroyed first,
   // synchronously destroying in-flight `fpromise` continuations and passivating async `dci_`

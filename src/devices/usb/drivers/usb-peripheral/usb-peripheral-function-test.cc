@@ -3666,20 +3666,21 @@ TEST_F(UnmanagedUsbPeripheralReadyTest,
   auto gen1_strings = fidl::VectorView<fidl::StringView>(arena, 1);
   gen1_strings[0] = fidl::StringView(arena, "gen1_str");
 
-  bool gen1_alloc_done = false;
+  auto gen1_alloc_done = std::make_shared<bool>(false);
   fn0_gen1_async->AllocResources(1, gen1_eps, gen1_strings)
-      .ThenExactlyOnce([&](fidl::WireUnownedResult<ffunction::UsbFunction::AllocResources>& res) {
-        if (res.ok()) {
-          EXPECT_TRUE(res->is_error());
-        }
-        gen1_alloc_done = true;
-      });
+      .ThenExactlyOnce(
+          [gen1_alloc_done](fidl::WireUnownedResult<ffunction::UsbFunction::AllocResources>& res) {
+            if (res.ok()) {
+              EXPECT_TRUE(res->is_error());
+            }
+            *gen1_alloc_done = true;
+          });
 
   dut().runtime().RunUntil([&] {
     std::lock_guard lock(alloc_lock);
     return held_alloc.has_value();
   });
-  EXPECT_FALSE(gen1_alloc_done);
+  EXPECT_FALSE(*gen1_alloc_done);
 
   // While AllocResources() is in flight, concurrent Configure() and AllocResources() must be
   // rejected with ZX_ERR_BAD_STATE.
@@ -3772,6 +3773,7 @@ TEST_F(UnmanagedUsbPeripheralReadyTest,
     return dut().RunInEnvironmentTypeContext<bool>(
         [](UsbPeripheralTestEnvironment& env) { return !env.dci().freed_endpoints().empty(); });
   });
+  dut().runtime().RunUntil([&] { return *gen1_alloc_done; });
 
   // Configure gen 2 (also acting as a FIFO barrier on the dci_ channel via StartController).
   auto bind_res = BindFakeFunction();
