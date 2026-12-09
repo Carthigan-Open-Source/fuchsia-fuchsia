@@ -148,6 +148,12 @@ pub struct TopLevel {
     #[argh(switch)]
     pub no_dup_abr: bool,
 
+    /// populate only recovery (zircon_r and optional vbmeta_r) while keeping
+    /// full-sized A/R GPT partition entries and minimal 1-block slot B entries
+    /// (requires --abr-boot r)
+    #[argh(switch)]
+    pub recovery_only: bool,
+
     /// path to partition image for Zircon-A (default: from --zbi)
     #[argh(option)]
     pub zircon_a: Option<Utf8PathBuf>,
@@ -217,6 +223,10 @@ pub struct TopLevel {
     /// path to Fxfs partition image (if --use_fxfs is set)
     #[argh(option)]
     pub fxfs: Option<Utf8PathBuf>,
+
+    /// allocate an empty "fvm" system partition without populating FVM or Fxfs
+    #[argh(switch)]
+    pub empty_system_disk: bool,
 
     /// contents to put in a "qemu-commandline" partition
     #[argh(option)]
