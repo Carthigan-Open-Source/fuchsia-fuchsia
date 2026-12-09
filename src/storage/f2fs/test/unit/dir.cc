@@ -26,6 +26,22 @@ class DirectoryTest : public F2fsFakeDevTestFixture {
       : F2fsFakeDevTestFixture(TestOptions{.mount_options = {{MountOption::kInlineDentry, 0}}}) {}
 };
 
+TEST(DentryHashTest, BytesFollowingName) {
+  // The hash code of a name does not depend on the bytes following the name.
+  constexpr std::string_view kName = "c.";
+  constexpr char kSlot[kDentrySlotLen] = {'c', '.', '.'};
+  EXPECT_NE(DentryHash(kName), 0U);
+  EXPECT_EQ(DentryHash(std::string_view(kSlot, kName.length())), DentryHash(kName));
+}
+
+TEST_F(DirectoryTest, NameInReusedSlot) {
+  // "c." takes the slot that "ab." had, so '.' follows the name in the slot. fsck in TearDown()
+  // checks the hash code of the entry.
+  FileTester::CreateChild(root_dir_.get(), S_IFREG, "ab.");
+  FileTester::DeleteChild(root_dir_.get(), "ab.", false);
+  FileTester::CreateChild(root_dir_.get(), S_IFREG, "c.");
+}
+
 TEST_F(DirectoryTest, DentryReuse) {
   zx::result test_dir = root_dir_->Create("test", fs::CreationType::kDirectory);
   ASSERT_TRUE(test_dir.is_ok()) << test_dir.status_string();
