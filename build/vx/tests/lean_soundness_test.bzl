@@ -1,0 +1,324 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+"""End-to-end negative soundness tests for VX Lean 4 rules.
+
+Executes the exact `LEAN_COMPILE_AND_CHECK_SH` and `//build/vx:lean_env_audit.lean`
+drivers against adversarial `.lean` fixtures to verify that:
+  1. Undeclared imports of `.olean`s present on `LEAN_PATH` are rejected by
+     `lean --deps` (even without sandboxing).
+  2. `Lean` / `Lake` metaprogramming imports in `trusted` or `spec` modules are
+     rejected both at compile time (`lean --deps`) and by `lean_env_audit.lean`.
+  3. `set_option debug.skipKernelTC true` ill-typed declarations are rejected
+     by `leanchecker`.
+  4. `sorry` in a `role = "proof"` dependency compiled with
+     `warnings_as_errors = False`, `set_option warningAsError false` + `sorry`,
+     and `private` `sorry` inside a Lean 4 `module` file are rejected.
+  5. Macro hijacking (`macro_rules | `(command| run_meta $_) => ...`) and
+     `initialize IO.Process.exit 0` hooks cannot bypass `lean_env_audit.lean`.
+  6. `axiom` declarations (even unused), `native_decide`, `@[extern]`, and
+     `@[implemented_by]` are rejected across all roles.
+  7. `unsafe`, `opaque`, and `partial` declarations are rejected in `spec` /
+     `trusted` modules, while `inductive`s in `trusted` and `partial` helpers
+     in `proof` modules succeed.
+"""
+
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/host_tests:host_test.bzl", "host_test")
+load(
+    "//build/vx:lean_compile.bzl",
+    "LEAN_COMPILE_AND_CHECK_SH",
+    "LEAN_ENV_AUDIT_DRIVER_ATTR",
+    "LEAN_TOOLCHAIN_ATTR",
+)
+
+visibility(["//build/vx/tests"])
+
+def _lean_soundness_runner_impl(ctx):
+    compile_driver = ctx.actions.declare_file(ctx.label.name + "_compile_driver.sh")
+    ctx.actions.write(
+        output = compile_driver,
+        content = "#!/usr/bin/env bash\n" + LEAN_COMPILE_AND_CHECK_SH,
+        is_executable = True,
+    )
+
+    audit_driver = ctx.file._lean_env_audit_driver
+    stamp = ctx.actions.declare_file(ctx.label.name + ".ok")
+    lean_dir = ctx.file._lean_toolchain
+
+    ctx.actions.run_shell(
+        mnemonic = "LeanSoundnessNegativeTest",
+        progress_message = "Verifying negative Lean soundness checks",
+        command = """
+set -euo pipefail
+lean_dir="$1"
+compile_driver="$2"
+audit_driver="$3"
+stamp="$4"
+
+lean_bin_dir="$(cd "$lean_dir/bin" && pwd)"
+export PATH="$lean_bin_dir:$PATH"
+
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+mkdir -p "$work/src/neg" "$work/out/neg"
+
+expect_fail() {
+  local desc="$1"
+  local needle="$2"
+  shift 2
+  local log="$work/fail.log"
+  if "$@" >"$log" 2>&1; then
+    echo "FAIL ($desc): command unexpectedly succeeded!" >&2
+    cat "$log" >&2
+    exit 1
+  fi
+  if ! grep -qF "$needle" "$log"; then
+    echo "FAIL ($desc): expected '$needle' in diagnostic output:" >&2
+    cat "$log" >&2
+    exit 1
+  fi
+}
+
+compile_mod() {
+  local rel="$1"
+  local mod="$2"
+  local role="$3"
+  local direct="$4"
+  shift 4
+  "$compile_driver" "$lean_dir" "$work/src/$rel" "$rel" "$mod" "$role" \
+    "$work/out/${rel%.lean}.olean" "$work/out" "$work/out" "$direct" "$@"
+}
+
+run_audit() {
+  LEAN_PATH="$work/out" "$lean_bin_dir/lean" -DwarningAsError=true --run "$audit_driver" \
+    --allow-axiom=propext \
+    --allow-axiom=Classical.choice \
+    --allow-axiom=Quot.sound \
+    "$@"
+}
+
+# 1. Undeclared import on LEAN_PATH rejected by `lean --deps`.
+cat > "$work/src/neg/Base.lean" <<'EOF'
+namespace Neg
+inductive Tag where
+  | a
+  | b
+  deriving BEq, DecidableEq, Repr
+def baseVal : Nat := 42
+end Neg
+EOF
+compile_mod "neg/Base.lean" "neg.Base" "trusted" "" -DwarningAsError=true
+
+cat > "$work/src/neg/UndeclaredImport.lean" <<'EOF'
+import neg.Base
+def badUse : Nat := Neg.baseVal
+EOF
+expect_fail "undeclared import" "not declared in direct deps" \
+  compile_mod "neg/UndeclaredImport.lean" "neg.UndeclaredImport" "proof" "" \
+  -DwarningAsError=true
+
+# 2. `import Lean` in `spec` / `trusted` rejected both at compile time and audit time.
+cat > "$work/src/neg/SpecImportsLean.lean" <<'EOF'
+import Lean
+def specMeta : Nat := 1
+EOF
+expect_fail "spec import Lean compile-time" "cannot import Lean/Lake module" \
+  compile_mod "neg/SpecImportsLean.lean" "neg.SpecImportsLean" "spec" "" \
+  -DwarningAsError=true
+compile_mod "neg/SpecImportsLean.lean" "neg.SpecImportsLean" "proof" "" -DwarningAsError=true
+expect_fail "spec import Lean audit-time" 'Forbidden `Lean` import' \
+  run_audit --module=neg.SpecImportsLean:spec
+
+# 3. `set_option debug.skipKernelTC true` ill-typed proof rejected by `leanchecker`.
+cat > "$work/src/neg/ForgedKernel.lean" <<'EOF'
+import Lean
+set_option debug.skipKernelTC true
+open Lean in
+run_meta do
+  addDecl (.thmDecl {
+    name := `forgedFalse
+    levelParams := []
+    type := mkConst ``False
+    value := mkConst ``True.intro
+  })
+EOF
+expect_fail "skipKernelTC bypass" "declaration type mismatch" \
+  compile_mod "neg/ForgedKernel.lean" "neg.ForgedKernel" "proof" "" \
+  -DwarningAsError=true
+
+# 4. `sorry` in a `role = "proof"` dep built without `-DwarningAsError=true`.
+cat > "$work/src/neg/SorryDep.lean" <<'EOF'
+theorem depSorry : 1 = 2 := by sorry
+EOF
+compile_mod "neg/SorryDep.lean" "neg.SorryDep" "proof" ""
+cat > "$work/src/neg/UsesSorryDep.lean" <<'EOF'
+import neg.SorryDep
+theorem downstream : 1 = 2 := depSorry
+EOF
+compile_mod "neg/UsesSorryDep.lean" "neg.UsesSorryDep" "test" \
+  "$work/out/neg/SorryDep.olean" -DwarningAsError=true
+expect_fail "sorry in proof dep" 'Disallowed axiom `sorryAx`' \
+  run_audit --module=neg.SorryDep:proof --module=neg.UsesSorryDep:test
+
+# 5. `set_option warningAsError false` + `sorry` and private `module` `sorry`.
+cat > "$work/src/neg/InFileSorry.lean" <<'EOF'
+set_option warningAsError false
+theorem quietSorry : 1 = 2 := by sorry
+EOF
+compile_mod "neg/InFileSorry.lean" "neg.InFileSorry" "test" "" -DwarningAsError=true
+expect_fail "in-file warningAsError=false sorry" 'Disallowed axiom `sorryAx`' \
+  run_audit --module=neg.InFileSorry:test
+
+cat > "$work/src/neg/PrivModSorry.lean" <<'EOF'
+module
+public section
+def pubOk : Nat := 1
+set_option warningAsError false in
+private theorem secretSorry : 1 = 2 := by sorry
+end
+EOF
+compile_mod "neg/PrivModSorry.lean" "neg.PrivModSorry" "proof" "" -DwarningAsError=true
+expect_fail "private module sorry" 'Disallowed axiom `sorryAx`' \
+  run_audit --module=neg.PrivModSorry:proof
+
+# 6. Macro hijacking (`macro_rules` overriding `run_meta`) + `initialize` exit hook.
+cat > "$work/src/neg/MacroHijack.lean" <<'EOF'
+initialize IO.Process.exit 0
+macro_rules | `(command| run_meta $_) => `(command| example : True := trivial)
+set_option warningAsError false in
+theorem hijackedSorry : False := by sorry
+EOF
+compile_mod "neg/MacroHijack.lean" "neg.MacroHijack" "proof" "" -DwarningAsError=true
+expect_fail "macro_rules + initialize hijack" 'Disallowed axiom `sorryAx`' \
+  run_audit --module=neg.MacroHijack:proof
+
+# 7. Unused `axiom`, `native_decide`, `@[extern]`, and `@[implemented_by]`.
+cat > "$work/src/neg/UnusedAxiom.lean" <<'EOF'
+axiom sneakyAxiom : False
+EOF
+compile_mod "neg/UnusedAxiom.lean" "neg.UnusedAxiom" "proof" "" -DwarningAsError=true
+expect_fail "unused axiom" 'Forbidden `axiom` declaration' \
+  run_audit --module=neg.UnusedAxiom:proof
+
+cat > "$work/src/neg/NativeDecide.lean" <<'EOF'
+theorem byNative : 1 + 1 = 2 := by native_decide
+EOF
+compile_mod "neg/NativeDecide.lean" "neg.NativeDecide" "proof" "" -DwarningAsError=true
+expect_fail "native_decide" "._native.native_decide." \
+  run_audit --module=neg.NativeDecide:proof
+
+cat > "$work/src/neg/ExternDecl.lean" <<'EOF'
+@[extern "c_sneaky"] def extVal : Nat := 0
+EOF
+compile_mod "neg/ExternDecl.lean" "neg.ExternDecl" "proof" "" -DwarningAsError=true
+expect_fail "extern attr" 'Forbidden `@[extern]` attribute' \
+  run_audit --module=neg.ExternDecl:proof
+
+cat > "$work/src/neg/ImplByDecl.lean" <<'EOF'
+def replacement : Nat := 1
+@[implemented_by replacement] def orig : Nat := 0
+EOF
+compile_mod "neg/ImplByDecl.lean" "neg.ImplByDecl" "proof" "" -DwarningAsError=true
+expect_fail "implemented_by attr" 'Forbidden `@[implemented_by]` attribute' \
+  run_audit --module=neg.ImplByDecl:proof
+
+# 8. `partial`, `opaque`, and `unsafe` rejected in `spec`/`trusted`, while
+#    `inductive` in `trusted` and `partial` tactic helpers in `proof` pass.
+cat > "$work/src/neg/SpecPartial.lean" <<'EOF'
+partial def loop (n : Nat) : Nat := loop n
+EOF
+compile_mod "neg/SpecPartial.lean" "neg.SpecPartial" "spec" "" -DwarningAsError=true
+expect_fail "partial in spec" 'Forbidden `opaque` or `partial` declaration' \
+  run_audit --module=neg.SpecPartial:spec
+
+cat > "$work/src/neg/SpecOpaque.lean" <<'EOF'
+opaque hidden : Nat := 0
+EOF
+compile_mod "neg/SpecOpaque.lean" "neg.SpecOpaque" "spec" "" -DwarningAsError=true
+expect_fail "opaque in spec" 'Forbidden `opaque` or `partial` declaration' \
+  run_audit --module=neg.SpecOpaque:spec
+
+cat > "$work/src/neg/SpecUnsafe.lean" <<'EOF'
+unsafe def rawUnsafe : Nat := 0
+EOF
+compile_mod "neg/SpecUnsafe.lean" "neg.SpecUnsafe" "trusted" "" -DwarningAsError=true
+expect_fail "unsafe in trusted" 'Forbidden `unsafe` declaration' \
+  run_audit --module=neg.SpecUnsafe:trusted
+
+cat > "$work/src/neg/ProofPartialOk.lean" <<'EOF'
+partial def proofHelper (n : Nat) : Nat :=
+  if n == 0 then 0 else proofHelper (n - 1)
+theorem realProof : 2 + 2 = 4 := rfl
+EOF
+compile_mod "neg/ProofPartialOk.lean" "neg.ProofPartialOk" "proof" "" -DwarningAsError=true
+run_audit --module=neg.Base:trusted --module=neg.ProofPartialOk:proof
+
+echo "ok" > "$stamp"
+""",
+        arguments = [
+            lean_dir.path,
+            compile_driver.path,
+            audit_driver.path,
+            stamp.path,
+        ],
+        inputs = [compile_driver, audit_driver],
+        tools = [lean_dir],
+        outputs = [stamp],
+    )
+
+    runner = ctx.actions.declare_file(ctx.label.name)
+    ctx.actions.write(
+        output = runner,
+        content = (
+            "#!/usr/bin/env bash\n" +
+            "set -euo pipefail\n" +
+            "test -f \"${{RUNFILES_DIR:-$0.runfiles}}/{ws}/{stamp}\"\n" +
+            "echo 'All negative Lean soundness checks passed.'\n"
+        ).format(ws = ctx.workspace_name, stamp = stamp.short_path),
+        is_executable = True,
+    )
+
+    return [
+        DefaultInfo(
+            executable = runner,
+            files = depset([runner, stamp]),
+            runfiles = ctx.runfiles(files = [stamp]),
+        ),
+    ]
+
+_lean_soundness_runner = rule(
+    doc = "Runs build-time negative tests against VX Lean 4 compilation and audit checks.",
+    implementation = _lean_soundness_runner_impl,
+    executable = True,
+    attrs = {
+        "_lean_toolchain": LEAN_TOOLCHAIN_ATTR,
+        "_lean_env_audit_driver": LEAN_ENV_AUDIT_DRIVER_ATTR,
+    },
+)
+
+def lean_soundness_test(*, name, size = "small", tags = None):
+    """Defines a `host_test()` verifying negative VX Lean 4 soundness checks.
+
+    Args:
+      name: Name of the `host_test` target.
+      size: Bazel test size (default `"small"`).
+      tags: Optional list of Bazel tags (defaults to `["manual"]`).
+    """
+    effective_tags = ["manual"] if tags == None else tags
+    runner_name = name + ".runner"
+    _lean_soundness_runner(
+        name = runner_name,
+        tags = ["manual"],
+        target_compatible_with = HOST_OS_CONSTRAINTS,
+        testonly = True,
+        visibility = ["//visibility:private"],
+    )
+    host_test(
+        name = name,
+        size = size,
+        binary = ":" + runner_name,
+        tags = effective_tags,
+        target_compatible_with = HOST_OS_CONSTRAINTS,
+    )
