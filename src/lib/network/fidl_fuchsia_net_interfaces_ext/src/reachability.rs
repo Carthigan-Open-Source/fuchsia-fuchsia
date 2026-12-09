@@ -186,7 +186,7 @@ mod tests {
                     preferred_lifetime_info: Some(
                         PreferredLifetimeInfo::preferred_forever().into(),
                     ),
-                    __source_breaking: Default::default(),
+                    ..Default::default()
                 },
                 fnet_interfaces::Address {
                     addr: Some(IPV4_LINK_LOCAL),
@@ -195,7 +195,7 @@ mod tests {
                     preferred_lifetime_info: Some(
                         PreferredLifetimeInfo::preferred_forever().into(),
                     ),
-                    __source_breaking: Default::default(),
+                    ..Default::default()
                 },
                 fnet_interfaces::Address {
                     addr: Some(IPV6_GLOBAL),
@@ -204,7 +204,7 @@ mod tests {
                     preferred_lifetime_info: Some(
                         PreferredLifetimeInfo::preferred_forever().into(),
                     ),
-                    __source_breaking: Default::default(),
+                    ..Default::default()
                 },
                 fnet_interfaces::Address {
                     addr: Some(IPV6_LINK_LOCAL),
@@ -213,7 +213,7 @@ mod tests {
                     preferred_lifetime_info: Some(
                         PreferredLifetimeInfo::preferred_forever().into(),
                     ),
-                    __source_breaking: Default::default(),
+                    ..Default::default()
                 },
             ]),
             has_default_ipv4_route: Some(true),
