@@ -29,5 +29,12 @@ bazel_test_suite("bazel_tests") {
     # Run by next-vdso's own suite, which builds that set
     # exclude_testonly_syscalls skip.
     "//src/zircon/tests/next-vdso/...",
+
+    # Packaged into bringup bootfs via GN //src/bringup/tests:bootfs-tests,
+    # not core/minimal images.
+    "//src/zircon/tests/entropy:entropy-bootfs-test",
+    "//src/zircon/tests/exception:exception-bootfs-test",
+    "//src/zircon/tests/thread-state:thread-state-bootfs-test",
+    "//src/zircon/tests/time:time-bootfs-test",
   ]
 }

@@ -3,9 +3,11 @@
 # found in the LICENSE file.
 
 load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/testing:fx_bootfs_test.bzl", "fx_bootfs_test")
 
 package(default_applicable_licenses = ["//:license"])
 
+# GN bootfs_test("entropy-bootfs-test") expects distribution_entries metadata to install to /boot/test/entropy-test.
 # @bazel2gn:raw_attribute:metadata = { distribution_entries = [ { source = rebase_path("$root_out_dir/entropy-test", root_build_dir) destination = "test/entropy-test" label = get_label_info(":entropy", "label_with_toolchain") } ] }
 fx_cc_binary(
     name = "entropy",
@@ -19,4 +21,10 @@ fx_cc_binary(
         "//zircon/system/ulib/zx",
         "//zircon/system/ulib/zxtest",
     ],
+)
+
+fx_bootfs_test(
+    name = "entropy-bootfs-test",
+    binary = ":entropy",
+    test_name = "entropy-test",
 )
