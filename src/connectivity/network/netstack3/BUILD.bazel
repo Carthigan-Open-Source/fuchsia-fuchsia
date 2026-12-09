@@ -473,6 +473,7 @@ fx_package(
     package_name = "netstack-debug",
     testonly = True,
     components = [":component-debug-less-logs"],
+    visibility = ["//src/connectivity/network:__subpackages__"],
 )
 
 fx_component_manifest(

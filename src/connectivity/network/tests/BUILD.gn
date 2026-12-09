@@ -8,7 +8,6 @@ group("tests") {
     "benchmarks:tests",
     "delegated-provisioning:tests",
     "external_network:tests",
-    "fidl:tests",
     "integration:tests",
     "socket:tests",
     "tproxy:tests",
