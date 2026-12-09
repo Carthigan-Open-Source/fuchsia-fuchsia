@@ -510,7 +510,6 @@ void UsbPeripheral::CompleteInit(usb_peripheral_config::Config config) {
     fdf::warn("No functions found in config");
   }
 
-  usb_monitor_.Start();
   CompleteStart(zx::ok());
 }
 

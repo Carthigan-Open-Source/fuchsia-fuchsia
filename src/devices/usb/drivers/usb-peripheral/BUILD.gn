@@ -103,7 +103,6 @@ source_set("common") {
     "//src/devices/usb/lib/usb:peripheral",
     "//src/devices/usb/lib/usb:usb-dfv2-compat-logging",
     "//src/devices/usb/lib/usb-inspect",
-    "//src/devices/usb/lib/usb-monitor-util:usb-monitor-util-dfv2",
     "//zircon/system/ulib/fbl",
     "//zircon/system/ulib/trace",
   ]

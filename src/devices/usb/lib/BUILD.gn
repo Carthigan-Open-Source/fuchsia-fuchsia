@@ -7,7 +7,6 @@ group("tests") {
   deps = [
     "typec:tests",
     "usb-inspect:tests",
-    "usb-monitor-util:tests",
     "usb-peripheral-descriptors:tests",
   ]
 }

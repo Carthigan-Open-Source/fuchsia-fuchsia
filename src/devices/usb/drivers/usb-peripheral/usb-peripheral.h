@@ -27,7 +27,6 @@
 #include <utility>
 
 #include <usb-inspect/usb-inspect.h>
-#include <usb-monitor-util/usb-monitor-util.h>
 #include <usb/request-cpp.h>
 
 #include "src/devices/usb/drivers/usb-peripheral/usb-dci-interface-server.h"
@@ -517,8 +516,6 @@ class UsbPeripheral : public fdf::DriverBase2,
   bool start_in_progress_ = false;
   bool stop_in_progress_ = false;
   std::vector<fit::callback<void(zx_status_t)>> pending_stop_callbacks_;
-
-  UsbMonitor usb_monitor_;
 
   // Returns true if the peripheral is undergoing teardown or stopping.
   //
