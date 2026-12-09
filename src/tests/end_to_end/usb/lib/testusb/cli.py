@@ -19,13 +19,7 @@ import time
 
 from testusb.backend import USBTestBackend
 from testusb.ioctl import USBTestIoctlBackend
-from testusb.models import (
-    ALL_TEST_CASES,
-    EP0_GENERIC_TESTS,
-    LOOPBACK_TESTS,
-    TestParams,
-    TestStatus,
-)
+from testusb.models import ALL_TEST_CASES, TestParams, TestStatus
 from testusb.runner import TestRunner, format_text_report, generate_json_report
 
 _LOGGER = logging.getLogger(__name__)
@@ -78,7 +72,7 @@ def parse_test_selection(selection_str: str) -> list[int]:
     """Parse test selection string into a sorted list of unique test IDs.
 
     Supported formats:
-    - 'all' -> every test ID in ALL_TEST_CASES
+    - 'all' -> [0..36]
     - '0' -> [0]
     - '0,1,2' -> [0, 1, 2]
     - '0-31' -> [0..31]
@@ -381,9 +375,7 @@ def main(argv: collections.abc.Sequence[str] | None = None) -> int:
     if args.tests != "all":
         test_selection = args.tests
     elif mode == "loopback":
-        test_selection = ",".join(
-            str(tid) for tid in sorted(EP0_GENERIC_TESTS | LOOPBACK_TESTS)
-        )
+        test_selection = "0,9,10,14,21,32,33,34,35,36"
     else:
         test_selection = "all"
 

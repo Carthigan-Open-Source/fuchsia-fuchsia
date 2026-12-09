@@ -45,9 +45,6 @@ KNOWN_TEST_DEVICES: tuple[tuple[int, int], ...] = (
 # Standard Chapter 9 / EP0 generic control tests applicable across configs
 EP0_GENERIC_TESTS: frozenset[int] = frozenset({0, 9, 10, 14, 21})
 
-# Userspace bidirectional loopback tests that run on Configuration 2 (Loopback)
-LOOPBACK_TESTS: frozenset[int] = frozenset(range(32, 41))
-
 
 class TestStatus(str, enum.Enum):
     """Outcome status for a test execution."""
@@ -294,25 +291,5 @@ ALL_TEST_CASES: dict[int, TestCase] = {
         36,
         "Test 36: LOOPBACK_CTRL",
         "Bidirectional EP0 control loopback round-trip",
-    ),
-    37: TestCase(
-        37,
-        "Test 37: LOOPBACK_INT_FIXED",
-        "Bidirectional interrupt loopback fixed buffer size",
-    ),
-    38: TestCase(
-        38,
-        "Test 38: LOOPBACK_INT_VARY",
-        "Bidirectional interrupt loopback varying buffer size",
-    ),
-    39: TestCase(
-        39,
-        "Test 39: LOOPBACK_INT_SHORT",
-        "Bidirectional interrupt loopback short packets",
-    ),
-    40: TestCase(
-        40,
-        "Test 40: LOOPBACK_INT_ZLP",
-        "Bidirectional interrupt loopback zero-length packets",
     ),
 }

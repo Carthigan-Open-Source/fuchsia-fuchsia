@@ -265,7 +265,6 @@ def iter_descriptors(
 
 def parse_endpoints_from_config_descriptor(
     config_descriptor: bytes,
-    xfer_type: int = USB_ENDPOINT_XFER_BULK,
 ) -> tuple[int | None, int | None, int | None]:
     """Walk raw USB config descriptor bytes to locate paired endpoints."""
     curr_intf = None
@@ -286,7 +285,9 @@ def parse_endpoints_from_config_descriptor(
                     if len(descriptor) >= 7 and curr_intf is not None:
                         ep_addr = descriptor[2]
                         ep_attr = descriptor[3]
-                        if (ep_attr & USB_ENDPOINT_XFERTYPE_MASK) == xfer_type:
+                        if (
+                            ep_attr & USB_ENDPOINT_XFERTYPE_MASK
+                        ) == USB_ENDPOINT_XFER_BULK:
                             out_ep, in_ep = intf_eps[curr_intf]
                             if (ep_addr & USB_DIR_IN) != 0 and in_ep is None:
                                 intf_eps[curr_intf] = out_ep, ep_addr
@@ -507,10 +508,6 @@ class LoopbackTestId(enum.IntEnum):
     BULK_SHORT = 34
     BULK_ZLP = 35
     CTRL = 36
-    INT_FIXED = 37
-    INT_VARY = 38
-    INT_SHORT = 39
-    INT_ZLP = 40
 
 
 class USBTestIoctlBackend(USBTestBackend):
@@ -537,7 +534,6 @@ class USBTestIoctlBackend(USBTestBackend):
         self.ifnum = ifnum
         self._fd: int | None = None
         self._maxpacket: int | None = None
-        self._intr_maxpacket: int | None = None
         # Cancelled URBs that the kernel had not returned yet, by address,
         # each mapped to the URBs and buffers of its transfer. The kernel
         # writes into them when such a URB is reaped, so they must stay alive
@@ -815,7 +811,6 @@ class USBTestIoctlBackend(USBTestBackend):
             return True
 
         self._maxpacket = None
-        self._intr_maxpacket = None
 
         cdll = _get_libc()
 
@@ -971,33 +966,18 @@ class USBTestIoctlBackend(USBTestBackend):
                     )
         return getattr(self, "current_config", 1)
 
-    def _store_maxpacket(self, xfer_type: int, maxp: int) -> None:
-        """Caches the wMaxPacketSize discovered for `xfer_type` endpoints."""
-        if xfer_type == USB_ENDPOINT_XFER_INT:
-            self._intr_maxpacket = maxp
-        else:
-            self._maxpacket = maxp
-
     def _parse_endpoints_from_sysfs(
-        self,
-        sysfs_path: str,
-        curr_cfg: int,
-        xfer_type: int = USB_ENDPOINT_XFER_BULK,
+        self, sysfs_path: str, curr_cfg: int
     ) -> tuple[int | None, int | None, int | None]:
-        """Finds OUT and IN endpoints from sysfs interface directories.
+        """Finds Bulk OUT and IN endpoints from sysfs interface directories.
 
         Args:
             sysfs_path: Path to device sysfs directory.
             curr_cfg: Target configuration value to inspect.
-            xfer_type: USB endpoint transfer type (USB_ENDPOINT_XFER_BULK or
-                USB_ENDPOINT_XFER_INT).
 
         Returns:
             A tuple of (ep_out, ep_in, target_ifnum).
         """
-        expected_type = (
-            "interrupt" if xfer_type == USB_ENDPOINT_XFER_INT else "bulk"
-        )
         intf_eps: dict[int, dict[str, int]] = {}
         try:
             entries = os.listdir(sysfs_path)
@@ -1045,7 +1025,7 @@ class USBTestIoctlBackend(USBTestBackend):
                 except (OSError, ValueError):
                     continue
 
-                if ep_type.lower() != expected_type:
+                if ep_type.lower() != "bulk":
                     continue
 
                 is_in_ep = bool(addr_val & USB_DIR_IN)
@@ -1069,7 +1049,7 @@ class USBTestIoctlBackend(USBTestBackend):
             eps = intf_eps[ifnum]
             if "out" in eps and "in" in eps:
                 if "maxpacket" in eps:
-                    self._store_maxpacket(xfer_type, eps["maxpacket"])
+                    self._maxpacket = eps["maxpacket"]
                 return eps["out"], eps["in"], ifnum
 
         # Fallback: interface with at least one endpoint
@@ -1077,7 +1057,7 @@ class USBTestIoctlBackend(USBTestBackend):
             eps = intf_eps[ifnum]
             if "out" in eps or "in" in eps:
                 if "maxpacket" in eps:
-                    self._store_maxpacket(xfer_type, eps["maxpacket"])
+                    self._maxpacket = eps["maxpacket"]
                 return eps.get("out"), eps.get("in"), ifnum
 
         return None, None, None
@@ -1169,16 +1149,12 @@ class USBTestIoctlBackend(USBTestBackend):
         return {getattr(self, "ifnum", 0)}
 
     def _find_endpoints(
-        self,
-        config_val: int | None = None,
-        xfer_type: int = USB_ENDPOINT_XFER_BULK,
+        self, config_val: int | None = None
     ) -> tuple[int | None, int | None, int | None]:
-        """Finds first OUT and IN endpoints matching xfer_type for configuration.
+        """Finds first Bulk OUT and Bulk IN endpoints for active configuration.
 
         Args:
             config_val: Optional configuration value to target.
-            xfer_type: USB endpoint transfer type (USB_ENDPOINT_XFER_BULK or
-                USB_ENDPOINT_XFER_INT).
 
         Returns:
             A tuple of (ep_out, ep_in, target_ifnum).
@@ -1232,26 +1208,17 @@ class USBTestIoctlBackend(USBTestBackend):
                                 ep_out,
                                 ep_in,
                                 target_ifnum,
-                            ) = parse_endpoints_from_config_descriptor(
-                                raw_desc, xfer_type=xfer_type
-                            )
-                            # Extract wMaxPacketSize only once both endpoints
-                            # are found; otherwise the sysfs fallback below
-                            # rediscovers them along with their max packet size.
-                            if ep_out is not None and ep_in is not None:
-                                for desc in iter_descriptors(raw_desc):
-                                    if (
-                                        len(desc) >= 7
-                                        and desc[1] == 0x05
-                                        and desc[2] in (ep_out, ep_in)
-                                    ):
+                            ) = parse_endpoints_from_config_descriptor(raw_desc)
+                            # Extract wMaxPacketSize using iter_descriptors
+                            for desc in iter_descriptors(raw_desc):
+                                if len(desc) >= 7 and desc[1] == 0x05:
+                                    ep_addr = desc[2]
+                                    if ep_addr in (ep_out, ep_in):
                                         maxp = (
                                             desc[4] | (desc[5] << 8)
                                         ) & 0x07FF
                                         if maxp > 0:
-                                            self._store_maxpacket(
-                                                xfer_type, maxp
-                                            )
+                                            self._maxpacket = maxp
             except (OSError, ValueError) as err:
                 _LOGGER.debug(
                     "Failed querying configuration descriptor: %s", err
@@ -1262,7 +1229,7 @@ class USBTestIoctlBackend(USBTestBackend):
             sysfs_path = self._get_sysfs_device_path()
             if sysfs_path and os.path.exists(sysfs_path):
                 ep_out, ep_in, target_ifnum = self._parse_endpoints_from_sysfs(
-                    sysfs_path, curr_cfg, xfer_type=xfer_type
+                    sysfs_path, curr_cfg
                 )
 
         return ep_out, ep_in, target_ifnum
@@ -1578,41 +1545,37 @@ class USBTestIoctlBackend(USBTestBackend):
             throughput_mbs=throughput_mbs,
         )
 
-    def _default_maxpacket(self, xfer_type: int) -> int:
-        """Returns cached or speed-based default wMaxPacketSize."""
-        if xfer_type == USB_ENDPOINT_XFER_INT:
-            if self._intr_maxpacket is not None:
-                return self._intr_maxpacket
-            if self.speed_name == "low":
-                return 8
-            if self.speed_name == "full":
-                return 64
-            return 512
-        if self._maxpacket is not None:
-            return self._maxpacket
-        if self.speed_name == "high":
-            return 512
-        if self.speed_name.startswith("super"):
-            return 1024
-        return 64
-
-    def _run_endpoint_loopback(
+    def run_bulk_loopback(
         self,
         params: TestParams,
-        xfer_type: int,
-        length_vary: bool,
-        is_short: bool,
-        is_zlp: bool,
-        test_id: int,
-        test_name: str,
-        ep_out: int | None,
-        ep_in: int | None,
+        length_vary: bool = False,
+        is_short: bool = False,
+        is_zlp: bool = False,
+        test_id: int = 32,
+        test_name: str = "Test 32: LOOPBACK_BULK_FIXED",
+        ep_out: int | None = None,
+        ep_in: int | None = None,
     ) -> TestResult:
-        """Executes bidirectional bulk or interrupt loopback via USBDEVFS_BULK."""
+        """Executes bidirectional bulk loopback test via USBDEVFS_BULK.
+
+        Args:
+            params: Parameters controlling length, iterations, and timeout.
+            length_vary: True if packet length should vary per iteration.
+            is_short: True if transfers should alternate short packets.
+            is_zlp: True if zero-length termination is tested.
+            test_id: Integer test identifier.
+            test_name: Human-readable test name.
+            ep_out: Optional explicit Bulk OUT endpoint address.
+            ep_in: Optional explicit Bulk IN endpoint address.
+
+        Returns:
+            TestResult recording status, duration, throughput, and errors.
+
+        Raises:
+            RuntimeError: If backend is not open.
+        """
         if not self.is_open or self._fd is None:
             raise RuntimeError("Backend is not open")
-
-        label = "Interrupt" if xfer_type == USB_ENDPOINT_XFER_INT else "Bulk"
 
         # Automatically ensure Loopback configuration is active
         num_configs = self.get_num_configurations()
@@ -1633,7 +1596,7 @@ class USBTestIoctlBackend(USBTestBackend):
                 )
 
         disc_out, disc_in, disc_if = self._find_endpoints(
-            config_val=target_config, xfer_type=xfer_type
+            config_val=target_config
         )
         ep_out = ep_out or disc_out
         ep_in = ep_in or disc_in
@@ -1647,20 +1610,13 @@ class USBTestIoctlBackend(USBTestBackend):
             claim_ifnum = disc_if if disc_if is not None else self.ifnum
 
         if ep_out is None or ep_in is None:
-            # usb-zero-function exposes interrupt endpoints only when the
-            # controller has enough of them (e.g. DWC2 boards fall back to
-            # bulk-only), so missing interrupt endpoints are skipped.
             return TestResult(
                 test_id=test_id,
                 test_name=test_name,
-                status=(
-                    TestStatus.SKIP
-                    if xfer_type == USB_ENDPOINT_XFER_INT
-                    else TestStatus.ERROR
-                ),
+                status=TestStatus.ERROR,
                 duration_secs=0.0,
                 error_message=(
-                    f"Could not discover {label} OUT and {label} IN endpoints from "
+                    "Could not discover Bulk OUT and Bulk IN endpoints from "
                     "USB configuration descriptor"
                 ),
             )
@@ -1671,7 +1627,11 @@ class USBTestIoctlBackend(USBTestBackend):
         iterations_done = 0
         error_msg = None
 
-        maxpacket = self._default_maxpacket(xfer_type)
+        maxpacket = getattr(self, "_maxpacket", None) or (
+            512
+            if self.speed_name == "high"
+            else (1024 if self.speed_name.startswith("super") else 64)
+        )
 
         max_buf_len = max(params.length, 65536)
         pattern = bytes((j % 256) for j in range(max_buf_len))
@@ -1680,106 +1640,99 @@ class USBTestIoctlBackend(USBTestBackend):
         mv_out = memoryview(out_buf)
         mv_in = memoryview(in_buf)
 
-        xfer_out = UsbdevfsBulktransfer()
-        xfer_out.ep = ep_out
-        xfer_out.timeout = params.timeout_ms
-        xfer_out.data = ctypes.addressof(out_buf)
+        bulk_out = UsbdevfsBulktransfer()
+        bulk_out.ep = ep_out
+        bulk_out.timeout = params.timeout_ms
+        bulk_out.data = ctypes.addressof(out_buf)
 
-        xfer_in = UsbdevfsBulktransfer()
-        xfer_in.ep = ep_in
-        xfer_in.timeout = params.timeout_ms
-        xfer_in.data = ctypes.addressof(in_buf)
+        bulk_in = UsbdevfsBulktransfer()
+        bulk_in.ep = ep_in
+        bulk_in.timeout = params.timeout_ms
+        bulk_in.data = ctypes.addressof(in_buf)
 
-        completed_ok = False
         with self.claimed_interface(claim_ifnum):
-            try:
-                for i in range(params.iterations):
-                    # Calculate transfer length
-                    if length_vary:
-                        step = (
-                            params.vary
-                            if (params.vary % params.length != 0)
-                            else 127
-                        )
-                        curr_len = ((i * step) % params.length) + 1
-                    elif is_short:
-                        curr_len = (
-                            max(1, maxpacket - 1)
-                            if (i % 2 == 0)
-                            else maxpacket + 1
-                        )
-                    elif is_zlp:
-                        curr_len = maxpacket
-                    else:
-                        curr_len = params.length
+            for i in range(params.iterations):
+                # Calculate transfer length
+                if length_vary:
+                    step = (
+                        params.vary
+                        if (params.vary % params.length != 0)
+                        else 127
+                    )
+                    curr_len = ((i * step) % params.length) + 1
+                elif is_short:
+                    curr_len = maxpacket - 1 if (i % 2 == 0) else maxpacket + 1
+                elif is_zlp:
+                    curr_len = maxpacket
+                else:
+                    curr_len = params.length
 
-                    # Write OUT
-                    xfer_out.len = curr_len
-                    try:
-                        res_out = cdll.ioctl(
-                            self._fd, USBDEVFS_BULK, ctypes.byref(xfer_out)
-                        )
-                    except OSError as err:
-                        error_msg = f"{label} OUT transfer failed at iteration {i}: {err}"
-                        break
-                    if res_out < 0:
-                        errno_val = ctypes.get_errno()
-                        error_msg = (
-                            f"{label} OUT write failed at iteration {i}: "
-                            f"errno {errno_val} ({os.strerror(errno_val)})"
-                        )
-                        break
-                    if res_out != curr_len:
-                        error_msg = (
-                            f"{label} OUT short write at iteration {i}: "
-                            f"requested {curr_len} bytes, sent {res_out} bytes"
-                        )
-                        break
+                # Bulk write OUT
+                bulk_out.len = curr_len
+                try:
+                    res_out = cdll.ioctl(
+                        self._fd, USBDEVFS_BULK, ctypes.byref(bulk_out)
+                    )
+                except OSError as err:
+                    error_msg = (
+                        f"Bulk OUT transfer failed at iteration {i}: {err}"
+                    )
+                    break
+                if res_out < 0:
+                    errno_val = ctypes.get_errno()
+                    error_msg = (
+                        f"Bulk OUT write failed at iteration {i}: "
+                        f"errno {errno_val} ({os.strerror(errno_val)})"
+                    )
+                    break
+                if res_out != curr_len:
+                    error_msg = (
+                        f"Bulk OUT short write at iteration {i}: "
+                        f"requested {curr_len} bytes, sent {res_out} bytes"
+                    )
+                    break
 
-                    # Read IN
-                    xfer_in.len = curr_len
-                    try:
-                        res_in = cdll.ioctl(
-                            self._fd, USBDEVFS_BULK, ctypes.byref(xfer_in)
-                        )
-                    except OSError as err:
-                        error_msg = f"{label} IN transfer failed at iteration {i}: {err}"
-                        break
-                    if res_in < 0:
-                        errno_val = ctypes.get_errno()
-                        error_msg = (
-                            f"{label} IN read failed at iteration {i}: "
-                            f"errno {errno_val} ({os.strerror(errno_val)})"
-                        )
-                        break
+                # Bulk read IN
+                bulk_in.len = curr_len
+                try:
+                    res_in = cdll.ioctl(
+                        self._fd, USBDEVFS_BULK, ctypes.byref(bulk_in)
+                    )
+                except OSError as err:
+                    error_msg = (
+                        f"Bulk IN transfer failed at iteration {i}: {err}"
+                    )
+                    break
+                if res_in < 0:
+                    errno_val = ctypes.get_errno()
+                    error_msg = (
+                        f"Bulk IN read failed at iteration {i}: "
+                        f"errno {errno_val} ({os.strerror(errno_val)})"
+                    )
+                    break
 
-                    bytes_read = res_in
-                    if bytes_read != curr_len:
-                        error_msg = (
-                            f"Loopback short read at iteration {i}: "
-                            f"requested {curr_len} bytes, "
-                            f"got {bytes_read} bytes"
-                        )
-                        break
+                bytes_read = res_in
+                if bytes_read != curr_len:
+                    error_msg = (
+                        f"Loopback short read at iteration {i}: "
+                        f"requested {curr_len} bytes, "
+                        f"got {bytes_read} bytes"
+                    )
+                    break
 
-                    # Compare data integrity via fast memoryview comparison
-                    if mv_in[:curr_len] != mv_out[:curr_len]:
-                        recv_head = bytes(mv_in[: min(curr_len, 16)]).hex()
-                        sent_head = bytes(mv_out[: min(curr_len, 16)]).hex()
-                        error_msg = (
-                            f"Loopback data corruption at iteration {i}: "
-                            f"recv {bytes_read} bytes (head: {recv_head}) != "
-                            f"sent {curr_len} bytes (head: {sent_head})"
-                        )
-                        break
+                # Compare data integrity via fast memoryview comparison
+                if mv_in[:curr_len] != mv_out[:curr_len]:
+                    recv_head = bytes(mv_in[: min(curr_len, 16)]).hex()
+                    sent_head = bytes(mv_out[: min(curr_len, 16)]).hex()
+                    error_msg = (
+                        f"Loopback data corruption at iteration {i}: "
+                        f"recv {bytes_read} bytes (head: {recv_head}) != "
+                        f"sent {curr_len} bytes (head: {sent_head})"
+                    )
+                    break
 
-                    total_bytes += curr_len * 2
-                    iterations_done += 1
-                completed_ok = error_msg is None
-            finally:
-                if not completed_ok:
-                    self._clear_halt(ep_out)
-                    self._clear_halt(ep_in)
+                total_bytes += curr_len * 2
+                iterations_done += 1
 
         elapsed = time.perf_counter() - start_time
         throughput_mbps = (
@@ -1790,6 +1743,10 @@ class USBTestIoctlBackend(USBTestBackend):
         )
 
         if error_msg:
+            if ep_out is not None:
+                self._clear_halt(ep_out)
+            if ep_in is not None:
+                self._clear_halt(ep_in)
             return TestResult(
                 test_id=test_id,
                 test_name=test_name,
@@ -1811,54 +1768,6 @@ class USBTestIoctlBackend(USBTestBackend):
             bytes_transferred=total_bytes,
             throughput_mbps=throughput_mbps,
             throughput_mbs=throughput_mbs,
-        )
-
-    def run_bulk_loopback(
-        self,
-        params: TestParams,
-        length_vary: bool = False,
-        is_short: bool = False,
-        is_zlp: bool = False,
-        test_id: int = 32,
-        test_name: str = "Test 32: LOOPBACK_BULK_FIXED",
-        ep_out: int | None = None,
-        ep_in: int | None = None,
-    ) -> TestResult:
-        """Executes bidirectional bulk loopback test via USBDEVFS_BULK."""
-        return self._run_endpoint_loopback(
-            params=params,
-            xfer_type=USB_ENDPOINT_XFER_BULK,
-            length_vary=length_vary,
-            is_short=is_short,
-            is_zlp=is_zlp,
-            test_id=test_id,
-            test_name=test_name,
-            ep_out=ep_out,
-            ep_in=ep_in,
-        )
-
-    def run_interrupt_loopback(
-        self,
-        params: TestParams,
-        length_vary: bool = False,
-        is_short: bool = False,
-        is_zlp: bool = False,
-        test_id: int = 37,
-        test_name: str = "Test 37: LOOPBACK_INT_FIXED",
-        ep_out: int | None = None,
-        ep_in: int | None = None,
-    ) -> TestResult:
-        """Executes bidirectional interrupt loopback test via USBDEVFS_BULK."""
-        return self._run_endpoint_loopback(
-            params=params,
-            xfer_type=USB_ENDPOINT_XFER_INT,
-            length_vary=length_vary,
-            is_short=is_short,
-            is_zlp=is_zlp,
-            test_id=test_id,
-            test_name=test_name,
-            ep_out=ep_out,
-            ep_in=ep_in,
         )
 
     def run_control_loopback(
@@ -2061,7 +1970,6 @@ class USBTestIoctlBackend(USBTestBackend):
                 errno_val = ctypes.get_errno()
                 if errno_val == errno.ENODEV:
                     self._maxpacket = None
-                    self._intr_maxpacket = None
                     return True
                 _LOGGER.debug(
                     "USBDEVFS_RESET failed with errno %d (%s)",
@@ -2070,7 +1978,6 @@ class USBTestIoctlBackend(USBTestBackend):
                 )
                 return False
             self._maxpacket = None
-            self._intr_maxpacket = None
             return True
         except OSError as err:
             _LOGGER.debug("USBDEVFS_RESET raised OSError: %s", err)
@@ -2392,7 +2299,7 @@ class USBTestIoctlBackend(USBTestBackend):
         test_case = ALL_TEST_CASES.get(test_id)
         test_name = test_case.name if test_case else f"Test {test_id}"
 
-        # Dispatch Loopback tests 32..40 via pattern matching
+        # Dispatch Loopback tests 32..36 via pattern matching
         match test_id:
             case LoopbackTestId.BULK_FIXED:
                 return self.run_bulk_loopback(
@@ -2425,34 +2332,6 @@ class USBTestIoctlBackend(USBTestBackend):
             case LoopbackTestId.CTRL:
                 return self.run_control_loopback(
                     params,
-                    test_id=test_id,
-                    test_name=test_name,
-                )
-            case LoopbackTestId.INT_FIXED:
-                return self.run_interrupt_loopback(
-                    params,
-                    length_vary=False,
-                    test_id=test_id,
-                    test_name=test_name,
-                )
-            case LoopbackTestId.INT_VARY:
-                return self.run_interrupt_loopback(
-                    params,
-                    length_vary=True,
-                    test_id=test_id,
-                    test_name=test_name,
-                )
-            case LoopbackTestId.INT_SHORT:
-                return self.run_interrupt_loopback(
-                    params,
-                    is_short=True,
-                    test_id=test_id,
-                    test_name=test_name,
-                )
-            case LoopbackTestId.INT_ZLP:
-                return self.run_interrupt_loopback(
-                    params,
-                    is_zlp=True,
                     test_id=test_id,
                     test_name=test_name,
                 )
