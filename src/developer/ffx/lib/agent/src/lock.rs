@@ -12,8 +12,14 @@ use std::path::{Path, PathBuf};
 /// File extension used for per-target agent lockfiles.
 pub const LOCK_FILE_SUFFIX: &str = ".lock";
 
+/// Returns `true` if `serial` is a valid target serial number for agent lockfiles
+/// (non-empty and containing no `/` or terminal control characters).
+pub fn is_valid_serial(serial: &str) -> bool {
+    !serial.is_empty() && !serial.contains('/') && !safe_string::contains_control_characters(serial)
+}
+
 fn validate_serial(serial: &str) -> Result<&str, AgentLockError> {
-    if serial.is_empty() || serial.contains('/') || serial.contains('\0') {
+    if !is_valid_serial(serial) {
         return Err(AgentLockError::InvalidTarget(serial.to_string()));
     }
     Ok(serial)

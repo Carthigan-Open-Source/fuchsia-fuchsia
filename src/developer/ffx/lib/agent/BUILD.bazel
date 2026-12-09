@@ -23,6 +23,7 @@ rustc_library(
     visibility = ["//src/developer/ffx:__subpackages__"],
     deps = [
         "//src/developer/ffx/config:lib",
+        "//src/developer/ffx/lib/safe_string:lib",
         "//src/lib/agents:lib",
         "//third_party/rust_crates/vendor:nix",
         "//third_party/rust_crates/vendor:tempfile",

@@ -145,12 +145,29 @@ fn test_serial_validation() {
     let dir = tempdir().unwrap();
     let env = test_lock_env(dir.path());
 
-    for bad_serial in ["", "foo/bar", "foo\0bar"] {
+    for bad_serial in
+        ["", "foo/bar", "foo\0bar", "SER\x1b[31m", "SER\r\n", "SER\x7f", "SER\t", "SER\u{009b}"]
+    {
+        assert!(!is_valid_serial(bad_serial), "expected invalid: {bad_serial:?}");
         assert_matches!(
             claim_target(&env.context, bad_serial, "session-a"),
-            Err(AgentLockError::InvalidTarget(_))
+            Err(AgentLockError::InvalidTarget(ref s)) if s == bad_serial
+        );
+        assert_matches!(
+            verify_target_ownership(&env.context, bad_serial, "session-a"),
+            Err(AgentLockError::InvalidTarget(ref s)) if s == bad_serial
+        );
+        assert_matches!(
+            release_target(&env.context, bad_serial, Some("session-a")),
+            Err(AgentLockError::InvalidTarget(ref s)) if s == bad_serial
+        );
+        assert_matches!(
+            release_target(&env.context, bad_serial, None),
+            Err(AgentLockError::InvalidTarget(ref s)) if s == bad_serial
         );
     }
+
+    assert!(is_valid_serial("vendor:123-456.789"));
 
     // Vendor serials with colons, dashes, dots, or arbitrary length are accepted verbatim
     claim_target(&env.context, "vendor:123-456.789", "session-a").unwrap();
@@ -217,5 +234,106 @@ fn test_claim_verify_and_release_lifecycle() {
     assert_matches!(
         release_target(&env.context, "EM-999", None),
         Err(AgentLockError::NotClaimed(ref s)) if s == "EM-999"
+    );
+}
+
+#[fuchsia::test]
+fn test_error_display_escapes_control_characters_and_omits_invalid_cli_commands() {
+    let invalid = AgentLockError::InvalidTarget("bad\x1b[31m\0\x7f\t\u{009b}".to_string());
+    assert_eq!(
+        invalid.to_string(),
+        "Invalid target serial number 'bad\\u{1b}[31m\\u{0}\\u{7f}\\t\\u{9b}'."
+    );
+
+    for (raw, escaped) in [
+        ("SER\x1b[32m", "SER\\u{1b}[32m"),
+        ("SER\x7f", "SER\\u{7f}"),
+        ("SER\t", "SER\\t"),
+        ("SER\u{009b}", "SER\\u{9b}"),
+        ("", ""),
+        ("foo/bar", "foo/bar"),
+    ] {
+        assert_eq!(
+            AgentLockError::NotClaimed(raw.to_string()).to_string(),
+            format!(
+                "Target 'id:{escaped}' is not claimed. \
+                 Serial is invalid and cannot be claimed via the CLI."
+            )
+        );
+        assert_eq!(
+            AgentLockError::ClaimedByOther {
+                serial: raw.to_string(),
+                owner: "own\x1b[0m".to_string(),
+            }
+            .to_string(),
+            format!(
+                "Target 'id:{escaped}' is currently claimed by agent session 'own\\u{{1b}}[0m'.\n\
+                 Please try communicating with the owning agent, or ask the user to remove the \
+                 lockfile manually (serial is invalid and cannot be released via the CLI)."
+            )
+        );
+    }
+
+    assert_eq!(
+        AgentLockError::ClaimedByOther {
+            serial: "SER\r\n".to_string(),
+            owner: "own\x1b[0m".to_string(),
+        }
+        .to_string(),
+        "Target 'id:SER\\r\\n' is currently claimed by agent session 'own\\u{1b}[0m'.\n\
+         Please try communicating with the owning agent, or ask the user to remove the \
+         lockfile manually (serial is invalid and cannot be released via the CLI)."
+    );
+
+    // Valid serial with a control-character owner escapes the owner without suppressing the CLI command.
+    assert_eq!(
+        AgentLockError::ClaimedByOther {
+            serial: "SER-1".to_string(),
+            owner: "own\x1b[31m\r\n".to_string(),
+        }
+        .to_string(),
+        "Target 'id:SER-1' is currently claimed by agent session 'own\\u{1b}[31m\\r\\n'.\n\
+         Please try communicating with the owning agent, or ask the user to run `ffx agent release id:SER-1`."
+    );
+}
+
+#[fuchsia::test]
+fn test_error_display_quotes_cli_commands() {
+    assert_eq!(
+        AgentLockError::NotClaimed("CONFLICT-DUT:1.2_a+b".to_string()).to_string(),
+        "Target 'id:CONFLICT-DUT:1.2_a+b' is not claimed. \
+         Claim it first via `ffx agent claim id:CONFLICT-DUT:1.2_a+b`."
+    );
+    assert_eq!(
+        AgentLockError::NotClaimed("foo bar".to_string()).to_string(),
+        "Target 'id:foo bar' is not claimed. Claim it first via `ffx agent claim 'id:foo bar'`."
+    );
+    assert_eq!(
+        AgentLockError::NotClaimed("sérîal".to_string()).to_string(),
+        "Target 'id:sérîal' is not claimed. Claim it first via `ffx agent claim 'id:sérîal'`."
+    );
+    assert_eq!(
+        AgentLockError::NotClaimed("foo;rm -rf 'x'".to_string()).to_string(),
+        "Target 'id:foo;rm -rf 'x'' is not claimed. \
+         Claim it first via `ffx agent claim 'id:foo;rm -rf '\\''x'\\'''`."
+    );
+    assert_eq!(
+        AgentLockError::NotClaimed("ser`cmd`".to_string()).to_string(),
+        "Target 'id:ser`cmd`' is not claimed. \
+         Claim it first via `` ffx agent claim 'id:ser`cmd`' ``."
+    );
+    assert_eq!(
+        AgentLockError::NotClaimed("ser``cmd".to_string()).to_string(),
+        "Target 'id:ser``cmd' is not claimed. \
+         Claim it first via ``` ffx agent claim 'id:ser``cmd' ```."
+    );
+    assert_eq!(
+        AgentLockError::ClaimedByOther {
+            serial: "$(id)".to_string(),
+            owner: "session-a".to_string(),
+        }
+        .to_string(),
+        "Target 'id:$(id)' is currently claimed by agent session 'session-a'.\n\
+         Please try communicating with the owning agent, or ask the user to run `ffx agent release 'id:$(id)'`."
     );
 }
