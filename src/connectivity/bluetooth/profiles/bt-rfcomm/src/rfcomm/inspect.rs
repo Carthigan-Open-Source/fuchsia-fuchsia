@@ -3,15 +3,9 @@
 // found in the LICENSE file.
 
 use bt_rfcomm::{DLCI, Role, ServerChannel};
-use fuchsia_async as fasync;
-use fuchsia_bluetooth::inspect::DataStreamInspect;
-use fuchsia_inspect::{self as inspect, Property};
-use fuchsia_inspect_derive::{AttachError, IValue, Inspect};
-use windowed_stats::experimental::inspect::{InspectSender, InspectedTimeMatrix, TimeMatrixClient};
-use windowed_stats::experimental::series::interpolation::ConstantSample;
-use windowed_stats::experimental::series::statistic::Sum;
-use windowed_stats::experimental::series::{SamplingProfile, TimeMatrix};
+use fuchsia_bluetooth::types::PeerId;
 
+use crate::rfcomm::diagnostics::{DataStream, Diagnostics, StringProperty, UintProperty};
 use crate::rfcomm::session::channel::{Credits, FlowControlMode};
 use crate::rfcomm::session::multiplexer::SessionParameters;
 
@@ -29,120 +23,50 @@ fn role_to_display_str(role: Role) -> &'static str {
     }
 }
 
-/// Tracks the data stream inspect stats for a channel.
-/// Properties are tracked in both directions: data sent to the remote entity and data
-/// received from the remote.
-#[derive(Default)]
-pub struct DuplexDataStreamInspect {
-    inbound: DataStreamInspect,
-    outbound: DataStreamInspect,
-
-    /// Timeseries data for the inbound data path (bytes).
-    rx_time_series: Option<InspectedTimeMatrix<u64>>,
-    /// Timeseries data for the outbound data path (bytes).
-    tx_time_series: Option<InspectedTimeMatrix<u64>>,
-}
-
-impl Inspect for &mut DuplexDataStreamInspect {
-    fn iattach(self, parent: &inspect::Node, _name: impl AsRef<str>) -> Result<(), AttachError> {
-        self.inbound.iattach(parent, "inbound_stream")?;
-        self.outbound.iattach(parent, "outbound_stream")?;
-
-        // Timeseries data is saved under the RX and TX stream nodes.
-        let rx_client = TimeMatrixClient::new(self.inbound.node().clone_weak());
-        let tx_client = TimeMatrixClient::new(self.outbound.node().clone_weak());
-
-        // A balanced sampling profile optimizes for bursty traffic resolution and memory
-        // efficiency over extended durations.
-        let rx_matrix = TimeMatrix::<Sum<u64>, ConstantSample>::new(
-            SamplingProfile::balanced(),
-            ConstantSample::new(0u64),
-        );
-        let tx_matrix = TimeMatrix::<Sum<u64>, ConstantSample>::new(
-            SamplingProfile::balanced(),
-            ConstantSample::new(0u64),
-        );
-
-        self.rx_time_series = Some(rx_client.inspect_time_matrix("timeseries_bytes", rx_matrix));
-        self.tx_time_series = Some(tx_client.inspect_time_matrix("timeseries_bytes", tx_matrix));
-
-        Ok(())
+/// Sets `prop` to `value`, creating it under `node` if it doesn't exist yet.
+fn set_or_create_uint<D: Diagnostics>(
+    prop: &mut Option<D::Uint>,
+    node: &D,
+    name: &str,
+    value: u64,
+) {
+    match prop {
+        Some(prop) => prop.set(value),
+        None => *prop = Some(node.create_uint(name, value)),
     }
 }
 
-impl DuplexDataStreamInspect {
-    pub fn start(&mut self) {
-        self.inbound.start();
-        self.outbound.start();
-    }
-
-    pub fn record_inbound_transfer(&mut self, bytes: usize, at: fasync::MonotonicInstant) {
-        self.inbound.record_transferred(bytes, at);
-        if let Some(matrix) = &mut self.rx_time_series {
-            matrix.fold_or_log_error(bytes as u64);
-        }
-    }
-
-    pub fn record_outbound_transfer(&mut self, bytes: usize, at: fasync::MonotonicInstant) {
-        self.outbound.record_transferred(bytes, at);
-        if let Some(matrix) = &mut self.tx_time_series {
-            matrix.fold_or_log_error(bytes as u64);
-        }
-    }
-
-    #[cfg(test)]
-    pub fn set_time_series_for_test(
-        &mut self,
-        rx: InspectedTimeMatrix<u64>,
-        tx: InspectedTimeMatrix<u64>,
-    ) {
-        self.rx_time_series = Some(rx);
-        self.tx_time_series = Some(tx);
-    }
-}
-
-/// An inspect node that represents an active flow controller (simple or credit-based).
-#[derive(Default)]
-pub struct FlowControllerInspect {
+/// Inspect state for the flow controller of an RFCOMM channel, recorded in a [`Diagnostics`]
+/// scope. Tracks the credits and the data transferred in each direction.
+pub struct FlowControllerInspect<D: Diagnostics> {
     /// Local and remote credit counts. Only present for credit-based flow control.
-    credits: Option<(inspect::UintProperty, inspect::UintProperty)>,
-    /// Tracks total bytes sent/received and the current transfer speeds.
-    stream_inspect: DuplexDataStreamInspect,
-    inspect_node: inspect::Node,
+    credits: Option<(D::Uint, D::Uint)>,
+    /// Tracks the data received from the remote peer.
+    inbound: Option<D::DataStream>,
+    /// Tracks the data sent to the remote peer.
+    outbound: Option<D::DataStream>,
+    _diagnostics: D,
 }
 
-impl FlowControllerInspect {
-    /// Attaches a simple (non-credit-based) flow controller node to `parent`.
-    pub fn attach_simple(
-        &mut self,
-        parent: &inspect::Node,
-        name: impl AsRef<str>,
-    ) -> Result<(), AttachError> {
-        self.inspect_node = parent.create_child(name.as_ref());
-        self.inspect_node.record_string("controller_type", "simple");
-        self.start_stream()
-    }
-
-    /// Attaches a credit-based flow controller node to `parent`.
-    pub fn attach_credit_based(
-        &mut self,
-        parent: &inspect::Node,
-        name: impl AsRef<str>,
-        credits: Credits,
-    ) -> Result<(), AttachError> {
-        self.inspect_node = parent.create_child(name.as_ref());
-        self.inspect_node.record_string("controller_type", "credit_flow");
-        self.credits = Some((
-            self.inspect_node.create_uint("local_credits", credits.local() as u64),
-            self.inspect_node.create_uint("remote_credits", credits.remote() as u64),
-        ));
-        self.start_stream()
-    }
-
-    fn start_stream(&mut self) -> Result<(), AttachError> {
-        self.stream_inspect.iattach(&self.inspect_node, "data_stream")?;
-        self.stream_inspect.start();
-        Ok(())
+impl<D: Diagnostics> FlowControllerInspect<D> {
+    pub fn new(parent: &D, name: &str, flow_control: FlowControlMode) -> Self {
+        let diagnostics = parent.create_child(name);
+        let credits = match flow_control {
+            FlowControlMode::None => {
+                diagnostics.record_string("controller_type", "simple");
+                None
+            }
+            FlowControlMode::CreditBased(credits) => {
+                diagnostics.record_string("controller_type", "credit_flow");
+                Some((
+                    diagnostics.create_uint("local_credits", credits.local() as u64),
+                    diagnostics.create_uint("remote_credits", credits.remote() as u64),
+                ))
+            }
+        };
+        let inbound = Some(diagnostics.create_data_stream("inbound_stream"));
+        let outbound = Some(diagnostics.create_data_stream("outbound_stream"));
+        Self { credits, inbound, outbound, _diagnostics: diagnostics }
     }
 
     pub fn set_credits(&mut self, credits: Credits) {
@@ -153,155 +77,180 @@ impl FlowControllerInspect {
     }
 
     pub fn record_inbound_transfer(&mut self, bytes: usize) {
-        self.stream_inspect.record_inbound_transfer(bytes, fasync::MonotonicInstant::now());
+        if let Some(inbound) = &mut self.inbound {
+            inbound.record_transferred(bytes);
+        }
     }
 
     pub fn record_outbound_transfer(&mut self, bytes: usize) {
-        self.stream_inspect.record_outbound_transfer(bytes, fasync::MonotonicInstant::now());
+        if let Some(outbound) = &mut self.outbound {
+            outbound.record_transferred(bytes);
+        }
     }
 }
 
-/// An inspect node that tracks the RFCOMM server channels registered by clients.
-#[derive(Default, Debug)]
-pub struct ClientsInspect {
-    inspect_node: inspect::Node,
-}
-
-impl Inspect for &mut ClientsInspect {
-    fn iattach(self, parent: &inspect::Node, name: impl AsRef<str>) -> Result<(), AttachError> {
-        self.inspect_node = parent.create_child(name.as_ref());
-        Ok(())
+/// The default value is not attached to any parent and records nothing.
+impl<D: Diagnostics> Default for FlowControllerInspect<D> {
+    fn default() -> Self {
+        Self { credits: None, inbound: None, outbound: None, _diagnostics: D::default() }
     }
 }
 
-impl ClientsInspect {
-    /// Records a registration for `channel`. The entry is removed when the returned value is
-    /// dropped.
-    pub fn register_channel(&self, channel: ServerChannel) -> ChannelRegistrationInspect {
-        let channel_number = self
-            .inspect_node
-            .create_uint(inspect::unique_name("channel_number"), u8::from(channel) as u64);
-        ChannelRegistrationInspect { _channel_number: channel_number }
+impl<D: Diagnostics> std::fmt::Debug for FlowControllerInspect<D> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FlowControllerInspect").finish_non_exhaustive()
     }
 }
 
-/// An inspect entry for a registered RFCOMM server channel.
-#[derive(Debug)]
-pub struct ChannelRegistrationInspect {
-    _channel_number: inspect::UintProperty,
-}
-
-/// An inspect node that represents information about the current state of a Session Channel.
-#[derive(Default, Debug, Inspect)]
-pub struct SessionChannelInspect {
-    /// The DLCI of this channel.
-    dlci: inspect::UintProperty,
-    /// Server channel number assigned to the RFCOMM channel.
-    server_channel: inspect::UintProperty,
+/// Inspect state for an RFCOMM DLC channel, recorded in a [`Diagnostics`] scope.
+pub struct SessionChannelInspect<D: Diagnostics> {
     /// The initial local credit amount (if applicable).
-    initial_local_credits: IValue<Option<u64>>,
+    initial_local_credits: Option<D::Uint>,
     /// The initial remote credit amount (if applicable).
-    initial_remote_credits: IValue<Option<u64>>,
+    initial_remote_credits: Option<D::Uint>,
     /// The negotiated maximum frame size for this channel.
-    max_packet_size: IValue<Option<u16>>,
-    inspect_node: inspect::Node,
+    max_packet_size: Option<D::Uint>,
+    diagnostics: D,
 }
 
-impl SessionChannelInspect {
-    pub fn node(&self) -> &inspect::Node {
-        &self.inspect_node
-    }
-
-    pub fn set_dlci(&mut self, dlci: DLCI) {
-        self.dlci.set(u8::from(dlci) as u64);
-        if let Ok(channel_number) = ServerChannel::try_from(dlci) {
-            self.server_channel.set(u8::from(channel_number) as u64);
+impl<D: Diagnostics> SessionChannelInspect<D> {
+    pub fn new(parent: &D, name: &str, dlci: DLCI) -> Self {
+        let diagnostics = parent.create_child(name);
+        diagnostics.record_uint("dlci", u8::from(dlci) as u64);
+        let server_channel = ServerChannel::try_from(dlci).map_or(0, u8::from);
+        diagnostics.record_uint("server_channel", server_channel as u64);
+        Self {
+            initial_local_credits: None,
+            initial_remote_credits: None,
+            max_packet_size: None,
+            diagnostics,
         }
     }
 
     pub fn set_parameters(&mut self, size: u16, flow_control: FlowControlMode) {
-        self.max_packet_size.iset(Some(size));
+        set_or_create_uint(
+            &mut self.max_packet_size,
+            &self.diagnostics,
+            "max_packet_size",
+            size as u64,
+        );
         match flow_control {
             FlowControlMode::CreditBased(credits) => {
-                self.initial_local_credits.iset(Some(credits.local() as u64));
-                self.initial_remote_credits.iset(Some(credits.remote() as u64));
+                set_or_create_uint(
+                    &mut self.initial_local_credits,
+                    &self.diagnostics,
+                    "initial_local_credits",
+                    credits.local() as u64,
+                );
+                set_or_create_uint(
+                    &mut self.initial_remote_credits,
+                    &self.diagnostics,
+                    "initial_remote_credits",
+                    credits.remote() as u64,
+                );
             }
             FlowControlMode::None => {
-                self.initial_local_credits.iset(None);
-                self.initial_remote_credits.iset(None);
+                self.initial_local_credits = None;
+                self.initial_remote_credits = None;
             }
         }
     }
-}
 
-/// An inspect node that represents information about the current state of the Session Multiplexer.
-#[derive(Default, Debug)]
-pub struct SessionMultiplexerInspect {
-    /// The current role of the multiplexer.
-    role: inspect::StringProperty,
-    /// The flow control parameter of the multiplexer.
-    flow_control: inspect::StringProperty,
-    /// The default maximum frame size parameter of the multiplexer.
-    default_max_packet_size: inspect::UintProperty,
-    inspect_node: inspect::Node,
-}
-
-impl Inspect for &mut SessionMultiplexerInspect {
-    fn iattach(self, parent: &inspect::Node, name: impl AsRef<str>) -> Result<(), AttachError> {
-        self.inspect_node = parent.create_child(name.as_ref());
-        self.role = self.inspect_node.create_string("role", role_to_display_str(Role::Unassigned));
-        Ok(())
+    /// Creates the inspect node for the flow controller of this channel.
+    pub fn create_flow_controller_inspect(
+        &self,
+        flow_control: FlowControlMode,
+    ) -> FlowControllerInspect<D> {
+        FlowControllerInspect::new(&self.diagnostics, FLOW_CONTROLLER, flow_control)
     }
 }
 
-impl SessionMultiplexerInspect {
+/// The default value is not attached to any parent and records nothing.
+impl<D: Diagnostics> Default for SessionChannelInspect<D> {
+    fn default() -> Self {
+        Self::new(&D::default(), "", DLCI::MUX_CONTROL_DLCI)
+    }
+}
+
+impl<D: Diagnostics> std::fmt::Debug for SessionChannelInspect<D> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionChannelInspect").finish_non_exhaustive()
+    }
+}
+
+/// Inspect state for the multiplexer of an RFCOMM session, recorded in a [`Diagnostics`] scope.
+pub struct SessionMultiplexerInspect<D: Diagnostics> {
+    /// The current role of the multiplexer.
+    role: D::Str,
+    /// The flow control parameter of the multiplexer. Present once negotiated.
+    flow_control: Option<D::Str>,
+    diagnostics: D,
+}
+
+impl<D: Diagnostics> SessionMultiplexerInspect<D> {
+    pub fn new(parent: &D, name: &str, default_max_packet_size: u16) -> Self {
+        let diagnostics = parent.create_child(name);
+        let role = diagnostics.create_string("role", role_to_display_str(Role::Unassigned));
+        diagnostics.record_uint("default_max_packet_size", default_max_packet_size as u64);
+        Self { role, flow_control: None, diagnostics }
+    }
+
     /// Set the role in inspect. This should only be called when the role changes.
     pub fn set_role(&mut self, role: Role) {
         self.role.set(role_to_display_str(role));
     }
 
-    pub fn set_default_max_packet_size(&mut self, max_packet_size: u16) {
-        self.default_max_packet_size =
-            self.inspect_node.create_uint("default_max_packet_size", max_packet_size as u64);
-    }
-
     pub fn set_session_parameters(&mut self, parameters: SessionParameters) {
         let flow_control =
             if parameters.credit_based_flow { CREDIT_FLOW_CONTROL } else { NO_FLOW_CONTROL };
-        self.flow_control = self.inspect_node.create_string("flow_control", flow_control);
-    }
-
-    pub fn node(&self) -> &inspect::Node {
-        &self.inspect_node
-    }
-}
-
-/// An inspect node that represents information about the current state of the RFCOMM Session.
-#[derive(Debug)]
-pub struct SessionInspect {
-    /// Whether the Session is currently connected to a peer.
-    connected: inspect::StringProperty,
-    inspect_node: inspect::Node,
-}
-
-impl Inspect for &mut SessionInspect {
-    fn iattach(self, parent: &inspect::Node, name: impl AsRef<str>) -> Result<(), AttachError> {
-        self.inspect_node = parent.create_child(name.as_ref());
-        self.connected = self.inspect_node.create_string("connected", "Connected");
-        Ok(())
-    }
-}
-
-impl SessionInspect {
-    pub fn new() -> Self {
-        Self {
-            connected: inspect::StringProperty::default(),
-            inspect_node: inspect::Node::default(),
+        match &self.flow_control {
+            Some(prop) => prop.set(flow_control),
+            None => {
+                self.flow_control =
+                    Some(self.diagnostics.create_string("flow_control", flow_control))
+            }
         }
     }
 
-    pub fn node(&self) -> &inspect::Node {
-        &self.inspect_node
+    /// Creates a uniquely named inspect node for the channel with `dlci`.
+    pub fn create_channel_inspect(&self, dlci: DLCI) -> SessionChannelInspect<D> {
+        SessionChannelInspect::new(&self.diagnostics, &D::unique_name("channel_"), dlci)
+    }
+}
+
+/// The default value is not attached to any parent and records nothing.
+impl<D: Diagnostics> Default for SessionMultiplexerInspect<D> {
+    fn default() -> Self {
+        Self::new(&D::default(), "", 0)
+    }
+}
+
+impl<D: Diagnostics> std::fmt::Debug for SessionMultiplexerInspect<D> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionMultiplexerInspect").finish_non_exhaustive()
+    }
+}
+
+/// Inspect state for an RFCOMM session with a peer, recorded in a [`Diagnostics`] scope.
+pub struct SessionInspect<D: Diagnostics> {
+    /// Whether the Session is currently connected to a peer.
+    connected: D::Str,
+    diagnostics: D,
+}
+
+impl<D: Diagnostics> SessionInspect<D> {
+    pub fn new(parent: &D, name: &str) -> Self {
+        let diagnostics = parent.create_child(name);
+        let connected = diagnostics.create_string("connected", "Connected");
+        Self { connected, diagnostics }
+    }
+
+    /// Creates the inspect node for the multiplexer of this session.
+    pub fn create_multiplexer_inspect(
+        &self,
+        default_max_packet_size: u16,
+    ) -> SessionMultiplexerInspect<D> {
+        SessionMultiplexerInspect::new(&self.diagnostics, "multiplexer", default_max_packet_size)
     }
 
     pub fn disconnect(&mut self) {
@@ -309,28 +258,99 @@ impl SessionInspect {
     }
 }
 
-/// An inspect node that represents the RFCOMM server.
-#[derive(Default, Debug)]
-pub struct RfcommServerInspect {
-    inspect_node: inspect::Node,
-    peers: inspect::Node,
-}
-
-impl Inspect for &mut RfcommServerInspect {
-    fn iattach(self, parent: &inspect::Node, name: impl AsRef<str>) -> Result<(), AttachError> {
-        self.inspect_node = parent.create_child(name.as_ref());
-        self.peers = self.inspect_node.create_child("peers");
-        Ok(())
+/// The default value is not attached to any parent and records nothing.
+impl<D: Diagnostics> Default for SessionInspect<D> {
+    fn default() -> Self {
+        Self::new(&D::default(), "")
     }
 }
 
-impl RfcommServerInspect {
-    pub fn peers(&self) -> &inspect::Node {
-        &self.peers
+impl<D: Diagnostics> std::fmt::Debug for SessionInspect<D> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionInspect").finish_non_exhaustive()
+    }
+}
+
+/// Inspect state for the RFCOMM server, under which peer sessions and advertised channels are
+/// recorded.
+pub struct RfcommServerInspect<D: Diagnostics> {
+    /// The sessions with each connected peer.
+    peers: D,
+    diagnostics: D,
+}
+
+impl<D: Diagnostics> RfcommServerInspect<D> {
+    pub fn new(parent: &D, name: &str) -> Self {
+        let diagnostics = parent.create_child(name);
+        let peers = diagnostics.create_child("peers");
+        Self { peers, diagnostics }
     }
 
-    pub fn node(&self) -> &inspect::Node {
-        &self.inspect_node
+    /// Creates the inspect node for the RFCOMM server channels registered by clients.
+    pub fn create_clients_inspect(&self) -> ClientsInspect<D> {
+        ClientsInspect::new(&self.diagnostics, "advertised_channels")
+    }
+
+    /// Creates the inspect node for the session with `peer_id`.
+    pub fn create_session_inspect(&self, peer_id: PeerId) -> SessionInspect<D> {
+        SessionInspect::new(&self.peers, &peer_id.to_string())
+    }
+}
+
+/// The default value is not attached to any parent and records nothing.
+impl<D: Diagnostics> Default for RfcommServerInspect<D> {
+    fn default() -> Self {
+        Self::new(&D::default(), "")
+    }
+}
+
+impl<D: Diagnostics> std::fmt::Debug for RfcommServerInspect<D> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RfcommServerInspect").finish_non_exhaustive()
+    }
+}
+
+/// Inspect state for the RFCOMM server channels that clients have registered.
+pub struct ClientsInspect<D: Diagnostics> {
+    diagnostics: D,
+}
+
+impl<D: Diagnostics> ClientsInspect<D> {
+    pub fn new(parent: &D, name: &str) -> Self {
+        Self { diagnostics: parent.create_child(name) }
+    }
+
+    /// Records a registration for `channel`. The entry is removed when the returned value is
+    /// dropped.
+    pub fn register_channel(&self, channel: ServerChannel) -> ChannelRegistrationInspect<D> {
+        let channel_number = self
+            .diagnostics
+            .create_uint(&D::unique_name("channel_number"), u8::from(channel) as u64);
+        ChannelRegistrationInspect { _channel_number: channel_number }
+    }
+}
+
+/// The default value is not attached to any parent and records nothing.
+impl<D: Diagnostics> Default for ClientsInspect<D> {
+    fn default() -> Self {
+        Self::new(&D::default(), "")
+    }
+}
+
+impl<D: Diagnostics> std::fmt::Debug for ClientsInspect<D> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClientsInspect").finish_non_exhaustive()
+    }
+}
+
+/// Inspect entry for one registered RFCOMM server channel. It is removed when dropped.
+pub struct ChannelRegistrationInspect<D: Diagnostics> {
+    _channel_number: D::Uint,
+}
+
+impl<D: Diagnostics> std::fmt::Debug for ChannelRegistrationInspect<D> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChannelRegistrationInspect").finish_non_exhaustive()
     }
 }
 
@@ -338,20 +358,14 @@ impl RfcommServerInspect {
 mod tests {
     use super::*;
 
-    use assert_matches::assert_matches;
     use diagnostics_assertions::assert_data_tree;
-    use fuchsia_async::DurationExt;
-    use fuchsia_inspect_derive::WithInspect;
-    use windowed_stats::experimental::testing::{MockTimeMatrixClient, TimeMatrixCall};
-
-    use crate::rfcomm::session::channel::Credits;
+    use fuchsia_inspect as inspect;
 
     #[fuchsia::test]
     async fn session_inspect_tree() {
         let inspect = inspect::Inspector::default();
 
-        let mut session_inspect =
-            SessionInspect::new().with_inspect(inspect.root(), "session").unwrap();
+        let mut session_inspect = SessionInspect::new(inspect.root(), "session");
 
         // Default inspect tree.
         assert_data_tree!(inspect, root: {
@@ -373,14 +387,13 @@ mod tests {
     async fn session_multiplexer_inspect_tree() {
         let inspect = inspect::Inspector::default();
 
-        let mut multiplexer = SessionMultiplexerInspect::default()
-            .with_inspect(inspect.root(), "multiplexer")
-            .unwrap();
+        let mut multiplexer = SessionMultiplexerInspect::new(inspect.root(), "multiplexer", 99);
 
         // Default inspect tree.
         assert_data_tree!(inspect, root: {
             multiplexer: {
                 role: "Unassigned",
+                default_max_packet_size: 99u64,
             }
         });
 
@@ -388,7 +401,6 @@ mod tests {
         let parameters = SessionParameters { credit_based_flow: true };
         multiplexer.set_role(Role::Initiator);
         multiplexer.set_session_parameters(parameters);
-        multiplexer.set_default_max_packet_size(99);
         assert_data_tree!(inspect, root: {
             multiplexer: {
                 role: "Initiator",
@@ -401,19 +413,20 @@ mod tests {
     #[fuchsia::test]
     async fn session_channel_inspect_tree() {
         let inspect = inspect::Inspector::default();
-        let mut channel =
-            SessionChannelInspect::default().with_inspect(inspect.root(), "channel").unwrap();
 
-        // Default inspect tree.
+        // The multiplexer control channel has no server channel.
+        let channel = SessionChannelInspect::new(inspect.root(), "channel", DLCI::MUX_CONTROL_DLCI);
         assert_data_tree!(inspect, root: {
             channel: {
                 dlci: 0u64,
                 server_channel: 0u64,
             }
         });
+        drop(channel);
 
         // Inspect with a DLCI.
-        channel.set_dlci(DLCI::try_from(8).unwrap());
+        let mut channel =
+            SessionChannelInspect::new(inspect.root(), "channel", DLCI::try_from(8).unwrap());
         assert_data_tree!(inspect, root: {
             channel: {
                 dlci: 8u64,
@@ -444,135 +457,12 @@ mod tests {
         });
     }
 
-    #[fuchsia::test]
-    fn duplex_data_stream_inspect_tree_updates_when_changed() {
-        let mut exec = fasync::TestExecutor::new_with_fake_time();
-        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(1_234_567));
-
-        let inspect = inspect::Inspector::default();
-        let mut stream =
-            DuplexDataStreamInspect::default().with_inspect(inspect.root(), "stream").unwrap();
-        // Default inspect tree.
-        assert_data_tree!(@executor exec, inspect, root: {
-            inbound_stream: {
-                bytes_per_second_current: 0u64,
-                streaming_secs: 0u64,
-                total_bytes: 0u64,
-                timeseries_bytes: contains {},
-            },
-            outbound_stream: {
-                bytes_per_second_current: 0u64,
-                streaming_secs: 0u64,
-                total_bytes: 0u64,
-                timeseries_bytes: contains {},
-            },
-        });
-
-        stream.start();
-        // Both nodes should have same start_time.
-        assert_data_tree!(@executor exec, inspect, root: {
-            inbound_stream: {
-                bytes_per_second_current: 0u64,
-                start_time: 1_234_567i64,
-                streaming_secs: 0u64,
-                total_bytes: 0u64,
-                timeseries_bytes: contains {},
-            },
-            outbound_stream: {
-                bytes_per_second_current: 0u64,
-                start_time: 1_234_567i64,
-                streaming_secs: 0u64,
-                total_bytes: 0u64,
-                timeseries_bytes: contains {},
-            },
-        });
-
-        exec.set_fake_time(zx::MonotonicDuration::from_seconds(1).after_now());
-        // An inbound transfer should have no impact on the outbound stats.
-        stream.record_inbound_transfer(500, fasync::MonotonicInstant::now());
-        assert_data_tree!(@executor exec, inspect, root: {
-            inbound_stream: {
-                bytes_per_second_current: 500u64,
-                start_time: 1_234_567i64,
-                streaming_secs: 1u64,
-                total_bytes: 500u64,
-                timeseries_bytes: contains {},
-            },
-            outbound_stream: {
-                bytes_per_second_current: 0u64,
-                start_time: 1_234_567i64,
-                streaming_secs: 0u64,
-                total_bytes: 0u64,
-                timeseries_bytes: contains {},
-            },
-        });
-
-        exec.set_fake_time(zx::MonotonicDuration::from_seconds(1).after_now());
-        stream.record_outbound_transfer(250, fasync::MonotonicInstant::now());
-        assert_data_tree!(@executor exec, inspect, root: {
-            inbound_stream: {
-                bytes_per_second_current: 500u64, // 500 bytes in 1 second
-                start_time: 1_234_567i64,
-                streaming_secs: 1u64,
-                total_bytes: 500u64,
-                timeseries_bytes: contains {},
-            },
-            outbound_stream: {
-                bytes_per_second_current: 125u64, // 250 bytes in 2 seconds
-                start_time: 1_234_567i64,
-                streaming_secs: 2u64,
-                total_bytes: 250u64,
-                timeseries_bytes: contains {},
-            },
-        });
-    }
-
-    #[fuchsia::test]
-    fn time_series_recording() {
-        let mut exec = fasync::TestExecutor::new_with_fake_time();
-        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(1_000_000));
-        let inspect = inspect::Inspector::default();
-
-        let mut stream =
-            DuplexDataStreamInspect::default().with_inspect(inspect.root(), "stream").unwrap();
-        stream.start();
-
-        let mock_client = MockTimeMatrixClient::new();
-
-        let rx_matrix = TimeMatrix::<Sum<u64>, ConstantSample>::new(
-            SamplingProfile::balanced(),
-            ConstantSample::new(0u64),
-        );
-        let tx_matrix = TimeMatrix::<Sum<u64>, ConstantSample>::new(
-            SamplingProfile::balanced(),
-            ConstantSample::new(0u64),
-        );
-
-        let mock_rx = mock_client.inspect_time_matrix("rx_test_bytes", rx_matrix);
-        let mock_tx = mock_client.inspect_time_matrix("tx_test_bytes", tx_matrix);
-        stream.set_time_series_for_test(mock_rx, mock_tx);
-
-        stream.record_inbound_transfer(500, fasync::MonotonicInstant::now());
-        exec.set_fake_time(zx::MonotonicDuration::from_seconds(1).after_now());
-        stream.record_outbound_transfer(250, fasync::MonotonicInstant::now());
-
-        let mut log = mock_client.drain_calls();
-        let rx_calls = log.drain::<u64>("rx_test_bytes");
-        let tx_calls = log.drain::<u64>("tx_test_bytes");
-
-        assert_eq!(rx_calls.len(), 1);
-        assert_matches!(rx_calls[0], TimeMatrixCall::Fold(timed) if *timed.inner() == 500);
-
-        assert_eq!(tx_calls.len(), 1);
-        assert_matches!(tx_calls[0], TimeMatrixCall::Fold(timed) if *timed.inner() == 250);
-
-        assert_data_tree!(@executor exec, inspect, root: {
-            inbound_stream: contains {
-                total_bytes: 500u64,
-            },
-            outbound_stream: contains {
-                total_bytes: 250u64,
-            },
-        });
+    #[test]
+    fn flow_controller_inspect_default_is_noop() {
+        // Default must not create Fuchsia data streams or require an active executor.
+        let mut fc = FlowControllerInspect::<inspect::Node>::default();
+        fc.set_credits(Credits::new(1, 2));
+        fc.record_inbound_transfer(10);
+        fc.record_outbound_transfer(20);
     }
 }

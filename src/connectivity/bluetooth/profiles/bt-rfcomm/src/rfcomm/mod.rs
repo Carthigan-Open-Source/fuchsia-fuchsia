@@ -2,6 +2,9 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+/// A generic diagnostics interface used by the RFCOMM Inspect types.
+pub(crate) mod diagnostics;
+
 /// Structures to support inspection.
 mod inspect;
 

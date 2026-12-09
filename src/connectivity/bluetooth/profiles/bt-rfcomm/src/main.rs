@@ -14,6 +14,7 @@ use log::{debug, info, warn};
 use std::pin::pin;
 
 mod fidl_service;
+mod inspect;
 mod profile;
 mod profile_registrar;
 mod rfcomm;

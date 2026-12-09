@@ -51,9 +51,11 @@ if (is_fuchsia) {
   rustc_binary("bin") {
     sources = [
       "src/fidl_service.rs",
+      "src/inspect.rs",
       "src/main.rs",
       "src/profile.rs",
       "src/profile_registrar.rs",
+      "src/rfcomm/diagnostics.rs",
       "src/rfcomm/inspect.rs",
       "src/rfcomm/mod.rs",
       "src/rfcomm/server.rs",
@@ -117,9 +119,11 @@ if (is_fuchsia) {
   rustc_test("bt_rfcomm_bin_test") {
     sources = [
       "src/fidl_service.rs",
+      "src/inspect.rs",
       "src/main.rs",
       "src/profile.rs",
       "src/profile_registrar.rs",
+      "src/rfcomm/diagnostics.rs",
       "src/rfcomm/inspect.rs",
       "src/rfcomm/mod.rs",
       "src/rfcomm/server.rs",

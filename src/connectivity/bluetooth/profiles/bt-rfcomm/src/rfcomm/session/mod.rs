@@ -156,13 +156,13 @@ struct SessionInner {
     /// `SessionInner` will relay the client end of the channel to this closure.
     channel_opened_fn: ChannelOpenedFn,
     /// The inspect node for this object.
-    inspect: SessionInspect,
+    inspect: SessionInspect<inspect::Node>,
 }
 
 impl Inspect for &mut SessionInner {
     fn iattach(self, parent: &inspect::Node, name: impl AsRef<str>) -> Result<(), AttachError> {
-        self.inspect.iattach(parent, name)?;
-        self.multiplexer.iattach(self.inspect.node(), "multiplexer")
+        self.set_inspect(SessionInspect::new(parent, name.as_ref()));
+        Ok(())
     }
 }
 
@@ -186,8 +186,14 @@ impl SessionInner {
             pending_channels: HashMap::new(),
             outgoing_frame_sender,
             channel_opened_fn,
-            inspect: SessionInspect::new(),
+            inspect: SessionInspect::default(),
         }
+    }
+
+    fn set_inspect(&mut self, inspect: SessionInspect<inspect::Node>) {
+        let max_packet_size = self.multiplexer.default_max_packet_size();
+        self.multiplexer.set_inspect(inspect.create_multiplexer_inspect(max_packet_size));
+        self.inspect = inspect;
     }
 
     fn multiplexer(&mut self) -> &mut SessionMultiplexer {
@@ -998,11 +1004,9 @@ pub type SessionRunner = Runner;
 /// which processes incoming bytes from the remote peer and forwards outgoing frames. Dropping
 /// `Session` signals its [`SessionRunner`] to abort on its next poll. The session's inner state
 /// is released once the runner resolves or is dropped.
-#[derive(Inspect)]
 pub struct Session {
     /// Aborts the associated [`SessionRunner`] when this session is dropped.
     _runner_handle: RunnerHandle,
-    #[inspect(forward)]
     inner: Arc<Mutex<SessionInner>>,
 }
 
@@ -1046,6 +1050,13 @@ impl Session {
             frame_receiver,
         ));
         (Self { _runner_handle: runner_handle, inner: session_inner }, runner)
+    }
+
+    /// Records the state of this session in `inspect`.
+    pub fn set_inspect(&self, inspect: SessionInspect<inspect::Node>) {
+        if let Some(mut inner) = self.inner.try_lock() {
+            inner.set_inspect(inspect);
+        }
     }
 
     /// Processing task that drives the work for an RFCOMM Session with a peer.
@@ -1328,7 +1339,7 @@ mod tests {
             pending_channels: HashMap::new(),
             outgoing_frame_sender,
             channel_opened_fn,
-            inspect: SessionInspect::new(),
+            inspect: SessionInspect::default(),
         };
         (session, outgoing_frames, channel_receiver)
     }

@@ -87,15 +87,15 @@ pub struct SessionMultiplexer {
     /// Local opened RFCOMM channels for this session.
     channels: HashMap<DLCI, SessionChannel>,
     /// The inspect node for this object.
-    inspect: SessionMultiplexerInspect,
+    inspect: SessionMultiplexerInspect<inspect::Node>,
     /// The backend type of the underlying L2CAP channel.
     backend_type: ConnectionBackendType,
 }
 
 impl Inspect for &mut SessionMultiplexer {
     fn iattach(self, parent: &inspect::Node, name: impl AsRef<str>) -> Result<(), AttachError> {
-        self.inspect.iattach(parent, name)?;
-        self.inspect.set_default_max_packet_size(self.max_rfcomm_packet_size);
+        let max_packet_size = self.max_rfcomm_packet_size;
+        self.set_inspect(SessionMultiplexerInspect::new(parent, name.as_ref(), max_packet_size));
         Ok(())
     }
 }
@@ -113,6 +113,10 @@ impl SessionMultiplexer {
             inspect: SessionMultiplexerInspect::default(),
             backend_type,
         }
+    }
+
+    pub fn set_inspect(&mut self, inspect: SessionMultiplexerInspect<inspect::Node>) {
+        self.inspect = inspect;
     }
 
     /// Resets the multiplexer back to its initial state with no opened channels.
@@ -290,7 +294,7 @@ impl SessionMultiplexer {
     fn find_or_create_session_channel(&mut self, dlci: DLCI) -> &mut SessionChannel {
         let channel = self.channels.entry(dlci).or_insert_with(|| {
             let mut channel = SessionChannel::new(dlci, self.role);
-            let _ = channel.iattach(self.inspect.node(), inspect::unique_name("channel_"));
+            channel.set_inspect(self.inspect.create_channel_inspect(dlci));
             channel
         });
         channel

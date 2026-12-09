@@ -17,7 +17,7 @@ use zx;
 
 use super::{Runner, RunnerHandle};
 
-use crate::rfcomm::inspect::{FLOW_CONTROLLER, FlowControllerInspect, SessionChannelInspect};
+use crate::rfcomm::inspect::{FlowControllerInspect, SessionChannelInspect};
 use crate::rfcomm::types::Error;
 
 /// Upper bound for the number of credits we allow a remote device to have.
@@ -156,13 +156,7 @@ struct SimpleController {
     role: Role,
     dlci: DLCI,
     /// The inspect node for this controller.
-    inspect: FlowControllerInspect,
-}
-
-impl Inspect for &mut SimpleController {
-    fn iattach(self, parent: &inspect::Node, name: impl AsRef<str>) -> Result<(), AttachError> {
-        self.inspect.attach_simple(parent, name)
-    }
+    inspect: FlowControllerInspect<inspect::Node>,
 }
 
 impl SimpleController {
@@ -234,12 +228,14 @@ struct CreditFlowController {
     /// For backpressure on the TX datapath.
     tx_queue: VecDeque<UserData>,
     /// The inspect node for this controller.
-    inspect: FlowControllerInspect,
+    inspect: FlowControllerInspect<inspect::Node>,
 }
 
 impl Inspect for &mut CreditFlowController {
     fn iattach(self, parent: &inspect::Node, name: impl AsRef<str>) -> Result<(), AttachError> {
-        self.inspect.attach_credit_based(parent, name, self.credits)
+        let flow_control = FlowControlMode::CreditBased(self.credits);
+        self.inspect = FlowControllerInspect::new(parent, name.as_ref(), flow_control);
+        Ok(())
     }
 }
 
@@ -596,13 +592,12 @@ pub struct SessionChannel {
     /// The handle supporting the RX & TX datapaths for the established channel.
     handle: Option<ChannelHandle>,
     /// The inspect node for this channel.
-    inspect: SessionChannelInspect,
+    inspect: SessionChannelInspect<inspect::Node>,
 }
 
 impl Inspect for &mut SessionChannel {
     fn iattach(self, parent: &inspect::Node, name: impl AsRef<str>) -> Result<(), AttachError> {
-        self.inspect.iattach(parent, name.as_ref())?;
-        self.inspect.set_dlci(self.dlci);
+        self.set_inspect(SessionChannelInspect::new(parent, name.as_ref(), self.dlci));
         Ok(())
     }
 }
@@ -616,6 +611,10 @@ impl SessionChannel {
             handle: None,
             inspect: SessionChannelInspect::default(),
         }
+    }
+
+    pub fn set_inspect(&mut self, inspect: SessionChannelInspect<inspect::Node>) {
+        self.inspect = inspect;
     }
 
     /// Returns true if this SessionChannel has been established and its [`ChannelRunner`] is
@@ -664,16 +663,18 @@ impl SessionChannel {
     ) -> Result<ChannelRunner, Error> {
         let channel_parameters =
             self.parameters.as_ref().ok_or(Error::ChannelParametersNotNegotiated(self.dlci))?;
-        let flow_controller: Box<dyn FlowController> = match &channel_parameters.flow_control {
+        let flow_control = channel_parameters.flow_control;
+        let inspect = self.inspect.create_flow_controller_inspect(flow_control);
+        let flow_controller: Box<dyn FlowController> = match flow_control {
             FlowControlMode::None => {
                 let mut simple_controller = SimpleController::new(self.role, self.dlci);
-                let _ = simple_controller.iattach(self.inspect.node(), FLOW_CONTROLLER);
+                simple_controller.inspect = inspect;
                 Box::new(simple_controller)
             }
             FlowControlMode::CreditBased(credits) => {
                 let mut credit_flow_controller =
-                    CreditFlowController::new(self.role, self.dlci, *credits);
-                let _ = credit_flow_controller.iattach(self.inspect.node(), FLOW_CONTROLLER);
+                    CreditFlowController::new(self.role, self.dlci, credits);
+                credit_flow_controller.inspect = inspect;
                 Box::new(credit_flow_controller)
             }
         };
@@ -723,6 +724,7 @@ mod tests {
     use std::task::{Context, Poll, Waker};
     use test_case::test_case;
 
+    use crate::rfcomm::inspect::FLOW_CONTROLLER;
     use crate::rfcomm::test_util::{
         assert_user_data_frame, expect_frame, expect_user_data_frame, poll_stream,
     };

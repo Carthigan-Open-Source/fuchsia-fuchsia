@@ -35,14 +35,13 @@ struct RegisteredClient {
     /// The security requirements associated with the client's registration.
     security_requirements: Option<SecurityRequirements>,
     /// The inspect entry for this registration.
-    _inspect: ChannelRegistrationInspect,
+    _inspect: ChannelRegistrationInspect<inspect::Node>,
 }
 
 /// Manages the current clients of the RFCOMM server. Provides an API for registering,
 /// unregistering, and relaying RFCOMM channels to clients.
-#[derive(Clone, Inspect)]
+#[derive(Clone)]
 pub struct Clients {
-    #[inspect(forward)]
     inner: Arc<Mutex<ClientsInner>>,
 }
 
@@ -51,13 +50,7 @@ pub struct ClientsInner {
     /// ServerChannel and can be inspected.
     channel_receivers: HashMap<ServerChannel, RegisteredClient>,
     /// The inspect node for the set of clients.
-    inspect: ClientsInspect,
-}
-
-impl Inspect for &mut ClientsInner {
-    fn iattach(self, parent: &inspect::Node, name: impl AsRef<str>) -> Result<(), AttachError> {
-        self.inspect.iattach(parent, name)
-    }
+    inspect: ClientsInspect<inspect::Node>,
 }
 
 impl Clients {
@@ -67,6 +60,13 @@ impl Clients {
                 channel_receivers: HashMap::new(),
                 inspect: ClientsInspect::default(),
             })),
+        }
+    }
+
+    /// Records the registered clients in `inspect`.
+    fn set_inspect(&self, inspect: ClientsInspect<inspect::Node>) {
+        if let Some(mut inner) = self.inner.try_lock() {
+            inner.inspect = inspect;
         }
     }
 
@@ -201,13 +201,13 @@ pub struct RfcommServer {
     sessions: DetachableMap<PeerId, Session>,
 
     /// Inspect node for Sessions to attach to.
-    inspect: RfcommServerInspect,
+    inspect: RfcommServerInspect<inspect::Node>,
 }
 
 impl Inspect for &mut RfcommServer {
     fn iattach(self, parent: &inspect::Node, name: impl AsRef<str>) -> Result<(), AttachError> {
-        self.inspect.iattach(parent, name)?;
-        self.clients.iattach(self.inspect.node(), "advertised_channels")?;
+        self.inspect = RfcommServerInspect::new(parent, name.as_ref());
+        self.clients.set_inspect(self.inspect.create_clients_inspect());
         Ok(())
     }
 }
@@ -316,8 +316,8 @@ impl RfcommServer {
             }
             .boxed()
         });
-        let (mut session, runner) = Session::create(peer_id, l2cap, channel_opened_callback);
-        let _ = session.iattach(self.inspect.peers(), peer_id.to_string());
+        let (session, runner) = Session::create(peer_id, l2cap, channel_opened_callback);
+        session.set_inspect(self.inspect.create_session_inspect(peer_id));
         if self.sessions.insert(peer_id, session).is_some() {
             debug!(peer_id:%; "Overwriting existing RFCOMM session");
         }
@@ -374,7 +374,6 @@ mod tests {
     use fidl::endpoints::{create_proxy, create_proxy_and_stream};
     use fidl_fuchsia_bluetooth_bredr::ConnectionReceiver2Marker;
     use fuchsia_async as fasync;
-    use fuchsia_inspect_derive::WithInspect;
     use futures::task::Poll;
     use futures::{SinkExt, StreamExt};
     use std::pin::pin;
@@ -582,9 +581,8 @@ mod tests {
     #[fuchsia::test]
     async fn clients_inspect_tree() {
         let inspect = inspect::Inspector::default();
-        let clients = Clients::new()
-            .with_inspect(inspect.root(), "advertised_channels")
-            .expect("valid inspect tree");
+        let clients = Clients::new();
+        clients.set_inspect(ClientsInspect::new(inspect.root(), "advertised_channels"));
 
         // Default inspect tree.
         assert_data_tree!(inspect, root: {
