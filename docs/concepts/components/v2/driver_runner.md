@@ -33,13 +33,10 @@ environment of the driver component.
 
 ### Colocation {:#colocation}
 
-If the `colocate` field is set to the string `true`, the driver will be put in
-the same [driver host][driver-host] as its parent driver if possible. However
-this is advisory. The [driver manager][driver-manager] may still put the driver
-in a separate driver host, for instance, if the parent device has `MUST_ISOLATE`
-set. In DFv1, a driver is always colocated if the parent device is a composite –
-isolation may still be enforced by setting `MUST_ISOLATE` on the primary
-fragment of the composite.
+If the `colocate` field is set to the string `true`, the [driver manager][driver-manager]
+places the driver in the same [driver host][driver-host] as its parent driver.
+Colocation requires that the parent node has a driver host and that host-level
+options (such as `use_dynamic_linker`) match the parent driver host.
 
 ```json5 {:.devsite-disable-click-to-copy}
 {
@@ -79,8 +76,7 @@ The options in this field correspond to the flags defined in this
 
 -   `allow_sync_calls`: This option indicates that the dispatcher may not
     share Zircon threads with other drivers. This setting allows the driver
-    to make synchronous Banjo or FIDL calls on the dispatcher without
-    deadlocking.
+    to make synchronous FIDL calls on the dispatcher without deadlocking.
 
 ### Default dispatcher scheduler role
 

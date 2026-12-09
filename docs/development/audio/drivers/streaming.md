@@ -2,9 +2,6 @@
 
 Caution: This page contains information for the deprecated StreamConfig API.
 
-Caution: This page may contain information that is specific to the legacy
-version of the driver framework (DFv1).
-
 This document describes the audio streaming interface exposed by audio drivers
 in Fuchsia. It is meant to serve as a reference for both users and
 driver-authors, and to unambiguously define the interface contract that drivers
@@ -111,22 +108,22 @@ Generally, the operations conducted over the ring buffer channel include:
 
 ### Device nodes
 
-Audio stream device nodes must be published by drivers using the protocol
-preprocessor symbol given in the table below. This will cause stream device
-nodes to be published in the locations given in the table. Applications can
-monitor these directories in order to discover new streams as they are published
-by the drivers.
+Audio stream drivers expose the deprecated `StreamConfig` FIDL protocol
+(defined in [stream_config.fidl](/sdk/fidl/fuchsia.hardware.audio/stream_config.fidl))
+via `fuchsia.hardware.audio/StreamConfigService` or legacy `devfs` class
+directories. Applications can monitor these directories to discover new streams
+as drivers publish them:
 
-Stream Type | Protocol                   | Location
------------ | -------------------------- | -----------------------
-Input       | `ZX_PROTOCOL_AUDIO_INPUT`  | /dev/class/audio-input
-Output      | `ZX_PROTOCOL_AUDIO_OUTPUT` | /dev/class/audio-output
+Stream Type | Legacy `devfs` Location
+----------- | -----------------------
+Input       | /dev/class/audio-input
+Output      | /dev/class/audio-output
 
 ### Establishing the stream channel
 
-After opening the device node, client applications may obtain a stream channel
-for subsequent communication using the
-`fuchsia.hardware.audio.Device/GetChannel` FIDL message.
+Client applications connect to the driver's `StreamConfig` FIDL protocol
+channel via `fuchsia.hardware.audio/StreamConfigService` or by opening the
+corresponding `devfs` node.
 
 ### Client side termination of the stream channel
 
@@ -152,12 +149,9 @@ however, is to queue packets for your [channel(s)](/docs/reference/kernel_object
 [zx_port_wait(...)](/reference/syscalls/port_wait.md) syscall to determine when your set
 of channels have messages (either expected responses or asynchronous
 notifications) to be read.
-There are bindings for different languages to facilitate sending and receiving
-FIDL messages, and in particular for C++ drivers there is also a library
-[SimpleAudioStream](/src/media/audio/lib/simple-audio-stream) that facilitates the creation
-of drivers in C++, this library uses the
-[new C++ bindings](/docs/reference/fidl/bindings/cpp-bindings.md) to send and receive
-FIDL messages.
+There are [FIDL bindings](/docs/reference/fidl/bindings/overview.md) for
+different languages to facilitate sending and receiving FIDL messages (for C++,
+see [C++ bindings](/docs/reference/fidl/bindings/cpp-bindings.md)).
 
 ## Format Negotiation
 
