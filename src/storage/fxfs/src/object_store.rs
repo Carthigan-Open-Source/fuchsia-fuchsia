@@ -26,8 +26,7 @@ mod tree_cache;
 pub mod volume;
 
 pub use data_object_handle::{
-    DataObjectHandle, DataObjectState, DirectWriter, FileExtent, FsverityDriverInfo,
-    FsverityStateInner, RangeType,
+    DataObjectHandle, DataObjectState, DirectWriter, FileExtent, FsverityStateInner, RangeType,
 };
 pub use directory::{Directory, MAX_INLINE_SYMLINK_SIZE};
 pub use key_manager::KeyManager;
@@ -36,8 +35,8 @@ pub use object_record::{
     ObjectDescriptor, PosixAttributes, Timestamp,
 };
 pub use store_object_handle::{
-    FxfsDataKey, MAX_INLINE_XATTR_SIZE, MAX_XATTR_VALUE_SIZE, SetExtendedAttributeMode,
-    StoreObjectHandle, enable_watchdog_backtrace,
+    MAX_INLINE_XATTR_SIZE, MAX_XATTR_VALUE_SIZE, SetExtendedAttributeMode, StoreObjectHandle,
+    enable_watchdog_backtrace,
 };
 
 use crate::errors::FxfsError;

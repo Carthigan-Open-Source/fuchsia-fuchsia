@@ -43,7 +43,7 @@ use storage_units::BlockSize;
 mod allocated_ranges;
 pub use allocated_ranges::{AllocatedRanges, RangeType};
 mod fsverity;
-pub use fsverity::{FsverityDriverInfo, FsverityStateInner};
+pub use fsverity::FsverityStateInner;
 
 /// How much data each transaction will cover when writing an attribute across batches. Pulled from
 /// `FLUSH_BATCH_SIZE` in paged_object_handle.rs.
@@ -104,8 +104,8 @@ impl FileExtent {
 pub enum DataObjectState {
     Standard(AllocatedRanges),
     VerityStarted(AllocatedRanges),
-    VerityPending(AllocatedRanges, Box<FsverityStateInner>),
-    Verity(Box<FsverityStateInner>),
+    VerityPending(AllocatedRanges, FsverityStateInner),
+    Verity(FsverityStateInner),
 }
 
 #[derive(Debug, Default)]
@@ -1597,20 +1597,7 @@ impl<S: LocalHandleOwner> DataObjectHandle<S> {
         let layer_set = tree.layer_set();
         let mut merger = layer_set.merger();
         let stream = self.handle.extent_stream(&mut merger, self.attribute_id()).await?;
-        let extents: Vec<FileExtent> = stream
-            .try_filter_map(|(logical_range, extent_value)| async move {
-                match extent_value {
-                    ExtentValue::Some { device_offset, .. } => {
-                        let len = logical_range.end - logical_range.start;
-                        let device_end =
-                            device_offset.checked_add(len).ok_or(FxfsError::Inconsistent)?;
-                        Ok(Some(FileExtent::new(logical_range.start, device_offset..device_end)?))
-                    }
-                    ExtentValue::None => Ok(None),
-                }
-            })
-            .try_collect()
-            .await?;
+        let extents: Vec<FileExtent> = stream.try_collect().await?;
         Ok(extents)
     }
 

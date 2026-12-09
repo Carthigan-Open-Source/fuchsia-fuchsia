@@ -17,7 +17,7 @@ use fxfs::range::RangeExt;
 use fxfs::round::{round_down, round_up};
 use std::future::Future;
 use std::marker::PhantomData;
-use std::mem::{self, MaybeUninit};
+use std::mem::MaybeUninit;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
@@ -50,7 +50,15 @@ impl<T: PagerBacked> PagerPacketReceiver<T> {
     /// `Pager::watch_for_zero_children` was called. This should only be used when forcibly dropping
     /// the file object. Calls `on_zero_children` if the strong reference was held.
     pub fn stop_watching_for_zero_children(&self) {
-        self.file.lock().downgrade_and_notify();
+        let mut file = self.file.lock();
+        if let FileHolder::Strong(strong) = &*file {
+            let weak = FileHolder::Weak(Arc::downgrade(&strong));
+            let FileHolder::Strong(strong) = std::mem::replace(&mut *file, weak) else {
+                unreachable!();
+            };
+            STRONG_FILE_REFS.fetch_sub(1, Ordering::Relaxed);
+            strong.on_zero_children();
+        }
     }
 
     fn receive_pager_packet(&self, contents: PagerPacket) {
@@ -153,7 +161,12 @@ impl<T: PagerBacked> PagerPacketReceiver<T> {
             match strong.vmo().info() {
                 Ok(info) => {
                     if info.num_children == 0 {
-                        file.downgrade_and_notify();
+                        let weak = FileHolder::Weak(Arc::downgrade(&strong));
+                        let FileHolder::Strong(strong) = std::mem::replace(&mut *file, weak) else {
+                            unreachable!();
+                        };
+                        STRONG_FILE_REFS.fetch_sub(1, Ordering::Relaxed);
+                        strong.on_zero_children();
                     } else {
                         // There's not much we can do here if this fails, so we panic.
                         watch_for_zero_children(strong.as_ref()).unwrap();
@@ -193,20 +206,6 @@ pub struct Pager {
 enum FileHolder<T> {
     Strong(Arc<T>),
     Weak(Weak<T>),
-}
-
-impl<T: PagerBacked> FileHolder<T> {
-    /// Downgrades `Strong` to `Weak`, updates `STRONG_FILE_REFS`, and calls `on_zero_children`.
-    fn downgrade_and_notify(&mut self) {
-        if let FileHolder::Strong(strong) = &*self {
-            let weak = FileHolder::Weak(Arc::downgrade(strong));
-            let FileHolder::Strong(strong) = mem::replace(self, weak) else {
-                unreachable!();
-            };
-            STRONG_FILE_REFS.fetch_sub(1, Ordering::Relaxed);
-            strong.on_zero_children();
-        }
-    }
 }
 
 /// Pager handles page requests. It is a per-volume object.
@@ -257,7 +256,9 @@ impl Pager {
         initial_size: u64,
         vmo_options: zx::VmoOptions,
     ) -> Result<(zx::Vmo, PagerPacketReceiverRegistration<T>), Error> {
-        let registration = self.register_external_vmo(file);
+        let registration = self
+            .executor
+            .register_receiver(PagerPacketReceiver { file: Mutex::new(FileHolder::Weak(file)) });
         Ok((
             self.pager.create_vmo(
                 vmo_options,
@@ -267,17 +268,6 @@ impl Pager {
             )?,
             registration,
         ))
-    }
-
-    /// Registers an externally-paged VMO (such as a driver-paged fsverity VMO) with the pager's
-    /// executor port so [`Pager::watch_for_zero_children`] can track child VMO lifetimes via
-    /// `VMO_ZERO_CHILDREN`.
-    pub fn register_external_vmo<T: PagerBacked>(
-        &self,
-        file: Weak<T>,
-    ) -> PagerPacketReceiverRegistration<T> {
-        self.executor
-            .register_receiver(PagerPacketReceiver { file: Mutex::new(FileHolder::Weak(file)) })
     }
 
     /// Starts watching for the `VMO_ZERO_CHILDREN` signal on `file`'s vmo. Returns false if the
@@ -445,13 +435,11 @@ pub trait PagerBacked: FxNode + Sync + Send + Sized + 'static {
     /// The pager backing this VMO.
     fn pager(&self) -> &Pager;
 
-    /// The receiver registration returned from [`Pager::create_vmo`] or
-    /// [`Pager::register_external_vmo`].
+    /// The receiver registration returned from [`Pager::create_vmo`].
     fn pager_packet_receiver_registration(&self) -> &PagerPacketReceiverRegistration<Self>;
 
-    /// The pager-backed VMO exposed by this object. Created with [`Pager::create_vmo`], or
-    /// registered via [`Pager::register_external_vmo`] for driver-paged [`FxFsVerityFile`]s
-    /// (for which [`Pager`] only watches `VMO_ZERO_CHILDREN`).
+    /// The pager backed VMO that this object is handling packets for. The VMO must be created with
+    /// [`Pager::create_vmo`].
     fn vmo(&self) -> &zx::Vmo;
 
     /// Called by the pager when a `ZX_PAGER_VMO_READ` packet is received for the VMO. The

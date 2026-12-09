@@ -25,7 +25,7 @@ use crate::object_store::transaction::{
     TRANSACTION_MAX_JOURNAL_USAGE, Transaction, lock_keys,
 };
 use crate::object_store::{
-    AttributeId, Extent, FSCRYPT_KEY_ID, HandleOptions, HandleOwner, LocalHandleOwner,
+    AttributeId, Extent, FSCRYPT_KEY_ID, FileExtent, HandleOptions, HandleOwner, LocalHandleOwner,
     ObjectStoreTrait, SymlinkTarget, TrimMode, TrimResult, VOLUME_DATA_KEY_ID, resolve_symlink,
 };
 use crate::range::RangeExt;
@@ -35,13 +35,12 @@ use futures::future::try_join_all;
 use futures::stream::{FuturesOrdered, FuturesUnordered, unfold};
 use futures::{Stream, TryStreamExt, try_join};
 use fxfs_crypto::{
-    Cipher, CipherHolder, CipherSet, EncryptionKey, FXFS_KEY_SIZE, FindKeyResult, FxfsCipher,
-    KeyPurpose, MutPtrByteSlice, WrappedKey,
+    Cipher, CipherHolder, CipherSet, EncryptionKey, FindKeyResult, FxfsCipher, KeyPurpose,
+    MutPtrByteSlice,
 };
 use fxfs_trace::{TraceFutureExt, trace, trace_future_args};
 use static_assertions::const_assert;
 use std::cmp::min;
-use std::fmt;
 use std::future::Future;
 use std::ops::Range;
 use std::sync::Arc;
@@ -101,41 +100,6 @@ impl MaybeChecksums {
         match self {
             Self::None => None,
             Self::Fletcher(sums) => Some(sums),
-        }
-    }
-}
-
-/// Result of [`StoreObjectHandle::unwrap_fxfs_data_key`].
-#[derive(PartialEq, Eq)]
-pub enum FxfsDataKey {
-    /// The object is unencrypted (extents use `VOLUME_DATA_KEY_ID`).
-    Unencrypted,
-
-    /// The object is encrypted with a software-unwrapped 32-byte `FxfsCipher` key.
-    Encrypted { key_id: u64, key: [u8; FXFS_KEY_SIZE] },
-
-    /// The object uses an encryption scheme that cannot be represented as a raw `FxfsCipher`
-    /// key (e.g. `FscryptInoLblk32File` or inline hardware key slots).
-    Unsupported,
-}
-
-impl Drop for FxfsDataKey {
-    fn drop(&mut self) {
-        if let Self::Encrypted { key, .. } = self {
-            key.fill(0);
-            std::hint::black_box(key);
-        }
-    }
-}
-
-impl fmt::Debug for FxfsDataKey {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Unencrypted => f.write_str("Unencrypted"),
-            Self::Encrypted { key_id, .. } => {
-                f.debug_struct("Encrypted").field("key_id", key_id).finish_non_exhaustive()
-            }
-            Self::Unsupported => f.write_str("Unsupported"),
         }
     }
 }
@@ -995,54 +959,14 @@ impl<S: LocalHandleOwner> StoreObjectHandle<S> {
         Ok(result)
     }
 
-    /// Unwraps the raw 32-byte `Fxfs` encryption key for the object's data (`FSCRYPT_KEY_ID` if
-    /// present, otherwise `VOLUME_DATA_KEY_ID`) directly via `Crypt` without caching a cipher in
-    /// `KeyManager`.
-    pub async fn unwrap_fxfs_data_key(&self) -> Result<FxfsDataKey, Error> {
-        if !self.is_encrypted {
-            return Ok(FxfsDataKey::Unencrypted);
-        }
-        let store = self.store();
-        let keys = store.get_keys(self.object_id).await?;
-        let (key_id, fxfs_key) =
-            if let Some((_, key)) = keys.iter().find(|(id, _)| *id == FSCRYPT_KEY_ID) {
-                let EncryptionKey::Fxfs(fxfs_key) = key else {
-                    return Ok(FxfsDataKey::Unsupported);
-                };
-                (FSCRYPT_KEY_ID, fxfs_key)
-            } else if let Some((_, EncryptionKey::Fxfs(fxfs_key))) =
-                keys.iter().find(|(id, _)| *id == VOLUME_DATA_KEY_ID)
-            {
-                (VOLUME_DATA_KEY_ID, fxfs_key)
-            } else {
-                return Ok(FxfsDataKey::Unsupported);
-            };
-        let crypt = store.crypt().ok_or(FxfsError::NoKey)?;
-        let unwrapped = match crypt
-            .unwrap_key(&WrappedKey::Fxfs(fxfs_key.clone().into()), self.object_id)
-            .await
-        {
-            Ok(key) => key,
-            Err(zx_status::Status::UNAVAILABLE) => bail!(FxfsError::NoKey),
-            Err(status) => return Err(status.into()),
-        };
-        if unwrapped.slot().is_some() {
-            return Ok(FxfsDataKey::Unsupported);
-        }
-        let key: [u8; FXFS_KEY_SIZE] =
-            unwrapped.as_slice().try_into().map_err(|_| FxfsError::Inconsistent)?;
-        Ok(FxfsDataKey::Encrypted { key_id, key })
-    }
-
-    /// Returns a stream of extents for the given attribute ID as `(logical_range, ExtentValue)`
-    /// pairs. Extents are sorted by logical offset and non-overlapping. Extents with no physical
-    /// backing (`ExtentValue::None`) are skipped.
+    /// Returns a stream of extents for the given attribute ID, mapping logical offsets to device
+    /// offsets. Extents are sorted by logical offset and non-overlapping. Extents with no physical
+    /// backing are skipped.
     pub async fn extent_stream<'a, 'b>(
-        &self,
+        &'a self,
         merger: &'b mut Merger<'a, ObjectKey, ObjectValue>,
         attribute_id: AttributeId,
-    ) -> Result<impl Stream<Item = Result<(Range<u64>, ExtentValue), Error>> + use<'a, 'b, S>, Error>
-    {
+    ) -> Result<impl Stream<Item = Result<FileExtent, Error>> + 'b, Error> {
         let object_id = self.object_id();
         let iter = merger
             .query(Query::FullRange(&ObjectKey::attribute(
@@ -1069,17 +993,12 @@ impl<S: LocalHandleOwner> StoreObjectHandle<S> {
                             value: ObjectValue::Extent(extent_value),
                             ..
                         }) if *id == object_id && *attr_id == attribute_id => {
-                            let entry = match extent_value {
-                                ExtentValue::Some { .. } => {
-                                    if !extent_key.is_valid() {
-                                        return Some((
-                                            Err(FxfsError::Inconsistent.into()),
-                                            (iter, object_id, attribute_id),
-                                        ));
-                                    }
-                                    Some((extent_key.0.clone(), extent_value.clone()))
+                            let logical_range = extent_key.0.clone();
+                            let device_range = match extent_value {
+                                ExtentValue::Some { device_offset, .. } => {
+                                    let len = logical_range.end - logical_range.start;
+                                    Some(*device_offset..*device_offset + len)
                                 }
-
                                 // Extent with no physical backing (e.g. deleted extent).
                                 ExtentValue::None => None,
                             };
@@ -1090,11 +1009,17 @@ impl<S: LocalHandleOwner> StoreObjectHandle<S> {
                                 return Some((Err(e.into()), (iter, object_id, attribute_id)));
                             }
 
-                            if let Some(entry) = entry {
-                                return Some((Ok(entry), (iter, object_id, attribute_id)));
+                            if let Some(device_range) = device_range {
+                                return Some((
+                                    Ok(FileExtent::new(logical_range.start, device_range).unwrap()),
+                                    (iter, object_id, attribute_id),
+                                ));
+                            } else {
+                                // Skip extents with no physical backing; loop to check the next
+                                // entry.
+                                continue;
                             }
                         }
-
                         // No more entries matching this object_id and attribute_id.
                         _ => return None,
                     }
@@ -2182,12 +2107,7 @@ impl<S: LocalHandleOwner> StoreObjectHandle<S> {
     }
 
     /// Writes an attribute that should not already exist and therefore does not require trimming.
-    ///
-    /// For encrypted objects whose `FSCRYPT_KEY_ID` is `EncryptionKey::Fxfs` (which domain-
-    /// separates tweaks by `attribute_id`), this encrypts using `FSCRYPT_KEY_ID` so the attribute
-    /// shares the file's data key. Otherwise (including `FscryptInoLblk32File` and
-    /// `FscryptInoLblk64File`, whose tweaks ignore `attribute_id`), this writes using
-    /// `VOLUME_DATA_KEY_ID`.
+    /// This always writes using a key wrapped with the volume data key.
     ///
     /// If `data.len() <= WRITE_ATTR_BATCH_SIZE`, everything is added to `transaction` without
     /// committing and returned to the caller.
@@ -2226,26 +2146,13 @@ impl<S: LocalHandleOwner> StoreObjectHandle<S> {
                 attribute_id,
             );
         }
-        let key_id = if self.is_encrypted {
-            let keys = self.store().get_keys(self.object_id).await?;
-            if matches!(
-                keys.iter().find(|(id, _)| *id == FSCRYPT_KEY_ID),
-                Some((_, EncryptionKey::Fxfs(_)))
-            ) {
-                FSCRYPT_KEY_ID
-            } else {
-                VOLUME_DATA_KEY_ID
-            }
-        } else {
-            VOLUME_DATA_KEY_ID
-        };
         let mut start_offset = 0;
         for (i, chunk) in chunks.enumerate() {
             start_offset += self
                 .write_new_attr_chunk(
                     &mut transaction,
                     attribute_id,
-                    key_id,
+                    VOLUME_DATA_KEY_ID,
                     /* encrypt: */ true,
                     start_offset,
                     chunk,
@@ -2896,10 +2803,10 @@ mod tests {
 
         // Expect 2 physical mappings
         assert_eq!(result.len(), 2);
-        assert_eq!(result[0].0, 0..8192);
-        assert!(matches!(result[0].1, ExtentValue::Some { .. }));
-        assert_eq!(result[1].0, 16384..24576);
-        assert!(matches!(result[1].1, ExtentValue::Some { .. }));
+        assert_eq!(result[0].logical_offset(), 0);
+        assert_eq!(result[0].length(), 8192);
+        assert_eq!(result[1].logical_offset(), 16384);
+        assert_eq!(result[1].length(), 8192);
     }
 
     #[fuchsia::test(threads = 3)]
@@ -4504,157 +4411,6 @@ mod tests {
         }
 
         drop(hooks);
-        fs.close().await.expect("close failed");
-    }
-
-    #[fuchsia::test]
-    async fn test_unwrap_fxfs_data_key_and_write_new_attr_key_selection() {
-        use super::FxfsDataKey;
-        use fxfs_crypto::{Crypt, EncryptionKey, FXFS_KEY_SIZE, KeyPurpose, WrappedKey};
-
-        // `FxfsDataKey`'s `Debug` impl must redact key material.
-        let dbg = format!("{:?}", FxfsDataKey::Encrypted { key_id: 1, key: [0xAB; FXFS_KEY_SIZE] });
-        assert!(!dbg.contains("171"), "raw key bytes leaked in Debug output: {dbg}");
-        assert!(!dbg.contains("ab") && !dbg.contains("AB"), "raw key leaked: {dbg}");
-
-        let fs = test_filesystem().await;
-        let crypt = Arc::new(new_insecure_crypt());
-        let store = root_volume(fs.clone())
-            .await
-            .expect("root_volume failed")
-            .new_volume(
-                "enc_key_selection",
-                NewChildStoreOptions {
-                    options: StoreOptions { crypt: Some(crypt.clone()), ..StoreOptions::default() },
-                    ..NewChildStoreOptions::default()
-                },
-            )
-            .await
-            .expect("new_volume failed");
-
-        let attr_key_id = |handle: &DataObjectHandle<ObjectStore>, attr_id: AttributeId| {
-            let store = store.clone();
-            let oid = handle.object_id();
-            async move {
-                let layer_set = store.tree().layer_set();
-                let mut merger = layer_set.merger();
-                let handle_ref =
-                    StoreObjectHandle::new(store.clone(), oid, HandleOptions::default(), false);
-                let mut stream =
-                    std::pin::pin!(handle_ref.extent_stream(&mut merger, attr_id).await.unwrap());
-                let (_, ExtentValue::Some { key_id, .. }) =
-                    stream.try_next().await.unwrap().expect("expected extent")
-                else {
-                    panic!("expected ExtentValue::Some");
-                };
-                key_id
-            }
-        };
-
-        // 1. Standard volume-encrypted file (`VOLUME_DATA_KEY_ID`).
-        let vol_obj = {
-            let mut txn = store.new_transaction(lock_keys![], Options::default()).await.unwrap();
-            let obj = ObjectStore::create_object(&store, &mut txn, HandleOptions::default(), None)
-                .await
-                .unwrap();
-            txn.commit().await.unwrap();
-            obj
-        };
-        let keys = store.get_keys(vol_obj.object_id()).await.unwrap();
-        let Some((_, EncryptionKey::Fxfs(vol_wrapped))) =
-            keys.iter().find(|(id, _)| *id == VOLUME_DATA_KEY_ID)
-        else {
-            panic!("expected VOLUME_DATA_KEY_ID Fxfs key");
-        };
-        let expected_vol_key = crypt
-            .unwrap_key(&WrappedKey::Fxfs(vol_wrapped.clone().into()), vol_obj.object_id())
-            .await
-            .unwrap();
-        store.key_manager().clear();
-        assert_eq!(
-            vol_obj.unwrap_fxfs_data_key().await.unwrap(),
-            FxfsDataKey::Encrypted {
-                key_id: VOLUME_DATA_KEY_ID,
-                key: expected_vol_key.as_slice().try_into().unwrap(),
-            }
-        );
-        assert!(store.key_manager().get(vol_obj.object_id()).await.unwrap().is_none());
-
-        let txn = vol_obj.new_transaction().await.unwrap();
-        let txn = vol_obj.write_new_attr(txn, AttributeId::TEST_ID, b"vol merkle").await.unwrap();
-        txn.commit().await.unwrap();
-        assert_eq!(attr_key_id(&vol_obj, AttributeId::TEST_ID).await, VOLUME_DATA_KEY_ID);
-
-        // 2. Fscrypt file using `EncryptionKey::Fxfs` at `FSCRYPT_KEY_ID`: `unwrap_fxfs_data_key`
-        //    returns `FSCRYPT_KEY_ID`'s exact unwrapped bytes and `write_new_attr` encrypts under
-        //    `FSCRYPT_KEY_ID`.
-        let fscrypt_fxfs_obj = {
-            let mut txn = store.new_transaction(lock_keys![], Options::default()).await.unwrap();
-            let obj = ObjectStore::create_object(&store, &mut txn, HandleOptions::default(), None)
-                .await
-                .unwrap();
-            let (wrapped_fxfs, expected_fscrypt_key) =
-                crypt.create_key(obj.object_id(), KeyPurpose::Data).await.unwrap();
-            txn.add(
-                store.store_object_id(),
-                Mutation::replace_or_insert_object(
-                    ObjectKey::keys(obj.object_id()),
-                    ObjectValue::keys(
-                        vec![(FSCRYPT_KEY_ID, EncryptionKey::Fxfs(wrapped_fxfs))].into(),
-                    ),
-                ),
-            );
-            txn.commit().await.unwrap();
-            store.key_manager().clear();
-            assert_eq!(
-                obj.unwrap_fxfs_data_key().await.unwrap(),
-                FxfsDataKey::Encrypted {
-                    key_id: FSCRYPT_KEY_ID,
-                    key: expected_fscrypt_key.as_slice().try_into().unwrap(),
-                }
-            );
-            assert!(store.key_manager().get(obj.object_id()).await.unwrap().is_none());
-            obj
-        };
-        let txn = fscrypt_fxfs_obj.new_transaction().await.unwrap();
-        let txn = fscrypt_fxfs_obj
-            .write_new_attr(txn, AttributeId::TEST_ID, b"fscrypt fxfs merkle")
-            .await
-            .unwrap();
-        txn.commit().await.unwrap();
-        assert_eq!(attr_key_id(&fscrypt_fxfs_obj, AttributeId::TEST_ID).await, FSCRYPT_KEY_ID);
-
-        // 3. Fscrypt file using `EncryptionKey::FscryptInoLblk32File` at `FSCRYPT_KEY_ID`:
-        //    `unwrap_fxfs_data_key` returns `Unsupported`, and `write_new_attr` must use
-        //    `VOLUME_DATA_KEY_ID` (NOT `FSCRYPT_KEY_ID`, whose tweak ignores `attribute_id`).
-        let lblk32_obj = {
-            let mut txn = store.new_transaction(lock_keys![], Options::default()).await.unwrap();
-            let obj = ObjectStore::create_object(&store, &mut txn, HandleOptions::default(), None)
-                .await
-                .unwrap();
-            txn.add(
-                store.store_object_id(),
-                Mutation::replace_or_insert_object(
-                    ObjectKey::keys(obj.object_id()),
-                    ObjectValue::keys(
-                        vec![(
-                            FSCRYPT_KEY_ID,
-                            EncryptionKey::FscryptInoLblk32File { key_identifier: [0x22; 16] },
-                        )]
-                        .into(),
-                    ),
-                ),
-            );
-            txn.commit().await.unwrap();
-            obj
-        };
-        assert_eq!(lblk32_obj.unwrap_fxfs_data_key().await.unwrap(), FxfsDataKey::Unsupported);
-        let txn = lblk32_obj.new_transaction().await.unwrap();
-        let txn =
-            lblk32_obj.write_new_attr(txn, AttributeId::TEST_ID, b"lblk32 merkle").await.unwrap();
-        txn.commit().await.unwrap();
-        assert_eq!(attr_key_id(&lblk32_obj, AttributeId::TEST_ID).await, VOLUME_DATA_KEY_ID);
-
         fs.close().await.expect("close failed");
     }
 }

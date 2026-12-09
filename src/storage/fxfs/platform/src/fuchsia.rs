@@ -22,7 +22,6 @@ pub mod profile;
 mod remote_crypt;
 pub mod remote_volume;
 mod symlink;
-pub mod verity_file;
 pub mod volume;
 pub mod volumes_directory;
 

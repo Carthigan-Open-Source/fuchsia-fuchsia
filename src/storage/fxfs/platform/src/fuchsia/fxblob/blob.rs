@@ -10,10 +10,10 @@ use crate::fuchsia::node::FxNode;
 use crate::fuchsia::volume::FxVolume;
 use anyhow::{Error, anyhow, ensure};
 use fuchsia_merkle::Hash;
-use futures::TryStreamExt;
+use futures::{StreamExt, TryStreamExt};
 use fxfs::blob_metadata::{BlobMetadata, FxfsBlobMetadataExt};
 use fxfs::errors::FxfsError;
-use fxfs::object_store::{AttributeId, ExtentValue, ObjectDescriptor, StoreObjectHandle};
+use fxfs::object_store::{AttributeId, ObjectDescriptor, StoreObjectHandle};
 use fxfs_macros::ToWeakNode;
 use mapping::Extent as MappingExtent;
 use std::sync::Arc;
@@ -95,14 +95,10 @@ impl FxBlob {
 
         // TODO(https://fxbug.dev/535489428): Remove use of vec here.
         let data = stream
-            .try_filter_map(|(logical_range, extent_value)| async move {
-                match extent_value {
-                    ExtentValue::Some { device_offset, .. } => Ok(Some(
-                        MappingExtent::try_new(logical_range, Some(device_offset))
-                            .map_err(|_| anyhow!(FxfsError::Inconsistent))?,
-                    )),
-                    ExtentValue::None => Ok(None),
-                }
+            .map(|res| {
+                let extent = res?;
+                MappingExtent::try_new(extent.logical_range(), Some(extent.device_range().start))
+                    .map_err(|_| anyhow!(FxfsError::Inconsistent))
             })
             .try_collect()
             .await?;
@@ -111,14 +107,10 @@ impl FxBlob {
         let mut merger = layer_set.merger();
         let stream = self.handle.extent_stream(&mut merger, AttributeId::BLOB_METADATA).await?;
         let merkle = stream
-            .try_filter_map(|(logical_range, extent_value)| async move {
-                match extent_value {
-                    ExtentValue::Some { device_offset, .. } => Ok(Some(
-                        MappingExtent::try_new(logical_range, Some(device_offset))
-                            .map_err(|_| anyhow!(FxfsError::Inconsistent))?,
-                    )),
-                    ExtentValue::None => Ok(None),
-                }
+            .map(|res| {
+                let extent = res?;
+                MappingExtent::try_new(extent.logical_range(), Some(extent.device_range().start))
+                    .map_err(|_| anyhow!(FxfsError::Inconsistent))
             })
             .try_collect()
             .await?;

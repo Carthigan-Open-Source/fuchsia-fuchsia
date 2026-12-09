@@ -480,30 +480,7 @@ impl FxNode for FxFile {
     fn mark_to_be_purged(self: Arc<Self>) {
         self.update_state(|old| State(old.0 | TO_BE_PURGED));
     }
-
-    fn backing_vmo(&self) -> Option<&zx::Vmo> {
-        Some(self.get_vmo())
-    }
-
-    fn open_as_file(self: Arc<Self>) -> Option<OpenedNode<dyn FxNode>> {
-        self.into_opened_node().map(OpenedNode::into_dyn)
-    }
 }
-
-/// Node attribute query flags that require loading [`fxfs::object_handle::ObjectProperties`] from
-/// the store.
-pub const PROPS_ATTRIBUTES: fio::NodeAttributesQuery =
-    fio::NodeAttributesQuery::PENDING_ACCESS_TIME_UPDATE
-        .union(fio::NodeAttributesQuery::CREATION_TIME)
-        .union(fio::NodeAttributesQuery::MODIFICATION_TIME)
-        .union(fio::NodeAttributesQuery::ACCESS_TIME)
-        .union(fio::NodeAttributesQuery::MODE)
-        .union(fio::NodeAttributesQuery::UID)
-        .union(fio::NodeAttributesQuery::GID)
-        .union(fio::NodeAttributesQuery::RDEV)
-        .union(fio::NodeAttributesQuery::STORAGE_SIZE)
-        .union(fio::NodeAttributesQuery::LINK_COUNT)
-        .union(fio::NodeAttributesQuery::CHANGE_TIME);
 
 pub async fn fscrypt_policy<O: LocalHandleOwner>(
     handle: &StoreObjectHandle<O>,
@@ -549,89 +526,6 @@ pub async fn fscrypt_policy<O: LocalHandleOwner>(
     Ok(None)
 }
 
-/// Validates `options` and downcasts `destination_dir` to [`FxDirectory`] for `Node::link_into`.
-/// Returns `(dir, replace_existing)`.
-pub fn validate_link_into_args(
-    destination_dir: Arc<dyn MutableDirectory>,
-    options: fio::LinkIntoOptions,
-) -> Result<(Arc<FxDirectory>, bool), zx::Status> {
-    let flags = options.flags.unwrap_or_default();
-    if flags.has_unknown_bits() {
-        return Err(zx::Status::INVALID_ARGS);
-    }
-    if !(flags - fio::LinkIntoFlags::REPLACE_EXISTING).is_empty() {
-        return Err(zx::Status::NOT_SUPPORTED);
-    }
-    let replace = flags.contains(fio::LinkIntoFlags::REPLACE_EXISTING);
-
-    let dir = destination_dir
-        .into_any()
-        .downcast::<FxDirectory>()
-        .map_err(|_| zx::Status::INVALID_ARGS)?;
-
-    Ok((dir, replace))
-}
-
-/// Shared implementation of `Node::link_into` for [`FxFile`] and `FxFsVerityFile`.
-///
-/// Callers should validate `destination_dir` and `options` up front via
-/// [`validate_link_into_args`] before doing any work such as flushing dirty data.
-///
-/// `prepare_link` runs after acquiring transaction or replace locks and validating fscrypt policy
-/// equivalence; it returns `(is_unnamed_temporary, on_link)` or `Err(Status::NOT_FOUND)` if the
-/// file has already been unlinked and marked for purging.
-pub async fn link_file_into<F: FnOnce() + Send>(
-    dir: Arc<FxDirectory>,
-    name: Name,
-    replace: bool,
-    object_id: u64,
-    wrapping_key_id: Option<WrappingKeyId>,
-    prepare_link: impl FnOnce() -> Result<(bool, F), zx::Status>,
-) -> Result<(), zx::Status> {
-    if replace {
-        let extra_keys = [LockKey::object(dir.store().store_object_id(), object_id)];
-        let replace_context = dir
-            .directory()
-            .acquire_context_for_replace(None, &name, false, &extra_keys)
-            .await
-            .map_err(map_to_status)?;
-        dir.check_fscrypt_policy_equivalence(wrapping_key_id)?;
-        let (is_unnamed_temporary, on_link) = prepare_link()?;
-        dir.link_object_into_allowing_replacement(
-            replace_context,
-            &name,
-            object_id,
-            ObjectDescriptor::File,
-            is_unnamed_temporary,
-            on_link,
-        )
-        .await
-    } else {
-        let store = dir.store();
-        let transaction = store
-            .new_transaction(
-                lock_keys![
-                    LockKey::object(store.store_object_id(), dir.object_id()),
-                    LockKey::object(store.store_object_id(), object_id),
-                ],
-                Options::default(),
-            )
-            .await
-            .map_err(map_to_status)?;
-        dir.check_fscrypt_policy_equivalence(wrapping_key_id)?;
-        let (is_unnamed_temporary, on_link) = prepare_link()?;
-        dir.link_object_into(
-            transaction,
-            &name,
-            object_id,
-            ObjectDescriptor::File,
-            is_unnamed_temporary,
-            on_link,
-        )
-        .await
-    }
-}
-
 impl GetEntryInfo for FxFile {
     fn entry_info(&self) -> EntryInfo {
         EntryInfo::new(self.object_id(), fio::DirentType::File)
@@ -643,7 +537,12 @@ impl vfs::node::Node for FxFile {
         &self,
         requested_attributes: fio::NodeAttributesQuery,
     ) -> Result<fio::NodeAttributes2, zx::Status> {
-        let mut props = if requested_attributes.intersects(PROPS_ATTRIBUTES) {
+        let needs_props = requested_attributes.intersects(
+            !(fio::NodeAttributesQuery::PROTOCOLS
+                | fio::NodeAttributesQuery::ABILITIES
+                | fio::NodeAttributesQuery::ID),
+        );
+        let mut props = if needs_props {
             Some(self.handle.get_properties().await.map_err(map_to_status)?)
         } else {
             None
@@ -728,7 +627,19 @@ impl vfs::node::Node for FxFile {
         name: Name,
         options: fio::LinkIntoOptions,
     ) -> Result<(), zx::Status> {
-        let (dir, replace) = validate_link_into_args(destination_dir, options)?;
+        let flags = options.flags.unwrap_or_default();
+        if flags.has_unknown_bits() {
+            return Err(zx::Status::INVALID_ARGS);
+        }
+        if !(flags - fio::LinkIntoFlags::REPLACE_EXISTING).is_empty() {
+            return Err(zx::Status::NOT_SUPPORTED);
+        }
+        let replace = flags.contains(fio::LinkIntoFlags::REPLACE_EXISTING);
+
+        let dir = destination_dir
+            .into_any()
+            .downcast::<FxDirectory>()
+            .map_err(|_| zx::Status::INVALID_ARGS)?;
         let object_id = self.object_id();
         let wrapping_key_id = self.fscrypt_wrapping_key_id().await?;
 
@@ -744,19 +655,64 @@ impl vfs::node::Node for FxFile {
         // `PagedObjectHandle::flush` acquires `TruncateGuard` before `LockKey::object`.
         self.handle.flush(FlushType::Sync).await.map_err(map_to_status)?;
 
-        link_file_into(dir, name, replace, object_id, wrapping_key_id, move || {
+        if replace {
+            let extra_keys = [LockKey::object(dir.store().store_object_id(), object_id)];
+            let replace_context = dir
+                .directory()
+                .acquire_context_for_replace(None, &name, false, &extra_keys)
+                .await
+                .map_err(map_to_status)?;
+            dir.check_fscrypt_policy_equivalence(wrapping_key_id)?;
             let state = self.load_state();
             let is_unnamed_temporary = state.is_unnamed_temporary();
             if !is_unnamed_temporary && state.to_be_purged() {
                 return Err(zx::Status::NOT_FOUND);
             }
-            Ok((is_unnamed_temporary, move || {
-                if is_unnamed_temporary {
-                    self.mark_as_permanent();
-                }
-            }))
-        })
-        .await
+            dir.link_object_into_allowing_replacement(
+                replace_context,
+                &name,
+                object_id,
+                ObjectDescriptor::File,
+                is_unnamed_temporary,
+                move || {
+                    if is_unnamed_temporary {
+                        self.mark_as_permanent();
+                    }
+                },
+            )
+            .await
+        } else {
+            let store = dir.store();
+            let transaction = store
+                .new_transaction(
+                    lock_keys![
+                        LockKey::object(store.store_object_id(), dir.object_id()),
+                        LockKey::object(store.store_object_id(), object_id),
+                    ],
+                    Options::default(),
+                )
+                .await
+                .map_err(map_to_status)?;
+            dir.check_fscrypt_policy_equivalence(wrapping_key_id)?;
+            let state = self.load_state();
+            let is_unnamed_temporary = state.is_unnamed_temporary();
+            if !is_unnamed_temporary && state.to_be_purged() {
+                return Err(zx::Status::NOT_FOUND);
+            }
+            dir.link_object_into(
+                transaction,
+                &name,
+                object_id,
+                ObjectDescriptor::File,
+                is_unnamed_temporary,
+                move || {
+                    if is_unnamed_temporary {
+                        self.mark_as_permanent();
+                    }
+                },
+            )
+            .await
+        }
     }
 
     fn query_filesystem(&self) -> Result<fio::FilesystemInfo, Status> {

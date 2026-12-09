@@ -37,17 +37,6 @@ pub trait FxNode: IntoAny + ToWeakNode + Send + Sync + 'static {
     /// Called when the filesystem is shutting down. Implementations should break any strong
     /// reference cycles that would prevent the node from being dropped.
     fn terminate(&self) {}
-
-    /// Returns the pager-backed VMO exposed by this node, if any.
-    fn backing_vmo(&self) -> Option<&zx::Vmo> {
-        None
-    }
-
-    /// If this node is an openable file that has not been purged, increments its open count and
-    /// returns an [`OpenedNode`].
-    fn open_as_file(self: Arc<Self>) -> Option<OpenedNode<dyn FxNode>> {
-        None
-    }
 }
 
 struct PlaceholderInner {
@@ -322,22 +311,6 @@ impl NodeCache {
             // the same across casts done in different code generation units at compilation time.
             if o.get().node == node as *const dyn FxNode as *const () {
                 o.remove();
-                if let Some(key_manager) = &self.key_manager {
-                    key_manager.evict(object_id);
-                }
-            }
-        }
-    }
-
-    /// If `expected` is still the cached entry for `expected.object_id()`, atomically replaces it
-    /// with `replacement` and evicts any cached encryption keys for the old node.
-    pub fn replace(&self, expected: &dyn FxNode, replacement: &Arc<dyn FxNode>) {
-        let object_id = expected.object_id();
-        assert_eq!(object_id, replacement.object_id());
-        let mut this = self.inner.lock();
-        if let Entry::Occupied(mut o) = this.map.entry(object_id) {
-            if o.get().node == expected as *const dyn FxNode as *const () {
-                o.insert(replacement.clone().to_weak_node());
                 if let Some(key_manager) = &self.key_manager {
                     key_manager.evict(object_id);
                 }

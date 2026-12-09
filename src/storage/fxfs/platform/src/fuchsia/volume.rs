@@ -549,7 +549,7 @@ impl FxVolume {
     /// Opening by ID skips the directory traversal that normally prevents open races, so this
     /// performs the equivalent checks itself while holding a read lock on the object.
     ///
-    /// The graveyard is checked before the node is loaded so that we never publish a file node in
+    /// The graveyard is checked before the node is loaded so that we never publish an `FxFile` in
     /// the node cache for an object that is about to be destroyed.
     ///
     /// Returns [`FxfsError::NotFound`] if the object does not exist or is awaiting purge, and
@@ -557,7 +557,7 @@ impl FxVolume {
     pub async fn open_file_by_id(
         self: &Arc<Self>,
         object_id: u64,
-    ) -> Result<OpenedNode<dyn FxNode>, Error> {
+    ) -> Result<OpenedNode<FxFile>, Error> {
         let store = self.store();
         let fs = store.filesystem();
         // A read lock blocks the commit of any transaction that would modify the object,
@@ -600,9 +600,12 @@ impl FxVolume {
             .get_or_load_node(object_id, ObjectDescriptor::File, None)
             .await
             .map_err(|_| FxfsError::NotFound)?;
+        let Ok(file) = node.into_any().downcast::<FxFile>() else {
+            bail!(FxfsError::NotSupported);
+        };
         // The open count must be taken before `_guard` is released. Once the open count is held,
         // any later unlink defers the tombstone until the returned node is dropped.
-        node.open_as_file().ok_or_else(|| FxfsError::NotFound.into())
+        file.into_opened_node().ok_or_else(|| FxfsError::NotFound.into())
     }
 
     /// Marks the given directory deleted.

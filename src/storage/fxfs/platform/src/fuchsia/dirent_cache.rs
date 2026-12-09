@@ -94,29 +94,6 @@ impl DirentCache {
         let _dropped_item = self.inner.lock().lru.remove(key as &dyn DirentCacheKeyRef);
     }
 
-    /// Removes all cached directory entries pointing to `object_id` (including hard links).
-    ///
-    /// Called only from `FxFile::enable_verity` (at most once in a file's lifetime, after writing
-    /// the Merkle tree to storage). An `O(limit)` scan (`limit <= 2000`) is intentionally used
-    /// instead of maintaining a reverse `object_id -> keys` index so steady-state `insert`,
-    /// `remove`, and LRU eviction paths avoid extra filename allocations, hash lookups, and
-    /// permanent per-volume memory overhead.
-    pub fn remove_by_object_id(&self, object_id: u64) {
-        // Drop any removed `Arc<dyn FxNode>` references outside `self.inner.lock()`.
-        let mut dropped = Vec::new();
-        {
-            let mut this = self.inner.lock();
-            for entry in this.lru.entries() {
-                if matches!(entry.get(), CacheHolder::Node(node) if node.object_id() == object_id) {
-                    if let CacheHolder::Node(node) = entry.remove() {
-                        dropped.push(node);
-                    }
-                }
-            }
-        }
-        drop(dropped);
-    }
-
     /// Remove all items from the cache.
     pub fn clear(&self) {
         let _dropped = {
@@ -512,26 +489,5 @@ mod tests {
         assert_eq!(cache.len(), 1);
         let node = cache.lookup(&(1, "Foo", true)).expect("Missing item");
         assert_eq!(node.object_id(), 2);
-    }
-
-    #[fuchsia::test]
-    fn test_remove_by_object_id() {
-        let cache = DirentCache::new(10);
-        let target: Arc<dyn FxNode> = Arc::new(FakeNode(42));
-        let other: Arc<dyn FxNode> = Arc::new(FakeNode(99));
-
-        cache.insert(DirentCacheKey::new(1, "link_a".to_string(), false), target.clone());
-        cache.insert(DirentCacheKey::new(2, "link_b".to_string(), false), target.clone());
-        cache.insert(DirentCacheKey::new(3, "Link_C".to_string(), true), target.clone());
-        cache.insert(DirentCacheKey::new(1, "other".to_string(), false), other.clone());
-        assert_eq!(Arc::strong_count(&target), 4);
-
-        cache.remove_by_object_id(42);
-
-        assert_eq!(Arc::strong_count(&target), 1);
-        assert!(cache.lookup(&(1, "link_a", false)).is_none());
-        assert!(cache.lookup(&(2, "link_b", false)).is_none());
-        assert!(cache.lookup(&(3, "link_c", true)).is_none());
-        assert_eq!(cache.lookup(&(1, "other", false)).unwrap().object_id(), 99);
     }
 }

@@ -3,7 +3,6 @@
 // found in the LICENSE file.
 
 use crate::fuchsia::directory::FxDirectory;
-use crate::fuchsia::driver_pager::DriverPagerImpl;
 use crate::fuchsia::file::FxFile;
 use crate::fuchsia::fxblob::BlobDirectory;
 use crate::fuchsia::memory_pressure::MemoryPressureMonitor;
@@ -18,7 +17,6 @@ use fidl_fuchsia_io as fio;
 use fidl_fuchsia_memorypressure::WatcherProxy;
 use fidl_fuchsia_storage_block as fblock;
 use fidl_fuchsia_storage_mapping as fmapping;
-use fuchsia_async as fasync;
 use fuchsia_async::unblock;
 use fuchsia_component_client::connect_to_protocol_at_dir_svc;
 use fuchsia_sync::Mutex;
@@ -46,7 +44,6 @@ struct State {
     volumes_directory: Arc<VolumesDirectory>,
     mem_pressure_proxy: WatcherProxy,
     blob_pager: Option<BlobPagerAndVerifier>,
-    mapper_thread: std::thread::JoinHandle<()>,
 }
 
 pub struct TestFixture {
@@ -122,27 +119,10 @@ impl TestFixture {
 
         let page_fault_counter =
             Arc::new(PageFaultCounter::new().expect("Failed to create PageFaultCounter"));
-        // Run `serve_device_mapper` on a dedicated executor thread so single-threaded
-        // `#[fuchsia::test]` executors cannot deadlock if they take a synchronous page fault on a
-        // driver-paged VMO while servicing `DeviceBlockService::read_blocks`.
-        let (fs_mapper_proxy, fs_mapper_server) = create_proxy::<fblock::MapperMarker>();
-        let mapper_device = (*device).clone();
-        let mapper_thread = std::thread::Builder::new()
-            .name("test-device-mapper".to_string())
-            .spawn(move || {
-                fasync::LocalExecutor::default().run_singlethreaded(serve_device_mapper(
-                    mapper_device,
-                    fs_mapper_server.into_stream(),
-                ));
-            })
-            .expect("failed to spawn test-device-mapper thread");
-        let driver_pager =
-            Arc::new(DriverPagerImpl::new(&fs_mapper_proxy).await.expect("DriverPagerImpl::new"));
         let volume_name = if options.as_blob { "blob" } else { "vol" };
         let (filesystem, volume, volumes_directory) = if options.format {
-            let mut builder = FxFilesystemBuilder::new()
-                .allow_type3_blobs(options.allow_type3_blobs)
-                .driver_pager(Some(driver_pager));
+            let mut builder =
+                FxFilesystemBuilder::new().allow_type3_blobs(options.allow_type3_blobs);
             if let Some(hooks) = options.hooks {
                 builder = builder.hooks(hooks);
             }
@@ -199,7 +179,6 @@ impl TestFixture {
         } else {
             let filesystem = FxFilesystemBuilder::new()
                 .allow_type3_blobs(options.allow_type3_blobs)
-                .driver_pager(Some(driver_pager))
                 .open(device)
                 .await
                 .unwrap();
@@ -261,22 +240,22 @@ impl TestFixture {
             .expect("serve_volume failed");
 
         let blob_pager = if options.as_blob {
+            let (mapper_proxy, mapper_server_end) = create_proxy::<fblock::MapperMarker>();
+            let device = filesystem.device().clone();
+            volume.volume().scope().spawn(async move {
+                serve_device_mapper(device, mapper_server_end.into_stream()).await;
+            });
             let mapping_provider =
                 connect_to_protocol_at_dir_svc::<fmapping::MappingProviderMarker>(&volume_out_dir)
                     .expect("failed to connect to MappingProvider");
             Some(
-                BlobPagerAndVerifier::new_with_cache_capacity(
-                    &mapping_provider,
-                    &fs_mapper_proxy,
-                    0,
-                )
-                .await
-                .expect("failed to create BlobPagerAndVerifier"),
+                BlobPagerAndVerifier::new_with_cache_capacity(&mapping_provider, &mapper_proxy, 0)
+                    .await
+                    .expect("failed to create BlobPagerAndVerifier"),
             )
         } else {
             None
         };
-        drop(fs_mapper_proxy);
 
         let encrypted = if options.encrypted { Some(crypt.clone()) } else { None };
         Self {
@@ -288,7 +267,6 @@ impl TestFixture {
                 volumes_directory,
                 mem_pressure_proxy,
                 blob_pager,
-                mapper_thread,
             }),
             encrypted,
         }
@@ -302,15 +280,8 @@ impl TestFixture {
     ///   * fsck passes.
     ///   * There are no dangling references to the device or the volume.
     pub async fn close(mut self) -> DeviceHolder {
-        let State {
-            filesystem,
-            volume,
-            volume_out_dir,
-            root,
-            volumes_directory,
-            mapper_thread,
-            ..
-        } = std::mem::take(&mut self.state).unwrap();
+        let State { filesystem, volume, volume_out_dir, root, volumes_directory, .. } =
+            std::mem::take(&mut self.state).unwrap();
         volume_out_dir
             .close()
             .await
@@ -342,7 +313,6 @@ impl TestFixture {
         // there might be pending operations that go through after fsck but before we close the
         // filesystem, and we want to be sure that we catch all possible issues with fsck.)
         filesystem.close().await.expect("close filesystem failed");
-        unblock(move || mapper_thread.join().expect("test-device-mapper thread panicked")).await;
         let device = ensure_unique_or_poison(filesystem.take_device().await);
         device.reopen(false);
         let filesystem = FxFilesystem::open(device).await.expect("open failed");
