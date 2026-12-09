@@ -64,6 +64,11 @@ def with_fuchsia_rust_tags(tags, disable_clippy):
         tags.append("noclippy")
     return tags
 
+DEFAULT_RUST_EXECUTABLE_BUILD_FLAGS = [
+    Label("//build/config/fuchsia:maybe_scudo_default_options"),
+    Label("//build/config/sanitizers:maybe_sanitizer_default_options"),
+]
+
 def wrap_fuchsia_rust_executable_build_flags(
         *,
         kwargs,
@@ -92,9 +97,7 @@ def wrap_fuchsia_rust_executable_build_flags(
         build_flags = build_flags,
         disable_build_flags = disable_build_flags,
         target_type = "rust_executable",
-        default_build_flags = [
-            Label("//build/config/fuchsia:maybe_scudo_default_options"),
-        ],
+        default_build_flags = DEFAULT_RUST_EXECUTABLE_BUILD_FLAGS,
         fast_path_link_dep = Label("//build/bazel/rules/rust:default_rust_executable_link_deps"),
         wrapped_crate = wrapped_crate,
     )

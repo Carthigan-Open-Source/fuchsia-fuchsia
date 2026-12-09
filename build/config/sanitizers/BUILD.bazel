@@ -2,6 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("@fuchsia_rules_common//build_flags:extra_linker_flags.bzl", "extra_linker_flags")
 load(
     "//build/config/sanitizers:sanitizer_default_options.bzl",
     "extra_options_for_all_sanitizers",
@@ -115,3 +116,24 @@ extra_options_for_all_sanitizers(
     visibility = ["//:__subpackages__"],
 )
 # LINT.ThenChange(//build/config/sanitizers/BUILD.gn:sanitizers_use_symbolizer_markup)
+
+extra_linker_flags(
+    name = "maybe_sanitizer_default_options",
+    executable_link_deps = select({
+        "//build/bazel/config/variant_features/asan:true": [":asan_default_options"],
+        "//conditions:default": [],
+    }) + select({
+        "//build/bazel/config/variant_features/hwasan:true": [":hwasan_default_options"],
+        "//conditions:default": [],
+    }) + select({
+        "//build/bazel/config/variant_features/lsan:true": [":lsan_default_options"],
+        "//conditions:default": [],
+    }) + select({
+        "//build/bazel/config/variant_features/ubsan:true": [":ubsan_default_options"],
+        "//conditions:default": [],
+    }) + select({
+        "//build/bazel/config/variant_features/tsan:true": [":tsan_default_options"],
+        "//conditions:default": [],
+    }),
+    visibility = ["//:__subpackages__"],
+)

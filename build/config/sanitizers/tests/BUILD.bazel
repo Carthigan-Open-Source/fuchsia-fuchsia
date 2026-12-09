@@ -6,6 +6,7 @@ load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 load("//build/bazel/rules/host_tests:host_cc_test.bzl", "host_cc_test")
 load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
 load(
     "//build/config/sanitizers:sanitizer_default_options.bzl",
     "extra_options_for_all_sanitizers",
@@ -14,9 +15,14 @@ load("//build/config/sanitizers:sanitizer_extra_options.bzl", "sanitizer_extra_o
 load(
     ":sanitizer_default_options_test.bzl",
     "asan_variant_compile_test",
+    "asan_variant_link_test",
     "hwasan_variant_compile_test",
+    "hwasan_variant_link_test",
     "no_variant_compile_test",
+    "no_variant_link_test",
+    "tsan_variant_link_test",
     "ubsan_variant_compile_test",
+    "ubsan_variant_link_test",
 )
 
 package(default_applicable_licenses = ["//:license"])
@@ -39,6 +45,13 @@ test_suite(
         ":multi_tagged_options_in_hwasan_variant_test",
         ":multi_tagged_options_in_ubsan_variant_test",
         ":multi_tagged_options_without_variant_test",
+        ":plain_cc_binary_in_asan_variant_test",
+        ":plain_cc_binary_in_hwasan_variant_test",
+        ":plain_cc_binary_in_tsan_variant_test",
+        ":plain_cc_binary_in_ubsan_variant_test",
+        ":plain_cc_binary_without_variant_test",
+        ":plain_rust_binary_in_asan_variant_test",
+        ":plain_rust_binary_without_variant_test",
     ],
     visibility = ["//build/bazel/rules/tests:__pkg__"],
 )
@@ -250,4 +263,109 @@ fx_cc_binary(
     name = "test_all_sanitizers_bin",
     srcs = ["target_for_elf_inspection.cc"],
     deps = [":test_all_sanitizers_options"],
+)
+
+# Verify plain C++ and Rust executables automatically link the active
+# sanitizer's default options via maybe_sanitizer_default_options.
+fx_cc_binary(
+    name = "plain_cc_binary",
+    srcs = ["target_for_elf_inspection.cc"],
+    tags = ["manual"],
+)
+
+rustc_binary(
+    name = "plain_rust_binary",
+    srcs = ["plain_rust_binary.rs"],
+    edition = "2024",
+    tags = ["manual"],
+)
+
+asan_variant_link_test(
+    name = "plain_cc_binary_in_asan_variant_test",
+    expected_input_substrings = [
+        "libasan_default_options.",
+        "liblsan_default_options.",
+        "libubsan_default_options.",
+    ],
+    target_under_test = ":plain_cc_binary",
+    unexpected_input_substrings = [
+        "libhwasan_default_options.",
+        "libtsan_default_options.",
+    ],
+)
+
+hwasan_variant_link_test(
+    name = "plain_cc_binary_in_hwasan_variant_test",
+    expected_input_substrings = [
+        "libhwasan_default_options.",
+        "liblsan_default_options.",
+        "libubsan_default_options.",
+    ],
+    target_under_test = ":plain_cc_binary",
+    unexpected_input_substrings = [
+        "libasan_default_options.",
+        "libtsan_default_options.",
+    ],
+)
+
+tsan_variant_link_test(
+    name = "plain_cc_binary_in_tsan_variant_test",
+    expected_input_substrings = ["libtsan_default_options."],
+    target_under_test = ":plain_cc_binary",
+    unexpected_input_substrings = [
+        "libasan_default_options.",
+        "libhwasan_default_options.",
+        "liblsan_default_options.",
+        "libubsan_default_options.",
+    ],
+)
+
+ubsan_variant_link_test(
+    name = "plain_cc_binary_in_ubsan_variant_test",
+    expected_input_substrings = ["libubsan_default_options."],
+    target_under_test = ":plain_cc_binary",
+    unexpected_input_substrings = [
+        "libasan_default_options.",
+        "libhwasan_default_options.",
+        "liblsan_default_options.",
+        "libtsan_default_options.",
+    ],
+)
+
+no_variant_link_test(
+    name = "plain_cc_binary_without_variant_test",
+    target_under_test = ":plain_cc_binary",
+    unexpected_input_substrings = [
+        "libasan_default_options.",
+        "libhwasan_default_options.",
+        "liblsan_default_options.",
+        "libtsan_default_options.",
+        "libubsan_default_options.",
+    ],
+)
+
+asan_variant_link_test(
+    name = "plain_rust_binary_in_asan_variant_test",
+    expected_input_substrings = [
+        "libasan_default_options.",
+        "liblsan_default_options.",
+        "libubsan_default_options.",
+    ],
+    target_under_test = ":plain_rust_binary",
+    unexpected_input_substrings = [
+        "libhwasan_default_options.",
+        "libtsan_default_options.",
+    ],
+)
+
+no_variant_link_test(
+    name = "plain_rust_binary_without_variant_test",
+    target_under_test = ":plain_rust_binary",
+    unexpected_input_substrings = [
+        "libasan_default_options.",
+        "libhwasan_default_options.",
+        "liblsan_default_options.",
+        "libtsan_default_options.",
+        "libubsan_default_options.",
+    ],
 )

@@ -86,3 +86,76 @@ asan_variant_compile_test = _make_variant_test(["asan", "lsan", "ubsan", "instru
 ubsan_variant_compile_test = _make_variant_test(["ubsan", "instrumented"])
 
 no_variant_compile_test = _make_variant_test([])
+
+def _link_inputs_test_impl(ctx):
+    env = analysistest.begin(ctx)
+
+    link_actions = [
+        a
+        for a in analysistest.target_actions(env)
+        if a.mnemonic in ("CppLink", "Rustc")
+    ]
+    asserts.true(
+        env,
+        len(link_actions) > 0,
+        "Expected at least one CppLink or Rustc action, got none.",
+    )
+    input_basenames = [
+        f.basename
+        for a in link_actions
+        for f in a.inputs.to_list()
+    ]
+    all_argv = [
+        arg
+        for a in link_actions
+        for arg in a.argv
+    ]
+    for substr in ctx.attr.expected_input_substrings:
+        asserts.true(
+            env,
+            any([substr in b for b in input_basenames]),
+            "Expected link input matching %r in %s" % (substr, input_basenames),
+        )
+    if ctx.attr.expected_input_substrings:
+        # sanitizer_default_options.c defines __<san>_default_options with no
+        # direct callers, so alwayslink (--whole-archive) is load-bearing.
+        asserts.true(
+            env,
+            any(["whole-archive" in arg for arg in all_argv]),
+            "Expected whole-archive flag in link argv for alwayslink sanitizer options: %s" % all_argv,
+        )
+    for substr in ctx.attr.unexpected_input_substrings:
+        asserts.false(
+            env,
+            any([substr in b for b in input_basenames]),
+            "Unexpected link input matching %r in %s" % (substr, input_basenames),
+        )
+
+    return analysistest.end(env)
+
+def _make_link_inputs_test(enabled_features):
+    return analysistest.make(
+        _link_inputs_test_impl,
+        attrs = {
+            "expected_input_substrings": attr.string_list(
+                doc = "Substrings expected in link action input basenames.",
+            ),
+            "unexpected_input_substrings": attr.string_list(
+                doc = "Substrings that must not appear in link action input basenames.",
+            ),
+        },
+        config_settings = {
+            "//command_line_option:platforms": _TEST_PLATFORM,
+            _ENABLED_FEATURES_FLAG: enabled_features,
+        },
+    )
+
+asan_variant_link_test = _make_link_inputs_test(["asan", "lsan", "ubsan", "instrumented"])
+
+hwasan_variant_link_test = _make_link_inputs_test(["hwasan", "lsan", "ubsan", "instrumented"])
+
+tsan_variant_link_test = _make_link_inputs_test(["tsan", "instrumented"])
+
+ubsan_variant_link_test = _make_link_inputs_test(["ubsan", "instrumented"])
+
+no_variant_link_test = _make_link_inputs_test([])

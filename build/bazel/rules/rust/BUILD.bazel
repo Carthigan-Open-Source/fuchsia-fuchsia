@@ -3,18 +3,18 @@
 # found in the LICENSE file.
 
 load("@fuchsia_rules_common//build_flags:rust.bzl", "final_rust_build_flags")
+load(":common.bzl", "DEFAULT_RUST_EXECUTABLE_BUILD_FLAGS")
 
 package(default_applicable_licenses = ["//:license"])
 
 # Shared fast-path executable link_deps target combining toolchain default
 # executable link dependencies with //build/config/fuchsia:maybe_scudo_default_options
-# so fast-path binaries and unit tests share one target instead of generating
-# per-target `.final_build_flags` helpers.
+# and //build/config/sanitizers:maybe_sanitizer_default_options so fast-path
+# binaries and unit tests share one target instead of generating per-target
+# `.final_build_flags` helpers.
 final_rust_build_flags(
     name = "default_rust_executable_link_deps",
-    default_build_flags = [
-        "//build/config/fuchsia:maybe_scudo_default_options",
-    ],
+    default_build_flags = DEFAULT_RUST_EXECUTABLE_BUILD_FLAGS,
     target_type = "rust_executable",
     visibility = ["//:__subpackages__"],
 )
