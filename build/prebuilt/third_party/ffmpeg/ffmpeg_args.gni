@@ -42,7 +42,9 @@ if (use_prebuilt_ffmpeg) {
   # the staged package by `//src/media/lib/ffmpeg:verify_prebuilt_variants`.
   # When variants change (including when the ffmpeg prebuilt roller fails that
   # check), update `prebuilt_variants.golden.json` together with the pin bump
-  # in `//manifests/prebuilts` in the same CL; no `.gn`/`.gni` edits are needed.
+  # in `//manifests/prebuilts` in the same CL; no `.gn`/`.gni` edits are needed,
+  # but update the per-variant targets in
+  # `//build/prebuilt/third_party/ffmpeg/BUILD.bazel` to match.
   # Keep the `.golden.json` suffix and raw unformatted bytes so SHAC does not
   # diverge from the CIPD file.
   _prebuilt_variants_data =

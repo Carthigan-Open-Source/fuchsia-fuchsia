@@ -1,0 +1,23 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+package(default_applicable_licenses = ["//:license"])
+
+# LINT.IfChange(ffmpeg)
+# Bazel only supports the prebuilt FFmpeg with the `default` profile
+# (`use_prebuilt_ffmpeg = true`, `ffmpeg_profile = "default"` in GN).
+alias(
+    name = "ffmpeg",
+    actual = "//build/prebuilt/third_party/ffmpeg:ffmpeg_default",
+    target_compatible_with = ["@platforms//os:fuchsia"] + select({
+        "@platforms//cpu:aarch64": [],
+        "@platforms//cpu:x86_64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    visibility = [
+        "//src/media/codec/codecs/sw/ffmpeg:__pkg__",
+        "//src/media/lib:__pkg__",
+    ],
+)
+# LINT.ThenChange(//src/media/lib/ffmpeg/BUILD.gn:ffmpeg)
