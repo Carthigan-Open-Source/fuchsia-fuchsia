@@ -348,11 +348,10 @@ if (current_toolchain == default_toolchain) {
     # `select_variant` across the entire build, whereas `libc_config` is
     # evaluated in every `user.libc_$cpu-*` variant toolchain (including
     # non-hwasan variants like `asan`, `asan-ubsan`, and `novariant` built for
-    # the IDK sysroot). Applying `-nostdlib++` to non-hwasan `user.libc`
-    # variants breaks linking (e.g. undefined `std::__libcpp_verbose_abort` in
-    # `asan-ubsan`) because the hermetic fallback definition in
-    # `//sdk/lib/c/sanitizers/hwasan-stubs.cc` is guarded by
-    # `#if __has_feature(hwaddress_sanitizer)`.
+    # the IDK sysroot).  Note that `std::__libcpp_verbose_abort`, which the
+    # libc++ headers generate calls to, is always defined within libc itself as
+    # an alias for `__zx_panic` (see //sdk/lib/zircon-assert/zx_panic_libc.cc),
+    # so libc never needs libc++.a for that.
     if (!is_gcc && toolchain_variant.tags + [ "hwasan" ] - [ "hwasan" ] !=
                    toolchain_variant.tags) {
       cflags = [
@@ -405,16 +404,6 @@ if (toolchain_environment == "user.libc") {
 }
 
 if (current_toolchain == libc_toolchain) {
-  # In sanitizer variants, libc exports stub definitions of the sanitizer
-  # runtime's symbols to satisfy references to these symbols from libc itself.
-  # They are not meant to be part of the ABI: the actual symbols provided by
-  # the sanitizer runtime DSOs will be loaded before any user code needs them.
-  # See sanitizers/*-stubs.{c,cc} and sanitizers:musl-mem-aliases.ld for
-  # detailed explanations.  This lists only the symbols of the sanitizers used
-  # in the current variant, so any leak into other variants is caught by
-  # verify-abi.
-  libc_ifs_exclude = sanitizer_runtime_symbols
-
   # This builds the actual shared library.  It's only used indirectly via the
   # "libc" target, see below.
   # TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //sdk/lib/c/compiler:compiler, //sdk/lib/c/compiler:shared-only, //sdk/lib/c/ctype:ctype, //sdk/lib/c/errno:errno migrate
@@ -496,9 +485,17 @@ if (current_toolchain == libc_toolchain) {
     reference = "libc.ifs"
     library_name = "libc"
 
+    # In sanitizer variants, the legacy libc.so exports stub definitions of the
+    # sanitizer runtime's symbols to satisfy references to these symbols from
+    # libc itself (see sanitizers:musl-glue).  They are not meant to be part of
+    # the ABI: the actual symbols provided by the sanitizer runtime DSOs will
+    # be loaded before any user code needs them.  See sanitizers/*-stubs.{c,cc}
+    # and sanitizers:musl-mem-aliases.ld for detailed explanations.  This lists
+    # only the symbols of the sanitizers used in the current variant, so any
+    # leak into other variants is caught here.
     ifs_args = []
-    foreach(pattern, libc_ifs_exclude) {
-      ifs_args += [ "--exclude=$pattern" ]
+    foreach(symbol, sanitizer_runtime_symbols) {
+      ifs_args += [ "--exclude=$symbol" ]
     }
   }
 
@@ -609,11 +606,6 @@ if (current_toolchain == libc_toolchain) {
     current = "$root_out_dir/libnew-libc.ifs"
     reference = "$target_gen_dir/new-libc.ifs"
     library_name = "new-libc"
-
-    ifs_args = []
-    foreach(pattern, libc_ifs_exclude) {
-      ifs_args += [ "--exclude=$pattern" ]
-    }
   }
 } else {
   # TODO(https://fxbug.dev/492249787): This is in an experimental state.

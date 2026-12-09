@@ -13,14 +13,9 @@ if (zircon_toolchain != false) {
       "__sanitizer_fast_backtrace.cc",
       "__sanitizer_fill_shadow.cc",
       "__sanitizer_shadow_bounds.cc",
-      "asan-stubs.c",
       "hooks.cc",
-      "hwasan-stubs.cc",
       "safestack.cc",
-      "ubsan-stubs.cc",
     ]
-
-    configs = [ "//build/config:Wno-missing-declarations" ]
 
     libc_deps = [
       ":backtrace",
@@ -35,15 +30,6 @@ if (zircon_toolchain != false) {
       "//zircon/system/ulib/zx",
       "//zircon/third_party/ulib/musl:musl_internal",
     ]
-
-    # There is no '#if __has_feature(coverage)', so this has to be excluded
-    # from the build entirely when not in use.  Each variant that includes
-    # some -fsanitize-coverage=... switches in its configs must use the
-    # "sancov" tag so this code can detect it.
-    if (toolchain_variant.tags + [ "sancov" ] - [ "sancov" ] !=
-        toolchain_variant.tags) {
-      libc_deps += [ ":sancov-stubs" ]
-    }
   }
 
   # ASan and HWASan instrumentation turns memcpy, memmove, and memset calls
@@ -94,16 +80,42 @@ if (zircon_toolchain != false) {
 
   # This is linked only into the legacy libc.so, which needs it because that
   # libc.so is also the dynamic linker and so must relocate itself before the
-  # sanitizer runtime DSO has been loaded.
+  # sanitizer runtime DSO has been loaded.  In sanitizer variants, this
+  # provides stub definitions for everything in the sanitizer runtime that
+  # libc's own instrumented code refers to.  The new libc doesn't need any of
+  # this, since the sanitizer runtime DSO is always loaded and relocated before
+  # any of its code runs.  Nor does the static libc.a, since the sanitizer
+  # runtime is always linked in alongside it.  See the *-stubs.* files for
+  # details.
   source_set("musl-glue") {
     visibility = [ "..:libc.so" ]
+
+    sources = [
+      "asan-stubs.c",
+      "hwasan-stubs.cc",
+      "ubsan-stubs.cc",
+    ]
+
+    deps = [
+      "//zircon/system/ulib/zircon-internal",
+      "//zircon/third_party/ulib/musl:musl_internal",
+    ]
+
+    # There is no '#if __has_feature(coverage)', so this has to be excluded
+    # from the build entirely when not in use.  Each variant that includes
+    # some -fsanitize-coverage=... switches in its configs must use the
+    # "sancov" tag so this code can detect it.
+    if (toolchain_variant.tags + [ "sancov" ] - [ "sancov" ] !=
+        toolchain_variant.tags) {
+      deps += [ ":musl-sancov-stubs" ]
+    }
 
     # In a source_set(), libs just propagate to the linking target that depends
     # on it.  This input linker script must not be used in the link of any
     # other libc (or test) target.
     if (musl_mem_aliases != []) {
-      deps = [ ":musl-mem-aliases.ld" ]
-      libs = get_target_outputs(deps[0])
+      deps += [ ":musl-mem-aliases.ld" ]
+      libs = get_target_outputs(":musl-mem-aliases.ld")
     }
   }
 
@@ -124,10 +136,10 @@ if (zircon_toolchain != false) {
 
   # This code is only needed when compiling for sancov, but the file itself
   # must be compiled without instrumentation of any kind.
-  libc_source_set("sancov-stubs") {
+  source_set("musl-sancov-stubs") {
     visibility = [ ":*" ]
     sources = [ "sancov-stubs.cc" ]
-    configs = [ "//build/config/sanitizers:no_sanitizers" ]
+    configs += [ "//build/config/sanitizers:no_sanitizers" ]
     deps = [ "//zircon/system/ulib/zircon-internal" ]
   }
 }

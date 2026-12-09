@@ -92,6 +92,15 @@ if (is_fuchsia) {
       # TODO(https://fxbug.dev/42099340): Once a cleaner solution is found, remove this.
       configs += [ "//build/config/zircon:no_fuzzer" ]
       include_dirs = [ "." ]
+
+      # Make std::__libcpp_verbose_abort an alias for __zx_panic within libc.
+      # This file is also compiled for host, where that's not wanted.  The
+      # alias is defined via inline asm inside a function, which LTO bitcode
+      # symbol tables don't see, so this file must not be compiled for LTO.
+      if (!is_gcc) {
+        defines = [ "ZX_PANIC_LIBCPP_VERBOSE_ABORT_ALIAS" ]
+        configs += [ "//build/config/lto:no-lto" ]
+      }
     }
   }
 } else if (zircon_toolchain != false) {
