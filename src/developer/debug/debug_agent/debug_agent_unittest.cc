@@ -806,8 +806,7 @@ TEST_F(DebugAgentTests, JobOnlyFilter) {
   filter.type = debug_ipc::Filter::Type::kComponentMonikerSuffix;
   filter.pattern = kComponentRootMoniker;
   filter.config.job_only = true;
-  // By specifying a strong attach, we'll claim the job's exception channel, not the debugger
-  // exception channel.
+  // Strong attaches also use the job debugger channel with exception catching enabled.
   filter.config.weak = false;
 
   debug_ipc::UpdateFilterReply reply;
@@ -1102,8 +1101,7 @@ TEST_F(DebugAgentTests, JobOnlyFilterDoesNotAttachToChildJobs) {
   filter.type = debug_ipc::Filter::Type::kComponentMonikerSuffix;
   filter.pattern = kComponentRootMoniker;
   filter.config.job_only = true;
-  // By specifying a strong attach, we'll claim the job's exception channel, not the debugger
-  // exception channel.
+  // Strong attaches also use the job debugger channel with exception catching enabled.
   filter.config.weak = false;
 
   debug_ipc::UpdateFilterReply reply;
@@ -1187,8 +1185,7 @@ TEST_F(DebugAgentTests, DoNotAttachToChildJobs) {
   filter.type = debug_ipc::Filter::Type::kComponentMonikerPrefix;
   filter.pattern = kMonikerPrefix;
   filter.config.job_only = true;
-  // By specifying a strong attach, we'll claim the job's exception channel, not the debugger
-  // exception channel.
+  // Strong attaches also use the job debugger channel with exception catching enabled.
   filter.config.weak = false;
 
   debug_ipc::UpdateFilterReply reply;
@@ -1873,6 +1870,7 @@ TEST_F(DebugAgentTests, MonitorRootJobOption) {
     ASSERT_NE(agent.root_job_, nullptr);
     EXPECT_EQ(agent.root_job_->koid(), root_koid);
     EXPECT_EQ(agent.root_job_->type(), JobExceptionChannelType::kNone);
+    EXPECT_FALSE(agent.root_job_->catches_exceptions());
   }
   {
     DebugAgentOptions options;
@@ -1884,6 +1882,7 @@ TEST_F(DebugAgentTests, MonitorRootJobOption) {
     ASSERT_NE(agent.root_job_, nullptr);
     EXPECT_EQ(agent.root_job_->koid(), root_koid);
     EXPECT_EQ(agent.root_job_->type(), JobExceptionChannelType::kDebugger);
+    EXPECT_FALSE(agent.root_job_->catches_exceptions());
   }
 }
 

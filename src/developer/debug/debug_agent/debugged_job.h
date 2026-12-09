@@ -24,6 +24,11 @@ struct DebuggedJobCreateInfo {
 
   // See documentation in AttachConfig.
   debug_ipc::AttachConfig::Priority priority = debug_ipc::AttachConfig::Priority::kStrong;
+
+  // Applies when |priority| is kWeak or kStrong (both bind JobExceptionChannelType::kDebugger).
+  // When true, architectural and policy exceptions delivered on the job debugger channel are
+  // forwarded to DebuggedJob::OnUnhandledException.
+  bool catch_exceptions = true;
 };
 
 class DebuggedJob : public JobExceptionObserver {
@@ -51,6 +56,7 @@ class DebuggedJob : public JobExceptionObserver {
   zx_koid_t koid() const { return job_handle_->GetKoid(); }
 
   JobExceptionChannelType type() const { return type_; }
+  bool catches_exceptions() const { return catch_exceptions_; }
 
  private:
   // JobExceptionObserver implementation.
@@ -62,7 +68,8 @@ class DebuggedJob : public JobExceptionObserver {
 
   std::unique_ptr<JobHandle> job_handle_ = nullptr;
 
-  JobExceptionChannelType type_;
+  JobExceptionChannelType type_ = JobExceptionChannelType::kNone;
+  bool catch_exceptions_ = false;
 
   DebugAgent* debug_agent_ = nullptr;
 

@@ -272,16 +272,30 @@ void DebuggedProcess::OnReadMemory(const debug_ipc::ReadMemoryRequest& request,
 }
 
 void DebuggedProcess::OnKill(const debug_ipc::KillRequest& request, debug_ipc::KillReply* reply) {
-  // Stop observing before killing the process to avoid getting exceptions after we stopped
-  // listening to them.
-  process_handle_->Detach();
+  // Kill the process before clearing threads or detaching so Zircon marks the process Dying and
+  // threads do not propagate released TRY_NEXT exceptions to catching parent JOB_DEBUGGER
+  // channels.
+  reply->status = process_handle_->Kill();
+
+  if (reply->status.ok()) {
+    for (const auto& [tid, thread] : threads_) {
+      if (ExceptionHandle* exception = thread->exception_handle()) {
+        // Closing a zx::exception with default TRY_NEXT can still deliver to a parent job if a
+        // kernel wait completes before observing THREAD_SIGNAL_KILL; mark held exceptions handled
+        // so the thread unwinds directly to kill without touching any job channel.
+        exception->SetResolution(ExceptionHandle::Resolution::kHandled);
+      }
+    }
+  }
 
   // Since we're being killed, we treat this process as not having any more
   // threads. This makes cleanup code more straightforward, as there are no
   // threads to resume/handle.
   threads_.clear();
 
-  reply->status = process_handle_->Kill();
+  // Detach after killing and clearing threads so the process debugger channel is not closed while
+  // unread exceptions are still live on the process.
+  process_handle_->Detach();
 }
 
 void DebuggedProcess::OnSaveMinidump(const debug_ipc::SaveMinidumpRequest& request,

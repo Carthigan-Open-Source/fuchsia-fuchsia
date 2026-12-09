@@ -123,12 +123,14 @@ type FilterOptions = table {
     1: recursive bool;
 
     /// Whether or not to attach directly to the parent job of the process
-    /// matching the filter. When true, the parent job's standard exception
-    /// channel will be bound, rather than the exception channel of the process.
+    /// matching the filter. When true, the parent job's non-exclusive debugger
+    /// exception channel (`ZX_EXCEPTION_CHANNEL_DEBUGGER`) is bound rather than
+    /// the exception channel of the process. This channel supports multiple
+    /// observers and delivers both process lifecycle events
+    /// (`ZX_EXCP_PROCESS_STARTING`, process name changes) and architectural and
+    /// policy exceptions.
     /// See https://fuchsia.dev/fuchsia-src/concepts/kernel/exceptions#exception_channel_types
-    /// for more details. Note that this is *not* the same as the "Debugger"
-    /// exception channel, which only delivers process starting "exceptions" but
-    /// not architectural exceptions.
+    /// for more details.
     2: job_only bool;
 };
 

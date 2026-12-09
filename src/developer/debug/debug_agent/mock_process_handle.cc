@@ -74,7 +74,12 @@ std::unique_ptr<SuspendHandle> MockProcessHandle::Suspend() {
   return handle;
 }
 
-debug::Status MockProcessHandle::Kill() { return kill_status_; }
+debug::Status MockProcessHandle::Kill() {
+  if (*on_kill_) {
+    (*on_kill_)();
+  }
+  return kill_status_;
+}
 
 int64_t MockProcessHandle::GetReturnCode() const { return 0; }
 

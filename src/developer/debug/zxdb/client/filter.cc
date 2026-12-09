@@ -46,11 +46,10 @@ const char* ClientSettings::Filter::kRecursiveDescription =
 const char* ClientSettings::Filter::kJobOnly = "job-only";
 const char* ClientSettings::Filter::kJobOnlyDescription =
     R"(  Whether or not this is a job-only filter. When matched, this filter
-  will only attach to the parent job of the match's (or matches') process.
-  This allows for processes to claim their own exception channels without
-  interference from the backend. Exceptions that are not handled by the
-  process's exception channel will be reported by the backend, but cannot be
-  interactively debugged.)";
+  will only attach to the parent job's debugger exception channel instead of
+  claiming the matched process's exception channel. This allows processes to
+  still claim their own exception channels while letting the backend
+  interactively debug exceptions delivered to the watched job.)";
 
 namespace {
 

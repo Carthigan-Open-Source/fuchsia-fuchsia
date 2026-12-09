@@ -26,17 +26,12 @@ TEST(DebuggedJob, ReportUnhandledException) {
   constexpr zx_koid_t kProcess2Thread1Koid = 1238;
   constexpr zx_koid_t kProcess2Thread2Koid = 1239;
 
-  MockProcess* p1 = harness.AddProcess(kProcess1Koid);
-  auto p1_handle = p1->mock_process_handle();
+  MockProcessHandle p1_handle(kProcess1Koid, "p1");
+  p1_handle.set_threads({MockThreadHandle(kProcess1Thread1Koid, "t1")});
 
-  auto p1_t1 = p1->AddThread(kProcess1Thread1Koid);
-  p1_handle.set_threads({p1_t1->mock_thread_handle()});
-
-  MockProcess* p2 = harness.AddProcess(kProcess2Koid);
-  auto p2_t1 = p2->AddThread(kProcess2Thread1Koid);
-  auto p2_t2 = p2->AddThread(kProcess2Thread2Koid);
-  auto p2_handle = p2->mock_process_handle();
-  p2_handle.set_threads({p2_t1->mock_thread_handle(), p2_t2->mock_thread_handle()});
+  MockProcessHandle p2_handle(kProcess2Koid, "p2");
+  p2_handle.set_threads(
+      {MockThreadHandle(kProcess2Thread1Koid, "t1"), MockThreadHandle(kProcess2Thread2Koid, "t2")});
 
   mock_job_handle->set_child_processes({p1_handle, p2_handle});
 
@@ -46,26 +41,36 @@ TEST(DebuggedJob, ReportUnhandledException) {
   // This tells the MockJobHandle that we are allowed to receive exception events, mimicking a real
   // system.
   create_info.priority = debug_ipc::AttachConfig::Priority::kStrong;
-  job.Init(std::move(create_info));
+  ASSERT_TRUE(job.Init(std::move(create_info)).ok());
 
   auto mock_exception = std::make_unique<MockExceptionHandle>(kProcess1Koid, kProcess1Thread1Koid);
 
   job_handle->OnException(std::move(mock_exception), MockJobExceptionInfo::kException);
 
-  ASSERT_FALSE(harness.stream_backend()->exceptions().empty());
+  ASSERT_EQ(harness.stream_backend()->process_starts().size(), 1u);
+  EXPECT_EQ(harness.stream_backend()->process_starts()[0].koid, kProcess1Koid);
+  EXPECT_EQ(harness.stream_backend()->process_starts()[0].attach_config.priority,
+            debug_ipc::AttachConfig::Priority::kMinimal);
+  EXPECT_EQ(harness.stream_backend()->process_starts()[0].attach_config.target,
+            debug_ipc::TaskType::kJob);
+
+  ASSERT_EQ(harness.stream_backend()->thread_starts().size(), 1u);
+  EXPECT_EQ(harness.stream_backend()->thread_starts()[0].record.id.thread, kProcess1Thread1Koid);
+
   ASSERT_EQ(harness.stream_backend()->exceptions().size(), 1u);
-
-  // This exception should be marked that it came from the job and there's nothing to do other than
-  // display the exception and move on.
-  EXPECT_TRUE(harness.stream_backend()->exceptions()[0].job_only);
-
-  // Other fields in the exception notification should always be empty.
+  EXPECT_FALSE(harness.stream_backend()->exceptions()[0].job_only);
   EXPECT_TRUE(harness.stream_backend()->exceptions()[0].hit_breakpoints.empty());
   EXPECT_TRUE(harness.stream_backend()->exceptions()[0].other_affected_threads.empty());
 
-  // The exception should be released after the notification is sent.
+  // The process is lazily tracked without claiming its exception channel, and the faulting thread
+  // retains the exception handle for interactive inspection or detachment.
   EXPECT_EQ(mock_exception, nullptr);
-  EXPECT_EQ(harness.debug_agent()->GetDebuggedProcess(kProcess1Koid), nullptr);
+  DebuggedProcess* tracked_process = harness.debug_agent()->GetDebuggedProcess(kProcess1Koid);
+  ASSERT_NE(tracked_process, nullptr);
+  EXPECT_FALSE(tracked_process->IsAttached());
+  DebuggedThread* faulting_thread = tracked_process->GetThread(kProcess1Thread1Koid);
+  ASSERT_NE(faulting_thread, nullptr);
+  EXPECT_TRUE(faulting_thread->in_exception());
 }
 
 class DestructorNotifierExceptionHandle : public MockExceptionHandle {
@@ -91,10 +96,12 @@ TEST(DebuggedJob, Init_AttachConfig) {
   ASSERT_TRUE(job.Init(std::move(create_info)).ok());
 
   EXPECT_EQ(job.type(), JobExceptionChannelType::kNone);
+  EXPECT_FALSE(job.catches_exceptions());
   EXPECT_EQ(handle_ptr->observer(), &job);
   EXPECT_EQ(handle_ptr->observer_type(), JobExceptionChannelType::kNone);
+  EXPECT_FALSE(handle_ptr->catch_exceptions());
 
-  // Test kWeak priority.
+  // Test kWeak priority with catch_exceptions enabled (default) and disabled.
   auto mock_job_handle_weak = std::make_unique<MockJobHandle>(kJobKoid);
   MockJobHandle* handle_weak_ptr = mock_job_handle_weak.get();
   DebuggedJob job_weak(harness.debug_agent());
@@ -102,8 +109,22 @@ TEST(DebuggedJob, Init_AttachConfig) {
   create_info_weak.priority = debug_ipc::AttachConfig::Priority::kWeak;
   ASSERT_TRUE(job_weak.Init(std::move(create_info_weak)).ok());
   EXPECT_EQ(job_weak.type(), JobExceptionChannelType::kDebugger);
+  EXPECT_TRUE(job_weak.catches_exceptions());
   EXPECT_EQ(handle_weak_ptr->observer(), &job_weak);
   EXPECT_EQ(handle_weak_ptr->observer_type(), JobExceptionChannelType::kDebugger);
+  EXPECT_TRUE(handle_weak_ptr->catch_exceptions());
+
+  auto mock_job_handle_weak_no_catch = std::make_unique<MockJobHandle>(kJobKoid);
+  MockJobHandle* handle_weak_no_catch_ptr = mock_job_handle_weak_no_catch.get();
+  DebuggedJob job_weak_no_catch(harness.debug_agent());
+  DebuggedJobCreateInfo create_info_weak_no_catch(std::move(mock_job_handle_weak_no_catch));
+  create_info_weak_no_catch.priority = debug_ipc::AttachConfig::Priority::kWeak;
+  create_info_weak_no_catch.catch_exceptions = false;
+  ASSERT_TRUE(job_weak_no_catch.Init(std::move(create_info_weak_no_catch)).ok());
+  EXPECT_EQ(job_weak_no_catch.type(), JobExceptionChannelType::kDebugger);
+  EXPECT_FALSE(job_weak_no_catch.catches_exceptions());
+  EXPECT_EQ(handle_weak_no_catch_ptr->observer_type(), JobExceptionChannelType::kDebugger);
+  EXPECT_FALSE(handle_weak_no_catch_ptr->catch_exceptions());
 
   // Test kStrong priority.
   auto mock_job_handle_strong = std::make_unique<MockJobHandle>(kJobKoid);
@@ -112,9 +133,11 @@ TEST(DebuggedJob, Init_AttachConfig) {
   DebuggedJobCreateInfo create_info_strong(std::move(mock_job_handle_strong));
   create_info_strong.priority = debug_ipc::AttachConfig::Priority::kStrong;
   ASSERT_TRUE(job_strong.Init(std::move(create_info_strong)).ok());
-  EXPECT_EQ(job_strong.type(), JobExceptionChannelType::kException);
+  EXPECT_EQ(job_strong.type(), JobExceptionChannelType::kDebugger);
+  EXPECT_TRUE(job_strong.catches_exceptions());
   EXPECT_EQ(handle_strong_ptr->observer(), &job_strong);
-  EXPECT_EQ(handle_strong_ptr->observer_type(), JobExceptionChannelType::kException);
+  EXPECT_EQ(handle_strong_ptr->observer_type(), JobExceptionChannelType::kDebugger);
+  EXPECT_TRUE(handle_strong_ptr->catch_exceptions());
 }
 
 class LifetimeCheckingProcessHandle : public MockProcessHandle {

@@ -5,8 +5,11 @@
 #include "src/developer/debug/debug_agent/debugged_job.h"
 
 #include "lib/syslog/cpp/macros.h"
+#include "src/developer/debug/debug_agent/component_manager.h"
 #include "src/developer/debug/debug_agent/debug_agent.h"
 #include "src/developer/debug/debug_agent/debugged_process.h"
+#include "src/developer/debug/debug_agent/system_interface.h"
+#include "src/developer/debug/debug_agent/time.h"
 
 namespace debug_agent {
 
@@ -26,12 +29,12 @@ debug::Status DebuggedJob::Init(DebuggedJobCreateInfo&& info) {
   switch (info.priority) {
     case debug_ipc::AttachConfig::Priority::kMinimal:
       config.exception_channel_type = JobExceptionChannelType::kNone;
+      config.catch_exceptions = false;
       break;
     case debug_ipc::AttachConfig::Priority::kWeak:
-      config.exception_channel_type = JobExceptionChannelType::kDebugger;
-      break;
     case debug_ipc::AttachConfig::Priority::kStrong:
-      config.exception_channel_type = JobExceptionChannelType::kException;
+      config.exception_channel_type = JobExceptionChannelType::kDebugger;
+      config.catch_exceptions = info.catch_exceptions;
       break;
   }
 
@@ -40,6 +43,7 @@ debug::Status DebuggedJob::Init(DebuggedJobCreateInfo&& info) {
   }
 
   type_ = config.exception_channel_type;
+  catch_exceptions_ = config.catch_exceptions;
   return debug::Status();
 }
 
@@ -63,67 +67,88 @@ void DebuggedJob::OnProcessNameChanged(std::unique_ptr<ProcessHandle> process_ha
 
 void DebuggedJob::OnUnhandledException(std::unique_ptr<ExceptionHandle> exception_handle) {
   FX_DCHECK(debug_agent_);
-  // This notification means that we were attached to a job and none of the processes within this
-  // job handled the exception. By virtue of being attached to the job only, we are not actually
-  // interactively debugging the exception, we just collect some information and report it to all
-  // clients.
-  auto process = debug_agent_->GetDebuggedProcess(exception_handle->GetPid());
+  FX_DCHECK(exception_handle);
 
-  // We are not guaranteed to be paying attention to ProcessStarting events from this job, therefore
-  // we might not have created a DebuggedProcess object. If we don't, make one now. It's also
-  // entirely possible for something else in the system to have issued a zx_task_kill on this
-  // process, so there is no guarantee that we can get a handle to the process object.
+  const zx_koid_t pid = exception_handle->GetPid();
+  if (pid != ZX_KOID_INVALID && pid == debug_agent_->system_interface().GetCurrentProcessKoid()) {
+    // Never catch debug_agent's own exceptions on a job channel; leave them at TRY_NEXT so
+    // external crash handlers can observe them without deadlocking debug_agent.
+    return;
+  }
+
+  // Processes already attached via their own exception channel handle exceptions directly; skip
+  // duplicate delivery on the job channel.
+  DebuggedProcess* process = debug_agent_->GetDebuggedProcess(pid);
+  if (process && process->IsAttached()) {
+    return;
+  }
+
+  std::unique_ptr<ProcessHandle> process_handle;
   if (!process) {
-    auto process_handle = job_handle_->FindProcess(exception_handle->GetPid());
-    if (process_handle) {
-      debug::Status status = debug_agent_->TrackProcess(std::move(process_handle), &process);
-      if (status.has_error() || !process) {
-        LOGS(Warn) << "Failed to attach on-demand to process pid " << exception_handle->GetPid()
-                   << ": " << status.message();
-        return;
-      }
-    } else {
-      LOGS(Warn) << "Got exception for unknown process pid: " << exception_handle->GetPid();
+    process_handle = exception_handle->GetProcessHandle();
+    if (!process_handle) {
+      process_handle = job_handle_->FindProcess(pid);
+    }
+    if (!process_handle) {
+      LOGS(Warn) << "Got exception for unknown process pid: " << pid;
       return;
     }
   }
 
-  // Make sure the DebuggedProcess knows about all of the threads. This can be the case if we have
-  // already created a DebuggedProcess but not claimed its exception channel at all. This method is
-  // idempotent, it does not remove any threads, any currently pending thread starting events will
-  // be instantly acknowledged. See DebuggedProcess::OnThreadStarting.
-  process->PopulateCurrentThreads();
+  const zx_koid_t process_job_koid =
+      process ? process->process_handle().GetJobKoid() : process_handle->GetJobKoid();
 
-  auto thread = process->GetThread(exception_handle->GetTid());
-
-  // Similarly to the above with processes, the thread might already have been destroyed by the
-  // kernel before we can do anything with it. We cannot assert the validity of the thread.
-  if (!thread) {
-    debug_ipc::ThreadRecord::State thread_state = debug_ipc::ThreadRecord::State::kLast;
-    auto thread_handle = exception_handle->GetThreadHandle();
-    if (thread_handle) {
-      thread_state = thread_handle->GetState().state;
-    }
-    LOGS(Warn) << "Got exception for unknown thread tid: " << exception_handle->GetTid()
-               << "(state = " << debug_ipc::ThreadRecord::StateToString(thread_state) << ")";
+  // Yield to any attached descendant job that already catches exceptions so neither the root job
+  // nor an ancestor job reports or holds an exception owned by a narrower job attachment.
+  if (debug_agent_->IsAttachedToDescendantJobOf(koid(), process_job_koid)) {
     return;
   }
 
-  debug_ipc::NotifyException notify;
-  notify.thread = thread->GetThreadRecord(debug_ipc::ThreadRecord::StackAmount::kFull);
-  notify.type = exception_handle->GetType(thread->thread_handle());
-  notify.exception = exception_handle->GetRecord();
-  notify.timestamp = GetNowTimestamp();
-  // Make sure to tell the client that we aren't actually holding onto the exception after the
-  // notification has been sent.
-  notify.job_only = true;
+  // Let exceptions released with TRY_NEXT by DebugAgent::OnDetach or failed OnKill pass through
+  // untouched instead of re-tracking the detached process.
+  if (debug_agent_->IsDetachedPendingException(exception_handle->GetKoid())) {
+    return;
+  }
 
-  debug_agent_->SendNotification(notify);
+  FX_DCHECK(type_ == JobExceptionChannelType::kDebugger);
+  const bool supports_second_chance = process_job_koid == koid();
 
-  // Stop watching this particular process, but keep the job. The job is what the user is attached
-  // to and could have other processes running.
-  debug_agent_->RemoveDebuggedProcess(process->koid());
-  exception_handle.reset();
+  // In headless mode without a debug_ipc client, defer first-chance exceptions on direct-parent
+  // debugger watches so in-process exception handlers run before DebugAgent reports a fatal crash.
+  if (supports_second_chance && !debug_agent_->is_connected()) {
+    if (auto strategy = exception_handle->GetStrategy();
+        strategy.is_ok() && strategy.value() == debug_ipc::ExceptionStrategy::kFirstChance) {
+      auto status = exception_handle->SetStrategy(debug_ipc::ExceptionStrategy::kSecondChance);
+      if (status.ok()) {
+        return;
+      }
+      LOGS(Warn) << "Failed to defer exception to second chance: " << status.message();
+    }
+  }
+
+  if (!process) {
+    debug_ipc::NotifyProcessStarting notify;
+    notify.type = debug_ipc::NotifyProcessStarting::Type::kAttach;
+    notify.koid = process_handle->GetKoid();
+    notify.name = process_handle->GetName();
+    notify.timestamp = GetNowTimestamp();
+    notify.components =
+        debug_agent_->system_interface().GetComponentManager().FindComponentInfo(*process_handle);
+    notify.attach_config = {
+        .priority = debug_ipc::AttachConfig::Priority::kMinimal,
+        .target = debug_ipc::TaskType::kJob,
+    };
+    notify.shared_address_space = process_handle->GetSharedAddressSpace();
+
+    if (debug::Status status = debug_agent_->TrackProcess(std::move(process_handle), &process);
+        status.has_error() || !process) {
+      LOGS(Warn) << "Failed to attach on-demand to process pid " << pid << ": " << status.message();
+      return;
+    }
+    debug_agent_->SendNotification(notify);
+  }
+
+  process->OnException(std::move(exception_handle), supports_second_chance);
 }
 
 }  // namespace debug_agent

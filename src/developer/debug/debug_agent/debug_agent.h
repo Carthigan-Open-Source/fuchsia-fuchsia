@@ -7,9 +7,13 @@
 
 #include <zircon/types.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <set>
+#include <utility>
+#include <vector>
 
 #include "gtest/gtest_prod.h"
 #include "src/developer/debug/debug_agent/breakpoint.h"
@@ -26,6 +30,7 @@
 #include "src/developer/debug/ipc/records.h"
 #include "src/developer/debug/shared/logging/logging.h"
 #include "src/developer/debug/shared/stream_buffer.h"
+#include "src/lib/containers/cpp/circular_deque.h"
 #include "src/lib/fxl/macros.h"
 #include "src/lib/fxl/memory/weak_ptr.h"
 #include "src/lib/fxl/observer_list.h"
@@ -91,6 +96,19 @@ class DebugAgent : public RemoteAPI,  // NOLINT(misc-multiple-inheritance)
   DebuggedJob* GetDebuggedJob(zx_koid_t koid);
   DebuggedProcess* GetDebuggedProcess(zx_koid_t koid);
   DebuggedThread* GetDebuggedThread(const debug_ipc::ProcessThreadId& id);
+
+  // Returns true if an attached job in |jobs_| that catches exceptions covers any job from
+  // |process_job_koid| up to, but not including, |ancestor_job_koid| (pass ZX_KOID_INVALID to
+  // walk up to and including the root job).
+  bool IsAttachedToDescendantJobOf(zx_koid_t ancestor_job_koid, zx_koid_t process_job_koid);
+
+  // Maximum number of detached non-debugger-owned exception KOIDs retained to suppress
+  // re-delivery across catching parent/ancestor JOB_DEBUGGER channels.
+  static constexpr size_t kMaxDetachedPendingExceptions = 256;
+
+  // Returns true if |exception_koid| was recently detached with TRY_NEXT and should pass
+  // through catching JOB_DEBUGGER channels untouched.
+  bool IsDetachedPendingException(zx_koid_t exception_koid) const;
 
   // Returns the exception handling strategy for a given type.
   debug_ipc::ExceptionStrategy GetExceptionStrategy(debug_ipc::ExceptionType type);
@@ -170,11 +188,12 @@ class DebugAgent : public RemoteAPI,  // NOLINT(misc-multiple-inheritance)
                                    DebuggedProcess** new_process);
   debug::Status AddDebuggedJob(DebuggedJobCreateInfo&& create_info, DebuggedJob** added);
 
-  // Returns true if we're attached to the standard exception channel of |parent| or any ancestor of
-  // |parent| under the root job. The variant that takes a ProcessHandle will start with the
-  // process's parent.
+  // Returns true if an attached job in |jobs_| that catches exceptions covers |parent| or any
+  // ancestor of |parent| (including an explicitly attached root job in |jobs_|).
   bool IsAttachedToParentOrAncestorOf(zx_koid_t parent);
+  // Helper overload starting from the process's parent job koid.
   bool IsAttachedToParentOrAncestorOf(const ProcessHandle* process);
+  void RecordDetachedPendingException(zx_koid_t exception_koid);
 
   // Given a |filter| from |filters_|, creates and matches new component moniker prefix filters
   // based on the recursive setting of |filter| and the given |component_info|. If |filter| is not
@@ -271,6 +290,11 @@ class DebugAgent : public RemoteAPI,  // NOLINT(misc-multiple-inheritance)
   //                process handles now have destroy rights, killing them will work, thus skipping
   //                this dance.
   std::set<zx_koid_t> killed_limbo_procs_;
+
+  // Bounded ring of exception KOIDs for threads stopped in non-debugger-owned exceptions when
+  // detached via OnDetach or after a failed OnKill (such as a limbo kill) so parent or ancestor
+  // JOB_DEBUGGER channels let only those exact TRY_NEXT exceptions pass through.
+  containers::circular_deque<zx_koid_t> detached_pending_exceptions_;
 
   std::map<uint32_t, Breakpoint> breakpoints_;
 

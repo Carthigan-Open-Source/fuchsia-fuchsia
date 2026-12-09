@@ -141,6 +141,9 @@ class DebuggedThread {
   void WillDeleteProcessBreakpoint(ProcessBreakpoint* bp);
 
   bool in_exception() const { return exception_.has_value(); }
+  bool has_non_debugger_owned_exception() const {
+    return exception_.has_value() && !exception_->is_debugger_owned;
+  }
 
   bool stepping_over_breakpoint() const { return stepping_over_breakpoint_; }
   void set_stepping_over_breakpoint(bool so) { stepping_over_breakpoint_ = so; }

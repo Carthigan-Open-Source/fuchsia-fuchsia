@@ -77,6 +77,19 @@ bool FilterDoesNotAppearIn(const Filter& needle, const std::vector<Filter>& hays
   });
 }
 
+std::vector<zx_koid_t> CollectDetachedPendingExceptions(const DebuggedProcess& process) {
+  std::vector<zx_koid_t> pending;
+  for (const DebuggedThread* thread : process.GetThreads()) {
+    if (thread->has_non_debugger_owned_exception()) {
+      if (const zx_koid_t exception_koid = thread->exception_handle()->GetKoid();
+          exception_koid != ZX_KOID_INVALID) {
+        pending.push_back(exception_koid);
+      }
+    }
+  }
+  return pending;
+}
+
 }  // namespace
 
 DebugAgent::DebugAgent(std::unique_ptr<SystemInterface> system_interface, DebugAgentOptions options)
@@ -166,6 +179,7 @@ void DebugAgent::ClearState() {
   breakpoints_.clear();
   // Detach us from all processes.
   procs_.clear();
+  detached_pending_exceptions_.clear();
 }
 
 void DebugAgent::RemoveDebuggedProcess(zx_koid_t process_koid) {
@@ -314,13 +328,19 @@ void DebugAgent::OnKill(const debug_ipc::KillRequest& request, debug_ipc::KillRe
     return;
   }
 
+  const std::vector<zx_koid_t> pending = CollectDetachedPendingExceptions(*debug_process);
   debug_process->OnKill(request, reply);
 
-  // Check if this was a limbo "kill". If so, mark this process to be removed from limbo when it
-  // re-enters it and tell the client that we successfully killed it.
-  if (reply->status.has_error() && debug_process->from_limbo()) {
-    killed_limbo_procs_.insert(debug_process->koid());
-    reply->status = debug::Status();
+  if (reply->status.has_error()) {
+    for (const zx_koid_t exception_koid : pending) {
+      RecordDetachedPendingException(exception_koid);
+    }
+    // Check if this was a limbo "kill". If so, mark this process to be removed from limbo when it
+    // re-enters it and tell the client that we successfully killed it.
+    if (debug_process->from_limbo()) {
+      killed_limbo_procs_.insert(debug_process->koid());
+      reply->status = debug::Status();
+    }
   }
 
   RemoveDebuggedProcess(request.process_koid);
@@ -338,6 +358,9 @@ void DebugAgent::OnDetach(const debug_ipc::DetachRequest& request, debug_ipc::De
 
   auto debug_process = GetDebuggedProcess(request.koid);
   if (debug_process) {
+    for (const zx_koid_t exception_koid : CollectDetachedPendingExceptions(*debug_process)) {
+      RecordDetachedPendingException(exception_koid);
+    }
     RemoveDebuggedProcess(request.koid);
     reply->status = debug::Status();
     return;
@@ -729,12 +752,34 @@ std::vector<debug_ipc::ProcessThreadId> DebugAgent::ClientSuspendAll(zx_koid_t e
 }
 
 bool DebugAgent::IsAttachedToParentOrAncestorOf(zx_koid_t parent) {
-  FX_DCHECK(root_job_);
-  zx_koid_t root_koid = root_job_->koid();
-  while (parent != ZX_KOID_INVALID && parent != root_koid) {
-    auto debugged_job = GetDebuggedJob(parent);
-    if (debugged_job && debugged_job->type() == JobExceptionChannelType::kException) {
-      // We are already attached to a parent job between the process and the root job.
+  return IsAttachedToDescendantJobOf(ZX_KOID_INVALID, parent);
+}
+
+bool DebugAgent::IsDetachedPendingException(zx_koid_t exception_koid) const {
+  if (exception_koid == ZX_KOID_INVALID) {
+    return false;
+  }
+  return std::ranges::contains(detached_pending_exceptions_, exception_koid);
+}
+
+void DebugAgent::RecordDetachedPendingException(zx_koid_t exception_koid) {
+  if (exception_koid == ZX_KOID_INVALID || IsDetachedPendingException(exception_koid)) {
+    return;
+  }
+  if (detached_pending_exceptions_.size() >= kMaxDetachedPendingExceptions) {
+    detached_pending_exceptions_.pop_front();
+  }
+  detached_pending_exceptions_.push_back(exception_koid);
+}
+
+bool DebugAgent::IsAttachedToDescendantJobOf(zx_koid_t ancestor_job_koid,
+                                             zx_koid_t process_job_koid) {
+  zx_koid_t current = process_job_koid;
+  while (current != ZX_KOID_INVALID && current != ancestor_job_koid) {
+    auto debugged_job = GetDebuggedJob(current);
+    if (debugged_job && debugged_job->catches_exceptions()) {
+      // An attached child job between the process and |ancestor_job_koid| already catches
+      // exceptions.
       return true;
     }
 
@@ -742,7 +787,7 @@ bool DebugAgent::IsAttachedToParentOrAncestorOf(zx_koid_t parent) {
     // gone already, resulting in this being ZX_KOID_INVALID.
     //
     // TODO(https://fxbug.dev/377671670): Write better tests for this.
-    parent = system_interface().GetParentJobKoid(parent);
+    current = system_interface().GetParentJobKoid(current);
   }
 
   return false;
@@ -1048,6 +1093,7 @@ void DebugAgent::FinalizeProcessAttach(DebuggedProcess* process,
 debug::Status DebugAgent::AttachToRootJob() {
   DebuggedJobCreateInfo info(system_interface().GetRootJob());
   FX_DCHECK(info.handle);
+  info.catch_exceptions = false;
   if (options_.monitor_root_job) {
     // Only ever attach to the root job's debugger channel.
     info.priority = debug_ipc::AttachConfig::Priority::kWeak;
@@ -1214,11 +1260,10 @@ void DebugAgent::OnProcessChanged(ProcessChangedHow how,
       return;
     }
 
-    // There's nothing to stop a user from installing a filter that matches a child component with
-    // its own unique job_id and then another filter that matches a parent, so this won't completely
-    // stop you from attaching to multiple jobs in the job tree. If this happens, releasing an
-    // exception reported from the child job job will result in us catching it again at the next job
-    // in the tree we're attached to, which could be confusing.
+    // Separate filters can still match a child job first and an ancestor job later, resulting in
+    // multiple attached jobs along one branch. When that happens, DebuggedJob::OnUnhandledException
+    // yields via IsAttachedToDescendantJobOf so exceptions released from the child job are not
+    // caught again by the ancestor job.
     if (!IsAttachedToParentOrAncestorOf(process_handle.get())) {
       auto status = AttachToExistingJob(process_handle->GetJobKoid(), attach_config, nullptr);
       if (status.has_error()) {

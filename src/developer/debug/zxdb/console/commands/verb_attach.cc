@@ -122,14 +122,20 @@ Attaching to all processes within a realm
 Attaching to the root job of a realm
 
   Using any of the above component filters, use the --job-only option to attach
-  to the root job of that component. No processes will be attached unless
-  explicitly requested. This can be useful when DebugAgent should only monitor
-  and report exceptions from any and all child processes, but no interactive
-  debugging is needed. Since all sub-realms of this realm will report exceptions
-  through this job, we never need to attach to any child jobs. This can be used
-  in conjunction with --recursive to have process objects prepared and ready for
-  interactive debugging without ever reporting exceptions unless they reach the
-  given realm's root job.
+  to the root job of that component via its non-exclusive debugger exception
+  channel without claiming individual processes' exception channels. Processes
+  can still bind their own exception channels, and exceptions reaching the
+  watched job can be interactively debugged (with first-chance handling on
+  direct-child processes when a client is connected, and configurable
+  second-chance forwarding to in-process handlers). Since all sub-realms of this
+  realm also deliver exceptions through this job, attaching to child jobs is not
+  required. This can be used in conjunction with --recursive to prepare process
+  objects for interactive debugging while monitoring the realm through a single
+  job attachment. Processes in child jobs caught via an ancestor --job-only
+  watch remain minimally tracked; run "attach <pid>" (or "attach --weak <pid>")
+  to upgrade the process in place for PROCESS_DEBUGGER precedence, such as
+  single-stepping or intercepting software breakpoints ahead of in-process
+  exception handlers, without detaching or releasing an active exception.
 
 Attaching to processes by a process name
 

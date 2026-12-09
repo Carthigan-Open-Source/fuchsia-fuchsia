@@ -424,6 +424,8 @@ test("unit_tests") {
       "elf_utils_unittest.cc",
       "filter_unittest.cc",
       "hardware_breakpoint_unittest.cc",
+      "job_debugger_exception_test_helpers.h",
+      "job_debugger_exception_unittest.cc",
       "minidump_iterator_unittest.cc",
       "process_info_iterator_unittest.cc",
       "software_breakpoint_unittest.cc",
