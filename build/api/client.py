@@ -770,7 +770,7 @@ def _load_json_list(file_path: Path) -> list[dict[str, T.Any]]:
 
 def _normalize_label(label: str) -> str:
     """Normalize a GN or Bazel label for comparison (strip @, toolchain, qualify)."""
-    from gn_labels import qualify_gn_target_name
+    from build.api.gn_labels import qualify_gn_target_name
 
     target = label.split("(", 1)[0].removeprefix("@")
     return qualify_gn_target_name(target) if target.startswith("//") else target

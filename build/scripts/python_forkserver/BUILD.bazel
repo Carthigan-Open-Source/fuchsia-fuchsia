@@ -85,6 +85,8 @@ py_library(
         "test_data/fake_wrapper.py",
         "test_data/remote_action.py",
     ],
+    # fake_wrapper.py imports its fake sibling remote_action.py by bare name.
+    imports = ["test_data"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
 )
 

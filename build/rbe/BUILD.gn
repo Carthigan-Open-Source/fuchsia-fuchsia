@@ -101,6 +101,7 @@ if (is_host) {
 if (is_host) {
   python_library("output_leak_scanner") {
     sources = [ "output_leak_scanner.py" ]
+    imports = [ "." ]
     deps = [
       ":cl_utils",
       ":fuchsia",
@@ -187,6 +188,7 @@ if (is_host) {
 if (is_host) {
   python_library("remote_action") {
     sources = [ "remote_action.py" ]
+    imports = [ "." ]
     deps = [
       ":casfs",
       ":cl_utils",
@@ -206,6 +208,7 @@ if (is_host) {
 if (is_host) {
   python_library("dlwrap") {
     sources = [ "dlwrap.py" ]
+    imports = [ "." ]
     deps = [
       ":cl_utils",
       ":fuchsia",

@@ -1077,7 +1077,10 @@ class Ext4DownloadStubInfo(DownloadStubInfo):
 
             temp_dl.rename(dest_abs)
 
-        return status
+        # TODO(https://fxbug.dev/584035303): Remove once this file migrates to
+        # `from build.rbe import ...`: `cl_utils` and `build.rbe.cl_utils` are
+        # the same module under two names, so their types don't match.
+        return status  # pyrefly: ignore[bad-return]
 
 
 class CasfsDownloadStubInfo(DownloadStubInfo):
