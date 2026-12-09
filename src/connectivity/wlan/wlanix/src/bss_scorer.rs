@@ -2,17 +2,17 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+use fidl_fuchsia_wlan_sme as fidl_sme;
+use fuchsia_async as fasync;
 use fuchsia_sync::Mutex;
 use ieee80211::Bssid;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use wlan_common::bss::BssDescription;
-use {fidl_fuchsia_wlan_sme as fidl_sme, fuchsia_async as fasync};
 
 /// Only connect failures that were RECENT_CONNECT_FAILURE_WINDOW from now would
 /// contribute to score penalty.
-const RECENT_CONNECT_FAILURE_WINDOW: zx::MonotonicDuration =
-    zx::MonotonicDuration::from_seconds(60 * 5);
+const RECENT_CONNECT_FAILURE_WINDOW: zx::BootDuration = zx::BootDuration::from_minutes(5);
 
 /// The amount to decrease the score by for each failed connection attempt.
 const SCORE_PENALTY_FOR_RECENT_CONNECT_FAILURE: i16 = 5;
@@ -25,7 +25,7 @@ const SCORE_PENALTY_FOR_RECENT_CREDENTIAL_REJECTED: i16 = 30;
 
 #[derive(Debug)]
 struct RecentConnectFailure {
-    timestamp: fasync::MonotonicInstant,
+    timestamp: fasync::BootInstant,
     is_credential_rejected: bool,
 }
 
@@ -62,7 +62,7 @@ impl BssScorerInner {
         bssid: Bssid,
         connect_result: &fidl_sme::ConnectResult,
     ) {
-        let now = fasync::MonotonicInstant::now();
+        let now = fasync::BootInstant::now();
         let failure = RecentConnectFailure {
             timestamp: now,
             is_credential_rejected: connect_result.is_credential_rejected,
@@ -78,7 +78,7 @@ impl BssScorerInner {
     fn compute_connect_failure_penalty(&mut self, bssid: Bssid) -> i16 {
         let mut penalty: i16 = 0;
         if let Some(recent_connect_failures) = self.recent_connect_failures.get_mut(&bssid) {
-            let now = fasync::MonotonicInstant::now();
+            let now = fasync::BootInstant::now();
             // Remove connect failures that are no longer recent
             while let Some(failure) = recent_connect_failures.front() {
                 if failure.timestamp >= now - RECENT_CONNECT_FAILURE_WINDOW {
@@ -132,14 +132,14 @@ mod tests {
         fake_bss_description!(Open, bssid: BSSID, rssi_dbm: rssi_dbm)
     }
 
-    #[test]
+    #[fuchsia::test]
     fn test_score_without_penalty() {
         let (_exec, bss_scorer) = setup_test();
         let score = bss_scorer.score_bss(&fake_bss(-50));
         assert_eq!(score, -50);
     }
 
-    #[test]
+    #[fuchsia::test]
     fn test_score_with_one_connect_failure() {
         let (_exec, bss_scorer) = setup_test();
         bss_scorer.report_connect_failure(Bssid::from(BSSID), &connect_failure());
@@ -147,7 +147,7 @@ mod tests {
         assert_eq!(score, -55);
     }
 
-    #[test]
+    #[fuchsia::test]
     fn test_score_with_one_recent_credential_rejected_connect_failure() {
         let (_exec, bss_scorer) = setup_test();
         bss_scorer.report_connect_failure(
@@ -158,7 +158,7 @@ mod tests {
         assert_eq!(score, -80);
     }
 
-    #[test]
+    #[fuchsia::test]
     fn test_score_with_excessive_connect_failures() {
         let (_exec, bss_scorer) = setup_test();
         for _i in 0..8 {
@@ -168,7 +168,7 @@ mod tests {
         assert_eq!(score, -105);
     }
 
-    #[test]
+    #[fuchsia::test]
     fn test_connect_failure_eviction() {
         let (exec, bss_scorer) = setup_test();
         // Two connect failures at the 0th second mark.
@@ -188,7 +188,24 @@ mod tests {
         assert_eq!(bss_scorer.score_bss(&fake_bss(-50)), -55);
     }
 
-    #[test]
+    #[fuchsia::test]
+    fn test_connect_failure_eviction_across_suspend() {
+        let (exec, bss_scorer) = setup_test();
+        bss_scorer.report_connect_failure(Bssid::from(BSSID), &connect_failure());
+
+        // Simulate suspend advancing only the boot clock up to the window boundary.
+        exec.set_fake_boot_to_mono_offset(RECENT_CONNECT_FAILURE_WINDOW);
+        assert_eq!(bss_scorer.score_bss(&fake_bss(-50)), -55);
+
+        // One second past the window on the boot clock, the failure is evicted even though
+        // monotonic time has not advanced.
+        exec.set_fake_boot_to_mono_offset(
+            RECENT_CONNECT_FAILURE_WINDOW + zx::BootDuration::from_seconds(1),
+        );
+        assert_eq!(bss_scorer.score_bss(&fake_bss(-50)), -50);
+    }
+
+    #[fuchsia::test]
     fn test_connect_failure_penalty_overflow() {
         let (_exec, bss_scorer) = setup_test();
         for _i in 0..1100 {
