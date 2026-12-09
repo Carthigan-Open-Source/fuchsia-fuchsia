@@ -6997,6 +6997,14 @@ impl MemoryManager {
         let invalidations = self.cached_stats_invalidations.load(Ordering::Relaxed);
         std::mem::drop(state);
 
+        // `mm_mappings` is known before the walk, so recording it shows how well it predicts the
+        // number of Zircon mappings that the walk returns.
+        fuchsia_trace::instant!(
+            CATEGORY_STARNIX_MM,
+            "MemoryManager::get_stats::mm_mappings",
+            fuchsia_trace::Scope::Thread,
+            "count" => mm_mappings.len() as u64
+        );
         self.with_zx_mappings(current_task, |zx_mappings| {
             let mut mappings_iter = mm_mappings.iter().peekable();
             for zx_mapping in zx_mappings {

@@ -5,9 +5,11 @@
 use crate::task::CurrentTask;
 use memory_pinning::ShadowProcess;
 use page_buf::PageBuf;
+use starnix_logging::CATEGORY_STARNIX_MM;
 use starnix_sync::{LockDepMutex, MapInfoCacheBufLock};
 use starnix_uapi::errors::Errno;
 use starnix_uapi::from_status_like_fdio;
+use std::mem::MaybeUninit;
 use std::sync::Arc;
 
 /// A singleton cache that can be used to share pinned pages across all map info queries. These
@@ -31,6 +33,8 @@ use std::sync::Arc;
 // mapping count that `MemoryManager` has before the walk.
 pub struct MapInfoCache {
     state: LockDepMutex<MapInfoCacheState, MapInfoCacheBufLock>,
+    /// Number of entries that the pinned `buf` holds.
+    pinned_len: usize,
 }
 
 struct MapInfoCacheState {
@@ -51,6 +55,33 @@ struct MapInfoCacheState {
     /// into it outside the mutex, avoiding repeated multi-walk heap allocations on large VMARs. A
     /// concurrent caller that finds `overflow_buf` taken (zero capacity) falls back to `buf`.
     overflow_buf: Vec<zx::MapInfo>,
+    /// Capacity of the most recently kept `overflow_buf`, including while a caller has taken it.
+    kept_capacity: usize,
+}
+
+/// Which buffer a `with_map_infos` call ended up walking into, for tracing.
+#[derive(Clone, Copy)]
+enum CallPath {
+    /// The VMAR fit in the pinned `buf`.
+    Pinned,
+    /// The VMAR fit in the pinned `buf`, which was used because another caller held
+    /// `overflow_buf`.
+    PinnedBusy,
+    /// The VMAR did not fit in the pinned `buf` and was walked again into a heap buffer.
+    PinnedOverflow,
+    /// The call took `overflow_buf`.
+    OverflowBuf,
+}
+
+impl CallPath {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Pinned => "pinned",
+            Self::PinnedBusy => "pinned_busy",
+            Self::PinnedOverflow => "pinned_overflow",
+            Self::OverflowBuf => "overflow_buf",
+        }
+    }
 }
 
 const ZIRCON_NAME: zx::Name = zx::Name::new_lossy("starnix_zx_map_info_cache");
@@ -87,11 +118,48 @@ impl MapInfoCache {
         let buf = PageBuf::new_with_extra_vmar(num_cache_elements, shadow_process.vmar())
             .map_err(|e| from_status_like_fdio!(e))?;
         buf.set_name(&ZIRCON_NAME);
+        let pinned_len = buf.len();
 
         Ok(Self {
-            state: MapInfoCacheState { buf, scratch_pool: Vec::new(), overflow_buf: Vec::new() }
-                .into(),
+            state: MapInfoCacheState {
+                buf,
+                scratch_pool: Vec::new(),
+                overflow_buf: Vec::new(),
+                kept_capacity: 0,
+            }
+            .into(),
+            pinned_len,
         })
+    }
+
+    /// Queries `vmar` into `buf`, tracing the query as a slice that covers only the syscall.
+    fn walk<'a>(
+        &self,
+        vmar: &zx::Vmar,
+        buf: &'a mut [MaybeUninit<zx::MapInfo>],
+        buf_kind: &'static str,
+    ) -> Result<(&'a mut [zx::MapInfo], &'a mut [MaybeUninit<zx::MapInfo>], usize), zx::Status>
+    {
+        fuchsia_trace::duration!(
+            CATEGORY_STARNIX_MM,
+            "MapInfoCache::walk",
+            "buf" => buf_kind,
+            "capacity" => buf.len() as u64
+        );
+        vmar.maps(buf)
+    }
+
+    /// Records the outcome of a `with_map_infos` call that walked `mappings` entries.
+    fn record_result(&self, path: CallPath, mappings: usize, walks: u64) {
+        fuchsia_trace::instant!(
+            CATEGORY_STARNIX_MM,
+            "MapInfoCache::result",
+            fuchsia_trace::Scope::Thread,
+            "path" => path.as_str(),
+            "mappings" => mappings as u64,
+            "walks" => walks,
+            "pinned_capacity" => self.pinned_len as u64
+        );
     }
 
     pub fn with_map_infos<R>(
@@ -99,15 +167,23 @@ impl MapInfoCache {
         vmar: &zx::Vmar,
         op: impl FnOnce(Result<&[zx::MapInfo], zx::Status>) -> R,
     ) -> R {
+        fuchsia_trace::duration!(CATEGORY_STARNIX_MM, "MapInfoCache::with_map_infos");
         let mut state = self.state.lock();
         if state.overflow_buf.capacity() > 0 {
             let overflow_buf = std::mem::take(&mut state.overflow_buf);
             drop(state);
-            return self.with_overflow_buf(vmar, overflow_buf, op);
+            return self.with_overflow_buf(vmar, overflow_buf, CallPath::OverflowBuf, 0, op);
         }
+        // A kept `overflow_buf` only has no capacity while another caller has taken it.
+        let busy = state.kept_capacity > 0;
         let mut scratch = state.scratch_pool.pop().unwrap_or_default();
-        let avail = match vmar.maps(state.buf.as_mut()) {
+        let avail = match self.walk(vmar, state.buf.as_mut(), "pinned") {
             Ok((maps, _, avail)) if maps.len() == avail => {
+                self.record_result(
+                    if busy { CallPath::PinnedBusy } else { CallPath::Pinned },
+                    avail,
+                    1,
+                );
                 scratch.clear();
                 scratch.extend_from_slice(maps);
                 drop(state);
@@ -137,20 +213,28 @@ impl MapInfoCache {
         // No need to hold this lock while we're using the heap instead.
         drop(state);
 
-        self.with_overflow_buf(vmar, self.grow_overflow_buf(Vec::new(), avail), op)
+        let buf = self.grow_overflow_buf(Vec::new(), avail);
+        self.with_overflow_buf(vmar, buf, CallPath::PinnedOverflow, 1, op)
     }
 
     /// Walks `vmar` into the spare capacity of `buf`, growing `buf` until it holds every mapping,
     /// and calls `op` on the result. Afterwards the buffer is offered to `keep_overflow_buf`.
+    /// `path` and `walks` (the number of walks already made) describe the call for tracing.
     fn with_overflow_buf<R>(
         &self,
         vmar: &zx::Vmar,
         mut buf: Vec<zx::MapInfo>,
+        path: CallPath,
+        mut walks: u64,
         op: impl FnOnce(Result<&[zx::MapInfo], zx::Status>) -> R,
     ) -> R {
         let res = loop {
-            match vmar.maps(buf.spare_capacity_mut()) {
-                Ok((maps, _, avail)) if maps.len() == avail => break op(Ok(maps)),
+            walks += 1;
+            match self.walk(vmar, buf.spare_capacity_mut(), "heap") {
+                Ok((maps, _, avail)) if maps.len() == avail => {
+                    self.record_result(path, avail, walks);
+                    break op(Ok(maps));
+                }
                 // The VMAR has more mappings than `buf` holds. Retry with a larger buffer.
                 Ok((_, _, avail)) => buf = self.grow_overflow_buf(buf, avail),
                 Err(e) => break op(Err(e)),
@@ -189,6 +273,18 @@ impl MapInfoCache {
             let mut state = self.state.lock();
             if buf.capacity() > state.overflow_buf.capacity() {
                 std::mem::swap(&mut state.overflow_buf, &mut buf);
+                let kept_capacity = state.overflow_buf.capacity();
+                // Emit the counter under the mutex so that samples from concurrent callers are
+                // recorded in the order the kept capacity changed.
+                if std::mem::replace(&mut state.kept_capacity, kept_capacity) != kept_capacity {
+                    fuchsia_trace::counter!(
+                        CATEGORY_STARNIX_MM,
+                        "MapInfoCache",
+                        0,
+                        "kept_capacity_bytes"
+                            => (kept_capacity * std::mem::size_of::<zx::MapInfo>()) as u64
+                    );
+                }
             }
         }
         // Whichever buffer is not kept is freed here, after the mutex is released.
