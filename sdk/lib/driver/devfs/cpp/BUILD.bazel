@@ -47,6 +47,7 @@ idk_cc_source_library(
         "//src/graphics:__subpackages__",
         "//src/media:__subpackages__",
         "//src/power:__subpackages__",
+        "//src/ui:__subpackages__",
         "//vendor/google:__subpackages__",
     ],
     deps = ["//sdk/fidl/fuchsia.device.fs:fuchsia.device.fs_cpp"],
