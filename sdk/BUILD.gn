@@ -340,6 +340,10 @@ bazel_test_suite("bazel_tests") {
     # Needs builders that resolve fdio-spawn-tests by its absolute URL. Only
     # the CTF builders do, and they run the GN copy.
     "//sdk/ctf/tests/pkg/fdio:fdio-spawn-tests-package_test",
+
+    # Packaged into bringup bootfs via GN //src/bringup/tests:bootfs-tests,
+    # not core/minimal images.
+    "//sdk/lib/zircon-assert/test:zircon-assert-bootfs-test",
   ]
 }
 

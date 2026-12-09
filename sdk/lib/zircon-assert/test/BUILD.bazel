@@ -5,6 +5,7 @@
 load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
 load("//build/bazel/rules/host_tests:host_test.bzl", "host_test")
+load("//build/bazel/rules/testing:fx_bootfs_test.bzl", "fx_bootfs_test")
 load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
 
 package(default_applicable_licenses = ["//:license"])
@@ -32,4 +33,10 @@ host_test(
     name = "zircon-assert-unittests_host_test",
     binary = ":zircon-assert-unittests",
     target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+fx_bootfs_test(
+    name = "zircon-assert-bootfs-test",
+    binary = ":zircon-assert-unittests",
+    test_name = "zircon-assert-unittests",
 )
