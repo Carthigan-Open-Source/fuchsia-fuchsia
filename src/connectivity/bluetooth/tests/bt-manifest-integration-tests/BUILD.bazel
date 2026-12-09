@@ -439,7 +439,6 @@ rustc_test(
     target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
         "//sdk/fidl/fuchsia.bluetooth.bredr:fuchsia.bluetooth.bredr_rust",
-        "//sdk/fidl/fuchsia.bluetooth.gatt:fuchsia.bluetooth.gatt_rust",
         "//sdk/fidl/fuchsia.bluetooth.host:fuchsia.bluetooth.host_rust",
         "//sdk/fidl/fuchsia.bluetooth.le:fuchsia.bluetooth.le_rust",
         "//sdk/fidl/fuchsia.bluetooth.rfcomm.test:fuchsia.bluetooth.rfcomm.test_rust",
