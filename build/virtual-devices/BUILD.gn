@@ -44,11 +44,11 @@ if (board_is_emu) {
     }
     cpu = {
       arch = target_cpu
-      if (need_more_memory && is_asan && target_cpu == "arm64") {
-        count = 8
-      } else {
-        count = 4
-      }
+
+      # Do not exceed the host cores available to test bots: oversubscribed
+      # vCPUs starve guest threads under host steal time. See
+      # https://fxbug.dev/594898428.
+      count = 4
     }
   }
 
