@@ -18,7 +18,6 @@ use serde::{Deserialize, Serialize};
 use std::num::NonZeroU64;
 use std::str::FromStr;
 
-pub use crate::board_input_bundle::SecurityConfig;
 use crate::board_input_bundle::{BoardInputBundle, BoardProvidedConfig, IncludeInBuildType};
 
 /// The architecture of the hardware.
@@ -434,10 +433,6 @@ pub struct PlatformSettings {
     #[serde(skip_serializing_if = "crate::common::is_default")]
     pub graphics: GraphicsConfig,
 
-    /// Configure security related features
-    #[serde(skip_serializing_if = "crate::common::is_default")]
-    pub security: SecurityConfig,
-
     /// Sysmem board defaults. This can be overridden field-by-field by the same
     /// struct in platform config.
     ///
@@ -645,7 +640,6 @@ mod test {
                     boot_item_interface_flip_low_mac_bit: false,
                 },
                 graphics: GraphicsConfig::default(),
-                security: SecurityConfig::default(),
                 sysmem_defaults: BoardSysmemConfig::default(),
             },
             ..Default::default()
