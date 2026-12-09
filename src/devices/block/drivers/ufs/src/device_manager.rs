@@ -262,7 +262,6 @@ impl DeviceManager {
     }
 
     /// Returns the cached Device Descriptor.
-    #[cfg(test)]
     pub fn device_descriptor(&self) -> &DeviceDescriptor {
         &self.device_descriptor
     }

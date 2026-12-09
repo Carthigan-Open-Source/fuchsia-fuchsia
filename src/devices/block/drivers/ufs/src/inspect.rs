@@ -297,13 +297,14 @@ impl<M: Mmio> TransferRequestProcessor<M> {
 }
 
 /// Device feature flags the driver last wrote or a `fuchsia.hardware.ufs` client last mutated,
-/// cached for power transitions and Inspect, plus `bBootLunEn` so `UfsServer` can update its
-/// Inspect property without locking `DeviceManager`.
+/// cached for power transitions and Inspect, plus `bBootLunEn` so `UfsServer` and
+/// `UfsBootSlotServer` can update its Inspect property without locking `DeviceManager`.
 ///
-/// Shared between `DeviceManager` and `UfsServer`. Client writes hold an active transaction guard,
-/// and power transitions run only after in-flight client transactions drain and before IO
-/// admission reopens, so `PowerWorker` and `UfsServer` never access this cache concurrently.
-/// [`Self::attach_inspect`] runs once during bring-up before concurrent mutations begin.
+/// Shared between `DeviceManager`, `UfsServer`, and `UfsBootSlotServer`. Client writes hold an
+/// active transaction guard, and power transitions run only after in-flight client transactions
+/// drain and before IO admission reopens, so `PowerWorker` and client servers never access this
+/// cache concurrently. [`Self::attach_inspect`] runs once during bring-up before concurrent
+/// mutations begin.
 #[derive(Debug)]
 pub struct DeviceFlags {
     background_ops_enabled: AtomicBool,

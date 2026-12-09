@@ -33,8 +33,8 @@ pub struct UfsServer<M: Mmio = DriverMmio> {
     /// Cached device state that client flag and attribute writes update.
     flags: Arc<DeviceFlags>,
     /// Held across a client write and its `flags` update, so concurrent clients cannot leave
-    /// the cache out of order with the device.
-    write_lock: AsyncMutex<()>,
+    /// the cache out of order with the device. Shared with [`crate::bootslot::UfsBootSlotServer`].
+    write_lock: Arc<AsyncMutex<()>>,
 }
 
 impl<M: Mmio> fmt::Debug for UfsServer<M> {
@@ -47,7 +47,13 @@ impl<M: Mmio> UfsServer<M> {
     /// Creates a server issuing requests through `processor` and recording client flag and
     /// attribute writes in `flags`.
     pub fn new(processor: Arc<TransferRequestProcessor<M>>, flags: Arc<DeviceFlags>) -> Self {
-        Self { processor, flags, write_lock: AsyncMutex::new(()) }
+        Self { processor, flags, write_lock: Arc::new(AsyncMutex::new(())) }
+    }
+
+    /// Returns the shared write lock serializing client flag/attribute writes and
+    /// [`DeviceFlags`] updates across `UfsServer` and [`crate::bootslot::UfsBootSlotServer`].
+    pub fn write_lock(&self) -> Arc<AsyncMutex<()>> {
+        Arc::clone(&self.write_lock)
     }
 
     /// Serves `stream` until it closes; returns `IoError` on a FIDL stream error.

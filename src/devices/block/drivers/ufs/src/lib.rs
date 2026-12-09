@@ -28,8 +28,9 @@
 //! - `power`, `power_worker`: `PowerControl` in `power` owns the `DeviceManager` and runs every
 //!   power transition. `PowerWorker` in `power_worker` is the background task that asks for
 //!   them.
-//! - `block_device`, `server`, `rpmb`: where clients come in (block IO per logical unit, the
-//!   `fuchsia.hardware.ufs` protocol, and RPMB). They submit through the processor.
+//! - `block_device`, `bootslot`, `server`, `rpmb`: where clients come in (block IO per logical
+//!   unit, `fuchsia.hardware.bootslot`, `fuchsia.hardware.ufs`, and RPMB). They submit through
+//!   the processor.
 //!
 //! # Threads and Tasks
 //!
@@ -92,8 +93,9 @@
 //!
 //! Take locks in this order, and never take an earlier lock while holding a later one.
 //!
-//! 1. `PowerControl` or `UfsServer::write_lock` (async, never held together): power state
-//!    transitions, or one client flag/attribute write and its cache update.
+//! 1. `PowerControl` or the shared `UfsServer` / `UfsBootSlotServer` `write_lock` (async, never
+//!    held together): power state transitions, or one client flag/attribute write and its cache
+//!    update.
 //! 2. `admin_lock` (async): one command at a time on the admin slot.
 //! 3. `request_list` (sync): transfer slots, their DMA descriptors, and the device power state.
 //! 4. `controller.state` (sync): host controller registers.
@@ -115,6 +117,7 @@ pub mod uic;
 pub mod upiu;
 
 mod block_device;
+mod bootslot;
 mod controller;
 mod device_manager;
 mod dma_buffer;
@@ -129,12 +132,13 @@ mod transfer;
 mod transfer_request_processor;
 
 use crate::block_device::{BlockServerCompleter, LunBlockServer, UfsBlockDevice};
+use crate::bootslot::{UfsBootSlotServer, enabled_boot_lun_mask};
 use crate::constants::{
-    AUTO_HIBERNATE_TIMER_US, COMMAND_TIMEOUT, INTERCONNECT_AVG_BANDWIDTH_BPS,
-    INTERCONNECT_INSTANCE, INTERCONNECT_PEAK_BANDWIDTH_BPS, INTERCONNECT_TAG_UFS,
-    IRQ_SCHEDULER_ROLE, LINK_IDLE_AHIT_MULTIPLIER, LINK_IDLE_TIMEOUT, LU_ENABLED, MIN_MMIO_SIZE,
-    PCI_INSTANCE, PDEV_INSTANCE, PHY_INSTANCE, POWER_LEVEL_ON, RPMB_LUN, RUNTIME_SLEEP_TIMEOUT,
-    WORKER_SCHEDULER_ROLE,
+    AUTO_HIBERNATE_TIMER_US, BOOT_ENABLE, BOOT_ENABLE_PERMANENT, COMMAND_TIMEOUT,
+    INTERCONNECT_AVG_BANDWIDTH_BPS, INTERCONNECT_INSTANCE, INTERCONNECT_PEAK_BANDWIDTH_BPS,
+    INTERCONNECT_TAG_UFS, IRQ_SCHEDULER_ROLE, LINK_IDLE_AHIT_MULTIPLIER, LINK_IDLE_TIMEOUT,
+    LU_ENABLED, MIN_MMIO_SIZE, PCI_INSTANCE, PDEV_INSTANCE, PHY_INSTANCE, POWER_LEVEL_ON, RPMB_LUN,
+    RUNTIME_SLEEP_TIMEOUT, WORKER_SCHEDULER_ROLE,
 };
 use crate::controller::{RegisterAccess, UfsController};
 use crate::device_manager::{DeviceManager, DiscoveredUnit};
@@ -153,6 +157,7 @@ use fdf_power::{Suspendable, SuspendableDriver};
 use fidl::endpoints::{RequestStream, ServerEnd, create_endpoints};
 use fidl_fuchsia_device_fs as fdevfs;
 use fidl_fuchsia_hardware_block_volume as fvolume;
+use fidl_fuchsia_hardware_bootslot as fbootslot;
 use fidl_fuchsia_hardware_interconnect as finterconnect;
 use fidl_fuchsia_hardware_pci as fpci;
 use fidl_fuchsia_hardware_platform_device as fpdev;
@@ -188,6 +193,8 @@ type DriverBlockServer = LunBlockServer<DriverMmio>;
 pub enum OutgoingService {
     /// Administrative `fuchsia.hardware.ufs.Service` protocol.
     Ufs(fufs::ServiceRequest),
+    /// Hardware boot-slot selection (`fuchsia.hardware.bootslot.Service`) protocol.
+    BootSlot(fbootslot::ServiceRequest),
     /// Per-LUN `fuchsia.hardware.block.volume.Service` protocol indexed by LUN.
     Volume(u8, fvolume::ServiceRequest),
     /// Replay Protected Memory Block (`fuchsia.hardware.rpmb.Service`) protocol.
@@ -785,18 +792,63 @@ impl UfsDriver {
         Ok((Some(rpmb_server), rpmb_node))
     }
 
-    /// Publishes the outgoing directory and serves the `ufs`, per-LUN `volume`, `rpmb`, and devfs
-    /// `block` connector services on `scope`.
+    /// Builds the optional `BootSlot` server when `boot_enable` is `BOOT_ENABLE` (`0x01`) or
+    /// `BOOT_ENABLE_PERMANENT` (`0x02`) and registers the controller-level `svc` entries (`Ufs`
+    /// and, when enabled, `BootSlot`) on `service_fs`.
+    fn add_controller_outgoing_services<M: Mmio>(
+        service_fs: &mut ServiceFs<ServiceObj<'static, OutgoingService>>,
+        boot_enable: u8,
+        processor: &Arc<TransferRequestProcessor<M>>,
+        flags: &Arc<crate::inspect::DeviceFlags>,
+        write_lock: Arc<futures::lock::Mutex<()>>,
+        units: &[DiscoveredUnit],
+    ) -> Option<Arc<UfsBootSlotServer<M>>> {
+        service_fs.dir("svc").add_fidl_service_instance("default", OutgoingService::Ufs);
+        let bootslot_server =
+            matches!(boot_enable, BOOT_ENABLE | BOOT_ENABLE_PERMANENT).then(|| {
+                let mask = enabled_boot_lun_mask(units);
+                info!(
+                    boot_enable,
+                    enabled_boot_lun_mask = mask;
+                    "Registered fuchsia.hardware.bootslot.Service"
+                );
+                if mask != 0b11 {
+                    warn!(
+                        boot_enable,
+                        enabled_boot_lun_mask = mask;
+                        "BootSlot service published without both Boot LU A and B enabled"
+                    );
+                }
+                Arc::new(UfsBootSlotServer::new(
+                    Arc::clone(processor),
+                    Arc::clone(flags),
+                    write_lock,
+                    mask,
+                ))
+            });
+        if bootslot_server.is_some() {
+            service_fs.dir("svc").add_fidl_service_instance("default", OutgoingService::BootSlot);
+        } else {
+            info!(
+                boot_enable;
+                "Omitting fuchsia.hardware.bootslot.Service (boot feature not enabled)"
+            );
+        }
+        bootslot_server
+    }
+
+    /// Publishes the outgoing directory and serves the `ufs`, optional `bootslot`, per-LUN
+    /// `volume`, `rpmb`, and devfs `block` connector services on `scope`.
     fn serve_outgoing_services(
         context: &mut DriverContext,
         scope: &fasync::Scope,
         mut service_fs: ServiceFs<ServiceObj<'static, OutgoingService>>,
         ufs_server: Arc<UfsServer>,
+        bootslot_server: Option<Arc<UfsBootSlotServer>>,
         rpmb_server: Option<Arc<UfsRpmbServer>>,
         block_servers: Arc<HashMap<u8, Arc<DriverBlockServer>>>,
         connector_servers: Vec<(u8, ServerEnd<fdevfs::ConnectorMarker>)>,
     ) -> Result<(), DriverError> {
-        service_fs.dir("svc").add_fidl_service_instance("default", OutgoingService::Ufs);
         context.serve_outgoing(&mut service_fs).map_err(|err| {
             error!(err:?; "Failed to serve outgoing directory");
             err
@@ -821,12 +873,20 @@ impl UfsDriver {
             service_fs
                 .for_each_concurrent(None, move |request| {
                     let ufs_server = Arc::clone(&ufs_server);
+                    let bootslot_server = bootslot_server.clone();
                     let block_servers = Arc::clone(&block_servers);
                     let rpmb_server = rpmb_server.clone();
                     async move {
                         match request {
                             OutgoingService::Ufs(fufs::ServiceRequest::Device(stream)) => {
                                 let _ = ufs_server.serve(stream).await;
+                            }
+                            OutgoingService::BootSlot(fbootslot::ServiceRequest::Device(
+                                stream,
+                            )) => {
+                                if let Some(bootslot_server) = bootslot_server {
+                                    bootslot_server.serve(stream).await;
+                                }
                             }
                             OutgoingService::Volume(lun, volume_request) => {
                                 if let fvolume::ServiceRequest::Volume(stream) = volume_request
@@ -1184,11 +1244,20 @@ impl UfsDriver {
         }
         power.bound_luns = bound_luns;
         let ufs_server = Arc::new(UfsServer::new(Arc::clone(processor), Arc::clone(power.flags())));
+        let bootslot_server = Self::add_controller_outgoing_services(
+            &mut service_fs,
+            power.device_descriptor().boot_enable,
+            processor,
+            power.flags(),
+            ufs_server.write_lock(),
+            &units,
+        );
         Self::serve_outgoing_services(
             context,
             scope,
             service_fs,
             ufs_server,
+            bootslot_server,
             rpmb_server,
             Arc::clone(&block_servers),
             connector_servers,

@@ -391,6 +391,7 @@ fuchsia_test_package("ufs-tests-pkg") {
 fuchsia_rust_driver("ufs_rust") {
   sources = [
     "src/block_device.rs",
+    "src/bootslot.rs",
     "src/constants.rs",
     "src/controller.rs",
     "src/descriptors.rs",
@@ -419,6 +420,7 @@ fuchsia_rust_driver("ufs_rust") {
     ":ufs_rust_config",
     "//sdk/fidl/fuchsia.device.fs:fuchsia.device.fs_rust",
     "//sdk/fidl/fuchsia.hardware.block.volume:fuchsia.hardware.block.volume_rust",
+    "//sdk/fidl/fuchsia.hardware.bootslot:fuchsia.hardware.bootslot_rust",
     "//sdk/fidl/fuchsia.hardware.interconnect:fuchsia.hardware.interconnect_rust",
     "//sdk/fidl/fuchsia.hardware.pci:fuchsia.hardware.pci_rust",
     "//sdk/fidl/fuchsia.hardware.platform.device:fuchsia.hardware.platform.device_rust",
@@ -456,6 +458,7 @@ if (is_fuchsia) {
   rustc_test("ufs_rust_test") {
     sources = [
       "src/block_device.rs",
+      "src/bootslot.rs",
       "src/constants.rs",
       "src/controller.rs",
       "src/descriptors.rs",
@@ -484,6 +487,7 @@ if (is_fuchsia) {
              ":ufs_rust_config",
              "//sdk/fidl/fuchsia.device.fs:fuchsia.device.fs_rust",
              "//sdk/fidl/fuchsia.hardware.block.volume:fuchsia.hardware.block.volume_rust",
+             "//sdk/fidl/fuchsia.hardware.bootslot:fuchsia.hardware.bootslot_rust",
              "//sdk/fidl/fuchsia.hardware.interconnect:fuchsia.hardware.interconnect_rust",
              "//sdk/fidl/fuchsia.hardware.pci:fuchsia.hardware.pci_rust",
              "//sdk/fidl/fuchsia.hardware.platform.device:fuchsia.hardware.platform.device_rust",
@@ -517,6 +521,7 @@ if (is_fuchsia) {
              "//third_party/rust_crates:zerocopy",
            ] + [
              "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_rust_next",
+             "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
              "//sdk/fidl/fuchsia.mem:fuchsia.mem_rust",
              "//sdk/lib/driver/fake-bti/rust",
              "//src/lib/diagnostics/testing/diagnostics-assertions/rust:diagnostics-assertions",

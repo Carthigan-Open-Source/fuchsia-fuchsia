@@ -154,6 +154,13 @@ impl DevicePowerState {
     pub fn allows_client_io(self) -> bool {
         self.admission == Admission::Allow
     }
+
+    /// Returns whether client IO is parked specifically for system suspend (as opposed to runtime
+    /// `needs_reset` recovery or armed dark wake).
+    pub fn is_system_suspended(self) -> bool {
+        self.admission == Admission::Wait
+            && matches!(self.mode, PowerState::SystemSleep | PowerState::PowerDown)
+    }
 }
 
 /// Whether the PHY driver supports a requested [`fufs_phy::PowerState`].
@@ -534,9 +541,7 @@ impl<'a, M: Mmio, H: PowerHooks> PowerGuard<'a, M, H> {
     pub fn arm_demand_wake(&mut self) -> bool {
         let mut armed = false;
         self.update_power(|cur| {
-            if cur.admission == Admission::Wait
-                && matches!(cur.mode, PowerState::SystemSleep | PowerState::PowerDown)
-            {
+            if cur.is_system_suspended() {
                 armed = true;
                 DevicePowerState { admission: Admission::RequestWake, ..cur }
             } else {

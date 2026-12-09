@@ -411,9 +411,14 @@ impl RequestList {
         self.armed_deadline = None;
     }
 
+    /// Returns whether new submissions are closed or the processor is stopped.
+    pub fn is_closing_or_stopped(&self) -> bool {
+        self.stopped || self.closing
+    }
+
     /// Fails with `IoError` once submissions are closed or the processor is stopped.
     pub fn check_open(&self) -> Result<(), UfsError> {
-        if self.stopped || self.closing { Err(UfsError::IoError) } else { Ok(()) }
+        if self.is_closing_or_stopped() { Err(UfsError::IoError) } else { Ok(()) }
     }
 
     /// Returns the earliest deadline currently armed in the timeout task.

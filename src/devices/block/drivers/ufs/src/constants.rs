@@ -328,6 +328,20 @@ pub const DESCRIPTOR_HEADER_SIZE: usize = 2;
 
 /// Unit Descriptor `bLUEnable` value for an enabled LU (UFS 3.1/4.0 section 14.1.4.5).
 pub const LU_ENABLED: u8 = 1;
+/// Device Descriptor `bBootEnable` value enabling the boot feature (UFS 4.0 section 14.1.4.2,
+/// Table 14.4).
+pub const BOOT_ENABLE: u8 = 0x01;
+/// Device Descriptor `bBootEnable` value enabling the permanent-bootable feature (UFS 4.1 section
+/// 13.1.2 and section 14.1.5.2, Table 14.4). Transitions of `bBootLunEn` between Boot LU A and B
+/// remain allowed; only transitions to `00h` fail.
+pub const BOOT_ENABLE_PERMANENT: u8 = 0x02;
+/// `bBootLunEn` attribute value disabling dedicated boot LU selection (UFS 4.0 section 14.3,
+/// Table 14.28).
+pub const BOOT_LUN_DISABLED: u32 = 0x00;
+/// `bBootLunEn` / `bBootLunID` value selecting Boot LU A (UFS 4.0 section 13.2.3 and Table 14.28).
+pub const BOOT_LUN_A: u32 = 0x01;
+/// `bBootLunEn` / `bBootLunID` value selecting Boot LU B (UFS 4.0 section 13.2.3 and Table 14.28).
+pub const BOOT_LUN_B: u32 = 0x02;
 /// Unit Descriptor `bProvisioningType` for thin provisioning with `TPRZ = 0` (`02h`); `03h`
 /// sets `TPRZ = 1`, so the TRIM capability is derived from bit 1 (UFS 3.1/4.0 section 14.1.4.5).
 pub const PROVISIONING_TYPE_THIN: u8 = 0x02;

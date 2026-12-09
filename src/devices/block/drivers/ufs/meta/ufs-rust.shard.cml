@@ -19,6 +19,7 @@
     },
     capabilities: [
         { service: "fuchsia.hardware.block.volume.Service" },
+        { service: "fuchsia.hardware.bootslot.Service" },
         { service: "fuchsia.hardware.rpmb.Service" },
         { service: "fuchsia.hardware.ufs.Service" },
     ],
@@ -72,6 +73,10 @@
     expose: [
         {
             service: "fuchsia.hardware.block.volume.Service",
+            from: "self",
+        },
+        {
+            service: "fuchsia.hardware.bootslot.Service",
             from: "self",
         },
         {

@@ -96,6 +96,7 @@ deadlock without extra dispatcher threads.
 | `src/descriptors.rs` | Zero-copy Device, Geometry, Unit, RPMB descriptors. |
 | `src/scsi.rs` | SCSI CDB builders and sense parsers (`READ`, `WRITE`, etc.). |
 | `src/block_device.rs` | `block_server` interface (`UfsBlockDevice`) per LUN. |
+| `src/bootslot.rs` | `fuchsia.hardware.bootslot/Device` server (`UfsBootSlotServer`). |
 | `src/rpmb.rs` | `fuchsia.hardware.rpmb/Rpmb` server (`UfsRpmbServer`). |
 | `src/server.rs` | `fuchsia.hardware.ufs/Ufs` query and SCSI buffer server. |
 | `src/testing.rs` | Unit test fixtures for MMIO, interrupts, and UTP/UIC. |
@@ -132,7 +133,8 @@ deadlock without extra dispatcher threads.
    auto-hibernate (`AHIT`).
 6. Send `TEST UNIT READY` on the admin slot to each enabled LUN and RPMB, add
    `scsi-block-device-0-<lun>`, `block`, and `ufs.rpmb` child nodes, and serve
-   `fuchsia.hardware.ufs.Service`.
+   `fuchsia.hardware.ufs.Service` (plus `fuchsia.hardware.bootslot.Service`
+   when `bBootEnable` is `0x01` or `0x02`).
 
 For the reverse teardown order, see `Driver::stop` in `src/lib.rs`.
 
@@ -141,7 +143,7 @@ For the reverse teardown order, see `Driver::stop` in `src/lib.rs`.
 ```none
 +-----------------------------------------------------------------------------+
 | Control plane (fuchsia_async executor on UfsDriver::scope)                  |
-| - Bring-up, Ufshci callbacks, power transitions, Ufs, and RPMB              |
+| - Bring-up, Ufshci callbacks, power transitions, Ufs, BootSlot, and RPMB    |
 | - Async UPIUs (admin and SCSI) and timeout task (run_io_timeout_task)       |
 +-----------------------------------------------------------------------------+
 | Data plane (block worker threads + dedicated interrupt thread)              |

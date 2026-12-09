@@ -550,6 +550,11 @@ impl<M: Mmio> Requests<'_, M> {
     pub fn inflight_io(&self) -> u32 {
         self.list.controller_owned_mask().count_ones()
     }
+
+    /// Returns whether client submissions are closed or the processor is stopped.
+    pub fn is_closing_or_stopped(&self) -> bool {
+        self.list.is_closing_or_stopped()
+    }
 }
 
 struct PreparedTransfer<'p, 'a> {
@@ -1053,23 +1058,24 @@ impl<M: Mmio> TransferRequestProcessor<M> {
         .await
     }
 
-    /// Waits for client IO admission and starts a multi-command client transaction.
-    ///
-    /// Holds [`Self::wait_for_inflight_drain`] and [`Self::drain_inflight`] open until the
-    /// returned guard drops so system suspend or stop cannot split a multi-command sequence.
-    pub async fn begin_client_transaction(
+    async fn begin_transaction(
         &self,
-    ) -> Result<ClientTransactionGuard<'_, M>, UfsError> {
+        fail_on_system_suspend: bool,
+    ) -> Result<ClientTransactionGuard<'_, M>, zx::Status> {
         let mut waiting: Option<CountGuard<'_>> = None;
         poll_fn(|cx| {
             let mut list = self.request_list.lock();
-            if let Err(err) = list.check_open() {
-                return Poll::Ready(Err(err));
+            if list.is_closing_or_stopped() {
+                return Poll::Ready(Err(zx::Status::BAD_STATE));
             }
-            if list.power().allows_client_io() {
+            let power = list.power();
+            if power.allows_client_io() {
                 let count = Some(CountGuard::new(&self.active_client_transactions));
                 self.on_activity_start(&list);
                 return Poll::Ready(Ok(ClientTransactionGuard { processor: self, count }));
+            }
+            if fail_on_system_suspend && power.is_system_suspended() {
+                return Poll::Ready(Err(zx::Status::UNAVAILABLE));
             }
             if waiting.is_none() {
                 waiting = Some(self.park_on_admission(&list));
@@ -1078,6 +1084,25 @@ impl<M: Mmio> TransferRequestProcessor<M> {
             Poll::Pending
         })
         .await
+    }
+
+    /// Waits for client IO admission and starts a multi-command client transaction.
+    ///
+    /// Holds [`Self::wait_for_inflight_drain`] and [`Self::drain_inflight`] open until the
+    /// returned guard drops so system suspend or stop cannot split a multi-command sequence.
+    pub async fn begin_client_transaction(
+        &self,
+    ) -> Result<ClientTransactionGuard<'_, M>, UfsError> {
+        self.begin_transaction(false).await.map_err(|_| UfsError::IoError)
+    }
+
+    /// Starts a `fuchsia.hardware.bootslot` transaction, waking the device from `LinkIdle` or
+    /// `RuntimeSleep` when needed. Fails immediately with `BAD_STATE` if the driver is stopping or
+    /// `UNAVAILABLE` if the controller is system-suspended.
+    pub async fn begin_bootslot_transaction(
+        &self,
+    ) -> Result<ClientTransactionGuard<'_, M>, zx::Status> {
+        self.begin_transaction(true).await
     }
 
     /// Serializes on `admin_lock` and waits for the admin slot to become free.
@@ -2089,6 +2114,8 @@ impl<M: Mmio, H: PowerHooks> PowerGuard<'_, M, H> {
         list.set_power(next);
         if !prev.allows_client_io() && next.allows_client_io() {
             processor.wake_all_slot_waiters(&mut list);
+        } else if !prev.is_system_suspended() && next.is_system_suspended() {
+            list.wake_all_slot_wakers();
         } else if !had_wake && processor.needs_wake_locked(&list) {
             processor.on_activity_start(&list);
         }
