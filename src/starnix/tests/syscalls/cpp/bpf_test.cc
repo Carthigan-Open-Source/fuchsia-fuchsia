@@ -4231,4 +4231,111 @@ TEST_F(BpfTestBase, ProgLoadChecksPerTypeCapabilitiesBeforeCopy) {
   ASSERT_TRUE(fork_helper.WaitForChildren());
 }
 
+TEST_F(BpfTestBase, UnprivilegedProgLoadEnforcesMaxInsnsBeforeCopy) {
+  auto unpriv_bpf_disabled_sysctl = SetUnprivilegedBpfDisabled(/*disabled=*/false);
+  if (unpriv_bpf_disabled_sysctl.is_error() && unpriv_bpf_disabled_sysctl.error_value() == EPERM) {
+    if (test_helper::IsStarnix()) {
+      FAIL() << "/proc/sys/kernel/unprivileged_bpf_disabled should be writable on Starnix";
+    }
+    GTEST_SKIP() << "/proc/sys/kernel/unprivileged_bpf_disabled is locked to 1";
+  }
+  ASSERT_THAT(unpriv_bpf_disabled_sysctl, SyscallResultIsOk());
+
+  test_helper::ForkHelper fork_helper;
+  fork_helper.RunInForkedProcess([]() {
+    test_helper::DropAllCapabilities();
+
+    bpf_attr attr;
+    memset(&attr, 0, sizeof(attr));
+    attr.insns = 0;
+    attr.license = reinterpret_cast<uint64_t>("N/A");
+
+    // Unprivileged callers exceeding BPF_MAXINSNS fail with E2BIG before per-type capability
+    // checks, program-type validation, or copying `insns` (not EPERM, EINVAL, or EFAULT).
+    attr.insn_cnt = BPF_MAXINSNS + 1;
+    attr.prog_type = BPF_PROG_TYPE_SOCKET_FILTER;
+    EXPECT_THAT(fbl::unique_fd(bpf(BPF_PROG_LOAD, &attr)).get(), SyscallFailsWithErrno(E2BIG));
+
+    attr.prog_type = BPF_PROG_TYPE_CGROUP_SKB;
+    EXPECT_THAT(fbl::unique_fd(bpf(BPF_PROG_LOAD, &attr)).get(), SyscallFailsWithErrno(E2BIG));
+
+    attr.prog_type = BPF_PROG_TYPE_SCHED_CLS;
+    EXPECT_THAT(fbl::unique_fd(bpf(BPF_PROG_LOAD, &attr)).get(), SyscallFailsWithErrno(E2BIG));
+
+    attr.prog_type = 999;
+    EXPECT_THAT(fbl::unique_fd(bpf(BPF_PROG_LOAD, &attr)).get(), SyscallFailsWithErrno(E2BIG));
+
+    // At exactly BPF_MAXINSNS, unprivileged SOCKET_FILTER and CGROUP_SKB pass the size limit and
+    // fail when copying from the null `insns` pointer, while privileged and invalid program types
+    // fail with EPERM.
+    attr.insn_cnt = BPF_MAXINSNS;
+    attr.prog_type = BPF_PROG_TYPE_SOCKET_FILTER;
+    EXPECT_THAT(fbl::unique_fd(bpf(BPF_PROG_LOAD, &attr)).get(), SyscallFailsWithErrno(EFAULT));
+
+    attr.prog_type = BPF_PROG_TYPE_CGROUP_SKB;
+    EXPECT_THAT(fbl::unique_fd(bpf(BPF_PROG_LOAD, &attr)).get(), SyscallFailsWithErrno(EFAULT));
+
+    attr.prog_type = BPF_PROG_TYPE_SCHED_CLS;
+    EXPECT_THAT(fbl::unique_fd(bpf(BPF_PROG_LOAD, &attr)).get(), SyscallFailsWithErrno(EPERM));
+
+    attr.prog_type = 999;
+    EXPECT_THAT(fbl::unique_fd(bpf(BPF_PROG_LOAD, &attr)).get(), SyscallFailsWithErrno(EPERM));
+  });
+  ASSERT_TRUE(fork_helper.WaitForChildren());
+
+  // With CAP_SYS_ADMIN alone (without CAP_BPF or CAP_NET_ADMIN), exceeding BPF_MAXINSNS bypasses
+  // the unprivileged cap and satisfies per-type capability checks, proceeding to instruction copy
+  // (EFAULT).
+  fork_helper.RunInForkedProcess([]() {
+    test_helper::UnsetCapabilityEffective(CAP_BPF);
+    test_helper::UnsetCapabilityEffective(CAP_NET_ADMIN);
+
+    bpf_attr attr;
+    memset(&attr, 0, sizeof(attr));
+    attr.insns = 0;
+    attr.license = reinterpret_cast<uint64_t>("N/A");
+    attr.insn_cnt = BPF_MAXINSNS + 1;
+
+    attr.prog_type = BPF_PROG_TYPE_SOCKET_FILTER;
+    EXPECT_THAT(fbl::unique_fd(bpf(BPF_PROG_LOAD, &attr)).get(), SyscallFailsWithErrno(EFAULT));
+
+    attr.prog_type = BPF_PROG_TYPE_CGROUP_SKB;
+    EXPECT_THAT(fbl::unique_fd(bpf(BPF_PROG_LOAD, &attr)).get(), SyscallFailsWithErrno(EFAULT));
+
+    attr.prog_type = BPF_PROG_TYPE_SCHED_CLS;
+    EXPECT_THAT(fbl::unique_fd(bpf(BPF_PROG_LOAD, &attr)).get(), SyscallFailsWithErrno(EFAULT));
+  });
+  ASSERT_TRUE(fork_helper.WaitForChildren());
+
+  if (!test_helper::HasCapability(CAP_BPF)) {
+    if (test_helper::IsStarnix()) {
+      FAIL() << "CAP_BPF is required on Starnix";
+    }
+    GTEST_SKIP() << "Skipping privileged BPF_MAXINSNS bypass check without CAP_BPF";
+  }
+
+  fork_helper.RunInForkedProcess([]() {
+    test_helper::UnsetCapabilityEffective(CAP_SYS_ADMIN);
+    test_helper::UnsetCapabilityEffective(CAP_NET_ADMIN);
+
+    bpf_attr attr;
+    memset(&attr, 0, sizeof(attr));
+    attr.insns = 0;
+    attr.license = reinterpret_cast<uint64_t>("N/A");
+    attr.insn_cnt = BPF_MAXINSNS + 1;
+
+    // With CAP_BPF, exceeding BPF_MAXINSNS proceeds to per-type capability checks (EPERM for
+    // SCHED_CLS without CAP_NET_ADMIN) and instruction copy (EFAULT for SOCKET_FILTER/CGROUP_SKB).
+    attr.prog_type = BPF_PROG_TYPE_SCHED_CLS;
+    EXPECT_THAT(fbl::unique_fd(bpf(BPF_PROG_LOAD, &attr)).get(), SyscallFailsWithErrno(EPERM));
+
+    attr.prog_type = BPF_PROG_TYPE_SOCKET_FILTER;
+    EXPECT_THAT(fbl::unique_fd(bpf(BPF_PROG_LOAD, &attr)).get(), SyscallFailsWithErrno(EFAULT));
+
+    attr.prog_type = BPF_PROG_TYPE_CGROUP_SKB;
+    EXPECT_THAT(fbl::unique_fd(bpf(BPF_PROG_LOAD, &attr)).get(), SyscallFailsWithErrno(EFAULT));
+  });
+  ASSERT_TRUE(fork_helper.WaitForChildren());
+}
+
 }  // namespace
