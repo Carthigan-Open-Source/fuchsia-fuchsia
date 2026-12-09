@@ -1378,6 +1378,20 @@
 
                 // TODO(https://fxbug.dev/593482859): Check sticky bit permissions before EISDIR/ENOTDIR in unlinkat.
                 "StickyTest.StickyBitPermDeniedPrecedesTypeErrors",
+
+                // TODO(https://fxbug.dev/594424690): Re-run seccomp filters after ptrace syscall-enter and seccomp stops.
+                "SeccompTest.FilterRechecksAfterTraceStop",
+                "SeccompTest.RecheckAllowsSecondTrace",
+                "SeccompTest.FilterChecksEnterStopSyscall",
+                "SeccompTest.FilterChecksEnterStopNegativeSyscall",
+                "SeccompTest.EnterStopNegativeSyscallIsSkippedAfterFilterAllows",
+
+                // TODO(https://fxbug.dev/594424337): Return partial byte count for READV that faults after copying data.
+                "IOUringTest.READVPartialReadThenFault",
+
+                // TODO(https://fxbug.dev/594897971): Report copy-on-write shared pages as Shared in /proc/[pid]/smaps.
+                "ProcPidSmapsTest.ForkCopyOnWrite",
+                "ProcPidSmapsTest.ForkCopyOnWriteLocked",
             ],
         },
         {
@@ -1603,6 +1617,9 @@
 
                 // TODO(https://fxbug.dev/581947138): Ignore bytes past NUL in iptables ascii_to_string (passes on arm64, fails on x64).
                 "IP6TablesTest.InitialEntries",
+
+                // TODO(https://fxbug.dev/594424690): Re-run seccomp filters after ptrace stops (passes on arm64, fails on x64).
+                "SeccompTest.FilterChecksEnterStopArgs",
             ],
         },
     ],

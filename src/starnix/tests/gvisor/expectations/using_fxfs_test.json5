@@ -12,6 +12,9 @@
             matchers: [
                 // partial usercopy
                 "WriteTest.PartialWriteSIGSEGV",
+
+                // TODO(https://fxbug.dev/594424337): READV partial read then fault passes on Fxfs.
+                "IOUringTest.READVPartialReadThenFault",
             ],
         },
 
