@@ -185,11 +185,11 @@ group("registers_driver") {
 }
 
 group("usb_cdc_function_boot") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/connectivity/ethernet/drivers/usb-cdc-function:package" ]
+  deps = []
 }
 
 group("usb_cdc_function_base") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/connectivity/ethernet/drivers/usb-cdc-function:package" ]
+  deps = []
 }
 
 group("usb_zero_function_base") {

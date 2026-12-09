@@ -353,7 +353,7 @@ assembly_input_bundle(
     drivers = [
         {
             "set": "bootfs",
-            "package_target": "//bundles/assembly/bazel_inputs/src/connectivity/ethernet/drivers/usb-cdc-function:package",
+            "package_target": "//src/connectivity/ethernet/drivers/usb-cdc-function:package",
             "driver_components": ["meta/usb-cdc-function.cm"],
         },
     ],
@@ -365,7 +365,7 @@ assembly_input_bundle(
     drivers = [
         {
             "set": "base",
-            "package_target": "//bundles/assembly/bazel_inputs/src/connectivity/ethernet/drivers/usb-cdc-function:package",
+            "package_target": "//src/connectivity/ethernet/drivers/usb-cdc-function:package",
             "driver_components": ["meta/usb-cdc-function.cm"],
         },
     ],
