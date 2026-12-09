@@ -4,9 +4,26 @@
 
 load("@fuchsia_rules_common//build_flags:build_flags.bzl", "build_flags")
 load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 load("//build/bazel/rules/fidl:fidl_library.bzl", "fidl_library")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/packages:resources.bzl", "resource_group")
 
 package(default_applicable_licenses = ["//:license"])
+
+resource_group(
+    name = "data",
+    srcs = [
+        "data/cert_fuzzer.stderr",
+        "data/test_fuzzer.stderr",
+    ],
+    basename_only = True,
+    dest = "data",
+    visibility = ["//src/sys/fuzzing/libfuzzer:__pkg__"],
+)
 
 fidl_library(
     name = "test.fuzzer",
@@ -17,6 +34,20 @@ fidl_library(
     deps = ["//zircon/vdso/zx"],
 )
 
+# Shared feedback definitions relayed between the test fuzzer and unit tests.
+# Note: Fuchsia-only target matching platform-only deps via target_compatible_with.
+fx_cc_library(
+    name = "feedback",
+    testonly = True,
+    hdrs = ["feedback.h"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/sys/fuzzing/libfuzzer:__pkg__"],
+    deps = [
+        "//src/sys/fuzzing/common",
+    ],
+    alwayslink = True,
+)
+
 # This config allows linking against libFuzzer regardless of the toolchain
 # variant, which is useful for testing.
 # LINT.IfChange(libfuzzer)
@@ -24,7 +55,7 @@ fidl_library(
 build_flags(
     name = "libfuzzer",
     ldflags = ["-lclang_rt.fuzzer"],
-    visibility = [],
+    visibility = ["//src/sys/fuzzing/libfuzzer/tests:__pkg__"],
 )
 # LINT.ThenChange(BUILD.gn:libfuzzer)
 
@@ -33,7 +64,6 @@ fx_cc_binary(
     name = "fuzzer",
     testonly = True,
     srcs = [
-        "feedback.h",  # @bazel2gn:skip
         "fuzzer.cc",
         "fuzzer.h",
     ],
@@ -43,6 +73,7 @@ fx_cc_binary(
     target_compatible_with = ["@platforms//os:fuchsia"],
     visibility = ["//src/sys/fuzzing:__subpackages__"],
     deps = [
+        ":feedback",
         ":test.fuzzer_hlcpp",
         "//sdk/lib/sys/cpp",
         "//sdk/lib/syslog/cpp",
@@ -50,6 +81,15 @@ fx_cc_binary(
         "//src/sys/fuzzing/common/testing:sanitizer",
         "//zircon/system/ulib/zx",
     ],
+)
+
+fx_packaged_binary(
+    name = "fuzzer_packaged_bin",
+    testonly = True,
+    binary = ":fuzzer",
+    binary_name = "libfuzzer_unittest_fuzzer",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/sys/fuzzing/libfuzzer:__pkg__"],
 )
 
 # Note: Fuchsia-only target matching platform-only deps via target_compatible_with.
@@ -73,4 +113,13 @@ fx_cc_binary(
         "//src/sys/fuzzing/common",
         "//zircon/system/ulib/sync",
     ],
+)
+
+fx_packaged_binary(
+    name = "relay_packaged_bin",
+    testonly = True,
+    binary = ":relay",
+    binary_name = "libfuzzer_test_relay",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/sys/fuzzing/libfuzzer:__pkg__"],
 )
