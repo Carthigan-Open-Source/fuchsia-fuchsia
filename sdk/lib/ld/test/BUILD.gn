@@ -37,13 +37,13 @@ test("ld-unittests") {
   }
   if (is_fuchsia) {
     sources += [
-      "debugdata-tests.h",
       "fuchsia-debugdata-tests.cc",
       "mock-debugdata-tests.cc",
       "mock-loader-service-tests.cc",
       "vmar-tests.cc",
     ]
     deps += [
+      ":debugdata-tests",
       "..:fuchsia-debugdata",
       "//zircon/system/ulib/zx",
     ]
@@ -59,6 +59,17 @@ fuchsia_unittest_package("ld-tests") {
   # hard-coded assumptions about the old dynamic linker and libc implementation
   # that don't hold true for the test binaries here.
   disable_elf_binaries_checks = true
+}
+
+source_set("debugdata-tests") {
+  visibility = [ ":*" ]
+  testonly = true
+
+  public = [ "debugdata-tests.h" ]
+  public_deps = [
+    "//third_party/googletest:gtest",
+    "//zircon/system/ulib/zx",
+  ]
 }
 
 source_set("load-tests") {
@@ -113,6 +124,7 @@ source_set("load-tests") {
     # rust_eh_personality handling is resolved.
     sources += [ "load-tests-rust.cc" ]
     deps += [
+      ":debugdata-tests",
       ":load-tests-libc-needed",
       ":remote-perfect-symbol-filter-test",
       "..:fuchsia-debugdata",
@@ -185,6 +197,7 @@ load_tests = [
 
 if (is_fuchsia) {
   load_tests_in_process += [
+    "ldsvc-client",
     "ldsvc-config",
     "llvm-profdata",
   ]

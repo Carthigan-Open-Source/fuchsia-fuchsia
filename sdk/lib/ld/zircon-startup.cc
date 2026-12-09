@@ -190,9 +190,11 @@ ld::Debugdata::Deferred PublishProfdata(Diagnostics& diag, zx::unowned_vmar vmar
 // zx_process_start, as well as passing them through to StartLd.  StartLd
 // returns this to give it the user entry point address to hand off to.  It
 // unwinds the stack to starting conditions and hands off with the same two
-// original argument register values, and the third argument register here.
+// original argument register values, plus third and fourth 32-bit argument
+// registers unpacked from the second return register (low and high 32 bits).
 struct StartLdResult {
-  uintptr_t entry, third_argument;
+  uintptr_t entry;
+  uint64_t arguments;
 };
 
 extern "C" StartLdResult StartLd(zx_handle_t handle, void* vdso) {
@@ -303,8 +305,10 @@ extern "C" StartLdResult StartLd(zx_handle_t handle, void* vdso) {
   return {
       .entry = main.entry,
       // The two arguments to StartLd are the first two arguments to the user
-      // entry point, and this is the third.
-      .third_argument = debugdata.svc_server_end.release(),
+      // entry point.  The third and fourth 32-bit arguments are packed into
+      // the second return register (low 32 bits and high 32 bits).
+      .arguments =
+          uint64_t{debugdata.svc_server_end.release()} | (uint64_t{startup.ldsvc.release()} << 32u),
   };
 }
 

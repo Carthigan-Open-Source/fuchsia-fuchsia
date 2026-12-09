@@ -46,6 +46,10 @@ class LdLoadZirconLdsvcTestsBase : public LdLoadTestsBase {
 
   zx::channel TakeLdsvc() { return mock_.TakeLdsvc(); }
 
+  // Unlike MockLoaderServiceForTest::BorrowLdsvc(), this lazily initializes
+  // and starts the mock loader server if not already started.
+  zx::unowned_channel BorrowLdsvc() { return mock_.client().channel().borrow(); }
+
   zx::vmo GetLibVmo(std::string_view name) { return mock_.GetVmo(name); }
 
   static std::string FindInterp(zx::unowned_vmo vmo);
