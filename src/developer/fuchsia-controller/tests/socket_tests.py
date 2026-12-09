@@ -4,7 +4,10 @@
 
 import asyncio
 import unittest
+from typing import Any
+from unittest import mock
 
+import fuchsia_controller_py
 from fuchsia_controller_py import Context, FcTransportStatus, Socket
 
 from fidl import AlreadyReadingAll, AsyncChannel, AsyncSocket
@@ -126,3 +129,45 @@ class SocketTests(unittest.IsolatedAsyncioTestCase):
                 async_sock_in.read_all()
             )
             await asyncio.gather(async_sock_in.read(), task)
+
+    def test_closed_socket_methods_raise_value_error(self) -> None:
+        """Verifies closed Socket methods consistently raise ValueError."""
+        ctx = Context()
+        (sock_out, _sock_in) = ctx.socket_create()
+        sock_out.close()
+
+        with self.assertRaises(ValueError):
+            sock_out.write(b"abc")
+        with self.assertRaises(ValueError):
+            sock_out.read()
+        with self.assertRaises(ValueError):
+            sock_out.as_int()
+        with self.assertRaises(ValueError):
+            sock_out.take()
+        with self.assertRaises(ValueError):
+            sock_out.koid()
+
+    async def test_socket_write_snapshots_handle_across_concurrent_close(
+        self,
+    ) -> None:
+        """Verifies Socket.write snapshots its handle before close() clears self._socket."""
+        ctx = Context()
+        (sock_out, sock_in) = ctx.socket_create()
+        async_sock_in = AsyncSocket(sock_in)
+
+        real_run = fuchsia_controller_py._run_in_executor
+
+        def close_then_run(func: Any, *args: Any) -> Any:
+            sock_out.close()
+            return real_run(func, *args)
+
+        with mock.patch.object(
+            fuchsia_controller_py,
+            "_run_in_executor",
+            side_effect=close_then_run,
+        ):
+            sock_out.write(b"snap")
+
+        self.assertEqual(await async_sock_in.read(), b"snap")
+        with self.assertRaises(ValueError):
+            sock_out.write(b"after-close")

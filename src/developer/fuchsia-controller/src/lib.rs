@@ -709,7 +709,6 @@ mod test {
     use super::*;
     use byteorder::{NativeEndian, ReadBytesExt};
     use fidl_fuchsia_fdomain as fdproto;
-    use futures_test as _;
     use std::cell::RefCell;
     use std::ffi::CString;
     use std::io::Read;
