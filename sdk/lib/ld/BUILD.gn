@@ -680,6 +680,7 @@ static_library("fuchsia-debugdata") {
   ]
 }
 
+# LINT.IfChange(fuchsia-ldsvc)
 library_headers("fuchsia-ldsvc.headers") {
   headers = [ "lib/ld/fuchsia-ldsvc.h" ]
   public_deps = [
@@ -697,6 +698,8 @@ static_library("fuchsia-ldsvc") {
     "//zircon/system/ulib/zx",
   ]
 }
+
+# LINT.ThenChange(BUILD.bazel:fuchsia-ldsvc)
 
 library_headers("processargs") {
   headers = [ "lib/ld/processargs.h" ]

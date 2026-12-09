@@ -102,6 +102,7 @@ fx_cc_library_headers(
         "include/lib/ld/decoded-module-in-memory.h",
         "include/lib/ld/diagnostics.h",
         "include/lib/ld/dl-phdr-info.h",
+        "include/lib/ld/fetch.h",
         "include/lib/ld/load.h",
         "include/lib/ld/load-module.h",
         "include/lib/ld/log-posix.h",
@@ -215,3 +216,32 @@ fx_cc_library(
     deps = [":headers"],
 )
 # LINT.ThenChange(BUILD.gn:remote)
+
+# LINT.IfChange(fuchsia-ldsvc)
+# @bazel2gn:skip
+fx_cc_library_headers(
+    name = "fuchsia-ldsvc.headers",
+    hdrs = ["include/lib/ld/fuchsia-ldsvc.h"],
+    visibility = _LD_VISIBILITY,
+    deps = [
+        "//sdk/fidl/fuchsia.ldsvc:fuchsia.ldsvc_cpp",
+        "//src/lib/elfldltl:headers",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+# @bazel2gn:skip
+fx_cc_library(
+    name = "fuchsia-ldsvc",
+    srcs = ["fuchsia-ldsvc.cc"],
+    implementation_deps = [
+        "//sdk/lib/fidl_base:fidl_txn_header",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = _LD_VISIBILITY,
+    deps = [
+        ":fuchsia-ldsvc.headers",
+        "//zircon/system/ulib/zx",
+    ],
+)
+# LINT.ThenChange(BUILD.gn:fuchsia-ldsvc)

@@ -76,7 +76,7 @@ fx_cc_test_binary(
     deps = [
         ":loader_service",
         ":loader_service_test_fixture",
-        "//zircon/system/ulib/ldmsg",
+        "//sdk/lib/ld:fuchsia-ldsvc",
     ],
 )
 
