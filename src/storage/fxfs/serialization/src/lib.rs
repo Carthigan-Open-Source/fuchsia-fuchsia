@@ -28,12 +28,71 @@ pub use crate::writer::{LimitedWriter, Writer};
 /// enums.
 pub use fxfs_serialization_macros::FxfsSerialization;
 
+/// Serializes `value` into a newly allocated [`Vec<u8>`].
+///
+/// Pre-allocates `T::SERIALIZED_SIZE_BOUNDS.min()` bytes so fixed-size types allocate once without
+/// performing an upfront size traversal or over-allocating on invalid length-bounded fields.
+///
+/// # Errors
+///
+/// Returns [`SerializeError`] if `value` (or a nested field) violates a `min_length`/`max_length`
+/// bound ([`SerializeError::InvalidLength`]) or contains an enum variant annotated with
+/// `#[fxfs_serialize(skip)]` ([`SerializeError::SkippedVariant`]).
+#[inline]
+pub fn serialize<T: FxfsSerialization>(value: &T) -> Result<Vec<u8>, SerializeError> {
+    let mut buf = Vec::with_capacity(T::SERIALIZED_SIZE_BOUNDS.min());
+    value.serialize_into(&mut buf)?;
+    Ok(buf)
+}
+
+/// Serializes `value` into `writer`.
+///
+/// Accepts `writer` by value so callers can pass wrappers such as [`LimitedWriter`] or
+/// [`storage_ptr_slice::MutPtrByteSlice`] directly (e.g. `serialize_into(&val, buf.with_limit(n))`)
+/// without an intermediate mutable binding. Because [`Writer`] is implemented for `&mut W`,
+/// callers can also pass `&mut buf` or `&mut slice` to keep writing or inspect remaining capacity.
+///
+/// # Errors
+///
+/// Returns [`SerializeError::BufferTooSmall`] if a fixed-capacity writer runs out of space,
+/// [`SerializeError::LimitExceeded`] if a [`LimitedWriter`] limit is exceeded,
+/// [`SerializeError::InvalidLength`] if `value` (or a nested field) violates a
+/// `min_length`/`max_length` bound, or [`SerializeError::SkippedVariant`] if `value` is (or
+/// contains) an enum variant annotated with `#[fxfs_serialize(skip)]`. On `Err`, partial bytes
+/// may already have been written to `writer`.
+#[inline(always)]
+pub fn serialize_into<T: FxfsSerialization, W: Writer>(
+    value: &T,
+    mut writer: W,
+) -> Result<(), SerializeError> {
+    value.serialize_into(&mut writer)
+}
+
+/// Deserializes a value of type `T` from a byte slice.
+///
+/// Trailing unread bytes in `bytes` are ignored on `Ok`. Because `bytes` is a concrete `&[u8]`,
+/// callers can pass `&Vec<u8>`, `&Box<[u8]>`, or `&[u8; N]` via deref coercion without repeating
+/// a reader type argument in turbofish syntax (e.g. `deserialize::<Foo>(&buf)`). Callers reading
+/// from [`storage_ptr_slice::PtrByteSlice`] or needing to inspect trailing bytes should use
+/// [`deserialize_from`].
+///
+/// # Errors
+///
+/// Returns [`DeserializeError`] if `bytes` ends prematurely ([`DeserializeError::UnexpectedEof`]),
+/// contains malformed varints/tags/UTF-8/`BitVec` metadata, violates a length bound
+/// ([`DeserializeError::InvalidLength`]), or encodes a variant annotated with
+/// `#[fxfs_serialize(skip)]` ([`DeserializeError::SkippedVariant`]).
+#[inline(always)]
+pub fn deserialize<T: FxfsSerialization>(mut bytes: &[u8]) -> Result<T, DeserializeError> {
+    T::deserialize_from(&mut bytes)
+}
+
 /// Deserializes a value of type `T` from `reader`.
 ///
-/// Accepts `reader` by value so one-shot callers can pass a slice or [`storage_ptr_slice::PtrByteSlice`]
-/// directly (e.g. `deserialize_from(bytes.as_slice())`). Because [`Reader`] is implemented for
-/// `&mut R`, callers that want to inspect or consume trailing bytes can pass `&mut reader` and read
-/// the advanced cursor after returning.
+/// Accepts `reader` by value so one-shot callers can pass a slice or
+/// [`storage_ptr_slice::PtrByteSlice`] directly (e.g. `deserialize_from(bytes.as_slice())`).
+/// Because [`Reader`] is implemented for `&mut R`, callers that want to inspect or consume
+/// trailing bytes can pass `&mut reader` and read the advanced cursor after returning.
 ///
 /// Trailing unread bytes in `reader` are left unconsumed on `Ok`.
 ///
@@ -436,10 +495,17 @@ mod tests {
     }
 
     #[test]
-    fn test_deserialize_from() {
+    fn test_serialize_and_deserialize() {
         let val = (0x1234u32, "hello".to_owned());
-        let mut buf = Vec::new();
-        val.serialize_into(&mut buf).unwrap();
+        let mut buf = serialize(&val).unwrap();
+        assert_eq!(buf.len() as u64, val.serialized_size());
+        let mut into_buf = Vec::new();
+        serialize_into(&val, &mut into_buf).unwrap();
+        assert_eq!(into_buf, buf);
+        let mut limited_buf = Vec::new();
+        serialize_into(&val, limited_buf.with_limit(buf.len())).unwrap();
+        assert_eq!(limited_buf, buf);
+        assert_eq!(deserialize::<(u32, String)>(&buf).unwrap(), val);
         buf.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
 
         // deserialize_from leaves trailing bytes intact when passed &mut slice.
@@ -448,9 +514,20 @@ mod tests {
         assert_eq!(decoded, val);
         assert_eq!(slice, &[0xde, 0xad, 0xbe, 0xef]);
 
-        // One-shot callers can also pass a reader by value directly.
-        let decoded_by_val: (u32, String) = deserialize_from(buf.as_slice()).unwrap();
-        assert_eq!(decoded_by_val, val);
+        // deserialize accepts slices, Vec, and Box<[u8]> via deref coercion and ignores trailing
+        // bytes; deserialize_from also accepts a Reader by value.
+        let decoded_slice: (u32, String) = deserialize_from(buf.as_slice()).unwrap();
+        assert_eq!(decoded_slice, val);
+        let decoded_vec: (u32, String) = deserialize(&buf).unwrap();
+        assert_eq!(decoded_vec, val);
+        let boxed: Box<[u8]> = buf.clone().into_boxed_slice();
+        let decoded_box: (u32, String) = deserialize(&boxed).unwrap();
+        assert_eq!(decoded_box, val);
+
+        // Fixed-size types pre-allocate their exact size without reallocating.
+        let fixed_buf = serialize(&[0x55u8; 32]).unwrap();
+        assert_eq!(fixed_buf, vec![0x55u8; 32]);
+        assert_eq!(fixed_buf.capacity(), 32);
     }
 
     /// Serializes `val`, checks `serialized_size` and `T::fingerprint()`, verifies roundtrip
@@ -460,8 +537,7 @@ mod tests {
         val: &T,
         expected_fp: &str,
     ) -> Vec<u8> {
-        let mut buf = Vec::new();
-        val.serialize_into(&mut buf).unwrap();
+        let buf = serialize(val).unwrap();
         assert_eq!(val.serialized_size(), buf.len() as u64);
         assert!(
             buf.len() >= T::SERIALIZED_SIZE_BOUNDS.min(),

@@ -7,7 +7,9 @@ use super::types::{
     StructWithArraysAndContainers, TupleStruct, UnitStruct, VecArray,
 };
 use bincode::Options as _;
-use fxfs_serialization::{DeserializeError, FxfsSerialization, SerializeError, deserialize_from};
+use fxfs_serialization::{
+    DeserializeError, FxfsSerialization, SerializeError, deserialize_from, serialize,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::num::NonZeroU64;
@@ -38,6 +40,7 @@ where
     val.serialize_into(&mut fxfs_bytes).expect("fxfs serialize_into Vec<u8> failed");
 
     assert_eq!(fxfs_bytes, bincode_bytes, "serialized byte mismatch for {:?}", val);
+    assert_eq!(serialize(val).expect("fxfs serialize failed"), bincode_bytes);
     assert_eq!(val.serialized_size(), fxfs_bytes.len() as u64);
     assert_eq!(val.serialized_size(), bincode_size);
 
