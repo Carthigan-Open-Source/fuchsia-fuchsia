@@ -10,8 +10,27 @@
 
 namespace usb::internal {
 
+// MappedVmoEntry owns the VMAR mapping of a registered VMO and unmaps it when the last reference is
+// dropped. References are held by |vmo_mapped_addrs_| and by every usb::MappedVmo returned from
+// get_mapped(), so a copy or cache operation that resolved the mapping keeps it alive even if the
+// VMO is concurrently removed from |vmo_mapped_addrs_| or this client is destroyed.
+struct EndpointClientBase::MappedVmoEntry {
+  MappedVmoEntry(zx_vaddr_t addr, size_t size) : addr(addr), size(size) {}
+  ~MappedVmoEntry() {
+    zx_status_t status = zx::vmar::root_self()->unmap(addr, size);
+    if (status != ZX_OK) {
+      FDF_LOG(ERROR, "Failed to unmap VMO: %s", zx_status_get_string(status));
+    }
+  }
+  MappedVmoEntry(const MappedVmoEntry&) = delete;
+  MappedVmoEntry& operator=(const MappedVmoEntry&) = delete;
+
+  const zx_vaddr_t addr;
+  const size_t size;
+};
+
 EndpointClientBase::~EndpointClientBase() {
-  std::map<uint64_t, usb::MappedVmo> vmo_mapped_addrs;
+  std::map<uint64_t, std::shared_ptr<MappedVmoEntry>> vmo_mapped_addrs;
   {
     std::scoped_lock lock(mutex_);
     // Note that VMOs should be unpinned when returned from drivers!
@@ -27,9 +46,9 @@ EndpointClientBase::~EndpointClientBase() {
     // destructed anyways.
     vmo_mapped_addrs = std::move(vmo_mapped_addrs_);
   }
-  for (auto& [_, mapped] : vmo_mapped_addrs) {
-    zx::vmar::root_self()->unmap(mapped.addr, mapped.size);
-  }
+  // Drop the map's references outside |mutex_|. A mapping still held by a usb::MappedVmo (for
+  // example by a concurrent FidlRequest copy) is unmapped when that last owner releases it.
+  vmo_mapped_addrs.clear();
 }
 
 zx_status_t EndpointClientBase::Unmap(const fuchsia_hardware_usb_request::BufferRegion& buffer) {
@@ -37,17 +56,9 @@ zx_status_t EndpointClientBase::Unmap(const fuchsia_hardware_usb_request::Buffer
     return ZX_ERR_INVALID_ARGS;
   }
 
-  auto node = vmo_mapped_addrs_.extract(*buffer.vmo_id());
-  if (node.empty()) {
-    return ZX_OK;
-  }
-  auto mapped = node.mapped();
-  auto status = zx::vmar::root_self()->unmap(mapped.addr, mapped.size);
-  if (status != ZX_OK) {
-    FDF_LOG(ERROR, "Failed to unmap VMO %d", status);
-    return status;
-  }
-
+  // Dropping the map's reference unmaps the VMO now, unless a usb::MappedVmo returned by
+  // get_mapped() is still alive, in which case its last owner unmaps it.
+  vmo_mapped_addrs_.erase(*buffer.vmo_id());
   return ZX_OK;
 }
 
@@ -188,21 +199,23 @@ size_t EndpointClientBase::RegisterVmos(size_t vmo_count, size_t vmo_size) {
   fidl::VectorView<fuchsia_hardware_usb_endpoint::wire::VmoHandle>& vmos = result->vmos;
   actual = vmos.size();
   for (const auto& vmo : vmos) {
-    free_reqs_.Add(std::move(usb::FidlRequest(ep_type_).add_vmo_id(vmo.id(), vmo_size)));
-
+    std::shared_ptr<MappedVmoEntry> entry;
     zx_vaddr_t mapped_addr;
     auto status = zx::vmar::root_self()->map(ZX_VM_PERM_READ | ZX_VM_PERM_WRITE, 0, vmo.vmo(), 0,
                                              vmo_size, &mapped_addr);
     if (status != ZX_OK) {
       FDF_LOG(ERROR, "Failed to map the vmo: %d", status);
-      // Try for the next one.
-      continue;
+    } else {
+      entry = std::make_shared<MappedVmoEntry>(mapped_addr, vmo_size);
     }
+    // Record the mapping and publish the request together under |mutex()| so a concurrent Close()
+    // or Init() rebinding cannot miss the request in UnmapFreeRequestsLocked(), and get_mapped()
+    // always sees the mapping once the request is in |free_reqs_|.
     std::lock_guard<std::mutex> _(mutex());
-    vmo_mapped_addrs_.emplace(vmo.id(), usb::MappedVmo{
-                                            .addr = mapped_addr,
-                                            .size = vmo_size,
-                                        });
+    if (entry) {
+      vmo_mapped_addrs_.emplace(vmo.id(), std::move(entry));
+    }
+    free_reqs_.Add(std::move(usb::FidlRequest(ep_type_).add_vmo_id(vmo.id(), vmo_size)));
   }
   return actual;
 }
@@ -213,7 +226,8 @@ zx::result<usb::MappedVmo> EndpointClientBase::get_mapped(
   if (it == vmo_mapped_addrs_.end()) {
     return zx::error(ZX_ERR_NOT_FOUND);
   }
-  return zx::ok(it->second);
+  const std::shared_ptr<MappedVmoEntry>& entry = it->second;
+  return zx::ok(usb::MappedVmo{.addr = entry->addr, .size = entry->size, .owner = entry});
 }
 
 }  // namespace usb::internal

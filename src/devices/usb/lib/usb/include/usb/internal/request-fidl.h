@@ -90,6 +90,16 @@ struct MappedVmo {
   zx_vaddr_t addr;
   // size: size of VMO that was mapped to this virtual address.
   size_t size;
+  // owner: optional shared ownership of the mapping.
+  //  * When non-null, [addr, addr + size) stays mapped for as long as this MappedVmo or any copy of
+  //    `owner` is alive, even if whoever produced the mapping concurrently drops its own reference
+  //    (for example because the VMO was unregistered). Keep it alive for as long as `addr` is
+  //    accessed, and release it promptly afterwards, since the mapping cannot be torn down while it
+  //    is held.
+  //  * When null, this MappedVmo does not keep the mapping alive. The producer must guarantee by
+  //    other means that the mapping outlives every access through `addr` (for example, by keeping
+  //    the VMO registered and mapped for as long as each in-flight request that refers to it).
+  std::shared_ptr<void> owner = nullptr;
 };
 
 // Captures the active BindingProxy liveness token on the current thread during incoming
@@ -655,12 +665,19 @@ class FidlRequest {
     SingleEntryMappedCache(SingleEntryMappedCache&&) = delete;
     SingleEntryMappedCache& operator=(SingleEntryMappedCache&&) = delete;
 
+    // Returns a non-owning view of the cached mapping: |cached_mapped_| holds the owner, so the
+    // view stays valid until this cache is destroyed or looks up a different VMO ID. Callers
+    // (CachedCopyTo() and CachedCopyFrom()) finish with each view before the next lookup, and the
+    // cache outlives the whole call, so this avoids a refcount round trip per lookup.
     zx::result<MappedVmo> operator()(fuchsia_hardware_usb_request::VmoId id) {
       if (!cached_vmo_id_.has_value() || *cached_vmo_id_ != id) {
         cached_vmo_id_ = id;
         cached_mapped_ = underlying_(id);
       }
-      return cached_mapped_;
+      if (cached_mapped_.is_error()) {
+        return zx::error(cached_mapped_.error_value());
+      }
+      return zx::ok(MappedVmo{.addr = cached_mapped_->addr, .size = cached_mapped_->size});
     }
 
    private:
