@@ -8,6 +8,7 @@
 #include <fidl/fuchsia.hardware.usb.descriptor/cpp/fidl.h>
 #include <fidl/fuchsia.hardware.usb.endpoint/cpp/fidl.h>
 #include <lib/sync/cpp/completion.h>
+#include <lib/zx/result.h>
 
 #include <vector>
 
@@ -99,26 +100,37 @@ class Endpoint : public usb::EndpointServer {
 
   TransferRing& transfer_ring() { return transfer_ring_; }
 
-  void QueueRequest(usb::RequestVariant request);
+  // Returns true if the request was queued onto the transfer ring, or false if it failed and was
+  // completed synchronously.
+  bool QueueRequest(usb::RequestVariant request);
 
  private:
   // In addition to usb::EndpointServer::OnUnbound, calls CancelAll and DisableEndpoint.
   void OnUnbound(fidl::UnbindInfo info,
                  fidl::ServerEnd<fuchsia_hardware_usb_endpoint::Endpoint> server_end) override;
 
+  struct IsochParams {
+    uint32_t packet_count = 0;
+    uint32_t tbc = 0;
+    uint32_t tlbpc = 0;
+  };
+
   struct UsbRequestState {
     // Max burst size (value of the max burst size register + 1, since it is zero-based)
-    uint32_t burst_size;
+    uint32_t burst_size = 0;
 
     // Max packet size
-    uint32_t max_packet_size;
+    uint32_t max_packet_size = 0;
+
+    // Validated Isochronous TDPC, TBC, and TLBPC fields (xHCI 1.2 Section 4.11.2.3)
+    IsochParams isoch_params;
 
     // First TRB in the transfer
     // This is owned by the transfer ring.
     TRB* first_trb = nullptr;
 
     // Value to set the cycle bit on the first TRB to
-    bool first_cycle;
+    bool first_cycle = false;
 
     // TransferRing transaction state
     TransferRing::State transaction;
@@ -158,16 +170,21 @@ class Endpoint : public usb::EndpointServer {
   struct LockedQueue;
 
   // Helper functions for ControlRequestQueueLocked
-  zx_status_t ControlRequestAllocationPhase(UsbRequestState* state);
-  zx_status_t ControlRequestStatusPhase(UsbRequestState* state);
-  zx_status_t ControlRequestDataPhase(UsbRequestState* state);
-  void ControlRequestSetupPhase(UsbRequestState* state);
+  zx_status_t ControlRequestAllocationPhase(UsbRequestState* state, const usb_setup_t& setup);
+  void ControlRequestStatusPhase(UsbRequestState* state, const usb_setup_t& setup);
+  void ControlRequestDataPhase(UsbRequestState* state, const usb_setup_t& setup);
+  void ControlRequestSetupPhase(UsbRequestState* state, const usb_setup_t& setup);
+  zx_status_t ControlRequestAssignContext(UsbRequestState* state, const usb_setup_t& setup);
   void ControlRequestCommit(UsbRequestState* state);
 
   // Helper functions for NormalRequestQueueLocked
+  static zx::result<IsochParams> ComputeIsochParams(size_t total_len, uint32_t max_packet_size,
+                                                    uint32_t burst_size, bool is_superspeed);
   zx_status_t WaitForIsochronousReady(uint64_t target_frame);
-  zx_status_t StartNormalTransaction(UsbRequestState* state, uint8_t interrupter_target);
-  zx_status_t ContinueNormalTransaction(UsbRequestState* state);
+  zx_status_t StartNormalTransaction(UsbRequestState* state, size_t req_len,
+                                     uint8_t interrupter_target);
+  zx_status_t AssignNormalContext(UsbRequestState* state);
+  void ContinueNormalTransaction(UsbRequestState* state, std::optional<uint64_t> frame_id);
   void CommitNormalTransaction(UsbRequestState* state);
 
   UsbXhci* const hci_;

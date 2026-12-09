@@ -1678,10 +1678,10 @@ zx_status_t TransferRing::CompleteTRB(TRB* trb, std::unique_ptr<TRBContext>* con
 
 void TransferRing::CommitTransaction(const State& start) {}
 
-zx_status_t TransferRing::AssignContext(TRB* trb, std::unique_ptr<TRBContext> context, TRB* first,
+zx_status_t TransferRing::AssignContext(TRB* trb, std::unique_ptr<TRBContext>& context, TRB* first,
                                         TRB* setup) {
   fbl::AutoLock _(&mutex_);
-  if (context->token != token_) {
+  if (!context || context->token != token_) {
     return ZX_ERR_INVALID_ARGS;
   }
   context->trb = trb;
@@ -1955,6 +1955,74 @@ TEST_F(XhciMmioHarness, QueueControlRequest) {
   ring->CompleteTRB(trb, &context);
   std::get<Request>(*context->request).Complete(ZX_OK, sizeof(void*));
   ASSERT_TRUE(invoked);
+}
+
+TEST_F(XhciMmioHarness, QueueRejectedBanjoRequestDoesNotRingDoorbell) {
+  ConnectDevice(1, USB_SPEED_FULL);
+  EnableEndpoint(0, 1, true);
+  bool rang = false;
+  SetDoorbellListener([&](uint8_t doorbell, uint8_t /*target*/) {
+    if (doorbell != 0) {
+      rang = true;
+    }
+  });
+
+  // Zero-length Normal request fails synchronously without ringing the endpoint doorbell.
+  {
+    std::optional<TestRequest> request;
+    zx_status_t status = ZX_OK;
+    bool invoked = false;
+    ASSERT_OK(AllocateRequest(&request, 0, 0, 1u | 0x80u, [&](TestRequest req) {
+      invoked = true;
+      status = req.request()->response.status;
+    }));
+    RequestQueue(std::move(*request));
+    EXPECT_TRUE(invoked);
+    EXPECT_EQ(status, ZX_ERR_INVALID_ARGS);
+    EXPECT_FALSE(rang);
+  }
+
+  // Control request with w_length > 0 and empty buffer fails synchronously without ringing EP0.
+  {
+    std::optional<TestRequest> request;
+    zx_status_t status = ZX_OK;
+    bool invoked = false;
+    ASSERT_OK(AllocateRequest(&request, 0, 0, 0, [&](TestRequest req) {
+      invoked = true;
+      status = req.request()->response.status;
+    }));
+    request->request()->setup.bm_request_type = kStandardDeviceIn;
+    request->request()->setup.b_request =
+        fidl::ToUnderlying(fdescriptor::StandardRequest::kGetDescriptor);
+    request->request()->setup.w_value =
+        usb_descriptor_w_value(fdescriptor::DescriptorType::kDevice);
+    request->request()->setup.w_length = 64;
+    RequestQueue(std::move(*request));
+    EXPECT_TRUE(invoked);
+    EXPECT_EQ(status, ZX_ERR_INVALID_ARGS);
+    EXPECT_FALSE(rang);
+  }
+
+  // Control request with w_length > buffer size fails synchronously without ringing EP0.
+  {
+    std::optional<TestRequest> request;
+    zx_status_t status = ZX_OK;
+    bool invoked = false;
+    ASSERT_OK(AllocateRequest(&request, 0, 32, 0, [&](TestRequest req) {
+      invoked = true;
+      status = req.request()->response.status;
+    }));
+    request->request()->setup.bm_request_type = kStandardDeviceIn;
+    request->request()->setup.b_request =
+        fidl::ToUnderlying(fdescriptor::StandardRequest::kGetDescriptor);
+    request->request()->setup.w_value =
+        usb_descriptor_w_value(fdescriptor::DescriptorType::kDevice);
+    request->request()->setup.w_length = 64;
+    RequestQueue(std::move(*request));
+    EXPECT_TRUE(invoked);
+    EXPECT_EQ(status, ZX_ERR_BUFFER_TOO_SMALL);
+    EXPECT_FALSE(rang);
+  }
 }
 
 TEST_F(XhciMmioHarness, QueueNormalRequest) {

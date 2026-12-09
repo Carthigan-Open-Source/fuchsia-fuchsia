@@ -7,6 +7,7 @@
 #include <fidl/fuchsia.power.system/cpp/fidl.h>
 #include <fidl/fuchsia.power.system/cpp/test_base.h>
 #include <lib/async/cpp/task.h>
+#include <lib/driver/fake-bti/cpp/fake-bti.h>
 #include <lib/driver/fake-mmio-reg/cpp/fake-mmio-reg.h>
 #include <lib/fit/defer.h>
 #include <lib/fpromise/bridge.h>
@@ -508,12 +509,11 @@ class EventRingHarness : public ::testing::Test {
 
   Request Borrow(TestRequest request) {
     static const usb_protocol_ops_t ops = {
-        .request_queue =
-            [](void* ctx, usb_request_t* usb_request,
-               const usb_request_complete_callback_t* complete_cb) {
-              auto* harness = static_cast<EventRingHarness*>(ctx);
-              harness->RequestQueue(usb_request, complete_cb);
-            },
+        .request_queue = [](void* ctx, usb_request_t* usb_request,
+                            const usb_request_complete_callback_t* complete_cb) {
+          auto* harness = static_cast<EventRingHarness*>(ctx);
+          harness->RequestQueue(usb_request, complete_cb);
+        },
     };
     usb_protocol_t proto = {
         .ops = &ops,
@@ -894,6 +894,12 @@ bool UsbXhci::Running() const { return running_; }
 zx::result<> UsbXhci::Init(std::unique_ptr<dma_buffer::BufferFactory> buffer_factory) {
   buffer_factory_ = std::move(buffer_factory);
 
+  zx::result bti = fake_bti::CreateFakeBti();
+  if (bti.is_error()) {
+    return bti.take_error();
+  }
+  bti_ = std::move(bti.value());
+
   fbl::AllocChecker ac;
   interrupters_ = fbl::MakeArray<Interrupter>(&ac, 2);
   if (!ac.check()) {
@@ -945,6 +951,8 @@ fpromise::promise<void, zx_status_t> UsbXhci::UsbHciResetEndpointAsync(uint32_t 
 
 void UsbXhci::UsbHciRequestQueue(usb_request_t* usb_request,
                                  const usb_request_complete_callback_t* complete_cb) {}
+
+uint64_t UsbXhci::UsbHciGetCurrentFrame() { return 0; }
 
 zx_status_t UsbXhci::UsbHciCancelAll(uint32_t device_id, uint8_t ep_address) {
   return ZX_ERR_NOT_SUPPORTED;
@@ -1744,6 +1752,300 @@ TEST_F(EventRingHarness, FidlControlRequestStallCompletesWithIoRefused) {
   }
 
   endpoints.client.reset();
+  driver_test().runtime().RunUntilIdle();
+}
+
+TEST_F(EventRingHarness, ControlCompletionClampsActualLengthToWLength) {
+  InitSlot(1);
+  auto state = driver_test().driver()->GetDeviceState(0);
+  ASSERT_TRUE(state);
+
+  auto endpoints = fidl::Endpoints<fuchsia_hardware_usb_endpoint::Endpoint>::Create();
+  TRB* expected_trb = nullptr;
+  {
+    fbl::AutoLock _(&state->transaction_lock());
+    ASSERT_OK(state->GetEndpoint().Init(nullptr, nullptr));
+    state->GetEndpoint().Connect(fdf::Dispatcher::GetCurrent()->async_dispatcher(),
+                                 std::move(endpoints.server), state);
+    expected_trb = state->GetEndpoint().transfer_ring().PhysToVirt(kFakeTrb);
+  }
+  SetCompletion(expected_trb);
+
+  auto enqueue_ep0_event = [&](uint32_t completion_code, uint32_t transfer_length) {
+    TRB event_trb{};
+    event_trb.ptr = kFakeTrb;
+    Control::FromTRB(&event_trb).set_Type(Control::TransferEvent).ToTrb(&event_trb);
+    auto* evt = static_cast<TransferEvent*>(&event_trb);
+    evt->set_SlotID(1);
+    evt->set_EndpointID(1);
+    evt->set_CompletionCode(completion_code);
+    evt->set_TransferLength(transfer_length);
+    AddTRB(event_trb);
+  };
+
+  // 1. Banjo normal completion with req.length() > w_length reports w_length.
+  {
+    SCOPED_TRACE("Banjo oversized buffer with non-zero w_length");
+    enqueue_ep0_event(CommandCompletionEvent::Success, 0);
+    zx_status_t status = ZX_ERR_INTERNAL;
+    size_t actual = 999;
+    std::optional<TestRequest> request;
+    ASSERT_OK(AllocateRequest(&request, 1, 256, 0, [&](TestRequest req) {
+      status = req.request()->response.status;
+      actual = req.request()->response.actual;
+    }));
+    request->request()->setup.w_length = 64;
+    auto ctx = AllocateContext();
+    ctx->trb = trb();
+    ctx->request = Borrow(std::move(*request));
+    AddContext(std::move(ctx));
+    Interrupt();
+    EXPECT_OK(status);
+    EXPECT_EQ(actual, 64u);
+  }
+
+  // 2. Banjo normal completion with w_length == 0 and req.length() > 0 reports 0.
+  {
+    SCOPED_TRACE("Banjo oversized buffer with zero w_length");
+    enqueue_ep0_event(CommandCompletionEvent::Success, 0);
+    zx_status_t status = ZX_ERR_INTERNAL;
+    size_t actual = 999;
+    std::optional<TestRequest> request;
+    ASSERT_OK(AllocateRequest(&request, 1, 256, 0, [&](TestRequest req) {
+      status = req.request()->response.status;
+      actual = req.request()->response.actual;
+    }));
+    request->request()->setup.w_length = 0;
+    auto ctx = AllocateContext();
+    ctx->trb = trb();
+    ctx->request = Borrow(std::move(*request));
+    AddContext(std::move(ctx));
+    Interrupt();
+    EXPECT_OK(status);
+    EXPECT_EQ(actual, 0u);
+  }
+
+  // 3. Banjo short packet on an oversized buffer reports exact short_transfer_len (< w_length).
+  {
+    SCOPED_TRACE("Banjo short packet with oversized buffer");
+    constexpr uint32_t kWLength = 64;
+    constexpr uint32_t kResidual = 40;
+    enqueue_ep0_event(CommandCompletionEvent::ShortPacket, kResidual);
+    enqueue_ep0_event(CommandCompletionEvent::Success, 0);
+    zx_status_t status = ZX_ERR_INTERNAL;
+    size_t actual = 999;
+    std::optional<TestRequest> request;
+    ASSERT_OK(AllocateRequest(&request, 1, 256, 0, [&](TestRequest req) {
+      status = req.request()->response.status;
+      actual = req.request()->response.actual;
+    }));
+    request->request()->setup.w_length = kWLength;
+    auto ctx = AllocateContext();
+    TRBContext* raw_ctx = ctx.get();
+    ctx->trb = trb();
+    ctx->request = Borrow(std::move(*request));
+    AddContext(std::move(ctx));
+    size_t recorded_residual = 0;
+    SetShortPacketHandler([&](TRB* /*short_trb*/, size_t short_length, TRB** last_trb) {
+      recorded_residual = short_length;
+      raw_ctx->short_transfer_len = kWLength - short_length;
+      *last_trb = nullptr;  // Defer completion until the Status stage Success event.
+      return ZX_OK;
+    });
+    Interrupt();
+    EXPECT_EQ(recorded_residual, kResidual);
+    EXPECT_OK(status);
+    EXPECT_EQ(actual, kWLength - kResidual);
+    SetShortPacketHandler([](TRB*, size_t, TRB**) { return ZX_ERR_INTERNAL; });
+  }
+
+  // 4. Banjo short packet whose recorded short_transfer_len exceeds w_length still clamps to
+  // w_length.
+  {
+    SCOPED_TRACE("Banjo short packet clamped to w_length");
+    enqueue_ep0_event(CommandCompletionEvent::Success, 0);
+    zx_status_t status = ZX_ERR_INTERNAL;
+    size_t actual = 999;
+    std::optional<TestRequest> request;
+    ASSERT_OK(AllocateRequest(&request, 1, 256, 0, [&](TestRequest req) {
+      status = req.request()->response.status;
+      actual = req.request()->response.actual;
+    }));
+    request->request()->setup.w_length = 64;
+    auto ctx = AllocateContext();
+    ctx->trb = trb();
+    ctx->short_transfer_len = 80;
+    ctx->request = Borrow(std::move(*request));
+    AddContext(std::move(ctx));
+    Interrupt();
+    EXPECT_OK(status);
+    EXPECT_EQ(actual, 64u);
+  }
+
+  class AsyncCompletionHandler
+      : public fidl::AsyncEventHandler<fuchsia_hardware_usb_endpoint::Endpoint> {
+   public:
+    void OnCompletion(
+        fidl::Event<fuchsia_hardware_usb_endpoint::Endpoint::OnCompletion>& event) override {
+      for (auto& c : event.completion()) {
+        completions.push_back(std::move(c));
+      }
+    }
+
+    std::vector<fuchsia_hardware_usb_endpoint::Completion> completions;
+  };
+
+  ASSERT_FALSE(driver_test().driver()->HasCoherentCache());
+  AsyncCompletionHandler event_handler;
+  fidl::Client<fuchsia_hardware_usb_endpoint::Endpoint> fidl_client(
+      std::move(endpoints.client), fdf::Dispatcher::GetCurrent()->async_dispatcher(),
+      &event_handler);
+  {
+    std::vector<fuchsia_hardware_usb_endpoint::VmoInfo> vmo_info;
+    vmo_info.emplace_back(
+        std::move(fuchsia_hardware_usb_endpoint::VmoInfo().id(1).size(zx_system_get_page_size())));
+    bool registered = false;
+    fidl_client->RegisterVmos({std::move(vmo_info)})
+        .ThenExactlyOnce(
+            [&](fidl::Result<fuchsia_hardware_usb_endpoint::Endpoint::RegisterVmos>& result) {
+              ASSERT_TRUE(result.is_ok()) << result.error_value().FormatDescription();
+              ASSERT_EQ(result->vmos().size(), 1u);
+              EXPECT_EQ(result->vmos()[0].id(), 1u);
+              registered = true;
+            });
+    driver_test().runtime().RunUntilIdle();
+    ASSERT_TRUE(registered);
+  }
+  {
+    fbl::AutoLock _(&state->transaction_lock());
+    auto mapped = state->GetEndpoint().GetMapped(1);
+    ASSERT_OK(mapped.status_value());
+    EXPECT_NE(mapped->addr, 0u);
+  }
+
+  // 5. FIDL normal completion with req.length() > w_length reports w_length on non-coherent cache.
+  {
+    SCOPED_TRACE("FIDL oversized buffer with non-zero w_length");
+    event_handler.completions.clear();
+    enqueue_ep0_event(CommandCompletionEvent::Success, 0);
+    usb::FidlRequest fidl_req(usb::EndpointType::CONTROL);
+    fidl_req->defer_completion() = false;
+    fidl_req->information()->control()->setup(
+        fdescriptor::UsbSetup()
+            .bm_request_type(kStandardDeviceIn)
+            .b_request(fidl::ToUnderlying(fdescriptor::StandardRequest::kGetDescriptor))
+            .w_value(usb_descriptor_w_value(fdescriptor::DescriptorType::kDevice))
+            .w_length(64));
+    fidl_req->data().emplace().emplace_back().offset(0).size(256).vmo_id(1);
+    auto ctx = AllocateContext();
+    ctx->trb = trb();
+    ctx->request.emplace(std::move(fidl_req));
+    AddContext(std::move(ctx));
+    Interrupt();
+    driver_test().runtime().RunUntilIdle();
+
+    ASSERT_EQ(event_handler.completions.size(), 1u);
+    EXPECT_EQ(event_handler.completions[0].status(), ZX_OK);
+    EXPECT_EQ(event_handler.completions[0].transfer_size(), 64u);
+  }
+
+  // 6. FIDL normal completion with w_length == 0 and req.length() > 0 reports 0 (and skips cache
+  // flush on non-coherent paths because length == 0).
+  {
+    SCOPED_TRACE("FIDL oversized buffer with zero w_length");
+    event_handler.completions.clear();
+    enqueue_ep0_event(CommandCompletionEvent::Success, 0);
+    usb::FidlRequest fidl_req(usb::EndpointType::CONTROL);
+    fidl_req->defer_completion() = false;
+    fidl_req->information()->control()->setup(
+        fdescriptor::UsbSetup()
+            .bm_request_type(kStandardDeviceOut)
+            .b_request(fidl::ToUnderlying(fdescriptor::StandardRequest::kSetConfiguration))
+            .w_value(1)
+            .w_length(0));
+    fidl_req->data().emplace().emplace_back().offset(0).size(256).vmo_id(1);
+    auto ctx = AllocateContext();
+    ctx->trb = trb();
+    ctx->request.emplace(std::move(fidl_req));
+    AddContext(std::move(ctx));
+    Interrupt();
+    driver_test().runtime().RunUntilIdle();
+
+    ASSERT_EQ(event_handler.completions.size(), 1u);
+    EXPECT_EQ(event_handler.completions[0].status(), ZX_OK);
+    EXPECT_EQ(event_handler.completions[0].transfer_size(), 0u);
+  }
+
+  // 7. FIDL short packet on an oversized buffer reports exact short_transfer_len (< w_length) on
+  // non-coherent cache.
+  {
+    SCOPED_TRACE("FIDL short packet with oversized buffer");
+    constexpr uint32_t kWLength = 64;
+    constexpr uint32_t kResidual = 40;
+    event_handler.completions.clear();
+    enqueue_ep0_event(CommandCompletionEvent::ShortPacket, kResidual);
+    enqueue_ep0_event(CommandCompletionEvent::Success, 0);
+    usb::FidlRequest fidl_req(usb::EndpointType::CONTROL);
+    fidl_req->defer_completion() = false;
+    fidl_req->information()->control()->setup(
+        fdescriptor::UsbSetup()
+            .bm_request_type(kStandardDeviceIn)
+            .b_request(fidl::ToUnderlying(fdescriptor::StandardRequest::kGetDescriptor))
+            .w_value(usb_descriptor_w_value(fdescriptor::DescriptorType::kDevice))
+            .w_length(kWLength));
+    fidl_req->data().emplace().emplace_back().offset(0).size(256).vmo_id(1);
+    auto ctx = AllocateContext();
+    TRBContext* raw_ctx = ctx.get();
+    ctx->trb = trb();
+    ctx->request.emplace(std::move(fidl_req));
+    AddContext(std::move(ctx));
+    size_t recorded_residual = 0;
+    auto restore_short_handler = fit::defer(
+        [&] { SetShortPacketHandler([](TRB*, size_t, TRB**) { return ZX_ERR_INTERNAL; }); });
+    SetShortPacketHandler([&](TRB* /*short_trb*/, size_t short_length, TRB** last_trb) {
+      recorded_residual = short_length;
+      raw_ctx->short_transfer_len = kWLength - short_length;
+      *last_trb = nullptr;  // Defer completion until the Status stage Success event.
+      return ZX_OK;
+    });
+    Interrupt();
+    driver_test().runtime().RunUntilIdle();
+
+    EXPECT_EQ(recorded_residual, kResidual);
+    ASSERT_EQ(event_handler.completions.size(), 1u);
+    EXPECT_EQ(event_handler.completions[0].status(), ZX_OK);
+    EXPECT_EQ(event_handler.completions[0].transfer_size(), kWLength - kResidual);
+  }
+
+  // 8. FIDL short packet whose recorded short_transfer_len exceeds w_length clamps to w_length on
+  // non-coherent cache.
+  {
+    SCOPED_TRACE("FIDL short packet clamped to w_length");
+    event_handler.completions.clear();
+    enqueue_ep0_event(CommandCompletionEvent::Success, 0);
+    usb::FidlRequest fidl_req(usb::EndpointType::CONTROL);
+    fidl_req->defer_completion() = false;
+    fidl_req->information()->control()->setup(
+        fdescriptor::UsbSetup()
+            .bm_request_type(kStandardDeviceIn)
+            .b_request(fidl::ToUnderlying(fdescriptor::StandardRequest::kGetDescriptor))
+            .w_value(usb_descriptor_w_value(fdescriptor::DescriptorType::kDevice))
+            .w_length(64));
+    fidl_req->data().emplace().emplace_back().offset(0).size(256).vmo_id(1);
+    auto ctx = AllocateContext();
+    ctx->trb = trb();
+    ctx->short_transfer_len = 80;
+    ctx->request.emplace(std::move(fidl_req));
+    AddContext(std::move(ctx));
+    Interrupt();
+    driver_test().runtime().RunUntilIdle();
+
+    ASSERT_EQ(event_handler.completions.size(), 1u);
+    EXPECT_EQ(event_handler.completions[0].status(), ZX_OK);
+    EXPECT_EQ(event_handler.completions[0].transfer_size(), 64u);
+  }
+
+  fidl_client = {};
   driver_test().runtime().RunUntilIdle();
 }
 

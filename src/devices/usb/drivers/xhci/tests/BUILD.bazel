@@ -107,6 +107,7 @@ fx_cc_test_binary(
         "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_cpp_testing",
         "//sdk/lib/async:async-cpp",
         "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/driver/fake-bti/cpp",
         "//zircon/system/public",
     ],
 )

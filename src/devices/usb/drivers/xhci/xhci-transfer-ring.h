@@ -42,9 +42,10 @@ class TransferRing {
   zx_status_t AddTRB(const TRB& trb, std::unique_ptr<TRBContext> context);
 
   // Assign a TRBContext to trb, and record that first_trb is the first TRB in the TD. trb should be
-  // the last TRB in the TD. setup_trb is only used for control transfers.
-  zx_status_t AssignContext(TRB* trb, std::unique_ptr<TRBContext> context, TRB* first_trb,
-                            TRB* setup_trb = nullptr);
+  // the last TRB in the TD. setup_trb is only used for control transfers. Transfers ownership of
+  // |context| only on ZX_OK; leaves |context| intact on error.
+  [[nodiscard]] zx_status_t AssignContext(TRB* trb, std::unique_ptr<TRBContext>& context,
+                                          TRB* first_trb, TRB* setup_trb = nullptr);
 
   // Handles a short packet. This will walk the TRBs corresponding to the next pending TD. If it
   // finds short_trb it will set short_transfer_len to the total transfer length which is equal to
@@ -97,6 +98,10 @@ class TransferRing {
     fbl::AutoLock l(&mutex_);
     return trbs_;
   }
+  uint64_t token() {
+    fbl::AutoLock l(&mutex_);
+    return token_;
+  }
   // Only called during initialization when no other threads are running.
   // Would be pointless to hold the mutex here.
   CRCR phys(uint8_t cap_length);
@@ -126,7 +131,9 @@ class TransferRing {
   std::unique_ptr<TRBContext> AllocateContext() {
     fbl::AutoLock _(&mutex_);
     auto ctx = trb_context_allocator_.New();
-    ctx->token = token_;
+    if (ctx) {
+      ctx->token = token_;
+    }
     return ctx;
   }
 
@@ -157,7 +164,7 @@ class TransferRing {
   // Checks if TRB is in range, start and end inclusive.
   bool IsTRBInRange(TRB* trb, TRB* start, TRB* end) __TA_REQUIRES(mutex_);
   fbl::Mutex mutex_;
-  uint64_t token_ = 0;
+  uint64_t token_ __TA_GUARDED(mutex_) = 0;
   AllocatorType trb_context_allocator_ __TA_GUARDED(mutex_);
   fbl::DoublyLinkedList<std::unique_ptr<dma_buffer::ContiguousBuffer>> buffers_
       __TA_GUARDED(mutex_);
