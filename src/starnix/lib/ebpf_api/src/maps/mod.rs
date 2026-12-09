@@ -105,7 +105,7 @@ fn map_flags_from_fidl(flags: febpf::MapFlags) -> MapFlags {
 }
 
 fn map_flags_to_fidl(flags: MapFlags) -> Result<febpf::MapFlags, MapError> {
-    if flags.contains(!SUPPORTED_FLAGS) {
+    if !SUPPORTED_FLAGS.contains(flags) {
         return Err(MapError::NotSupported);
     }
 
@@ -133,7 +133,7 @@ fn map_flags_to_fidl(flags: MapFlags) -> Result<febpf::MapFlags, MapError> {
 
 fn validate_map_flags(schema: &MapSchema) -> Result<(), MapError> {
     let flags = schema.flags;
-    if flags.contains(!SUPPORTED_FLAGS) {
+    if !SUPPORTED_FLAGS.contains(flags) {
         return Err(MapError::InvalidParam);
     }
 
@@ -973,5 +973,39 @@ mod test {
         let mut shared_rb = valid_rb.share().expect("Failed to share ringbuf");
         shared_rb.schema.as_mut().unwrap().flags |= febpf::MapFlags::PROG_READ_ONLY;
         assert_eq!(Map::new_shared(shared_rb).err(), Some(MapError::InvalidParam));
+    }
+
+    #[fuchsia::test]
+    fn test_unsupported_map_flags_rejected() {
+        let make_schema = |flags| MapSchema {
+            map_type: bpf_map_type_BPF_MAP_TYPE_ARRAY,
+            key_size: 4,
+            value_size: 4,
+            max_entries: 4,
+            flags,
+        };
+
+        for bit in 0..u32::BITS {
+            let flag = MapFlags::from_bits_retain(1 << bit);
+            if SUPPORTED_FLAGS.contains(flag) {
+                assert!(
+                    map_flags_to_fidl(flag).is_ok(),
+                    "map_flags_to_fidl should accept {flag:?}"
+                );
+                continue;
+            }
+            for flags in [flag, MapFlags::Mmapable | flag] {
+                assert_eq!(
+                    Map::new(make_schema(flags), "test_unsupported").err(),
+                    Some(MapError::InvalidParam),
+                    "Map::new should reject {flags:?}"
+                );
+                assert_eq!(
+                    map_flags_to_fidl(flags),
+                    Err(MapError::NotSupported),
+                    "map_flags_to_fidl should reject {flags:?}"
+                );
+            }
+        }
     }
 }

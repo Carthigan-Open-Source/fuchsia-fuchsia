@@ -1792,6 +1792,22 @@ TEST_F(BpfTestBase, CreateMapRespectsOpenFlags) {
               SyscallFailsWithErrno(EINVAL));
 }
 
+TEST_F(BpfTestBase, CreateMapRejectsUnsupportedFlags) {
+  const uint32_t page_size = static_cast<uint32_t>(getpagesize());
+  for (uint32_t flags : {
+           static_cast<uint32_t>(BPF_F_PATH_FD),
+           static_cast<uint32_t>(BPF_F_LINK),
+           static_cast<uint32_t>(BPF_F_NO_COMMON_LRU),
+           static_cast<uint32_t>(BPF_F_MMAPABLE | BPF_F_PATH_FD),
+           static_cast<uint32_t>(BPF_F_RDONLY | BPF_F_PATH_FD),
+           1u << 31,
+       }) {
+    EXPECT_THAT(TryCreateMap(BPF_MAP_TYPE_ARRAY, sizeof(int), page_size, 1, flags).get(),
+                SyscallFailsWithErrno(EINVAL))
+        << "flags=0x" << std::hex << flags;
+  }
+}
+
 TEST_F(BpfTestBase, NonBpfFdReturnsEinvalAndClosedFdMatchesLinux) {
   fbl::unique_fd non_bpf_fd(open("/dev/null", O_RDWR));
   ASSERT_THAT(non_bpf_fd.get(), SyscallSucceeds());
