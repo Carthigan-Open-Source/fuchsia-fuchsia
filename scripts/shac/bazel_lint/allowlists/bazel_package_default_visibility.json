@@ -818,22 +818,6 @@
             "bug": "https://fxbug.dev/570203009"
         },
         {
-            "path": "src/media/audio/drivers/codecs/max98373/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/media/audio/drivers/codecs/tas27xx/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/media/audio/drivers/codecs/tas5720/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/media/audio/drivers/codecs/tas58xx/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
             "path": "src/media/codec/BUILD.bazel",
             "bug": "https://fxbug.dev/570203009"
         },
