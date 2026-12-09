@@ -15,6 +15,7 @@
         },
     },
     use: [
+        { protocol: "fuchsia.driver.framework.CompositeNodeManager" },
         { protocol: "fuchsia.kernel.MmioResource" },
         { service: "fuchsia.hardware.platform.bus.Service" },
     ],

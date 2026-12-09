@@ -9,4 +9,7 @@
         colocate: "true",
         bind: { compat: "fuchsia,runtime-composite-leaf" },
     },
+    use: [
+        { protocol: "fuchsia.driver.framework.CompositeNodeManager" },
+    ],
 }

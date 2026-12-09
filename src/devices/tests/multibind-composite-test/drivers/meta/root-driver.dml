@@ -8,4 +8,7 @@
         default_dispatcher_opts: [ "allow_sync_calls" ],
         bind: { compat: "fuchsia,test-parent" },
     },
+    use: [
+        { protocol: "fuchsia.driver.framework.CompositeNodeManager" },
+    ],
 }
