@@ -5,14 +5,14 @@
 //! Constructs that support Generic Receive Offload (GRO) at the device layer.
 
 use alloc::vec::Vec;
-use core::num::NonZeroU16;
+use core::num::{NonZeroU16, TryFromIntError};
 use core::ops::Range;
 
 use assert_matches::assert_matches;
 use derivative::Derivative;
 use net_types::ethernet::Mac;
 use net_types::for_any_ip_version;
-use net_types::ip::{IpAddress, IpVersion, Ipv4, Ipv4Addr, Ipv6, Ipv6Addr};
+use net_types::ip::{Ip, IpAddress, IpVersion, Ipv4, Ipv4Addr, Ipv6, Ipv6Addr};
 use packet::ParsablePacket;
 use packet_formats::ethernet::{EtherType, EthernetFrame, EthernetFrameLengthCheck};
 use packet_formats::ip::{DscpAndEcn, IpExt, IpProto, Ipv4Proto, Ipv6Proto};
@@ -206,19 +206,19 @@ enum IpFlowId {
 }
 
 impl IpFlowId {
-    /// Returns the partial sum of `segment`'s payload, computed from
-    /// `segment`'s checksum and this flow's pseudo header addresses.
-    fn recover_payload_partial_sum(&self, segment: &TcpSegment<&'_ [u8]>) -> [u8; 2] {
-        fn recover<A: IpAddress>(src_ip: A, dst_ip: A, segment: &TcpSegment<&'_ [u8]>) -> [u8; 2] {
-            segment
+    /// Returns the partial sum of `packet`'s payload, computed from `packet`'s
+    /// checksum and this flow's pseudo header addresses.
+    fn recover_payload_partial_sum(&self, packet: &TransportPacket<'_>) -> [u8; 2] {
+        fn recover<A: IpAddress>(src_ip: A, dst_ip: A, packet: &TransportPacket<'_>) -> [u8; 2] {
+            packet
                 .recover_payload_partial_sum::<A::Version>(src_ip, dst_ip)
                 .expect("transport len fits in IP total length")
         }
 
         match self {
-            IpFlowId::Ipv4(Ipv4FlowId { src_ip, dst_ip }) => recover(*src_ip, *dst_ip, segment),
+            IpFlowId::Ipv4(Ipv4FlowId { src_ip, dst_ip }) => recover(*src_ip, *dst_ip, packet),
             IpFlowId::Ipv6(Ipv6FlowId { src_ip, dst_ip, flowlabel: _, next_header: _ }) => {
-                recover(*src_ip, *dst_ip, segment)
+                recover(*src_ip, *dst_ip, packet)
             }
         }
     }
@@ -370,6 +370,22 @@ impl<'a> TransportPacket<'a> {
     fn is_eligible_for_gro(&self) -> bool {
         match self {
             Self::Tcp(_) => true,
+        }
+    }
+
+    fn body(&self) -> &[u8] {
+        match self {
+            Self::Tcp(tcp) => tcp.body(),
+        }
+    }
+
+    fn recover_payload_partial_sum<I: Ip>(
+        &self,
+        src_ip: I::Addr,
+        dst_ip: I::Addr,
+    ) -> Result<[u8; 2], TryFromIntError> {
+        match self {
+            Self::Tcp(tcp) => tcp.recover_payload_partial_sum::<I>(src_ip, dst_ip),
         }
     }
 
@@ -528,6 +544,15 @@ enum CoalesceResult {
     Continue,
 }
 
+impl CoalesceResult {
+    fn combine(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Flush, _) | (_, Self::Flush) => Self::Flush,
+            (Self::Continue, Self::Continue) => Self::Continue,
+        }
+    }
+}
+
 /// Encapsulates raw TCP options bytes up to maximum supported options length.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct TcpOptions {
@@ -569,39 +594,13 @@ struct TcpFlow {
     /// a `FIN` is discarded by the state machine, so a segment that would only
     /// match the `FIN`-inclusive value can't be usefully coalesced anyways.
     next_seq: u32,
-    checksum: [u8; 2],
-    /// The total length of the first segment in the flow (header, options, and
-    /// payload), i.e. the pseudo header length that is covered by the
-    /// accumulated `checksum`.
-    ///
-    /// The difference between this and the final coalesced length is applied to
-    /// the checksum once in `finalize`.
-    orig_tcp_len: usize,
-    /// Whether the accumulated length of the coalesced TCP segment (header,
-    /// options, and payload so far) is odd.
-    ///
-    /// Determines whether the next coalesced payload starts on an odd byte
-    /// offset; see [`TcpFlow::update_checksum`].
-    tcp_len_is_odd: bool,
-    /// The maximum size of the individual segment payloads that comprise the
-    /// coalesced segment. These are all required to have the same length, with
-    /// the possible exception of the last which is permitted to be shorter.
-    ///
-    /// This is tracked so that the segment can be faithfully resegmented in the
-    /// event that it needs to be forwarded.
-    gso_size: NonZeroU16,
 }
 
 impl TcpFlow {
     fn new(segment: &TcpSegment<&'_ [u8]>) -> Self {
-        let payload_len = u16::try_from(segment.body().len()).expect("payload len fits in u16");
-        let next_seq = segment.seq_num().wrapping_add(u32::from(payload_len));
+        let payload_len = u32::try_from(segment.body().len()).expect("payload len fits in u32");
+        let next_seq = segment.seq_num().wrapping_add(payload_len);
         let options = TcpOptions::from_slice(segment.options().bytes());
-        // `TransportFlow::flush_if_not_merged` ensures that only payload
-        // segments can start GRO flows, so it's safe to assume here that
-        // payload length is nonzero.
-        let gso_size = NonZeroU16::new(payload_len).expect("payload len is non-zero");
-        let tcp_len = segment.total_segment_len();
         Self {
             flags: segment.flags(),
             reserved_bits: segment.reserved_bits(),
@@ -609,38 +608,16 @@ impl TcpFlow {
             win: segment.window_size(),
             options,
             next_seq,
-            checksum: segment.checksum(),
-            orig_tcp_len: tcp_len,
-            tcp_len_is_odd: tcp_len % 2 == 1,
-            gso_size,
         }
     }
 
     /// Determines whether a TCP segment already matched to this flow is
     /// permitted to coalesce with it.
-    fn can_coalesce(&self, current_frame_len: usize, segment: &TcpSegment<&'_ [u8]>) -> bool {
-        let Self {
-            flags,
-            reserved_bits,
-            ack,
-            win,
-            options,
-            next_seq,
-            checksum: _,
-            orig_tcp_len: _,
-            tcp_len_is_odd: _,
-            gso_size,
-        } = self;
-        let payload_len = segment.body().len();
-        // All coalesced segments must have size `gso_size` save for the last,
-        // which may be smaller but cannot be larger.
-        if payload_len == 0 || payload_len > usize::from(gso_size.get()) {
-            return false;
-        }
-        payload_len <= gro_headroom(current_frame_len)
-            // Coalesced segments' flags may only disagree on `PSH` or `FIN`.
-            // The coalesced segment will receive the union of the flags.
-            && (*flags & !PSH_OR_FIN) == (segment.flags() & !PSH_OR_FIN)
+    fn can_coalesce(&self, segment: &TcpSegment<&'_ [u8]>) -> bool {
+        let Self { flags, reserved_bits, ack, win, options, next_seq } = self;
+        // Coalesced segments' flags may only disagree on `PSH` or `FIN`.
+        // The coalesced segment will receive the union of the flags.
+        (*flags & !PSH_OR_FIN) == (segment.flags() & !PSH_OR_FIN)
             // The reserved bits must match exactly; they may carry semantics
             // that we don't know about.
             && *reserved_bits == segment.reserved_bits()
@@ -651,127 +628,165 @@ impl TcpFlow {
             && *next_seq == segment.seq_num()
     }
 
-    /// Updates the accumulated checksum to cover `segment`'s payload.
+    fn coalesce(&mut self, segment: &TcpSegment<&'_ [u8]>) -> CoalesceResult {
+        let added_payload_len =
+            u32::try_from(segment.body().len()).expect("payload len fits in u32");
+        self.next_seq = segment.seq_num().wrapping_add(added_payload_len);
+        self.flags |= segment.flags() & PSH_OR_FIN;
+        if flag_requires_flush(segment) { CoalesceResult::Flush } else { CoalesceResult::Continue }
+    }
+
+    fn finalize(&self, mut transport_view: &mut [u8], checksum: [u8; 2]) {
+        let mut tcp =
+            TcpSegmentRaw::parse_mut(&mut transport_view, ()).expect("valid TCP segment header");
+        tcp.set_checksum(checksum);
+        tcp.set_flags(self.flags);
+    }
+}
+
+/// Protocol-specific transport flow state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TransportProtocolFlow {
+    Tcp(TcpFlow),
+}
+
+/// Transport-layer flow accumulation state shared across transport protocols.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TransportFlow {
+    checksum: [u8; 2],
+    /// The total length of the first transport packet in the flow (header, any
+    /// options, and payload), i.e. the pseudo header length covered by the
+    /// accumulated `checksum`.
+    ///
+    /// The difference between this and the final coalesced length is applied to
+    /// the checksum once in `finalize`.
+    orig_len: usize,
+    /// Whether the accumulated length of the coalesced transport packet
+    /// (header, any options, and payload so far) is odd.
+    ///
+    /// Determines whether the next coalesced payload starts on an odd byte
+    /// offset; see [`TransportFlow::update_checksum`].
+    len_is_odd: bool,
+    /// The maximum size of the individual packet payloads that comprise the
+    /// coalesced packet. These are all required to have the same length, with
+    /// the possible exception of the last which is permitted to be shorter.
+    ///
+    /// This is tracked so that the coalesced packet can be faithfully
+    /// resegmented in the event that it needs to be forwarded.
+    gso_size: NonZeroU16,
+    protocol: TransportProtocolFlow,
+}
+
+impl TransportFlow {
+    fn new(packet: &TransportPacket<'_>) -> Self {
+        let payload_len = u16::try_from(packet.body().len()).expect("payload len fits in u16");
+        // `TransportPacket::flush_if_not_merged` ensures that only non-empty
+        // payloads can start GRO flows.
+        let gso_size = NonZeroU16::new(payload_len).expect("payload len is non-zero");
+        let (total_len, checksum, protocol) = match packet {
+            TransportPacket::Tcp(tcp) => (
+                tcp.total_segment_len(),
+                tcp.checksum(),
+                TransportProtocolFlow::Tcp(TcpFlow::new(tcp)),
+            ),
+        };
+        Self { checksum, orig_len: total_len, len_is_odd: total_len % 2 == 1, gso_size, protocol }
+    }
+
+    fn can_coalesce(&self, current_frame_len: usize, packet: &TransportPacket<'_>) -> bool {
+        let Self { checksum: _, orig_len: _, len_is_odd: _, gso_size, protocol } = self;
+        let payload_len = packet.body().len();
+        // All coalesced packets must have size `gso_size` save for the last,
+        // which may be smaller but cannot be larger.
+        if payload_len == 0
+            || payload_len > usize::from(gso_size.get())
+            || payload_len > gro_headroom(current_frame_len)
+        {
+            return false;
+        }
+        match (protocol, packet) {
+            (TransportProtocolFlow::Tcp(flow), TransportPacket::Tcp(tcp)) => flow.can_coalesce(tcp),
+        }
+    }
+
+    /// Updates the accumulated checksum to cover `packet`'s payload.
     ///
     /// The pseudo header length is not updated here; it is applied once in
     /// `finalize`.
-    fn update_checksum(&mut self, ip_flow: &IpFlowId, segment: &TcpSegment<&'_ [u8]>) {
-        let mut partial_sum = ip_flow.recover_payload_partial_sum(segment);
-        // The TCP checksum is computed by summing the pseudo-header and segment
-        // two bytes at a time. If the accumulated segment length is odd, then
-        // the newly added payload would start in the middle of a two-byte pair.
-        // Because the Internet Checksum is byte-order independent, we can
-        // correct for this by swapping the bytes of the new payload's partial
-        // sum before adding it to our checksum.
-        if self.tcp_len_is_odd {
+    fn update_checksum(&mut self, ip_flow: &IpFlowId, packet: &TransportPacket<'_>) {
+        let mut partial_sum = ip_flow.recover_payload_partial_sum(packet);
+        // The transport checksum is computed by summing the pseudo-header and
+        // transport packet two bytes at a time. If the accumulated length is
+        // odd, then the newly added payload would start in the middle of a
+        // two-byte pair. Because the Internet Checksum is byte-order
+        // independent, we can correct for this by swapping the bytes of the new
+        // payload's partial sum before adding it to our checksum.
+        if self.len_is_odd {
             partial_sum = [partial_sum[1], partial_sum[0]];
         }
         self.checksum = internet_checksum::add(self.checksum, &partial_sum);
     }
 
-    /// Coalesces a TCP segment into this flow.
+    /// Coalesces a transport packet into this flow.
     ///
-    /// Note that this operation does not modify the header of the coalesced TCP
-    /// segment. Instead it performs internal bookkeeping and performs the
+    /// Note that this operation does not modify the header of the coalesced
+    /// packet. Instead it performs internal bookkeeping and writes header
     /// modifications once in `finalize`.
-    fn coalesce(
-        &mut self,
-        ip_flow: &IpFlowId,
-        segment: &TcpSegment<&'_ [u8]>,
-        coalesce_into: &mut Vec<u8>,
-    ) -> CoalesceResult {
-        coalesce_into.extend_from_slice(segment.body());
-        let added_payload_len =
-            u16::try_from(segment.body().len()).expect("payload len fits in u16");
-        self.update_checksum(ip_flow, segment);
-
-        self.tcp_len_is_odd ^= added_payload_len % 2 == 1;
-        self.next_seq = segment.seq_num().wrapping_add(u32::from(added_payload_len));
-        self.flags |= segment.flags() & PSH_OR_FIN;
-
-        // All GRO'd segments must be the same length, save for the last one,
-        // which may be shorter. This allows us to pass a single value up the
-        // stack to indicate the original segment size and ensure that we can
-        // resegment along the original segment boundaries if we end up
-        // forwarding the frame.
-        let is_smaller_than_gso = added_payload_len < self.gso_size.get();
-        if is_smaller_than_gso || flag_requires_flush(segment) {
-            CoalesceResult::Flush
-        } else {
-            CoalesceResult::Continue
-        }
-    }
-
-    /// Finalizes the coalesced TCP segment by updating the header with the
-    /// correct checksum and the merged flags (which may only set `FIN` and/or
-    /// `PSH`).
-    ///
-    /// Returns the GSO segment size (the payload length of each coalesced
-    /// segment).
-    fn finalize(&self, mut transport_view: &mut [u8]) -> NonZeroU16 {
-        // By the time the flow is finalized, the view holds exactly the
-        // coalesced segment: any trailing bytes on the seed frame were trimmed
-        // before the first payload was appended.
-        let tcp_len = transport_view.len();
-        let mut tcp =
-            TcpSegmentRaw::parse_mut(&mut transport_view, ()).expect("valid TCP segment header");
-
-        // NB: the IPv6 pseudo header carries a 32-bit upper layer length where
-        // the IPv4 pseudo header carries a 16-bit TCP length.
-        // `MAX_GRO_FRAME_LENGTH` ensures that our TCP segment length can be
-        // represented by the latter, but we don't bother casting from `usize`
-        // because the upper bits must all be zero anyways and thus have no
-        // effect on the checksum.
-        let checksum = internet_checksum::update(
-            self.checksum,
-            &self.orig_tcp_len.to_be_bytes(),
-            &tcp_len.to_be_bytes(),
-        );
-
-        tcp.set_checksum(checksum);
-        tcp.set_flags(self.flags);
-        self.gso_size
-    }
-}
-
-/// Transport-specific flow state.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum TransportFlow {
-    Tcp(TcpFlow),
-}
-
-impl TransportFlow {
-    fn new(packet: &TransportPacket<'_>) -> Self {
-        match packet {
-            TransportPacket::Tcp(tcp) => Self::Tcp(TcpFlow::new(tcp)),
-        }
-    }
-
-    fn can_coalesce(&self, current_frame_len: usize, packet: &TransportPacket<'_>) -> bool {
-        match (self, packet) {
-            (Self::Tcp(flow), TransportPacket::Tcp(tcp)) => {
-                flow.can_coalesce(current_frame_len, tcp)
-            }
-        }
-    }
-
     fn coalesce(
         &mut self,
         ip_flow: &IpFlowId,
         packet: &TransportPacket<'_>,
         coalesce_into: &mut Vec<u8>,
     ) -> CoalesceResult {
-        match (self, packet) {
-            (Self::Tcp(flow), TransportPacket::Tcp(tcp)) => {
-                flow.coalesce(ip_flow, tcp, coalesce_into)
-            }
-        }
+        let body = packet.body();
+        coalesce_into.extend_from_slice(body);
+        let proto_result = match (&mut self.protocol, packet) {
+            (TransportProtocolFlow::Tcp(flow), TransportPacket::Tcp(tcp)) => flow.coalesce(tcp),
+        };
+        self.update_checksum(ip_flow, packet);
+        self.len_is_odd ^= body.len() % 2 == 1;
+
+        // All GRO'd packets must be the same length, save for the last one,
+        // which may be shorter. This allows us to pass a single value up the
+        // stack to indicate the original packet size and ensure that we can
+        // resegment along the original packet boundaries if we end up
+        // forwarding the frame.
+        let size_result = if body.len() < usize::from(self.gso_size.get()) {
+            CoalesceResult::Flush
+        } else {
+            CoalesceResult::Continue
+        };
+        proto_result.combine(size_result)
     }
 
+    /// Finalizes the coalesced transport packet by updating its header with the
+    /// correct checksum and protocol-specific fields (e.g. merged `FIN`/`PSH`
+    /// flags for TCP).
+    ///
+    /// Returns the GSO segment size (the payload length of each coalesced
+    /// packet).
     fn finalize(&self, transport_view: &mut [u8]) -> NonZeroU16 {
-        match self {
-            Self::Tcp(tcp) => tcp.finalize(transport_view),
+        // By the time the flow is finalized, the view holds exactly the
+        // coalesced transport packet: any trailing bytes on the seed frame
+        // were trimmed before the first payload was appended.
+        let transport_len = transport_view.len();
+
+        // NB: the IPv6 pseudo header carries a 32-bit upper layer length where
+        // the IPv4 pseudo header carries a 16-bit transport length.
+        // `MAX_GRO_FRAME_LEN` ensures that our transport packet length can be
+        // represented by the latter, but we don't bother casting from `usize`
+        // because the upper bits must all be zero anyways and thus have no
+        // effect on the checksum.
+        let checksum = internet_checksum::update(
+            self.checksum,
+            &self.orig_len.to_be_bytes(),
+            &transport_len.to_be_bytes(),
+        );
+
+        match &self.protocol {
+            TransportProtocolFlow::Tcp(tcp_flow) => tcp_flow.finalize(transport_view, checksum),
         }
+        self.gso_size
     }
 }
 
