@@ -25,4 +25,7 @@ type TeeMetadata = table {
     1: default_thread_count uint32;
     /// List of custom pool configurations.
     2: custom_threads vector<CustomThreadConfig>:MAX_NUM_OF_THREAD_POOLS;
+    /// List of TA UUIDs accessible via `DriverConnector` (`DriverService`).
+    /// If omitted or empty, `DriverConnector` rejects all connections.
+    3: driver_allowed_trusted_apps vector<tee.Uuid>:MAX_NUM_OF_TRUSTED_APPS;
 };
