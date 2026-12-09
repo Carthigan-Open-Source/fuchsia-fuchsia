@@ -1792,6 +1792,142 @@ TEST_F(BpfTestBase, CreateMapRespectsOpenFlags) {
               SyscallFailsWithErrno(EINVAL));
 }
 
+TEST_F(BpfTestBase, NonBpfFdReturnsEinvalAndClosedFdMatchesLinux) {
+  fbl::unique_fd non_bpf_fd(open("/dev/null", O_RDWR));
+  ASSERT_THAT(non_bpf_fd.get(), SyscallSucceeds());
+
+  fbl::unique_fd opath_fd(open("/dev/null", O_PATH));
+  ASSERT_THAT(opath_fd.get(), SyscallSucceeds());
+
+  fbl::unique_fd unix_sock(socket(AF_UNIX, SOCK_DGRAM, 0));
+  ASSERT_THAT(unix_sock.get(), SyscallSucceeds());
+
+  fbl::unique_fd inet_sock(socket(AF_INET, SOCK_DGRAM, 0));
+  ASSERT_THAT(inet_sock.get(), SyscallSucceeds());
+
+  // Open and close `temp_fd` last so no subsequent setup call reuses `closed_fd`.
+  fbl::unique_fd temp_fd(open("/dev/null", O_RDWR));
+  ASSERT_THAT(temp_fd.get(), SyscallSucceeds());
+  int closed_fd = temp_fd.get();
+  temp_fd.reset();
+
+  struct Case {
+    const char* name;
+    int fd;
+    int map_and_prog_errno;
+    int get_info_errno;
+    int pin_errno;
+  };
+  for (const Case& tc : {
+           Case{"non_bpf_fd", non_bpf_fd.get(), EINVAL, EINVAL, EINVAL},
+           Case{"closed_fd", closed_fd, EBADF, EBADFD, EINVAL},
+           Case{"opath_fd", opath_fd.get(), EBADF, EBADFD, EINVAL},
+       }) {
+    SCOPED_TRACE(tc.name);
+
+    int key = 0;
+    int value = 1;
+    EXPECT_THAT(MapLookup(tc.fd, &key, &value), SyscallFailsWithErrno(tc.map_and_prog_errno));
+    EXPECT_THAT(MapUpdate(tc.fd, &key, &value), SyscallFailsWithErrno(tc.map_and_prog_errno));
+    EXPECT_THAT(MapDelete(tc.fd, &key), SyscallFailsWithErrno(tc.map_and_prog_errno));
+    EXPECT_THAT(MapGetNextKey(tc.fd, &key), SyscallFailsWithErrno(tc.map_and_prog_errno));
+    EXPECT_THAT(MapFreeze(tc.fd), SyscallFailsWithErrno(tc.map_and_prog_errno));
+
+    bpf_map_info info = {};
+    bpf_attr info_attr;
+    memset(&info_attr, 0, sizeof(info_attr));
+    info_attr.info.bpf_fd = static_cast<uint32_t>(tc.fd);
+    info_attr.info.info_len = sizeof(info);
+    info_attr.info.info = reinterpret_cast<uint64_t>(&info);
+    EXPECT_THAT(bpf(BPF_OBJ_GET_INFO_BY_FD, &info_attr), SyscallFailsWithErrno(tc.get_info_errno));
+
+    bpf_attr pin_attr;
+    memset(&pin_attr, 0, sizeof(pin_attr));
+    pin_attr.pathname = reinterpret_cast<uint64_t>("/sys/fs/bpf/non_bpf_pin");
+    pin_attr.bpf_fd = static_cast<uint32_t>(tc.fd);
+    EXPECT_THAT(bpf(BPF_OBJ_PIN, &pin_attr), SyscallFailsWithErrno(tc.pin_errno));
+
+    bpf_attr run_attr;
+    memset(&run_attr, 0, sizeof(run_attr));
+    run_attr.test.prog_fd = static_cast<uint32_t>(tc.fd);
+    EXPECT_THAT(bpf(BPF_PROG_RUN, &run_attr), SyscallFailsWithErrno(tc.map_and_prog_errno));
+
+    bpf_insn pseudo_map_prog[] = {
+        BPF_LOAD_MAP(1, tc.fd),
+        BPF_MOV_IMM(0, 0),
+        BPF_RETURN(),
+    };
+    EXPECT_THAT(
+        TryLoadProgram(pseudo_map_prog, std::size(pseudo_map_prog), BPF_PROG_TYPE_SOCKET_FILTER, 0)
+            .get(),
+        SyscallFailsWithErrno(tc.map_and_prog_errno));
+
+    int attach_fd = tc.fd;
+    EXPECT_THAT(
+        setsockopt(unix_sock.get(), SOL_SOCKET, SO_ATTACH_BPF, &attach_fd, sizeof(attach_fd)),
+        SyscallFailsWithErrno(tc.map_and_prog_errno));
+    EXPECT_THAT(
+        setsockopt(inet_sock.get(), SOL_SOCKET, SO_ATTACH_BPF, &attach_fd, sizeof(attach_fd)),
+        SyscallFailsWithErrno(tc.map_and_prog_errno));
+  }
+
+  // Mismatched BPF object FDs (and non-pinnable BTF FDs) must fail with EINVAL.
+  fbl::unique_fd map_fd = CreateMap(BPF_MAP_TYPE_ARRAY, sizeof(int), sizeof(int), 1);
+  ASSERT_THAT(map_fd.get(), SyscallSucceeds());
+
+  bpf_insn simple_prog[] = {
+      BPF_MOV_IMM(0, 0),
+      BPF_RETURN(),
+  };
+  fbl::unique_fd prog_fd =
+      TryLoadProgram(simple_prog, std::size(simple_prog), BPF_PROG_TYPE_SOCKET_FILTER, 0);
+  ASSERT_THAT(prog_fd.get(), SyscallSucceeds());
+
+  fbl::unique_fd btf_fd = LoadIntBtf();
+  ASSERT_THAT(btf_fd.get(), SyscallSucceeds());
+
+  {
+    int key = 0;
+    int value = 1;
+    EXPECT_THAT(MapLookup(prog_fd.get(), &key, &value), SyscallFailsWithErrno(EINVAL));
+    EXPECT_THAT(MapUpdate(prog_fd.get(), &key, &value), SyscallFailsWithErrno(EINVAL));
+    EXPECT_THAT(MapDelete(prog_fd.get(), &key), SyscallFailsWithErrno(EINVAL));
+    EXPECT_THAT(MapGetNextKey(prog_fd.get(), &key), SyscallFailsWithErrno(EINVAL));
+    EXPECT_THAT(MapFreeze(prog_fd.get()), SyscallFailsWithErrno(EINVAL));
+
+    bpf_insn prog_as_map[] = {
+        BPF_LOAD_MAP(1, prog_fd.get()),
+        BPF_MOV_IMM(0, 0),
+        BPF_RETURN(),
+    };
+    EXPECT_THAT(
+        TryLoadProgram(prog_as_map, std::size(prog_as_map), BPF_PROG_TYPE_SOCKET_FILTER, 0).get(),
+        SyscallFailsWithErrno(EINVAL));
+
+    bpf_attr run_attr;
+    memset(&run_attr, 0, sizeof(run_attr));
+    run_attr.test.prog_fd = static_cast<uint32_t>(map_fd.get());
+    EXPECT_THAT(bpf(BPF_PROG_RUN, &run_attr), SyscallFailsWithErrno(EINVAL));
+
+    int raw_map_fd = map_fd.get();
+    EXPECT_THAT(
+        setsockopt(unix_sock.get(), SOL_SOCKET, SO_ATTACH_BPF, &raw_map_fd, sizeof(raw_map_fd)),
+        SyscallFailsWithErrno(EINVAL));
+    EXPECT_THAT(
+        setsockopt(inet_sock.get(), SOL_SOCKET, SO_ATTACH_BPF, &raw_map_fd, sizeof(raw_map_fd)),
+        SyscallFailsWithErrno(EINVAL));
+
+    bpf_attr pin_attr;
+    memset(&pin_attr, 0, sizeof(pin_attr));
+    pin_attr.pathname = reinterpret_cast<uint64_t>("/sys/fs/bpf/btf_pin");
+    pin_attr.bpf_fd = static_cast<uint32_t>(btf_fd.get());
+    EXPECT_THAT(bpf(BPF_OBJ_PIN, &pin_attr), SyscallFailsWithErrno(EINVAL));
+    EXPECT_THAT(MapLookup(btf_fd.get(), &key, &value), SyscallFailsWithErrno(EINVAL));
+    run_attr.test.prog_fd = static_cast<uint32_t>(btf_fd.get());
+    EXPECT_THAT(bpf(BPF_PROG_RUN, &run_attr), SyscallFailsWithErrno(EINVAL));
+  }
+}
+
 class BpfPinTest : public BpfMapTest {
  protected:
   void SetUp() override {
@@ -3554,6 +3690,44 @@ TEST_F(BpfCgroupTest, QueryProg) {
   EXPECT_NE(prog_ids[0], 0u);
 
   DetachFromRootCgroup(BPF_CGROUP_INET_INGRESS);
+}
+
+TEST_F(BpfCgroupTest, AttachRejectsInvalidBpfFd) {
+  fbl::unique_fd non_bpf_fd(open("/dev/null", O_RDWR));
+  ASSERT_THAT(non_bpf_fd.get(), SyscallSucceeds());
+
+  fbl::unique_fd opath_fd(open("/dev/null", O_PATH));
+  ASSERT_THAT(opath_fd.get(), SyscallSucceeds());
+
+  fbl::unique_fd map_fd = CreateMap(BPF_MAP_TYPE_ARRAY, sizeof(int), sizeof(int), 1);
+  ASSERT_THAT(map_fd.get(), SyscallSucceeds());
+
+  // Open and close `temp_fd` last so no subsequent setup call reuses `closed_fd`.
+  fbl::unique_fd temp_fd(open("/dev/null", O_RDWR));
+  ASSERT_THAT(temp_fd.get(), SyscallSucceeds());
+  int closed_fd = temp_fd.get();
+  temp_fd.reset();
+
+  struct Case {
+    const char* name;
+    int fd;
+    int expected_errno;
+  };
+  for (const Case& tc : {
+           Case{"non_bpf_fd", non_bpf_fd.get(), EINVAL},
+           Case{"closed_fd", closed_fd, EBADF},
+           Case{"opath_fd", opath_fd.get(), EBADF},
+           Case{"map_fd", map_fd.get(), EINVAL},
+       }) {
+    SCOPED_TRACE(tc.name);
+
+    bpf_attr attach_attr;
+    memset(&attach_attr, 0, sizeof(attach_attr));
+    attach_attr.target_fd = static_cast<uint32_t>(root_cgroup_.get());
+    attach_attr.attach_bpf_fd = static_cast<uint32_t>(tc.fd);
+    attach_attr.attach_type = BPF_CGROUP_INET4_BIND;
+    EXPECT_THAT(bpf(BPF_PROG_ATTACH, &attach_attr), SyscallFailsWithErrno(tc.expected_errno));
+  }
 }
 
 TEST(BpfTest, SocketFilterDiamondBranchingBounded) {

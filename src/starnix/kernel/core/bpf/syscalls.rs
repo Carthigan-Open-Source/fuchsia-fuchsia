@@ -24,7 +24,7 @@ use starnix_logging::{log_error, log_trace, log_warn, track_stub};
 use starnix_syscalls::{SUCCESS, SyscallResult};
 use starnix_types::user_buffer::UserBuffer;
 use starnix_uapi::auth::{CAP_BPF, CAP_NET_ADMIN, CAP_SYS_ADMIN};
-use starnix_uapi::errors::Errno;
+use starnix_uapi::errors::{EBADF, Errno};
 use starnix_uapi::open_flags::OpenFlags;
 use starnix_uapi::user_address::{UserAddress, UserCString, UserRef};
 use starnix_uapi::{
@@ -517,7 +517,16 @@ pub fn sys_bpf(
                 return error!(EINVAL);
             }
             let bpf_fd = FdNumber::from_raw(pin_attr.bpf_fd as i32);
-            let object = get_bpf_object(current_task, bpf_fd)?;
+            // Linux reports `EINVAL` for invalid, closed, `O_PATH`, and non-BPF descriptors in
+            // `BPF_OBJ_PIN`, and only pins map and program descriptors.
+            let object = get_bpf_object(current_task, bpf_fd)
+                .map_err(|e| if e == EBADF { errno!(EINVAL) } else { e })?;
+            if !matches!(
+                object,
+                BpfHandle::Map(_) | BpfHandle::Program(_) | BpfHandle::ProgramStub(_)
+            ) {
+                return error!(EINVAL);
+            }
             let path_addr = UserCString::new(UserAddress::from(pin_attr.pathname));
             let pathname = current_task.read_path(path_addr)?;
             if pathname.is_empty() {
@@ -560,7 +569,10 @@ pub fn sys_bpf(
             log_trace!("BPF_OBJ_GET_INFO_BY_FD {:?}", get_info_attr);
             security::check_bpf_access(current_task, cmd, &get_info_attr, attr_size)?;
             let bpf_fd = FdNumber::from_raw(get_info_attr.bpf_fd as i32);
-            let object = get_bpf_object(current_task, bpf_fd)?;
+            // Linux returns `EBADFD` (rather than `EBADF`) for invalid, closed, or `O_PATH`
+            // descriptors here.
+            let object = get_bpf_object(current_task, bpf_fd)
+                .map_err(|e| if e == EBADF { errno!(EBADFD) } else { e })?;
 
             let mut info = match object {
                 BpfHandle::Map(map) => {

@@ -249,8 +249,14 @@ impl FileOps for BpfHandle {
     }
 }
 
+/// Looks up the BPF object referenced by `fd`, returning `EBADF` for invalid, closed, or `O_PATH`
+/// descriptors and `EINVAL` for open non-BPF descriptors.
 pub fn get_bpf_object(task: &Task, fd: FdNumber) -> Result<BpfHandle, Errno> {
-    Ok((*task.files()?.get(fd)?.downcast_file::<BpfHandle>().ok_or_else(|| errno!(EBADF))?).clone())
+    task.files()?
+        .get(fd)?
+        .downcast_file::<BpfHandle>()
+        .map(|obj| BpfHandle::clone(*obj))
+        .ok_or_else(|| errno!(EINVAL))
 }
 
 pub(super) fn get_bpf_map(
@@ -259,7 +265,7 @@ pub(super) fn get_bpf_map(
     required_access: PermissionFlags,
 ) -> Result<BpfMapHandle, Errno> {
     let file = task.files()?.get(fd)?;
-    let obj = file.downcast_file::<BpfHandle>().ok_or_else(|| errno!(EBADF))?;
+    let obj = file.downcast_file::<BpfHandle>().ok_or_else(|| errno!(EINVAL))?;
     let map = obj.as_map()?;
     if required_access.contains(PermissionFlags::READ) && !file.can_read() {
         return error!(EPERM);
