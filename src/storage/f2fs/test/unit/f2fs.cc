@@ -376,7 +376,7 @@ TEST(F2fsTest, GetFilesystemInfo) {
 
   // Check type conversion
   block_t tmp_user_block_count = sb_info.GetTotalBlockCount();
-  block_t tmp_valid_block_count = sb_info.GetTotalBlockCount();
+  block_t tmp_valid_block_count = sb_info.GetValidBlockCount();
 
   constexpr uint64_t LARGE_BLOCK_COUNT = 26214400;  // 100GB
 
@@ -393,6 +393,8 @@ TEST(F2fsTest, GetFilesystemInfo) {
   sb_info.SetTotalBlockCount(tmp_user_block_count);
   sb_info.SetValidBlockCount(tmp_valid_block_count);
   FileTester::Unmount(std::move(fs), &bc);
+  // The block counts are back to the original ones.
+  ASSERT_EQ(Fsck(std::move(bc), FsckOptions{.repair = false}, &bc), ZX_OK);
 }
 
 using StorageTest = SingleFileTest;

@@ -112,12 +112,15 @@ class CheckpointTest : public F2fsFakeDevTestFixture {
     }
 
     if (after_mkfs) {
+      ASSERT_EQ(expect_cp_position, kCheckpointPack0);
       *cp_out = cp_page1.CopyRefPtr();
     } else if (cp_block1 && cp_block2) {
       if (VerAfter(cp_block2->checkpoint_ver, cp_block1->checkpoint_ver)) {
+        ASSERT_EQ(expect_cp_position, kCheckpointPack1);
         *cp_out = cp_page2.CopyRefPtr();
         ASSERT_EQ(cp_block1->checkpoint_ver, cp_block2->checkpoint_ver - 1);
       } else {
+        ASSERT_EQ(expect_cp_position, kCheckpointPack0);
         *cp_out = cp_page1.CopyRefPtr();
         ASSERT_EQ(cp_block2->checkpoint_ver, cp_block1->checkpoint_ver - 1);
       }

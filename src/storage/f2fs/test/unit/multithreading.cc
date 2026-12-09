@@ -2,6 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <atomic>
+
 #include <gtest/gtest.h>
 
 #include "src/storage/f2fs/f2fs.h"
@@ -33,7 +35,7 @@ TEST_P(MultiThreadsWithLFS, Truncate) {
     uint8_t buf[kBlockSize * 2] = {1};
     FileTester::AppendToFile(vn.get(), buf, sizeof(buf));
     std::thread writer = std::thread([&]() {
-      bool run = true;
+      std::atomic_bool run = true;
       std::thread truncate = std::thread([&]() {
         while (run) {
           ASSERT_EQ(vn->Truncate(0), ZX_OK);
@@ -122,7 +124,7 @@ TEST_F(MultiThreads, Create) {
       fbl::RefPtr<fs::Vnode> child_vn;
       FileTester::Lookup(child_dir.get(), std::to_string(child), &child_vn);
       ASSERT_TRUE(child_vn);
-      ASSERT_EQ(fbl::RefPtr<Dir>::Downcast(child_vn)->IsDir(), (child % 2) == 0);
+      ASSERT_EQ(fbl::RefPtr<VnodeF2fs>::Downcast(child_vn)->IsDir(), (child % 2) == 0);
       ASSERT_EQ(child_vn->Close(), ZX_OK);
     }
 

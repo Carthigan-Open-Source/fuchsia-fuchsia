@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <atomic>
 #include <numeric>
 
 #include <gtest/gtest.h>
@@ -17,7 +18,7 @@ namespace {
 using FileCacheTest = SingleFileTest;
 
 TEST_F(FileCacheTest, WaitOnWriteback) {
-  char buf[kBlockSize];
+  char buf[kBlockSize] = {};
   FileTester::AppendToFile(&vnode<File>(), buf, kBlockSize);
 
   vnode<File>().Writeback(false, true);
@@ -245,7 +246,7 @@ TEST_F(FileCacheTest, Recycle) {
 
   // Run FileCache::Downgrade() and FileCache::Reset() on different threads.
   std::thread thread_get_page([&]() {
-    bool bStop = false;
+    std::atomic_bool bStop = false;
     std::thread thread_reset([&]() {
       while (!bStop) {
         cache.Reset();
@@ -396,15 +397,15 @@ TEST_F(FileCacheTest, Truncate) TA_NO_THREAD_SAFETY_ANALYSIS {
   }
 
   // Truncate test_vnode to the half.
-  pgoff_t start = static_cast<pgoff_t>(nblocks) / 2 * kBlockSize;
-  file.Truncate(start);
+  pgoff_t start = static_cast<pgoff_t>(nblocks) / 2;
+  file.Truncate(start * kBlockSize);
 
   // Check if each page has correct flags.
   for (size_t i = 0; i < nblocks; ++i) {
     LockedPage page = GetLockedPage(i);
     zx::result data_blkaddr = file.FindAddresses(i, 1);
     ASSERT_TRUE(data_blkaddr.is_ok());
-    if (i >= start / kBlockSize) {
+    if (i >= start) {
       ASSERT_EQ(page->IsDirty(), false);
       ASSERT_EQ(page->IsUptodate(), false);
       ASSERT_EQ(data_blkaddr->front(), kNullAddr);
@@ -416,7 +417,7 @@ TEST_F(FileCacheTest, Truncate) TA_NO_THREAD_SAFETY_ANALYSIS {
   }
 
   --start;
-  // Punch a hole at start
+  // Punch a hole at the last page.
   file.TruncateHole(start, start + 1);
 
   {

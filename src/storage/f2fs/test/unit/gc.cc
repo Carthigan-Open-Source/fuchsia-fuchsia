@@ -26,6 +26,12 @@ class GcTest : public F2fsFakeDevTestFixture {
   }
 
  protected:
+  // It runs GC with the lock that F2fs::StartGc() requires.
+  zx::result<uint32_t> StartGc(uint32_t needed = 0) {
+    std::lock_guard lock(f2fs::GetGlobalLock());
+    return fs_->StartGc(needed);
+  }
+
   std::vector<fbl::RefPtr<File>> MakeGcTriggerCondition(uint32_t invalidate_ratio = 25,
                                                         bool sync = true) {
     fs_->GetSegmentManager().DisableFgGc();
@@ -154,14 +160,14 @@ TEST_F(GcTest, TruncateAndLargeFsync) {
   file->Close();
 }
 
-TEST_F(GcTest, CpError) TA_NO_THREAD_SAFETY_ANALYSIS {
+TEST_F(GcTest, CpError) {
   fs_->GetSuperblockInfo().SetCpFlags(CpFlag::kCpErrorFlag);
-  auto result = fs_->StartGc();
+  auto result = StartGc();
   ASSERT_TRUE(result.is_error());
   ASSERT_EQ(result.error_value(), ZX_ERR_BAD_STATE);
 }
 
-TEST_F(GcTest, CheckpointDiskReadFailOnGc) TA_NO_THREAD_SAFETY_ANALYSIS {
+TEST_F(GcTest, CheckpointDiskReadFailOnGc) {
   DisableFsck();
 
   constexpr uint32_t kInvalidRatio = 5;
@@ -170,8 +176,7 @@ TEST_F(GcTest, CheckpointDiskReadFailOnGc) TA_NO_THREAD_SAFETY_ANALYSIS {
   auto hook = [](const BlockFifoRequest &_req, const zx::vmo *_vmo) { return ZX_ERR_PEER_CLOSED; };
   DeviceTester::SetHook(fs_.get(), hook);
   size_t to_secure = files.size() * kFileBlocks * kInvalidRatio / 100;
-  ASSERT_EQ(fs_->StartGc(safemath::checked_cast<uint32_t>(to_secure)).error_value(),
-            ZX_ERR_PEER_CLOSED);
+  ASSERT_EQ(StartGc(safemath::checked_cast<uint32_t>(to_secure)).error_value(), ZX_ERR_PEER_CLOSED);
   ASSERT_TRUE(fs_->GetSuperblockInfo().TestCpFlags(CpFlag::kCpErrorFlag));
 
   DeviceTester::SetHook(fs_.get(), nullptr);
@@ -189,7 +194,7 @@ TEST_F(GcTest, CheckpointDiskReadFailOnGcPreFree) TA_NO_THREAD_SAFETY_ANALYSIS {
   fs_->GetSegmentManager().LocateDirtySegment(prefree_segno + 1, DirtyType::kPre);
 
   DeviceTester::SetHook(fs_.get(), hook);
-  ASSERT_EQ(fs_->StartGc().error_value(), ZX_ERR_PEER_CLOSED);
+  ASSERT_EQ(StartGc().error_value(), ZX_ERR_PEER_CLOSED);
 
   DeviceTester::SetHook(fs_.get(), nullptr);
 }
@@ -396,7 +401,7 @@ TEST_P(GcTestWithLargeSec, SegmentDirtyInfo) TA_NO_THREAD_SAFETY_ANALYSIS {
 
   // Trigger GC
   size_t to_secure = files.size() * kFileBlocks * kInvalidRatio / 100;
-  auto result = fs_->StartGc(safemath::checked_cast<uint32_t>(to_secure));
+  auto result = StartGc(safemath::checked_cast<uint32_t>(to_secure));
   ASSERT_FALSE(result.is_error()) << result.status_string();
 
   // Check victim seg is clean
@@ -433,7 +438,7 @@ TEST_P(GcTestWithLargeSec, SegmentFreeInfo) TA_NO_THREAD_SAFETY_ANALYSIS {
 
   // Trigger GC
   size_t to_secure = kFileBlocks;
-  auto result = fs_->StartGc(safemath::checked_cast<uint32_t>(to_secure));
+  auto result = StartGc(safemath::checked_cast<uint32_t>(to_secure));
   ASSERT_FALSE(result.is_error()) << result.status_string();
 
   fs_->SyncFs();
@@ -491,13 +496,13 @@ TEST_P(GcTestWithLargeSec, SecureSpaceFromNodeSegments) {
   }
 }
 
-TEST_P(GcTestWithLargeSec, GcConsistency) TA_NO_THREAD_SAFETY_ANALYSIS {
+TEST_P(GcTestWithLargeSec, GcConsistency) {
   constexpr uint32_t kInvalidRatio = 25;
   auto files = MakeGcTriggerCondition(kInvalidRatio);
 
   // It secures enough free sections.
   size_t to_secure = files.size() * kFileBlocks * kInvalidRatio / 100;
-  auto secs_or = fs_->StartGc(safemath::checked_cast<uint32_t>(to_secure));
+  auto secs_or = StartGc(safemath::checked_cast<uint32_t>(to_secure));
   ASSERT_TRUE(secs_or.is_ok());
 
   for (auto &file : files) {

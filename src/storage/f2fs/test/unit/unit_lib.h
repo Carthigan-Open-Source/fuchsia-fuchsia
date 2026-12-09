@@ -191,11 +191,11 @@ class MapTester {
   static void RemoveAllNatEntries(NodeManager &manager) __TA_EXCLUDES(manager.nat_tree_lock_);
   static nid_t ScanFreeNidList(NodeManager &manager) __TA_EXCLUDES(manager.free_nid_tree_lock_);
   static void GetCachedNatEntryBlockAddress(NodeManager &manager, nid_t nid, block_t &out)
-      __TA_EXCLUDES(manager.free_nid_tree_lock_);
+      __TA_EXCLUDES(manager.nat_tree_lock_);
   static void SetCachedNatEntryBlockAddress(NodeManager &manager, nid_t nid, block_t address)
-      __TA_EXCLUDES(manager.free_nid_tree_lock_);
+      __TA_EXCLUDES(manager.nat_tree_lock_);
   static void SetCachedNatEntryCheckpointed(NodeManager &manager, nid_t nid)
-      __TA_EXCLUDES(manager.free_nid_tree_lock_);
+      __TA_EXCLUDES(manager.nat_tree_lock_);
   static nid_t GetNextFreeNidInList(NodeManager &manager)
       __TA_EXCLUDES(manager.free_nid_tree_lock_) {
     std::lock_guard nat_lock(manager.free_nid_tree_lock_);
