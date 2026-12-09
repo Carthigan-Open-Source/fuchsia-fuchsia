@@ -39,7 +39,7 @@ fx_cc_library(
     name = "vulkan",
     defines = [
         "VULKAN_HPP_NO_EXCEPTIONS",
-        "VULKAN_HPP_ASSERT(expr)=do {} while(0)" if is_release else "VULKAN_HPP_ASSERT(expr)=((void)(expr))",
+        "VULKAN_HPP_ASSERT(expr)=((void)0)" if is_release else "VULKAN_HPP_ASSERT(expr)=((void)(expr))",
     ],
     visibility = ["//:__subpackages__"],
     deps = [
@@ -47,4 +47,4 @@ fx_cc_library(
         "//third_party/Vulkan-Loader:libvulkan",
     ],
 )
-# LINT.ThenChange(//src/lib/vulkan/BUILD.gn:vulkan_targets, //src/lib/vulkan/BUILD.gn:vulkan_hpp)
+# LINT.ThenChange(//src/lib/vulkan/BUILD.gn:vulkan_targets | //src/lib/vulkan/BUILD.gn:vulkan_hpp)
