@@ -156,6 +156,48 @@ TEST_F(FileCacheTest, WritebackOperation) {
   }
 }
 
+// Writes two dirty Pages and runs a writeback that accepts only the 1st one. When |hold_rejected|
+// is set, a reference to the 2nd Page is held during that writeback so that the Page is rejected
+// while it is active. Once the reference is gone and the 2nd Page is flushed, FileCache should
+// reclaim it as it does for any clean Page of a pager-backed vnode.
+void WriteAndRejectSecondPage(File &file, LockedPage second_page, bool hold_rejected)
+    __TA_REQUIRES_SHARED(f2fs::GetGlobalLock()) {
+  fbl::RefPtr<Page> held = second_page.release();
+  if (!hold_rejected) {
+    held.reset();
+  }
+  WritebackOperation reject_second = {.bSync = true, .if_page = [](const fbl::RefPtr<Page> &page) {
+                                        return page->GetKey() == 0 ? ZX_OK : ZX_ERR_NEXT;
+                                      }};
+  ASSERT_EQ(file.Writeback(reject_second), 1UL);
+  held.reset();
+
+  WritebackOperation flush_all = {.bSync = true};
+  ASSERT_EQ(file.Writeback(flush_all), 1UL);
+  ASSERT_EQ(file.Writeback(flush_all), 0UL);
+  fbl::RefPtr<Page> page;
+  ASSERT_EQ(file.FindPage(1, &page), ZX_ERR_NOT_FOUND);
+}
+
+TEST_F(FileCacheTest, RejectedInactivePageIsReclaimed) {
+  auto &file = vnode<File>();
+  char buf[kBlockSize] = {};
+  FileTester::AppendToFile(&file, buf, kBlockSize);
+  FileTester::AppendToFile(&file, buf, kBlockSize);
+  std::lock_guard gc_lock(f2fs::GetGlobalLock());
+  ASSERT_NO_FATAL_FAILURE(
+      WriteAndRejectSecondPage(file, GetLockedPage(1), /*hold_rejected=*/false));
+}
+
+TEST_F(FileCacheTest, RejectedActivePageIsReclaimed) {
+  auto &file = vnode<File>();
+  char buf[kBlockSize] = {};
+  FileTester::AppendToFile(&file, buf, kBlockSize);
+  FileTester::AppendToFile(&file, buf, kBlockSize);
+  std::lock_guard gc_lock(f2fs::GetGlobalLock());
+  ASSERT_NO_FATAL_FAILURE(WriteAndRejectSecondPage(file, GetLockedPage(1), /*hold_rejected=*/true));
+}
+
 TEST_F(FileCacheTest, Recycle) {
   char buf[kBlockSize];
   auto &file = vnode<File>();

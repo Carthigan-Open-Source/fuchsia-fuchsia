@@ -532,50 +532,57 @@ size_t FileCache::GetReadHint(pgoff_t start, size_t size, size_t max_size,
 
 std::vector<fbl::RefPtr<Page>> FileCache::FindDirtyPages(const WritebackOperation &operation) {
   std::vector<fbl::RefPtr<Page>> pages;
+  // Active Pages that |operation.if_page| rejects release their references after |tree_lock_| is
+  // unlocked since dropping the last one enters Page::RecyclePage(), which acquires |tree_lock_|.
+  // It is declared out of the scope of |tree_lock_| for that.
+  std::vector<fbl::RefPtr<Page>> rejected;
   pgoff_t nwritten = 0;
-
-  std::lock_guard tree_lock(tree_lock_);
-  auto current = page_tree_.lower_bound(operation.start);
-  // Get Pages from |operation.start| to |operation.end|.
-  while (nwritten < operation.to_write && current != page_tree_.end() &&
-         current->GetKey() < operation.end) {
-    fbl::RefPtr<Page> page;
-    auto raw_page = current.CopyPointer();
-    if (raw_page->IsActive()) {
-      if (raw_page->IsDirty()) {
-        auto prev_key = raw_page->GetKey();
-        page = fbl::MakeRefPtrUpgradeFromRaw(raw_page, tree_lock_);
-        if (page == nullptr) {
-          recycle_cvar_.wait(tree_lock_);
-          // It is being recycled. It is unavailable now.
-          current = page_tree_.lower_bound(prev_key);
-          continue;
+  {
+    std::scoped_lock tree_lock(tree_lock_);
+    auto current = page_tree_.lower_bound(operation.start);
+    // Get Pages from |operation.start| to |operation.end|.
+    while (nwritten < operation.to_write && current != page_tree_.end() &&
+           current->GetKey() < operation.end) {
+      fbl::RefPtr<Page> page;
+      auto raw_page = current.CopyPointer();
+      const bool is_active = raw_page->IsActive();
+      if (is_active) {
+        if (raw_page->IsDirty()) {
+          auto prev_key = raw_page->GetKey();
+          page = fbl::MakeRefPtrUpgradeFromRaw(raw_page, tree_lock_);
+          if (page == nullptr) {
+            recycle_cvar_.wait(tree_lock_);
+            // It is being recycled. It is unavailable now.
+            current = page_tree_.lower_bound(prev_key);
+            continue;
+          }
+        }
+        ++current;
+      } else {
+        ++current;
+        ZX_DEBUG_ASSERT(!raw_page->IsWriteback());
+        if (raw_page->IsDirty()) {
+          ZX_DEBUG_ASSERT(raw_page->IsLastReference());
+          page = fbl::ImportFromRawPtr(raw_page);
+        } else if (operation.bReclaim || GetVmoManager().IsPaged()) {
+          // Evict clean Pages if it is invoked due to memory reclaim or its vnode is pager backed.
+          fbl::RefPtr<Page> evicted = fbl::ImportFromRawPtr(raw_page);
+          EvictUnsafe(raw_page);
         }
       }
-      ++current;
-    } else {
-      ++current;
-      ZX_DEBUG_ASSERT(!raw_page->IsWriteback());
-      if (raw_page->IsDirty()) {
-        ZX_DEBUG_ASSERT(raw_page->IsLastReference());
-        page = fbl::ImportFromRawPtr(raw_page);
-      } else if (operation.bReclaim || GetVmoManager().IsPaged()) {
-        // Evict clean Pages if it is invoked due to memory reclaim or its vnode is pager backed.
-        fbl::RefPtr<Page> evicted = fbl::ImportFromRawPtr(raw_page);
-        EvictUnsafe(raw_page);
+      if (!page) {
+        continue;
       }
-    }
-    if (!page) {
-      continue;
-    }
-    if (!operation.if_page || operation.if_page(page) == ZX_OK) {
-      page->SetActive();
-      pages.push_back(std::move(page));
-      ++nwritten;
-    } else {
-      // It prevents |page| from entering RecyclePage() and
-      // keeps |page| alive in FileCache.
-      [[maybe_unused]] auto leak = fbl::ExportToRawPtr(&page);
+      if (!operation.if_page || operation.if_page(page) == ZX_OK) {
+        page->SetActive();
+        pages.push_back(std::move(page));
+        ++nwritten;
+      } else if (is_active) {
+        rejected.push_back(std::move(page));
+      } else {
+        // It gives the reference back to FileCache, which keeps the inactive |page| alive.
+        [[maybe_unused]] auto leak = fbl::ExportToRawPtr(&page);
+      }
     }
   }
   return pages;
