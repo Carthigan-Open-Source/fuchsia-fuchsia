@@ -29,8 +29,9 @@ follow these guidelines:
   summarize the commit. For example, "Fix memory leak in file.cc", not "I fixed
   a memory leak in file.cc".
 
-* Do not reference relative points in time, private URLs, individuals, private
-  API keys, passwords, user names, etc.
+* Do not reference relative points in time, private URLs, private API keys, or
+  passwords. Avoid referencing individuals or user names unless they are
+  directly the subject of the change.
 
 ## Add paragraph {#add-paragraph}
 
@@ -39,8 +40,8 @@ Focus on the behavioral aspects of the change (at whatever level it operates),
 along with its purpose and rationale, rather than incidental details or how the
 change was developed. Describe the change in plain language instead of walking
 through files or listing internal implementation details that are clearer in the
-diff; mention specific symbols only when they are part of the external
-interface and plain prose would be ambiguous.
+diff; mention specific symbols only when they are part of an external or
+user-facing interface.
 
 For example, see [this commit][style-guide-example]:
 
