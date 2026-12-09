@@ -6738,6 +6738,66 @@ mod test {
         server_task.await;
     }
 
+    #[::fuchsia::test]
+    async fn test_remote_file_write_o_sync_and_o_dsync() {
+        let (client, stream) = create_request_stream::<fio::DirectoryMarker>();
+        let state = Arc::new(MockRemoteFs::default());
+        let server_task = fasync::Task::spawn(Arc::clone(&state).run(stream));
+
+        spawn_kernel_and_run(async move |current_task| {
+            let fs = RemoteFs::new_fs(
+                &current_task.kernel(),
+                client.into_channel(),
+                FileSystemOptions { source: FlyByteStr::new(b"."), ..Default::default() },
+                fio::PERM_READABLE | fio::PERM_WRITABLE,
+            )
+            .expect("failed to mount test remote FS");
+
+            let ns = Namespace::new(fs);
+            let root = ns.root();
+            let mut context = LookupContext::default();
+            let file_node = root
+                .lookup_child(current_task, &mut context, "file".into())
+                .expect("lookup failed");
+
+            // O_SYNC triggers remote sync on non-zero write, skips 0-byte write, and clears dirty
+            // state so close skips extra Clone + Close.
+            let file = file_node
+                .open(current_task, OpenFlags::RDWR | OpenFlags::SYNC)
+                .expect("open failed");
+            file.write(current_task, &mut VecInputBuffer::new(&[])).expect("0-byte write failed");
+            assert_eq!(state.sync_count.load(Ordering::SeqCst), 0);
+
+            file.write(current_task, &mut VecInputBuffer::new(b"hello")).expect("write failed");
+            assert_eq!(state.sync_count.load(Ordering::SeqCst), 1);
+            let fd = current_task.add_file(file, FdFlags::empty()).expect("add_file failed");
+            current_task.files().close(fd).expect("close failed");
+            current_task.trigger_delayed_releaser();
+            assert_eq!(state.clone_count.load(Ordering::SeqCst), 0);
+            assert_eq!(state.close_count.load(Ordering::SeqCst), 0);
+
+            // O_DSYNC also triggers remote sync on non-zero write and clears dirty state.
+            let file = file_node
+                .open(current_task, OpenFlags::RDWR | OpenFlags::DSYNC)
+                .expect("open failed");
+            file.write(current_task, &mut VecInputBuffer::new(b"world")).expect("write failed");
+            assert_eq!(state.sync_count.load(Ordering::SeqCst), 2);
+            let fd = current_task.add_file(file, FdFlags::empty()).expect("add_file failed");
+            current_task.files().close(fd).expect("close failed");
+            current_task.trigger_delayed_releaser();
+            assert_eq!(state.clone_count.load(Ordering::SeqCst), 0);
+            assert_eq!(state.close_count.load(Ordering::SeqCst), 0);
+
+            // Regular write without O_SYNC / O_DSYNC does not trigger sync.
+            let file = file_node.open(current_task, OpenFlags::RDWR).expect("open failed");
+            file.write(current_task, &mut VecInputBuffer::new(b"plain")).expect("write failed");
+            assert_eq!(state.sync_count.load(Ordering::SeqCst), 2);
+        })
+        .await;
+
+        server_task.await;
+    }
+
     #[derive(Clone, Default)]
     struct MockSyncDirectory;
 

@@ -11,6 +11,7 @@ use crate::vfs::{FdNumber, FileHandle};
 use starnix_logging::track_stub;
 use starnix_types::user_buffer::{MAX_RW_COUNT, UserBuffer};
 use starnix_uapi::errors::Errno;
+use starnix_uapi::inotify_mask::InotifyMask;
 use starnix_uapi::open_flags::OpenFlags;
 use starnix_uapi::user_value::UserValue;
 use starnix_uapi::{errno, error, off_t, uapi};
@@ -84,9 +85,9 @@ fn copy_data(
 
     let write = |progress: usize, data: &mut VecInputBuffer| {
         if let Some(offset) = operand_out.maybe_offset {
-            operand_out.file.write_at(current_task, offset + progress, data)
+            operand_out.file.write_at_without_sync(current_task, offset + progress, data)
         } else {
-            operand_out.file.write(current_task, data)
+            operand_out.file.write_without_sync(current_task, data)
         }
     };
 
@@ -97,14 +98,12 @@ fn copy_data(
             let chunk_length = std::cmp::min(*PAGE_SIZE as usize, remaining);
             let mut buffer = VecOutputBuffer::new(chunk_length);
             let bytes_read = read(transferred, &mut buffer)?;
-            operand_in.maybe_write_result_offset(current_task, transferred + bytes_read)?;
             if bytes_read == 0 {
                 break;
             }
             let mut buffer = Vec::from(buffer);
             buffer.truncate(bytes_read);
             let bytes_written = write(transferred, &mut VecInputBuffer::from(buffer))?;
-            operand_out.maybe_write_result_offset(current_task, transferred + bytes_written)?;
             if bytes_written == 0 {
                 break;
             }
@@ -114,16 +113,16 @@ fn copy_data(
         Ok(())
     };
 
-    match copy() {
-        Ok(()) => Ok(transferred),
-        Err(e) => {
-            if transferred > 0 {
-                Ok(transferred)
-            } else {
-                Err(e)
-            }
-        }
+    let result = copy();
+    if transferred > 0 {
+        operand_out.file.sync_after_write(current_task)?;
+        operand_out.file.notify(InotifyMask::MODIFY);
+    } else {
+        result?;
     }
+    operand_in.maybe_write_result_offset(current_task, transferred)?;
+    operand_out.maybe_write_result_offset(current_task, transferred)?;
+    Ok(transferred)
 }
 
 pub fn sendfile(

@@ -8,13 +8,16 @@
 #include <pthread.h>
 #include <signal.h>
 #include <sys/epoll.h>
+#include <sys/inotify.h>
 #include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/resource.h>
+#include <sys/sendfile.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
+#include <sys/uio.h>
 #include <sys/xattr.h>
 #include <termios.h>
 #include <unistd.h>
@@ -804,6 +807,12 @@ class FuseServer {
         struct fuse_read_in read_in = {};
         memcpy(&read_in, in_payload, sizeof(read_in));
         OK_OR_RETURN(HandleReaddir(node, in_header, &read_in));
+        break;
+      }
+      case FUSE_COPY_FILE_RANGE:
+      // FUSE_COPY_FILE_RANGE_64 (Linux 6.8+, absent from older UAPI headers).
+      case 53: {
+        OK_OR_RETURN(WriteDataFreeResponse(in_header, -ENOSYS));
         break;
       }
       default:
@@ -6082,4 +6091,326 @@ TEST_F(FuseServerTest, PassthroughBadInode) {
   ASSERT_THAT(pread(backing_fd.fd(), read_buf, sizeof(modified_data), 0),
               SyscallSucceedsWithValue(static_cast<ssize_t>(sizeof(modified_data))));
   EXPECT_STREQ(read_buf, modified_data);
+}
+
+TEST_F(FuseServerTest, WriteEnforcesOSyncAndODSync) {
+  class SyncTrackingServer : public FuseServer {
+   public:
+    void SetFsyncError(int err) { fsync_error_.store(err, std::memory_order_relaxed); }
+
+    std::vector<uint32_t> TakeFsyncFlags() {
+      std::lock_guard guard(fsync_mtx_);
+      std::vector<uint32_t> result;
+      result.swap(fsync_flags_);
+      return result;
+    }
+
+   protected:
+    testing::AssertionResult HandleRead(std::shared_ptr<Node> node,
+                                        const struct fuse_in_header& in_header,
+                                        const struct fuse_read_in* read_in) override {
+      std::string data(read_in->size, 'a');
+      return WriteDataResponse(in_header, data.data(), data.size());
+    }
+
+    testing::AssertionResult HandleWrite(std::shared_ptr<Node> node,
+                                         const struct fuse_in_header& in_header,
+                                         const struct fuse_write_in* write_in,
+                                         const void* buffer) override {
+      max_size_ = std::max(max_size_, static_cast<size_t>(write_in->offset) + write_in->size);
+      node->SetSize(max_size_);
+
+      fuse_write_out write_out = {
+          .size = write_in->size,
+      };
+      return WriteStructResponse(in_header, write_out);
+    }
+
+    testing::AssertionResult HandleFsync(const std::shared_ptr<Node>& node,
+                                         const struct fuse_in_header& in_header,
+                                         const struct fuse_fsync_in* fsync_in) override {
+      {
+        std::lock_guard guard(fsync_mtx_);
+        fsync_flags_.push_back(fsync_in->fsync_flags);
+      }
+      int err = fsync_error_.load(std::memory_order_relaxed);
+      return WriteDataFreeResponse(in_header, err == 0 ? 0 : -err);
+    }
+
+   private:
+    size_t max_size_ = 0;
+    std::mutex fsync_mtx_;
+    std::vector<uint32_t> fsync_flags_;
+    std::atomic_int fsync_error_ = 0;
+  };
+
+  auto server = std::make_shared<SyncTrackingServer>();
+  std::shared_ptr<File> file = server->fs().AddFileAtRoot("sync_file");
+  ASSERT_TRUE(file);
+  file->SetPermissions(0666);
+
+  constexpr char kPayload[] = "hello";
+  constexpr size_t kPayloadLen = sizeof(kPayload) - 1;
+  std::shared_ptr<File> copy_src_file = server->fs().AddFileAtRoot("copy_src");
+  ASSERT_TRUE(copy_src_file);
+  copy_src_file->SetPermissions(0666);
+  copy_src_file->SetSize(kPayloadLen);
+
+  ASSERT_TRUE(Mount(server));
+  server->WaitForInit();
+
+  const std::string path = GetMountDir() + "/sync_file";
+  const std::string copy_src_path = GetMountDir() + "/copy_src";
+
+  // O_SYNC sends FUSE_FSYNC with fsync_flags == 0 for write, pwrite, writev, and skips 0-byte
+  // writes.
+  {
+    fbl::unique_fd fd(open(path.c_str(), O_RDWR | O_SYNC));
+    ASSERT_TRUE(fd.is_valid()) << strerror(errno);
+
+    EXPECT_EQ(write(fd.get(), kPayload, 0), 0);
+    EXPECT_THAT(server->TakeFsyncFlags(), testing::IsEmpty());
+
+    EXPECT_EQ(write(fd.get(), kPayload, kPayloadLen), static_cast<ssize_t>(kPayloadLen));
+    EXPECT_THAT(server->TakeFsyncFlags(), testing::ElementsAre(0u));
+
+    EXPECT_EQ(pwrite(fd.get(), kPayload, kPayloadLen, 0), static_cast<ssize_t>(kPayloadLen));
+    EXPECT_THAT(server->TakeFsyncFlags(), testing::ElementsAre(0u));
+
+    struct iovec iov[] = {
+        {.iov_base = const_cast<char*>("ab"), .iov_len = 2},
+        {.iov_base = const_cast<char*>("cd"), .iov_len = 2},
+    };
+    EXPECT_EQ(writev(fd.get(), iov, std::size(iov)), 4);
+    EXPECT_THAT(server->TakeFsyncFlags(), testing::ElementsAre(0u));
+  }
+
+  // O_DSYNC sends FUSE_FSYNC with FUSE_FSYNC_FDATASYNC for write, pwrite, writev, and skips
+  // 0-byte writes.
+  {
+    fbl::unique_fd fd(open(path.c_str(), O_RDWR | O_DSYNC));
+    ASSERT_TRUE(fd.is_valid()) << strerror(errno);
+
+    EXPECT_EQ(write(fd.get(), kPayload, 0), 0);
+    EXPECT_THAT(server->TakeFsyncFlags(), testing::IsEmpty());
+
+    EXPECT_EQ(write(fd.get(), kPayload, kPayloadLen), static_cast<ssize_t>(kPayloadLen));
+    EXPECT_THAT(server->TakeFsyncFlags(), testing::ElementsAre(FUSE_FSYNC_FDATASYNC));
+
+    EXPECT_EQ(pwrite(fd.get(), kPayload, kPayloadLen, 0), static_cast<ssize_t>(kPayloadLen));
+    EXPECT_THAT(server->TakeFsyncFlags(), testing::ElementsAre(FUSE_FSYNC_FDATASYNC));
+
+    struct iovec iov[] = {
+        {.iov_base = const_cast<char*>("ef"), .iov_len = 2},
+        {.iov_base = const_cast<char*>("gh"), .iov_len = 2},
+    };
+    EXPECT_EQ(writev(fd.get(), iov, std::size(iov)), 4);
+    EXPECT_THAT(server->TakeFsyncFlags(), testing::ElementsAre(FUSE_FSYNC_FDATASYNC));
+  }
+
+  // Bare __O_SYNC (without O_DSYNC) is normalized to full O_SYNC.
+  {
+    constexpr int kBareOSync = O_SYNC & ~O_DSYNC;
+    ASSERT_NE(kBareOSync, 0);
+    fbl::unique_fd fd(open(path.c_str(), O_RDWR | kBareOSync));
+    ASSERT_TRUE(fd.is_valid()) << strerror(errno);
+    int fl = fcntl(fd.get(), F_GETFL);
+    ASSERT_NE(fl, -1) << strerror(errno);
+    EXPECT_EQ(fl & O_SYNC, O_SYNC);
+
+    EXPECT_EQ(write(fd.get(), kPayload, kPayloadLen), static_cast<ssize_t>(kPayloadLen));
+    EXPECT_THAT(server->TakeFsyncFlags(), testing::ElementsAre(0u));
+  }
+
+  // Plain writes without O_SYNC or O_DSYNC do not send FUSE_FSYNC.
+  {
+    fbl::unique_fd fd(open(path.c_str(), O_RDWR));
+    ASSERT_TRUE(fd.is_valid()) << strerror(errno);
+
+    EXPECT_EQ(write(fd.get(), kPayload, kPayloadLen), static_cast<ssize_t>(kPayloadLen));
+    EXPECT_THAT(server->TakeFsyncFlags(), testing::IsEmpty());
+  }
+
+  // Multi-page sendfile to an O_SYNC file sends a single FUSE_FSYNC at the end rather than one
+  // per page.
+  {
+    const size_t page_size = static_cast<size_t>(sysconf(_SC_PAGE_SIZE));
+    const size_t copy_size = page_size * 2;
+    test_helper::ScopedTempFD src_file;
+    ASSERT_TRUE(src_file);
+    std::vector<char> src_data(copy_size, 'x');
+    ASSERT_EQ(write(src_file.fd(), src_data.data(), src_data.size()),
+              static_cast<ssize_t>(src_data.size()));
+    ASSERT_EQ(lseek(src_file.fd(), 0, SEEK_SET), 0);
+
+    fbl::unique_fd dst_fd(open(path.c_str(), O_RDWR | O_SYNC));
+    ASSERT_TRUE(dst_fd.is_valid()) << strerror(errno);
+    EXPECT_EQ(sendfile(dst_fd.get(), src_file.fd(), nullptr, copy_size),
+              static_cast<ssize_t>(copy_size));
+    EXPECT_THAT(server->TakeFsyncFlags(), testing::ElementsAre(0u));
+  }
+
+  // EIO from FUSE_FSYNC propagates to write(), splice(), sendfile(), and copy_file_range(), and
+  // suppresses IN_MODIFY.
+  {
+    fbl::unique_fd inotify_fd(inotify_init1(IN_NONBLOCK | IN_CLOEXEC));
+    ASSERT_TRUE(inotify_fd.is_valid()) << strerror(errno);
+    ASSERT_GE(inotify_add_watch(inotify_fd.get(), path.c_str(), IN_MODIFY), 0) << strerror(errno);
+
+    fbl::unique_fd fd(open(path.c_str(), O_RDWR | O_SYNC));
+    ASSERT_TRUE(fd.is_valid()) << strerror(errno);
+
+    server->SetFsyncError(EIO);
+    ASSERT_EQ(lseek(fd.get(), 0, SEEK_CUR), 0);
+    EXPECT_THAT(write(fd.get(), kPayload, kPayloadLen), SyscallFailsWithErrno(EIO));
+    EXPECT_THAT(server->TakeFsyncFlags(), testing::ElementsAre(0u));
+    EXPECT_EQ(lseek(fd.get(), 0, SEEK_CUR), 0);
+
+    {
+      fbl::unique_fd dsync_fd(open(path.c_str(), O_RDWR | O_DSYNC));
+      ASSERT_TRUE(dsync_fd.is_valid()) << strerror(errno);
+      ASSERT_EQ(lseek(dsync_fd.get(), 0, SEEK_CUR), 0);
+      EXPECT_THAT(write(dsync_fd.get(), kPayload, kPayloadLen), SyscallFailsWithErrno(EIO));
+      EXPECT_THAT(server->TakeFsyncFlags(), testing::ElementsAre(FUSE_FSYNC_FDATASYNC));
+      EXPECT_EQ(lseek(dsync_fd.get(), 0, SEEK_CUR), 0);
+    }
+
+    {
+      fbl::unique_fd append_fd(open(path.c_str(), O_RDWR | O_APPEND | O_SYNC));
+      ASSERT_TRUE(append_fd.is_valid()) << strerror(errno);
+      ASSERT_EQ(lseek(append_fd.get(), 0, SEEK_CUR), 0);
+      EXPECT_THAT(write(append_fd.get(), kPayload, kPayloadLen), SyscallFailsWithErrno(EIO));
+      EXPECT_THAT(server->TakeFsyncFlags(), testing::ElementsAre(0u));
+      EXPECT_EQ(lseek(append_fd.get(), 0, SEEK_CUR), 0);
+    }
+
+    char event_buf[256];
+    EXPECT_THAT(read(inotify_fd.get(), event_buf, sizeof(event_buf)),
+                SyscallFailsWithErrno(EAGAIN));
+
+    test_helper::ScopedPipe pipe;
+    ASSERT_EQ(write(pipe.WriteSide().get(), kPayload, kPayloadLen),
+              static_cast<ssize_t>(kPayloadLen));
+
+    EXPECT_THAT(splice(pipe.ReadSide().get(), nullptr, fd.get(), nullptr, kPayloadLen, 0),
+                SyscallFailsWithErrno(EIO));
+    EXPECT_THAT(server->TakeFsyncFlags(), testing::ElementsAre(0u));
+    EXPECT_EQ(lseek(fd.get(), 0, SEEK_CUR), 0);
+    EXPECT_THAT(read(inotify_fd.get(), event_buf, sizeof(event_buf)),
+                SyscallFailsWithErrno(EAGAIN));
+
+    test_helper::ScopedTempFD sendfile_src;
+    ASSERT_TRUE(sendfile_src);
+    ASSERT_EQ(write(sendfile_src.fd(), kPayload, kPayloadLen), static_cast<ssize_t>(kPayloadLen));
+    off_t off_in = 0;
+    EXPECT_THAT(sendfile(fd.get(), sendfile_src.fd(), &off_in, kPayloadLen),
+                SyscallFailsWithErrno(EIO));
+    EXPECT_THAT(server->TakeFsyncFlags(), testing::ElementsAre(0u));
+    EXPECT_EQ(off_in, 0);
+    EXPECT_THAT(read(inotify_fd.get(), event_buf, sizeof(event_buf)),
+                SyscallFailsWithErrno(EAGAIN));
+
+    fbl::unique_fd copy_src_fd(open(copy_src_path.c_str(), O_RDONLY));
+    ASSERT_TRUE(copy_src_fd.is_valid()) << strerror(errno);
+    off_t copy_off_in = 0;
+    off_t copy_off_out = 0;
+    EXPECT_THAT(syscall(__NR_copy_file_range, copy_src_fd.get(), &copy_off_in, fd.get(),
+                        &copy_off_out, kPayloadLen, 0),
+                SyscallFailsWithErrno(EIO));
+    EXPECT_THAT(server->TakeFsyncFlags(), testing::ElementsAre(0u));
+    EXPECT_EQ(copy_off_in, 0);
+    EXPECT_EQ(copy_off_out, 0);
+    EXPECT_THAT(read(inotify_fd.get(), event_buf, sizeof(event_buf)),
+                SyscallFailsWithErrno(EAGAIN));
+
+    server->SetFsyncError(0);
+    EXPECT_EQ(write(fd.get(), kPayload, kPayloadLen), static_cast<ssize_t>(kPayloadLen));
+    EXPECT_THAT(server->TakeFsyncFlags(), testing::ElementsAre(0u));
+    ssize_t event_len = read(inotify_fd.get(), event_buf, sizeof(event_buf));
+    ASSERT_GE(event_len, static_cast<ssize_t>(sizeof(struct inotify_event))) << strerror(errno);
+    struct inotify_event event = {};
+    memcpy(&event, event_buf, sizeof(event));
+    EXPECT_NE(event.mask & IN_MODIFY, 0u);
+
+    EXPECT_EQ(syscall(__NR_copy_file_range, copy_src_fd.get(), &copy_off_in, fd.get(),
+                      &copy_off_out, kPayloadLen, 0),
+              static_cast<ssize_t>(kPayloadLen));
+    EXPECT_THAT(server->TakeFsyncFlags(), testing::ElementsAre(0u));
+    EXPECT_EQ(copy_off_in, static_cast<off_t>(kPayloadLen));
+    EXPECT_EQ(copy_off_out, static_cast<off_t>(kPayloadLen));
+    event_len = read(inotify_fd.get(), event_buf, sizeof(event_buf));
+    ASSERT_GE(event_len, static_cast<ssize_t>(sizeof(struct inotify_event))) << strerror(errno);
+    memcpy(&event, event_buf, sizeof(event));
+    EXPECT_NE(event.mask & IN_MODIFY, 0u);
+
+    const off_t offset_before_splice = lseek(fd.get(), 0, SEEK_CUR);
+    ASSERT_GE(offset_before_splice, 0) << strerror(errno);
+    ASSERT_EQ(write(pipe.WriteSide().get(), kPayload, kPayloadLen),
+              static_cast<ssize_t>(kPayloadLen));
+    EXPECT_EQ(splice(pipe.ReadSide().get(), nullptr, fd.get(), nullptr, kPayloadLen, 0),
+              static_cast<ssize_t>(kPayloadLen));
+    EXPECT_THAT(server->TakeFsyncFlags(), testing::ElementsAre(0u));
+    EXPECT_EQ(lseek(fd.get(), 0, SEEK_CUR), offset_before_splice + static_cast<off_t>(kPayloadLen));
+    event_len = read(inotify_fd.get(), event_buf, sizeof(event_buf));
+    ASSERT_GE(event_len, static_cast<ssize_t>(sizeof(struct inotify_event))) << strerror(errno);
+    memcpy(&event, event_buf, sizeof(event));
+    EXPECT_NE(event.mask & IN_MODIFY, 0u);
+  }
+}
+
+TEST_F(FuseServerTest, WriteOSyncAndODSyncIgnoresFsyncEnosys) {
+  class EnosysFsyncServer : public FuseServer {
+   public:
+    int fsync_calls() const { return fsync_calls_.load(std::memory_order_relaxed); }
+
+   protected:
+    testing::AssertionResult HandleFsync(const std::shared_ptr<Node>& node,
+                                         const struct fuse_in_header& in_header,
+                                         const struct fuse_fsync_in* fsync_in) override {
+      fsync_calls_.fetch_add(1, std::memory_order_relaxed);
+      return FuseServer::HandleFsync(node, in_header, fsync_in);
+    }
+
+   private:
+    testing::AssertionResult HandleWrite(std::shared_ptr<Node> node,
+                                         const struct fuse_in_header& in_header,
+                                         const struct fuse_write_in* write_in,
+                                         const void* buffer) override {
+      max_size_ = std::max(max_size_, static_cast<size_t>(write_in->offset) + write_in->size);
+      node->SetSize(max_size_);
+      fuse_write_out write_out = {
+          .size = write_in->size,
+      };
+      return WriteStructResponse(in_header, write_out);
+    }
+
+    size_t max_size_ = 0;
+    std::atomic_int fsync_calls_ = 0;
+  };
+
+  auto server = std::make_shared<EnosysFsyncServer>();
+  std::shared_ptr<File> file = server->fs().AddFileAtRoot("sync_enosys_file");
+  ASSERT_TRUE(file);
+  file->SetPermissions(0666);
+
+  ASSERT_TRUE(Mount(server));
+  server->WaitForInit();
+
+  const std::string path = GetMountDir() + "/sync_enosys_file";
+  constexpr char kPayload[] = "hello";
+  constexpr size_t kPayloadLen = sizeof(kPayload) - 1;
+
+  fbl::unique_fd sync_fd(open(path.c_str(), O_RDWR | O_SYNC));
+  ASSERT_TRUE(sync_fd.is_valid()) << strerror(errno);
+  EXPECT_EQ(write(sync_fd.get(), kPayload, kPayloadLen), static_cast<ssize_t>(kPayloadLen));
+  EXPECT_EQ(server->fsync_calls(), 1);
+
+  // Subsequent O_SYNC / O_DSYNC writes succeed and skip FUSE_FSYNC once ENOSYS is cached.
+  EXPECT_EQ(write(sync_fd.get(), kPayload, kPayloadLen), static_cast<ssize_t>(kPayloadLen));
+  EXPECT_EQ(server->fsync_calls(), 1);
+
+  fbl::unique_fd dsync_fd(open(path.c_str(), O_RDWR | O_DSYNC));
+  ASSERT_TRUE(dsync_fd.is_valid()) << strerror(errno);
+  EXPECT_EQ(write(dsync_fd.get(), kPayload, kPayloadLen), static_cast<ssize_t>(kPayloadLen));
+  EXPECT_EQ(server->fsync_calls(), 1);
 }

@@ -3145,6 +3145,19 @@ mod test {
             assert_eq!(file.data_sync(current_task), error!(EIO));
             assert_eq!(counts.sync_count.load(Ordering::SeqCst), 3);
             assert_eq!(counts.data_sync_count.load(Ordering::SeqCst), 4);
+
+            counts.fail_sync.store(false, Ordering::SeqCst);
+            let sync_file =
+                entry.open(current_task, OpenFlags::RDWR | OpenFlags::SYNC).expect("open O_SYNC");
+            sync_file.write(current_task, &mut VecInputBuffer::new(b"hi")).expect("write O_SYNC");
+            assert_eq!(counts.sync_count.load(Ordering::SeqCst), 4);
+            assert_eq!(counts.data_sync_count.load(Ordering::SeqCst), 4);
+
+            let dsync_file =
+                entry.open(current_task, OpenFlags::RDWR | OpenFlags::DSYNC).expect("open O_DSYNC");
+            dsync_file.write(current_task, &mut VecInputBuffer::new(b"hi")).expect("write O_DSYNC");
+            assert_eq!(counts.sync_count.load(Ordering::SeqCst), 4);
+            assert_eq!(counts.data_sync_count.load(Ordering::SeqCst), 5);
         })
         .await;
     }

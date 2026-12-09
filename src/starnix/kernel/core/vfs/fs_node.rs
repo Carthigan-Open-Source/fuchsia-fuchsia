@@ -2683,6 +2683,11 @@ impl FsNode {
         self.cached_file_mode().is_reg()
     }
 
+    /// Whether this node is a block device.
+    pub fn is_blk(&self) -> bool {
+        self.cached_file_mode().is_blk()
+    }
+
     /// Whether this node is a directory.
     pub fn is_dir(&self) -> bool {
         self.cached_file_mode().is_dir()

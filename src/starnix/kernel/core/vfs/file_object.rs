@@ -982,7 +982,7 @@ macro_rules! fileops_impl_noop_sync {
             file: &$crate::vfs::FileObject,
             _current_task: &$crate::task::CurrentTask,
         ) -> Result<(), starnix_uapi::errors::Errno> {
-            if !file.node().is_reg() && !file.node().is_dir() {
+            if !file.node().is_reg() && !file.node().is_dir() && !file.node().is_blk() {
                 return starnix_uapi::error!(EINVAL);
             }
             Ok(())
@@ -2221,16 +2221,8 @@ impl FileObject {
         })
     }
 
-    /// Common wrapper work for `write`, `write_at`, and `splice_write`.
-    fn write_fn<W>(
-        &self,
-        current_task: &CurrentTask,
-        available: usize,
-        write: W,
-    ) -> Result<usize, Errno>
-    where
-        W: FnOnce() -> Result<usize, Errno>,
-    {
+    /// Common pre-write checks for `write`, `write_at`, and `splice_write`.
+    fn prepare_write(&self, current_task: &CurrentTask, available: usize) -> Result<(), Errno> {
         if !self.can_write() {
             return error!(EBADF);
         }
@@ -2238,79 +2230,164 @@ impl FileObject {
         if available > 0 {
             self.node().clear_privilege_bits(current_task)?;
         }
-        let bytes_written = write()?;
-        self.node().update_ctime_mtime();
-
-        if bytes_written > 0 {
-            self.notify(InotifyMask::MODIFY);
-        }
-
-        Ok(bytes_written)
+        Ok(())
     }
 
-    fn write_op<W>(
+    /// Flushes data (and metadata for `O_SYNC`) if this file was opened with `O_SYNC` or `O_DSYNC`
+    /// on a regular file or block device.
+    ///
+    /// Callers are responsible for invoking this only after a non-zero write, since this helper
+    /// flushes unconditionally whenever those flags are set.
+    pub(super) fn sync_after_write(&self, current_task: &CurrentTask) -> Result<(), Errno> {
+        let flags = self.flags();
+        if flags.contains(OpenFlags::DSYNC) {
+            let node = self.node();
+            if node.is_reg() || node.is_blk() {
+                // Check SYNC before DSYNC because O_SYNC includes O_DSYNC on Linux.
+                if flags.contains(OpenFlags::SYNC) {
+                    self.sync(current_task)?;
+                } else {
+                    self.data_sync(current_task)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Shared implementation for `write`, `write_at`, `write*_without_sync`, and `splice_write`.
+    ///
+    /// Runs `write` with `&mut data` and the resolved byte offset while holding `append_lock`
+    /// (and `FileObjectOffset` when using the file's persistent offset). After `append_lock` is
+    /// released, if `bytes_written > 0`, passes `data` and `bytes_written` to `after_write` before
+    /// syncing (when `sync` is true) and before committing the updated file offset. When `sync` is
+    /// true and bytes were written, emits `InotifyMask::MODIFY` after releasing the offset lock.
+    fn write_op<Data, WriteFn, AfterWriteFn>(
         &self,
         current_task: &CurrentTask,
         offset: Option<usize>,
+        mut data: Data,
         available: usize,
-        write: W,
+        sync: bool,
+        write: WriteFn,
+        after_write: AfterWriteFn,
     ) -> Result<usize, Errno>
     where
-        W: FnOnce(usize) -> Result<usize, Errno>,
+        WriteFn: FnOnce(&mut Data, usize) -> Result<usize, Errno>,
+        AfterWriteFn: FnOnce(Data, usize),
     {
+        if offset.is_some() && !self.ops().is_seekable() {
+            return error!(ESPIPE);
+        }
+        self.prepare_write(current_task, available)?;
+
         // Cap the size of `data` to prevent growing the file too large, according to
         // <https://man7.org/linux/man-pages/man2/write.2.html>:
         //
         //   The number of bytes written may be less than count if, for example, there is
         //   insufficient space on the underlying physical medium, or the RLIMIT_FSIZE resource
         //   limit is encountered (see setrlimit(2)),
-        let write_common = |offset: usize| -> Result<usize, Errno> {
+        let write_common = |data: &mut Data, offset: usize| -> Result<usize, Errno> {
             checked_add_offset_and_length(offset, available)?;
-            write(offset)
+            write(data, offset)
         };
-        if let Some(mut offset) = offset {
-            if !self.ops().is_seekable() {
-                return error!(ESPIPE);
+        let finish_write = |data: Data, bytes_written: usize| -> Result<usize, Errno> {
+            self.node().update_ctime_mtime();
+            if bytes_written > 0 {
+                after_write(data, bytes_written);
+                if sync {
+                    self.sync_after_write(current_task)?;
+                }
             }
-            self.write_fn(current_task, available, || {
-                if self.flags().contains(OpenFlags::APPEND) {
-                    let _guard = self.node().append_lock.write(current_task)?;
-                    // According to LTP test pwrite04:
-                    //
-                    //   POSIX requires that opening a file with the O_APPEND flag should have no effect on the
-                    //   location at which pwrite() writes data. However, on Linux, if a file is opened with
-                    //   O_APPEND, pwrite() appends data to the end of the file, regardless of the value of offset.
-                    if self.ops().is_seekable() {
-                        checked_add_offset_and_length(offset, available)?;
-                        offset = default_eof_offset(self, current_task)? as usize;
-                    }
-                    write_common(offset)
-                } else {
-                    let _guard = self.node().append_lock.read(current_task)?;
-                    write_common(offset)
-                }
-            })
+            Ok(bytes_written)
+        };
+
+        let bytes_written = if let Some(mut offset) = offset {
+            let bytes_written = if self.flags().contains(OpenFlags::APPEND) {
+                let _guard = self.node().append_lock.write(current_task)?;
+                // According to LTP test pwrite04:
+                //
+                //   POSIX requires that opening a file with the O_APPEND flag should have no effect on the
+                //   location at which pwrite() writes data. However, on Linux, if a file is opened with
+                //   O_APPEND, pwrite() appends data to the end of the file, regardless of the value of offset.
+                checked_add_offset_and_length(offset, available)?;
+                offset = default_eof_offset(self, current_task)? as usize;
+                write_common(&mut data, offset)
+            } else {
+                let _guard = self.node().append_lock.read(current_task)?;
+                write_common(&mut data, offset)
+            }?;
+            finish_write(data, bytes_written)?
+        } else if !self.ops().has_persistent_offsets() {
+            let bytes_written = write_common(&mut data, 0)?;
+            finish_write(data, bytes_written)?
         } else {
-            self.write_fn(current_task, available, || {
-                if !self.ops().has_persistent_offsets() {
-                    return write_common(0);
-                }
-                let mut offset = self.offset.copy();
-                let bytes_written = if self.flags().contains(OpenFlags::APPEND) {
-                    let _guard = self.node().ops().append_lock_write(self.node(), current_task)?;
-                    *offset = self.ops().append_eof_offset(self, current_task)?;
-                    write_common(*offset as usize)
-                } else {
-                    let _guard = self.node().ops().append_lock_read(self.node(), current_task)?;
-                    write_common(*offset as usize)
-                }?;
-                if self.ops().writes_update_seek_offset() {
-                    *offset += bytes_written as off_t;
-                }
-                offset.update();
-                Ok(bytes_written)
-            })
+            let mut offset = self.offset.copy();
+            let mut new_offset = *offset;
+            let bytes_written = if self.flags().contains(OpenFlags::APPEND) {
+                let _guard = self.node().ops().append_lock_write(self.node(), current_task)?;
+                new_offset = self.ops().append_eof_offset(self, current_task)?;
+                write_common(&mut data, new_offset as usize)
+            } else {
+                let _guard = self.node().ops().append_lock_read(self.node(), current_task)?;
+                write_common(&mut data, new_offset as usize)
+            }?;
+            finish_write(data, bytes_written)?;
+            if self.ops().writes_update_seek_offset() {
+                new_offset += bytes_written as off_t;
+            }
+            *offset = new_offset;
+            offset.update();
+            bytes_written
+        };
+
+        if sync && bytes_written > 0 {
+            self.notify(InotifyMask::MODIFY);
         }
+        Ok(bytes_written)
+    }
+
+    fn write_with_sync(
+        &self,
+        current_task: &CurrentTask,
+        offset: Option<usize>,
+        data: &mut dyn InputBuffer,
+        sync: bool,
+    ) -> Result<usize, Errno> {
+        let available = data.available();
+        self.write_op(
+            current_task,
+            offset,
+            data,
+            available,
+            sync,
+            |data, offset| self.ops().write(self, current_task, offset, *data),
+            |_, _| {},
+        )
+    }
+
+    /// Writes to this file without syncing or emitting `InotifyMask::MODIFY`.
+    ///
+    /// Callers must call [`Self::sync_after_write`] and `self.notify(InotifyMask::MODIFY)` once
+    /// the write completes.
+    pub(super) fn write_without_sync(
+        &self,
+        current_task: &CurrentTask,
+        data: &mut dyn InputBuffer,
+    ) -> Result<usize, Errno> {
+        self.write_with_sync(current_task, None, data, /* sync = */ false)
+    }
+
+    /// Writes to this file at `offset` without syncing or emitting `InotifyMask::MODIFY`.
+    ///
+    /// Callers must call [`Self::sync_after_write`] and `self.notify(InotifyMask::MODIFY)` once
+    /// the write completes.
+    pub(super) fn write_at_without_sync(
+        &self,
+        current_task: &CurrentTask,
+        offset: usize,
+        data: &mut dyn InputBuffer,
+    ) -> Result<usize, Errno> {
+        self.write_with_sync(current_task, Some(offset), data, /* sync = */ false)
     }
 
     pub fn write(
@@ -2318,9 +2395,7 @@ impl FileObject {
         current_task: &CurrentTask,
         data: &mut dyn InputBuffer,
     ) -> Result<usize, Errno> {
-        self.write_op(current_task, None, data.available(), |offset| {
-            self.ops().write(self, current_task, offset, data)
-        })
+        self.write_with_sync(current_task, None, data, /* sync = */ true)
     }
 
     pub fn write_at(
@@ -2329,21 +2404,32 @@ impl FileObject {
         offset: usize,
         data: &mut dyn InputBuffer,
     ) -> Result<usize, Errno> {
-        self.write_op(current_task, Some(offset), data.available(), |offset| {
-            self.ops().write(self, current_task, offset, data)
-        })
+        self.write_with_sync(current_task, Some(offset), data, /* sync = */ true)
     }
 
-    pub fn splice_write(
+    /// Writes spliced pipe data to this file, running `after_write` on the buffer once bytes are
+    /// written and before syncing or updating the file offset.
+    pub(super) fn splice_write<AfterWriteFn>(
         &self,
         current_task: &CurrentTask,
         offset: Option<usize>,
-        data: &mut SpliceInputBuffer<'_>,
+        data: SpliceInputBuffer<'_>,
         non_blocking: bool,
-    ) -> Result<usize, Errno> {
-        self.write_op(current_task, offset, data.available(), |offset| {
-            self.ops().splice_write(self, current_task, offset, data, non_blocking)
-        })
+        after_write: AfterWriteFn,
+    ) -> Result<usize, Errno>
+    where
+        AfterWriteFn: FnOnce(SpliceInputBuffer<'_>, usize),
+    {
+        let available = data.available();
+        self.write_op(
+            current_task,
+            offset,
+            data,
+            available,
+            /* sync = */ true,
+            |data, offset| self.ops().splice_write(self, current_task, offset, data, non_blocking),
+            after_write,
+        )
     }
 
     pub fn seek(&self, current_task: &CurrentTask, target: SeekTarget) -> Result<off_t, Errno> {
@@ -2843,7 +2929,7 @@ mod tests {
     use crate::vfs::pseudo::simple_file::SimpleFileNode;
     use crate::vfs::{
         Anon, CacheMode, EpollFileObject, FdNumber, FileHandle, FileSystem, FileSystemOps,
-        FileSystemOptions, FsStr, MountInfo, XattrOp,
+        FileSystemOptions, FsNodeInfo, FsStr, MountInfo, XattrOp,
     };
     use fidl_fuchsia_hardware_inlineencryption::{
         DeviceMarker as InlineEncryptionDeviceMarker,
@@ -2874,6 +2960,70 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use zerocopy::{FromBytes, IntoBytes, LE, U64};
+
+    struct RecordingSyncFileOps {
+        sync_count: Arc<AtomicUsize>,
+        data_sync_count: Arc<AtomicUsize>,
+        fail_sync: Arc<AtomicBool>,
+    }
+
+    impl RecordingSyncFileOps {
+        fn new() -> (Self, Arc<AtomicUsize>, Arc<AtomicUsize>, Arc<AtomicBool>) {
+            let sync_count = Arc::new(AtomicUsize::new(0));
+            let data_sync_count = Arc::new(AtomicUsize::new(0));
+            let fail_sync = Arc::new(AtomicBool::new(false));
+            (
+                Self {
+                    sync_count: Arc::clone(&sync_count),
+                    data_sync_count: Arc::clone(&data_sync_count),
+                    fail_sync: Arc::clone(&fail_sync),
+                },
+                sync_count,
+                data_sync_count,
+                fail_sync,
+            )
+        }
+    }
+
+    impl FileOps for RecordingSyncFileOps {
+        fileops_impl_seekable!();
+
+        fn read(
+            &self,
+            _file: &FileObject,
+            _current_task: &CurrentTask,
+            _offset: usize,
+            _data: &mut dyn OutputBuffer,
+        ) -> Result<usize, Errno> {
+            Ok(0)
+        }
+
+        fn write(
+            &self,
+            _file: &FileObject,
+            _current_task: &CurrentTask,
+            _offset: usize,
+            data: &mut dyn InputBuffer,
+        ) -> Result<usize, Errno> {
+            Ok(data.drain())
+        }
+
+        fn sync(&self, _file: &FileObject, _current_task: &CurrentTask) -> Result<(), Errno> {
+            self.sync_count.fetch_add(1, Ordering::SeqCst);
+            if self.fail_sync.load(Ordering::SeqCst) {
+                return Err(errno!(EIO));
+            }
+            Ok(())
+        }
+
+        fn data_sync(&self, _file: &FileObject, _current_task: &CurrentTask) -> Result<(), Errno> {
+            self.data_sync_count.fetch_add(1, Ordering::SeqCst);
+            if self.fail_sync.load(Ordering::SeqCst) {
+                return Err(errno!(EIO));
+            }
+            Ok(())
+        }
+    }
 
     const MODE_REGULAR_UNPRIVILEGED: u32 = 0o644;
     const MODE_REGULAR_EXECUTABLE: u32 = 0o755;
@@ -4142,6 +4292,200 @@ mod tests {
             );
             let flags: u32 = current_task.read_object(flags_addr.into()).expect("read flags");
             assert_eq!(flags, SENTINEL_FLAGS, "expected flags unmodified on EFAULT");
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn write_enforces_o_sync_and_o_dsync() {
+        spawn_kernel_and_run(async |current_task| {
+            // O_SYNC calls sync (not data_sync) on non-zero writes and skips 0-byte writes.
+            let (ops, sync_count, data_sync_count, fail_sync) = RecordingSyncFileOps::new();
+            let sync_file = Anon::new_file_extended(
+                &current_task,
+                Box::new(ops),
+                OpenFlags::RDWR | OpenFlags::SYNC,
+                "[o_sync_reg]",
+                FsNodeInfo::new(
+                    FileMode::IFREG | FileMode::from_bits(MODE_REGULAR_UNPRIVILEGED),
+                    current_task.current_fscred(),
+                ),
+            )
+            .expect("new_file_extended");
+
+            assert_eq!(sync_file.write(&current_task, &mut VecInputBuffer::new(&[])), Ok(0));
+            assert_eq!(sync_count.load(Ordering::SeqCst), 0);
+            assert_eq!(data_sync_count.load(Ordering::SeqCst), 0);
+
+            assert_eq!(
+                sync_file.write(&current_task, &mut VecInputBuffer::new(TEST_PAYLOAD)),
+                Ok(TEST_PAYLOAD.len())
+            );
+            assert_eq!(sync_count.load(Ordering::SeqCst), 1);
+            assert_eq!(data_sync_count.load(Ordering::SeqCst), 0);
+
+            assert_eq!(
+                sync_file.write_at(&current_task, 0, &mut VecInputBuffer::new(TEST_PAYLOAD)),
+                Ok(TEST_PAYLOAD.len())
+            );
+            assert_eq!(sync_count.load(Ordering::SeqCst), 2);
+            assert_eq!(data_sync_count.load(Ordering::SeqCst), 0);
+
+            let offset_before = sync_file.offset.read();
+            fail_sync.store(true, Ordering::SeqCst);
+            assert_eq!(
+                sync_file.write(&current_task, &mut VecInputBuffer::new(TEST_PAYLOAD)),
+                Err(errno!(EIO))
+            );
+            assert_eq!(sync_count.load(Ordering::SeqCst), 3);
+            assert_eq!(sync_file.offset.read(), offset_before);
+            assert_eq!(*sync_file.offset.copy(), offset_before);
+
+            // O_DSYNC calls data_sync (not sync) on non-zero writes and skips 0-byte writes.
+            let (ops, sync_count, data_sync_count, fail_sync) = RecordingSyncFileOps::new();
+            let dsync_file = Anon::new_file_extended(
+                &current_task,
+                Box::new(ops),
+                OpenFlags::RDWR | OpenFlags::DSYNC,
+                "[o_dsync_reg]",
+                FsNodeInfo::new(
+                    FileMode::IFREG | FileMode::from_bits(MODE_REGULAR_UNPRIVILEGED),
+                    current_task.current_fscred(),
+                ),
+            )
+            .expect("new_file_extended");
+
+            assert_eq!(dsync_file.write(&current_task, &mut VecInputBuffer::new(&[])), Ok(0));
+            assert_eq!(sync_count.load(Ordering::SeqCst), 0);
+            assert_eq!(data_sync_count.load(Ordering::SeqCst), 0);
+
+            assert_eq!(
+                dsync_file.write(&current_task, &mut VecInputBuffer::new(TEST_PAYLOAD)),
+                Ok(TEST_PAYLOAD.len())
+            );
+            assert_eq!(sync_count.load(Ordering::SeqCst), 0);
+            assert_eq!(data_sync_count.load(Ordering::SeqCst), 1);
+
+            let offset_before = dsync_file.offset.read();
+            fail_sync.store(true, Ordering::SeqCst);
+            assert_eq!(
+                dsync_file.write(&current_task, &mut VecInputBuffer::new(TEST_PAYLOAD)),
+                Err(errno!(EIO))
+            );
+            assert_eq!(data_sync_count.load(Ordering::SeqCst), 2);
+            assert_eq!(dsync_file.offset.read(), offset_before);
+            assert_eq!(*dsync_file.offset.copy(), offset_before);
+
+            // Plain writes without O_SYNC or O_DSYNC do not sync.
+            let (ops, sync_count, data_sync_count, _fail_sync) = RecordingSyncFileOps::new();
+            let plain_file = Anon::new_file_extended(
+                &current_task,
+                Box::new(ops),
+                OpenFlags::RDWR,
+                "[plain_reg]",
+                FsNodeInfo::new(
+                    FileMode::IFREG | FileMode::from_bits(MODE_REGULAR_UNPRIVILEGED),
+                    current_task.current_fscred(),
+                ),
+            )
+            .expect("new_file_extended");
+
+            assert_eq!(
+                plain_file.write(&current_task, &mut VecInputBuffer::new(TEST_PAYLOAD)),
+                Ok(TEST_PAYLOAD.len())
+            );
+            assert_eq!(sync_count.load(Ordering::SeqCst), 0);
+            assert_eq!(data_sync_count.load(Ordering::SeqCst), 0);
+
+            // Block devices also honor O_SYNC and O_DSYNC.
+            for (sync_flag, expected_sync, expected_data_sync) in
+                [(OpenFlags::SYNC, 1, 0), (OpenFlags::DSYNC, 0, 1)]
+            {
+                let (ops, sync_count, data_sync_count, _fail_sync) = RecordingSyncFileOps::new();
+                let blk_file = Anon::new_file_extended(
+                    &current_task,
+                    Box::new(ops),
+                    OpenFlags::RDWR | sync_flag,
+                    "[o_sync_blk]",
+                    FsNodeInfo::new(
+                        FileMode::IFBLK | FileMode::from_bits(0o666),
+                        current_task.current_fscred(),
+                    ),
+                )
+                .expect("new_file_extended");
+
+                assert_eq!(
+                    blk_file.write(&current_task, &mut VecInputBuffer::new(TEST_PAYLOAD)),
+                    Ok(TEST_PAYLOAD.len())
+                );
+                assert_eq!(sync_count.load(Ordering::SeqCst), expected_sync);
+                assert_eq!(data_sync_count.load(Ordering::SeqCst), expected_data_sync);
+            }
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn write_o_sync_and_o_dsync_non_regular_and_tmpfs() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            register_pipe_fs(kernel.expando.get::<FsRegistry>().as_ref());
+            mem_device_init(&kernel).expect("mem_device_init");
+
+            // Pipes ignore O_SYNC / O_DSYNC rather than failing with EINVAL.
+            let (_pipe_out, pipe_in) = new_pipe(&current_task).expect("new_pipe");
+            pipe_in.update_file_flags(OpenFlags::SYNC, OpenFlags::SYNC);
+            assert_eq!(
+                pipe_in.write(&current_task, &mut VecInputBuffer::new(TEST_PAYLOAD)),
+                Ok(TEST_PAYLOAD.len())
+            );
+            pipe_in.update_file_flags(OpenFlags::DSYNC, OpenFlags::SYNC);
+            assert_eq!(
+                pipe_in.write(&current_task, &mut VecInputBuffer::new(TEST_PAYLOAD)),
+                Ok(TEST_PAYLOAD.len())
+            );
+
+            // Char devices ignore O_SYNC / O_DSYNC rather than failing with EINVAL.
+            let chr_node = current_task
+                .fs()
+                .root()
+                .create_node(
+                    &current_task,
+                    "null_sync_chr".into(),
+                    FileMode::IFCHR | FileMode::from_bits(MODE_CHAR_DEVICE),
+                    DeviceId::NULL,
+                )
+                .expect("create_node");
+            for sync_flag in [OpenFlags::SYNC, OpenFlags::DSYNC] {
+                let chr_file =
+                    chr_node.open(&current_task, OpenFlags::RDWR | sync_flag).expect("open chr");
+                assert_eq!(
+                    chr_file.write(&current_task, &mut VecInputBuffer::new(TEST_PAYLOAD)),
+                    Ok(TEST_PAYLOAD.len())
+                );
+            }
+
+            // Tmpfs regular files succeed with O_SYNC / O_DSYNC.
+            let entry = current_task
+                .fs()
+                .root()
+                .create_node(
+                    &current_task,
+                    "tmpfs_sync".into(),
+                    FileMode::IFREG | FileMode::from_bits(MODE_REGULAR_UNPRIVILEGED),
+                    DeviceId::NONE,
+                )
+                .expect("create_node")
+                .entry;
+            for sync_flag in [OpenFlags::SYNC, OpenFlags::DSYNC] {
+                let file = entry
+                    .open_anonymous(&current_task, OpenFlags::RDWR | sync_flag)
+                    .expect("open tmpfs");
+                assert_eq!(
+                    file.write(&current_task, &mut VecInputBuffer::new(TEST_PAYLOAD)),
+                    Ok(TEST_PAYLOAD.len())
+                );
+            }
         })
         .await;
     }
