@@ -2,15 +2,21 @@
 name: fidl-to-honeydew-affordance
 description: >
   Guide for translating FIDL protocols and data types in sdk/fidl into
-  Honeydew affordances following the asynchronous Fuchsia Controller and WLAN
-  affordance architectural patterns.
+  Honeydew affordances following Fuchsia Controller architectural patterns.
+  Use when authoring or updating FIDL-based Honeydew affordances. Do NOT use
+  for FFX-based affordances (use ffx-to-honeydew-affordance) or automated CL
+  review (use lacewing-framework-guidelines).
 ---
 
 # Translating FIDLs into Honeydew Affordances
 
 This skill provides a standardized methodology for translating Fuchsia FIDL
 definitions (under `sdk/fidl/`) into robust, ergonomic, and asynchronous Python
-affordances in Honeydew (`src/testing/end_to_end/honeydew/affordances/`).
+affordances in Honeydew
+(`src/testing/end_to_end/honeydew/honeydew/affordances/`). Follow
+[`lacewing-framework-guidelines`](../lacewing-framework-guidelines/SKILL.md) and
+`src/testing/end_to_end/honeydew/markdowns/contributing.md` for framework-wide
+architecture, sync-by-default, and wiring rules.
 
 It follows the modern Honeydew architectural conventions demonstrated in
 `affordances/connectivity/wlan/` (such as `wlan_policy` and `wlan_core`) and
@@ -26,11 +32,9 @@ the following modular structure:
 ```
 src/testing/end_to_end/honeydew/honeydew/affordances/<domain>/<affordance_name>/
 ├── __init__.py               # Empty (license header only)
-├── <affordance_name>.py      # Main affordance class (implements AsyncLazyReady)
-├── utils/
-│   ├── __init__.py
-│   ├── errors.py             # Custom exceptions mapping FIDL error enums/failures
-│   └── types.py              # Frozen dataclasses with from_fidl() and to_fidl()
+├── <affordance_name>.py      # Main affordance class (Affordance + AsyncLazyReady)
+├── errors.py                 # Custom exceptions mapping FIDL error enums/failures
+├── types.py                  # Frozen dataclasses with from_fidl() and to_fidl()
 └── tests/
     ├── unit_tests/
     │   ├── BUILD.gn                  # GN build targets for unit tests
@@ -56,11 +60,12 @@ In addition, the affordance is integrated into:
 
 * **Single-Implementation Affordance (Default)**: Implement the concrete
   affordance class directly in `<affordance_name>.py` with an empty
-  `__init__.py` marking the package (inheriting from `AsyncLazyReady` or
-  `affordance.Affordance`). Do **not** create an intermediate Abstract Base
-  Class (ABC) or a separate `<affordance_name>_using_fc.py` file when only one
-  implementation exists, as an unnecessary ABC causes IDE "Go to Definition" to
-  jump to abstract method stubs instead of the implementation.
+  `__init__.py` marking the package, inheriting from `affordance.Affordance`
+  (plus `AsyncLazyReady` as a mixin for stateful FIDL affordances needing lazy
+  proxy lifecycle via `@ensure_ready`). Do **not** create an intermediate
+  Abstract Base Class (ABC) or a separate `<affordance_name>_using_fc.py` file
+  when only one implementation exists, as an unnecessary ABC causes IDE "Go to
+  Definition" to jump to abstract method stubs instead of the implementation.
 * **Multi-Implementation Affordance (2+ implementations)**: Only when an
   affordance has multiple concrete implementations (e.g.,
   `hello_fuchsia_using_fc.py` and `hello_fuchsia_using_ffx.py`), define an ABC
@@ -105,7 +110,7 @@ Inspect `sdk/fidl/<library>/<file>.fidl` to identify:
 
 ---
 
-### Step 2: Define Data Types (`utils/types.py`)
+### Step 2: Define data types in types.py
 
 Honeydew decouples test code from raw FIDL bindings by wrapping FIDL tables and
 structs in immutable Python dataclasses:
@@ -162,7 +167,7 @@ class FooStatus:
 
 ---
 
-### Step 3: Define Custom Exceptions (`utils/errors.py`)
+### Step 3: Define custom exceptions in errors.py
 
 Create a domain-specific exception hierarchy inheriting from
 `honeydew.errors.HoneydewError`:
@@ -196,8 +201,9 @@ class FooDeviceNotFoundError(HoneydewFooError):
 
 The main class should:
 
-1.  Inherit from `AsyncLazyReady` to enable asynchronous lazy connection
-    management.
+1.  Inherit from `affordance.Affordance` (plus `AsyncLazyReady` as a mixin to
+    enable lazy FIDL proxy initialization and reboot reconnection via
+    `@ensure_ready`).
 2.  Accept standard dependencies in `__init__`: `device_name`, `ffx`,
     `fuchsia_controller`, `reboot_affordance`, `fuchsia_device_close`.
 3.  Call `self.verify_supported()` in `__init__` (checking capabilities via `ffx
@@ -207,7 +213,10 @@ The main class should:
     - `fuchsia_device_close.register_for_on_device_close(self._close)`
 5.  Implement `make_ready(self)` to connect to the FIDL proxy using
     `self._fc_transport.connect_device_proxy(...)` or devfs channel.
-6.  Decorate public methods with `@ensure_ready`.
+6.  Decorate public async FIDL methods with `@ensure_ready`. Use `async def` for
+    methods that await FIDL calls, and synchronous `def` for methods that do not
+    need `async` (such as synchronous capability checks or a `_close()` hook
+    that does not await any tasks).
 7.  Handle FIDL transport errors (`FcTransportStatus`, `ZxStatus`) and unwrap
     result unions.
 
@@ -215,26 +224,26 @@ The main class should:
 
 ```python
 import logging
-from fuchsia_controller_py import FcTransportStatus, ZxStatus
+
+import fidl_fuchsia_example_foo as f_foo
+import fuchsia_controller_py as fcp
 from honeydew import affordances_capable, errors
-from honeydew.affordances.affordance import AsyncLazyReady, ensure_ready
+from honeydew.affordances import affordance
+from honeydew.affordances.<domain>.foo import errors as foo_errors
+from honeydew.affordances.<domain>.foo import types as foo_types
 from honeydew.transports.ffx import ffx as ffx_transport
 from honeydew.transports.ffx import types as ffx_types
 from honeydew.transports.fuchsia_controller import (
     fuchsia_controller as fc_transport,
 )
-from honeydew.typing.custom_types import FidlEndpoint
-import fidl_fuchsia_example_foo as f_foo
-
-from .utils.errors import FooDeviceNotFoundError, FooRequestError, HoneydewFooError
-from .utils.types import FooStatus
+from honeydew.typing import custom_types
 
 _LOGGER = logging.getLogger(__name__)
 _FOO_MONIKER = "bootstrap/foo-service"
 _FOO_CAPABILITY = "fuchsia.example.foo.Device"
-_REQUIRED_CAPABILITIES = [_FOO_CAPABILITY]
+_REQUIRED_CAPABILITIES = (_FOO_CAPABILITY,)
 
-class Foo(AsyncLazyReady):
+class Foo(affordance.Affordance, affordance.AsyncLazyReady):
     """Foo affordance implementation using Fuchsia Controller."""
 
     def __init__(
@@ -273,30 +282,37 @@ class Foo(AsyncLazyReady):
         """Establishes connection to the FIDL service."""
         await super().make_ready()
         try:
-            endpoint = FidlEndpoint(_FOO_MONIKER, _FOO_CAPABILITY)
+            endpoint = custom_types.FidlEndpoint(_FOO_MONIKER, _FOO_CAPABILITY)
             channel = self._fc_transport.connect_device_proxy(endpoint)
             self._proxy = f_foo.DeviceClient(channel)
         except Exception as err:
-            raise FooDeviceNotFoundError(f"Failed to connect to {_FOO_MONIKER}") from err
+            raise foo_errors.FooDeviceNotFoundError(
+                f"Failed to connect to {_FOO_MONIKER}"
+            ) from err
 
-    async def _close(self) -> None:
-        """Clean up proxy connection and background event tasks on device close/suspend."""
+    def _close(self) -> None:
+        """Clean up proxy connection on device close/suspend.
+
+        Make this `async def` if `make_ready()` spawns background event-stream
+        `asyncio.Task`s that need to be cancelled and awaited here.
+        """
         self._ready = False
-        # If make_ready() spawned background event-stream asyncio.Tasks, cancel and await them here.
         self._proxy = None
 
-    @ensure_ready
-    async def get_status(self) -> FooStatus:
+    @affordance.ensure_ready
+    async def get_status(self) -> foo_types.FooStatus:
         """Retrieves dynamic status."""
         assert self._proxy is not None
         try:
             res = await self._proxy.get_status()
             if res.err is not None:
-                raise FooRequestError("get_status", res.err)
+                raise foo_errors.FooRequestError("get_status", res.err)
             assert res.response is not None
-            return FooStatus.from_fidl(res.response.status)
-        except (FcTransportStatus, ZxStatus) as err:
-            raise HoneydewFooError("Transport error during get_status") from err
+            return foo_types.FooStatus.from_fidl(res.response.status)
+        except (fcp.FcTransportStatus, fcp.ZxStatus) as err:
+            raise foo_errors.HoneydewFooError(
+                "Transport error during get_status"
+            ) from err
 ```
 
 ---
@@ -390,6 +406,19 @@ group("tests") {
         5.  In `fuchsia_device_test.py`, add unit tests for the default
             implementation, `test_<name>_implementation_selection`, and
             `test_<name>_invalid_config`.
+
+### Step 7: Build, lint, and test before committing
+
+Run the full build, format, lint, and host unit test loop (ensure
+`//src/testing/end_to_end/honeydew:unit_tests` is in `fx set --with-host`):
+
+```posix-terminal
+fx build --host //src/testing/end_to_end/honeydew:unit_tests
+fx bazel build --config=host //src/testing/end_to_end/honeydew:honeydew_no_testonly
+fx format-code
+fx lint
+fx test //src/testing/end_to_end/honeydew --host --output
+```
 
 ---
 

@@ -2,8 +2,10 @@
 name: ffx-to-honeydew-affordance
 description: >
   Guide for translating FFX CLI commands, subtools, and component exploration
-  tools into robust Honeydew affordances following Lacewing architectural
-  patterns.
+  tools into Honeydew affordances following Lacewing architectural patterns.
+  Use when authoring or updating FFX-based Honeydew affordances. Do NOT use
+  for FIDL-based affordances (use fidl-to-honeydew-affordance) or automated CL
+  review (use lacewing-framework-guidelines).
 ---
 
 # Translating FFX Commands into Honeydew Affordances
@@ -16,9 +18,10 @@ affordances in Honeydew
 While [`fidl-to-honeydew-affordance`](../fidl-to-honeydew-affordance/SKILL.md)
 focuses on direct asynchronous FIDL proxies via Fuchsia Controller, this guide
 addresses **FFX-based affordances** that interact with host-side `ffx` tools or
-target-side exploration tools.
-
----
+target-side exploration tools. Follow
+[`lacewing-framework-guidelines`](../lacewing-framework-guidelines/SKILL.md) and
+`src/testing/end_to_end/honeydew/markdowns/contributing.md` for framework-wide
+architecture, sync-by-default, and wiring rules.
 
 ## 1. When to Use an FFX-Based Affordance
 
@@ -32,8 +35,6 @@ Use an FFX-based affordance when:
   target`).
 * **Host-Side Operations**: The operation involves host file manipulation, data
   streaming, or host-orchestrated lifecycle events.
-
----
 
 ## 2. Directory & File Structure (Single vs. Multiple Implementations)
 
@@ -59,20 +60,9 @@ when multiple implementations exist:
   implementation is selected via `honeydew_config`, and annotate
   `@properties.Affordance` on `FuchsiaDevice` as returning `->
   <affordance_name>.<AffordanceName>`.
-* **Transitioning (1 ↔ 2 implementations)**:
-  * **1 → 2**: Move the existing implementation from `<affordance_name>.py` to
-    `<affordance_name>_using_<impl1>.py`, add
-    `<affordance_name>_using_<impl2>.py`, replace `<affordance_name>.py` with
-    the ABC `class <AffordanceName>` (keeping `__init__.py` empty), and if
-    selectable via `honeydew_config`, add `class Implementation(enum.StrEnum)`
-    in `types.py` and update `FuchsiaDevice.<affordance_name>` to read
-    `config["affordances"]["<affordance_name>"]["implementation"]`. If the 1st
-    implementation is in `honeydew` and the 2nd is in `ghoneydew`, also add
-    `<affordance_name>.<AffordanceName>` to `_CROSS_REPO_ABCS` in `honeydew`'s
-    `architecture_test.py`.
-  * **2 → 1**: Delete the removed implementation file and its unit test, and
-    consolidate the remaining concrete class `<AffordanceName>Using<Impl>` back
-    into `<affordance_name>.py` as `class <AffordanceName>`.
+* **Transitioning (1 <-> 2 implementations)**: Follow the transition checklist
+  in `src/testing/end_to_end/honeydew/markdowns/contributing.md` (and register
+  cross-repo ABCs in `_CROSS_REPO_ABCS` in `architecture_test.py`).
 
 A standard **single-implementation** FFX-based Honeydew affordance uses this
 layout:
@@ -112,8 +102,6 @@ src/testing/end_to_end/honeydew/honeydew/affordances/<domain>/<affordance_name>/
         └── test_<affordance_name>.py
 ```
 
----
-
 ## 3. Step-by-Step Implementation Workflow
 
 ### Step 1: Define Custom Exceptions (`errors.py`)
@@ -142,8 +130,6 @@ class MyFeatureStateError(HoneydewMyFeatureError):
     """Raised when MyFeature is in an invalid state for the operation."""
 ```
 
----
-
 ### Step 2: Implement the FFX Affordance (`<name>.py`)
 
 For a single-implementation affordance, define the concrete class directly in
@@ -155,7 +141,9 @@ the affordance has 2+ implementations, define `class <Name>` with
 The implementation class must:
 
 1.  Inherit from `affordance.Affordance` (or the affordance ABC if 2+
-    implementations exist).
+    implementations exist), keeping methods synchronous (`def`) unless they
+    genuinely `await` an async operation or override an `async def` method on a
+    shared multi-implementation ABC (for example, `hello_fuchsia_using_ffx.py`).
 2.  Accept `device_name: str` and `ffx: ffx_transport.FFX` in `__init__()`.
 3.  Accept optional lifecycle registries: `reboot_affordance` or
     `fuchsia_device_close` if cleanup is needed.
@@ -218,8 +206,6 @@ def get_status_info(self) -> dict[str, Any]:
         raise MyFeatureCommandError(f"Failed to query status: {err}") from err
 ```
 
----
-
 ### Step 3: Capability Verification & Moniker Resolution
 
 #### Capability Verification in `verify_supported()`
@@ -276,8 +262,6 @@ def _parse_moniker_from_capability_output(self, output: str) -> str:
     return _DEFAULT_MONIKER
 ```
 
----
-
 ### Step 4: Argument Serialization & Validation
 
 When mapping Python parameters to CLI flags:
@@ -305,8 +289,6 @@ if current_ua is not None:
     cmd_args.extend(["--current-ua", str(current_ua)])
 ```
 
----
-
 ### Step 5: Lifecycle & Cleanup Hooks
 
 If the affordance modifies device state, spawns sessions, or produces artifacts:
@@ -327,9 +309,7 @@ If the affordance modifies device state, spawns sessions, or produces artifacts:
   self._reboot_affordance.register_for_on_device_boot(self._on_reboot)
   ```
 
----
-
-### Step 6: Unit Testing (`tests/unit_tests.py`)
+### Step 6: Write unit tests
 
 Unit tests should test the affordance in isolation without requiring a live
 Fuchsia device:
@@ -340,22 +320,27 @@ Fuchsia device:
 * Test capability verification, moniker parsing, error propagation, and argument
   validation.
 
-#### Example `tests/BUILD.gn`:
+#### Example unit test BUILD.gn
 
 ```gn
 import("//build/python/python_host_test.gni")
 
-assert(is_host, "Python only supported in host toolchains.")
+if (is_host) {
+  python_host_test("<name>_test") {
+    main_source = "<name>_test.py"
+    libraries = [ "//src/testing/end_to_end/honeydew" ]
+    main_callable = "unittest.main"
+    extra_args = [ "-v" ]
+  }
+}
 
-python_host_test("unit_tests") {
-  main_source = "unit_tests.py"
-  libraries = [ "//src/testing/end_to_end/honeydew" ]
-  main_callable = "unittest.main"
-  extra_args = [ "-v" ]
+group("tests") {
+  testonly = true
+  public_deps = [ ":<name>_test($host_toolchain)" ]
 }
 ```
 
-#### Example `tests/unit_tests.py`:
+#### Example unit test module
 
 ```python
 import unittest
@@ -408,8 +393,6 @@ class MyFeatureTests(unittest.TestCase):
             self.my_feature.trigger_action(param_a="value1")
 ```
 
----
-
 ### Step 7: Honeydew Integration & Device Registration
 
 1.  **`src/testing/end_to_end/honeydew/BUILD.bazel`** and **`BUILD.gn`**:
@@ -451,50 +434,15 @@ class MyFeatureTests(unittest.TestCase):
      ```
 
     - **Multi-Implementation Affordance (Selected via `honeydew_config`)**:
-      1.  Define `class Implementation(enum.StrEnum)` in `<name>/types.py`
-          (e.g., `FUCHSIA_CONTROLLER = "fuchsia-controller"` and `FFX = "ffx"`).
-      2.  Add a `_get_<name>_affordance_implementation()` helper on
-          `FuchsiaDevice` that reads `common.read_from_dict(self._config,
-          key_path=("affordances", "<name>", "implementation"),
-          should_exist=should_exist)` and converts it to
-          `<name>_types.Implementation` (raising `errors.ConfigError` on invalid
-          values).
-      3.  Annotate `@properties.Affordance def <name>(self) ->
-          <name>_affordance.<Name>:` with the ABC and return the selected
-          concrete implementation:
-
-     ```python
-     @properties.Affordance
-     def <name>(self) -> <name>_affordance.<Name>:
-         """Returns a <Name> affordance object.
-
-         Returns:
-             <name>_using_fc.<Name>UsingFc | <name>_using_ffx.<Name>UsingFfx object
-         """
-         impl = self._get_<name>_affordance_implementation()
-         if impl == <name>_types.Implementation.FFX:
-             return <name>_using_ffx.<Name>UsingFfx(
-                 device_name=self.device_name,
-                 ffx=self.ffx,
-             )
-         return <name>_using_fc.<Name>UsingFc(
-             device_name=self.device_name,
-             fuchsia_controller=self.fuchsia_controller,
-         )
-     ```
-
-      4.  In `tests/functional_tests/BUILD.gn`, define a `python_mobly_test`
-          target per implementation with `honeydew_config`:
-
-     ```gn
-     honeydew_config = {
-       affordances = {
-         <name> = {
-           implementation = "ffx" # or "fuchsia-controller"
-         }
-       }
-     }
-     ```
+      Define `class Implementation(enum.StrEnum)` in `<name>/types.py`, read
+      `("affordances", "<name>", "implementation")` via
+      `common.read_from_dict()` in a `_get_<name>_affordance_implementation()`
+      helper on `FuchsiaDevice` (raising `errors.ConfigError` on invalid
+      values), annotate `@properties.Affordance def <name>(self) ->
+      <name>_affordance.<Name>:` with the ABC, and define one
+      `python_mobly_test` target per implementation in
+      `tests/functional_tests/BUILD.gn` passing `honeydew_config` (see
+      `hello_fuchsia/` and `contributing.md` for the full pattern).
 
 3.  **`src/testing/end_to_end/honeydew/honeydew/fuchsia_device/tests/unit_tests/fuchsia_device_test.py`**:
     - Add `test_<name>` verifying `self.fd_fc_obj.<name>` returns the expected
@@ -504,7 +452,18 @@ class MyFeatureTests(unittest.TestCase):
       key, `"ffx"`, and `"fuchsia-controller"`) and `test_<name>_invalid_config`
       (verifying `errors.ConfigError` is raised).
 
----
+### Step 8: Build, lint, and test before committing
+
+Run the full build, format, lint, and host unit test loop (ensure
+`//src/testing/end_to_end/honeydew:unit_tests` is in `fx set --with-host`):
+
+```posix-terminal
+fx build --host //src/testing/end_to_end/honeydew:unit_tests
+fx bazel build --config=host //src/testing/end_to_end/honeydew:honeydew_no_testonly
+fx format-code
+fx lint
+fx test //src/testing/end_to_end/honeydew --host --output
+```
 
 ## 4. In-Tree Reference Implementations
 
