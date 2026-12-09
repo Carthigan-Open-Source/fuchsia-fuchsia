@@ -123,20 +123,6 @@
         },
         {
             "bug": "https://fxbug.dev/584376026",
-            "path": "src/lib/diagnostics/inspect/runtime/rust/BUILD.bazel",
-            "targets": [
-                "inspect_test_component_bin"
-            ]
-        },
-        {
-            "bug": "https://fxbug.dev/584376026",
-            "path": "src/lib/diagnostics/inspect/rust/testing/BUILD.bazel",
-            "targets": [
-                "inspect_testing"
-            ]
-        },
-        {
-            "bug": "https://fxbug.dev/584376026",
             "path": "src/lib/diagnostics/log/message/rust/BUILD.bazel",
             "targets": [
                 "lib"
