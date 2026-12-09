@@ -680,6 +680,24 @@ static_library("fuchsia-debugdata") {
   ]
 }
 
+library_headers("fuchsia-ldsvc.headers") {
+  headers = [ "lib/ld/fuchsia-ldsvc.h" ]
+  public_deps = [
+    "//sdk/fidl/fuchsia.ldsvc:fuchsia.ldsvc_cpp",
+    "//src/lib/elfldltl:headers",
+    "//zircon/system/ulib/zx$_headers_dep",
+  ]
+}
+
+static_library("fuchsia-ldsvc") {
+  public_deps = [ ":fuchsia-ldsvc.headers" ]
+  sources = [ "fuchsia-ldsvc.cc" ]
+  deps = [
+    "//sdk/lib/fidl_base:fidl_txn_header",
+    "//zircon/system/ulib/zx",
+  ]
+}
+
 library_headers("processargs") {
   headers = [ "lib/ld/processargs.h" ]
   public_deps = [

@@ -38,6 +38,7 @@ test("ld-unittests") {
   if (is_fuchsia) {
     sources += [
       "fuchsia-debugdata-tests.cc",
+      "fuchsia-ldsvc-tests.cc",
       "mock-debugdata-tests.cc",
       "mock-loader-service-tests.cc",
       "vmar-tests.cc",
@@ -45,6 +46,7 @@ test("ld-unittests") {
     deps += [
       ":debugdata-tests",
       "..:fuchsia-debugdata",
+      "..:fuchsia-ldsvc",
       "//zircon/system/ulib/zx",
     ]
   }
