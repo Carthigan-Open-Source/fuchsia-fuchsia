@@ -47,6 +47,7 @@ fx_cc_library(
     includes = ["include"],
     target_compatible_with = ["@platforms//os:fuchsia"],
     visibility = [
+        "//src/devices/pwm/drivers/aml-pwm:__pkg__",
         "//src/devices/testing/mock-mmio-reg/test:__pkg__",
     ],
     deps = [
