@@ -369,6 +369,15 @@ class UsbVirtualBusTest : public testing::Test {
     ASSERT_TRUE(client->QueueRequests(std::move(requests)).is_ok());
   }
 
+  static void ExpectCompletionVmoId(const fendpoint::Completion& completion,
+                                    uint64_t expected_vmo_id) {
+    ASSERT_TRUE(completion.request().has_value());
+    ASSERT_TRUE(completion.request()->data().has_value());
+    ASSERT_FALSE(completion.request()->data()->empty());
+    ASSERT_TRUE(completion.request()->data()->at(0).vmo_id().has_value());
+    EXPECT_EQ(completion.request()->data()->at(0).vmo_id().value(), expected_vmo_id);
+  }
+
   static void FenceEndpoint(fidl::SyncClient<fendpoint::Endpoint>& client) {
     auto info_res = client->GetInfo();
     ASSERT_TRUE(info_res.is_error());
@@ -2354,6 +2363,345 @@ TEST_F(UsbVirtualBusTest, StaleEp0ControlCompletionDoesNotAffectReboundClientTes
   EXPECT_EQ(ep0_2.client_end().channel().wait_one(ZX_CHANNEL_READABLE, zx::time::infinite_past(),
                                                   &observed),
             ZX_ERR_TIMED_OUT);
+}
+
+TEST_F(UsbVirtualBusTest, StallHoldsPreHaltParksNewAndAbortsOnClearStallTest) {
+  EnableAndConnect();
+
+  constexpr uint8_t kOutEp = 0x01;
+  constexpr size_t kDataSize = 16;
+
+  auto hci_client = driver_test().Connect<fhci::UsbHciService::Device>();
+  ASSERT_TRUE(hci_client.is_ok());
+  auto dci_client = driver_test().Connect<fdci::UsbDciService::Device>();
+  ASSERT_TRUE(dci_client.is_ok());
+  fidl::SyncClient<fdci::UsbDci> dci(std::move(*dci_client));
+
+  auto [host_ep_client, host_ep_server] = fidl::Endpoints<fendpoint::Endpoint>::Create();
+  {
+    auto res = fidl::WireCall(*hci_client)->ConnectToEndpoint(0, kOutEp, std::move(host_ep_server));
+    ASSERT_TRUE(res.ok()) << res.FormatDescription();
+    ASSERT_TRUE(res->is_ok());
+  }
+  fidl::SyncClient<fendpoint::Endpoint> host_ep(std::move(host_ep_client));
+
+  auto [dev_ep_client, dev_ep_server] = fidl::Endpoints<fendpoint::Endpoint>::Create();
+  {
+    auto res = dci->ConnectToEndpoint({kOutEp, std::move(dev_ep_server)});
+    ASSERT_TRUE(res.is_ok()) << res.error_value().FormatDescription();
+  }
+  fidl::SyncClient<fendpoint::Endpoint> dev_ep(std::move(dev_ep_client));
+
+  auto host_ptr = RegisterVmo(host_ep, kDataSize, 1);
+  ASSERT_TRUE(host_ptr.is_ok());
+  auto dev_ptr1 = RegisterVmo(dev_ep, kDataSize, 1);
+  ASSERT_TRUE(dev_ptr1.is_ok());
+  auto dev_ptr2 = RegisterVmo(dev_ep, kDataSize, 2);
+  ASSERT_TRUE(dev_ptr2.is_ok());
+  for (size_t i = 0; i < kDataSize; ++i) {
+    (*host_ptr)[i] = static_cast<uint8_t>(0x30 + i);
+    (*dev_ptr1)[i] = 0;
+    (*dev_ptr2)[i] = 0;
+  }
+
+  EndpointHandler host_handler;
+  EndpointHandler dev_handler;
+
+  // 1. Queue pre-halt device request 1; ClearStall while unstalled must be a no-op.
+  ASSERT_NO_FATAL_FAILURE(QueueBulkVmoRequest(dev_ep, 1, kDataSize));
+  ASSERT_NO_FATAL_FAILURE(FenceEndpoint(dev_ep));
+  ASSERT_TRUE(dci->EndpointClearStall({kOutEp}).is_ok());
+  ASSERT_NO_FATAL_FAILURE(FenceEndpoint(dev_ep));
+  {
+    zx_signals_t observed = 0;
+    EXPECT_EQ(dev_ep.client_end().channel().wait_one(ZX_CHANNEL_READABLE, zx::time::infinite_past(),
+                                                     &observed),
+              ZX_ERR_TIMED_OUT);
+  }
+
+  // 2. EndpointSetStall holds pre-halt device request 1 (no device completion yet).
+  ASSERT_TRUE(dci->EndpointSetStall({kOutEp}).is_ok());
+  ASSERT_NO_FATAL_FAILURE(FenceEndpoint(dev_ep));
+  {
+    zx_signals_t observed = 0;
+    EXPECT_EQ(dev_ep.client_end().channel().wait_one(ZX_CHANNEL_READABLE, zx::time::infinite_past(),
+                                                     &observed),
+              ZX_ERR_TIMED_OUT);
+  }
+
+  // 3. Host transfer while stalled immediately fails with ZX_ERR_IO_REFUSED.
+  ASSERT_NO_FATAL_FAILURE(QueueBulkVmoRequest(host_ep, 1, kDataSize));
+  host_handler.ExpectOnCompletion([](const fendpoint::EndpointOnCompletionRequest& event) {
+    ASSERT_EQ(event.completion().size(), 1u);
+    EXPECT_EQ(event.completion()[0].status(), ZX_ERR_IO_REFUSED);
+    EXPECT_EQ(event.completion()[0].transfer_size(), 0u);
+  });
+  ASSERT_TRUE(host_ep.HandleOneEvent(host_handler).ok());
+
+  // 4. Device request 2 queued while stalled is parked; duplicate SetStall does not complete it.
+  ASSERT_NO_FATAL_FAILURE(QueueBulkVmoRequest(dev_ep, 2, kDataSize));
+  ASSERT_NO_FATAL_FAILURE(FenceEndpoint(dev_ep));
+  ASSERT_TRUE(dci->EndpointSetStall({kOutEp}).is_ok());
+  ASSERT_NO_FATAL_FAILURE(FenceEndpoint(dev_ep));
+  {
+    zx_signals_t observed = 0;
+    EXPECT_EQ(dev_ep.client_end().channel().wait_one(ZX_CHANNEL_READABLE, zx::time::infinite_past(),
+                                                     &observed),
+              ZX_ERR_TIMED_OUT);
+  }
+
+  // 5. EndpointClearStall aborts ONLY pre-halt request 1 with ZX_ERR_IO_REFUSED and preserves
+  //    parked request 2.
+  ASSERT_TRUE(dci->EndpointClearStall({kOutEp}).is_ok());
+  dev_handler.ExpectOnCompletion([](const fendpoint::EndpointOnCompletionRequest& event) {
+    ASSERT_EQ(event.completion().size(), 1u);
+    EXPECT_EQ(event.completion()[0].status(), ZX_ERR_IO_REFUSED);
+    EXPECT_EQ(event.completion()[0].transfer_size(), 0u);
+    ExpectCompletionVmoId(event.completion()[0], 1UL);
+  });
+  ASSERT_TRUE(dev_ep.HandleOneEvent(dev_handler).ok());
+
+  // 6. A subsequent host transfer completes against parked device request 2.
+  ASSERT_NO_FATAL_FAILURE(QueueBulkVmoRequest(host_ep, 1, kDataSize));
+  host_handler.ExpectOnCompletion(EndpointHandler::ExpectOnCompletionVmo(kDataSize));
+  dev_handler.ExpectOnCompletion([kDataSize](const fendpoint::EndpointOnCompletionRequest& event) {
+    ASSERT_EQ(event.completion().size(), 1u);
+    EXPECT_EQ(event.completion()[0].status(), ZX_OK);
+    EXPECT_EQ(event.completion()[0].transfer_size(), kDataSize);
+    ExpectCompletionVmoId(event.completion()[0], 2UL);
+  });
+  ASSERT_TRUE(host_ep.HandleOneEvent(host_handler).ok());
+  ASSERT_TRUE(dev_ep.HandleOneEvent(dev_handler).ok());
+  for (size_t i = 0; i < kDataSize; ++i) {
+    EXPECT_EQ((*dev_ptr2)[i], static_cast<uint8_t>(0x30 + i));
+  }
+
+  // 7. Reconfiguring a stalled endpoint via ConfigureEndpoint clears stall, aborts pre-halt
+  //    request 1 with ZX_ERR_IO_REFUSED, and resumes parked request 2.
+  ASSERT_NO_FATAL_FAILURE(QueueBulkVmoRequest(dev_ep, 1, kDataSize));
+  ASSERT_NO_FATAL_FAILURE(FenceEndpoint(dev_ep));
+  ASSERT_TRUE(dci->EndpointSetStall({kOutEp}).is_ok());
+  ASSERT_NO_FATAL_FAILURE(QueueBulkVmoRequest(dev_ep, 2, kDataSize));
+  ASSERT_NO_FATAL_FAILURE(FenceEndpoint(dev_ep));
+  {
+    fuchsia_hardware_usb_descriptor::UsbEndpointDescriptor ep_desc;
+    ep_desc.b_endpoint_address(kOutEp).w_max_packet_size(kMaxPacketSize);
+    ASSERT_TRUE(dci->ConfigureEndpoint({ep_desc, {}}).is_ok());
+  }
+  dev_handler.ExpectOnCompletion([](const fendpoint::EndpointOnCompletionRequest& event) {
+    ASSERT_EQ(event.completion().size(), 1u);
+    EXPECT_EQ(event.completion()[0].status(), ZX_ERR_IO_REFUSED);
+    ExpectCompletionVmoId(event.completion()[0], 1UL);
+  });
+  ASSERT_TRUE(dev_ep.HandleOneEvent(dev_handler).ok());
+
+  ASSERT_NO_FATAL_FAILURE(QueueBulkVmoRequest(host_ep, 1, kDataSize));
+  host_handler.ExpectOnCompletion(EndpointHandler::ExpectOnCompletionVmo(kDataSize));
+  dev_handler.ExpectOnCompletion([kDataSize](const fendpoint::EndpointOnCompletionRequest& event) {
+    ASSERT_EQ(event.completion().size(), 1u);
+    EXPECT_EQ(event.completion()[0].status(), ZX_OK);
+    EXPECT_EQ(event.completion()[0].transfer_size(), kDataSize);
+    ExpectCompletionVmoId(event.completion()[0], 2UL);
+  });
+  ASSERT_TRUE(host_ep.HandleOneEvent(host_handler).ok());
+  ASSERT_TRUE(dev_ep.HandleOneEvent(dev_handler).ok());
+
+  // 8. EndpointSetStall cancels an already-queued host request with ZX_ERR_IO_REFUSED.
+  ASSERT_NO_FATAL_FAILURE(QueueBulkVmoRequest(host_ep, 1, kDataSize));
+  ASSERT_NO_FATAL_FAILURE(FenceEndpoint(host_ep));
+  ASSERT_TRUE(dci->EndpointSetStall({kOutEp}).is_ok());
+  host_handler.ExpectOnCompletion([](const fendpoint::EndpointOnCompletionRequest& event) {
+    ASSERT_EQ(event.completion().size(), 1u);
+    EXPECT_EQ(event.completion()[0].status(), ZX_ERR_IO_REFUSED);
+    EXPECT_EQ(event.completion()[0].transfer_size(), 0u);
+  });
+  ASSERT_TRUE(host_ep.HandleOneEvent(host_handler).ok());
+  ASSERT_TRUE(dci->EndpointClearStall({kOutEp}).is_ok());
+}
+
+TEST_F(UsbVirtualBusTest, CancelAllAndDisableEndpointStatusContractTest) {
+  EnableAndConnect();
+
+  constexpr uint8_t kOutEp = 0x01;
+  constexpr size_t kDataSize = 16;
+
+  auto hci_client = driver_test().Connect<fhci::UsbHciService::Device>();
+  ASSERT_TRUE(hci_client.is_ok());
+  auto dci_client = driver_test().Connect<fdci::UsbDciService::Device>();
+  ASSERT_TRUE(dci_client.is_ok());
+  fidl::SyncClient<fdci::UsbDci> dci(std::move(*dci_client));
+
+  auto [host_ep_client, host_ep_server] = fidl::Endpoints<fendpoint::Endpoint>::Create();
+  {
+    auto res = fidl::WireCall(*hci_client)->ConnectToEndpoint(0, kOutEp, std::move(host_ep_server));
+    ASSERT_TRUE(res.ok()) << res.FormatDescription();
+    ASSERT_TRUE(res->is_ok());
+  }
+  fidl::SyncClient<fendpoint::Endpoint> host_ep(std::move(host_ep_client));
+
+  auto [dev_ep_client, dev_ep_server] = fidl::Endpoints<fendpoint::Endpoint>::Create();
+  {
+    auto res = dci->ConnectToEndpoint({kOutEp, std::move(dev_ep_server)});
+    ASSERT_TRUE(res.is_ok()) << res.error_value().FormatDescription();
+  }
+  fidl::SyncClient<fendpoint::Endpoint> dev_ep(std::move(dev_ep_client));
+
+  ASSERT_TRUE(RegisterVmo(host_ep, kDataSize, 1).is_ok());
+  ASSERT_TRUE(RegisterVmo(dev_ep, kDataSize, 1).is_ok());
+  ASSERT_TRUE(RegisterVmo(dev_ep, kDataSize, 2).is_ok());
+
+  EndpointHandler host_handler;
+  EndpointHandler dev_handler;
+
+  // 1. UsbDci.CancelAll completes device request with ZX_ERR_IO_REFUSED.
+  ASSERT_NO_FATAL_FAILURE(QueueBulkVmoRequest(dev_ep, 1, kDataSize));
+  ASSERT_NO_FATAL_FAILURE(FenceEndpoint(dev_ep));
+  ASSERT_TRUE(dci->CancelAll({kOutEp}).is_ok());
+  dev_handler.ExpectOnCompletion([](const fendpoint::EndpointOnCompletionRequest& event) {
+    ASSERT_EQ(event.completion().size(), 1u);
+    EXPECT_EQ(event.completion()[0].status(), ZX_ERR_IO_REFUSED);
+  });
+  ASSERT_TRUE(dev_ep.HandleOneEvent(dev_handler).ok());
+
+  // 2. Endpoint.CancelAll on device while stalled drains both pre-halt and parked requests in FIFO
+  //    order with ZX_ERR_CANCELED, leaving a subsequent EndpointClearStall with nothing to abort.
+  ASSERT_NO_FATAL_FAILURE(QueueBulkVmoRequest(dev_ep, 1, kDataSize));
+  ASSERT_NO_FATAL_FAILURE(FenceEndpoint(dev_ep));
+  ASSERT_TRUE(dci->EndpointSetStall({kOutEp}).is_ok());
+  ASSERT_NO_FATAL_FAILURE(QueueBulkVmoRequest(dev_ep, 2, kDataSize));
+  ASSERT_NO_FATAL_FAILURE(FenceEndpoint(dev_ep));
+  ASSERT_TRUE(dev_ep->CancelAll().is_ok());
+  dev_handler.ExpectOnCompletion([](const fendpoint::EndpointOnCompletionRequest& event) {
+    ASSERT_EQ(event.completion().size(), 1u);
+    EXPECT_EQ(event.completion()[0].status(), ZX_ERR_CANCELED);
+    ExpectCompletionVmoId(event.completion()[0], 1UL);
+  });
+  ASSERT_TRUE(dev_ep.HandleOneEvent(dev_handler).ok());
+  dev_handler.ExpectOnCompletion([](const fendpoint::EndpointOnCompletionRequest& event) {
+    ASSERT_EQ(event.completion().size(), 1u);
+    EXPECT_EQ(event.completion()[0].status(), ZX_ERR_CANCELED);
+    ExpectCompletionVmoId(event.completion()[0], 2UL);
+  });
+  ASSERT_TRUE(dev_ep.HandleOneEvent(dev_handler).ok());
+  ASSERT_TRUE(dci->EndpointClearStall({kOutEp}).is_ok());
+
+  // 3. Endpoint.CancelAll on host completes with ZX_ERR_CANCELED.
+  ASSERT_NO_FATAL_FAILURE(QueueBulkVmoRequest(host_ep, 1, kDataSize));
+  ASSERT_NO_FATAL_FAILURE(FenceEndpoint(host_ep));
+  ASSERT_TRUE(host_ep->CancelAll().is_ok());
+  host_handler.ExpectOnCompletion([](const fendpoint::EndpointOnCompletionRequest& event) {
+    ASSERT_EQ(event.completion().size(), 1u);
+    EXPECT_EQ(event.completion()[0].status(), ZX_ERR_CANCELED);
+  });
+  ASSERT_TRUE(host_ep.HandleOneEvent(host_handler).ok());
+
+  // 4. UsbDci.DisableEndpoint drains pre-halt and parked device requests in FIFO order with
+  //    ZX_ERR_IO_NOT_PRESENT, clears stall, and rejects EP0 / invalid endpoint addresses.
+  ASSERT_NO_FATAL_FAILURE(QueueBulkVmoRequest(dev_ep, 1, kDataSize));
+  ASSERT_NO_FATAL_FAILURE(FenceEndpoint(dev_ep));
+  ASSERT_TRUE(dci->EndpointSetStall({kOutEp}).is_ok());
+  ASSERT_NO_FATAL_FAILURE(QueueBulkVmoRequest(dev_ep, 2, kDataSize));
+  ASSERT_NO_FATAL_FAILURE(FenceEndpoint(dev_ep));
+  ASSERT_TRUE(dci->DisableEndpoint({kOutEp}).is_ok());
+  dev_handler.ExpectOnCompletion([](const fendpoint::EndpointOnCompletionRequest& event) {
+    ASSERT_EQ(event.completion().size(), 1u);
+    EXPECT_EQ(event.completion()[0].status(), ZX_ERR_IO_NOT_PRESENT);
+    ExpectCompletionVmoId(event.completion()[0], 1UL);
+  });
+  ASSERT_TRUE(dev_ep.HandleOneEvent(dev_handler).ok());
+  dev_handler.ExpectOnCompletion([](const fendpoint::EndpointOnCompletionRequest& event) {
+    ASSERT_EQ(event.completion().size(), 1u);
+    EXPECT_EQ(event.completion()[0].status(), ZX_ERR_IO_NOT_PRESENT);
+    ExpectCompletionVmoId(event.completion()[0], 2UL);
+  });
+  ASSERT_TRUE(dev_ep.HandleOneEvent(dev_handler).ok());
+
+  // Confirm stall was actually cleared and DisableEndpoint leaves a queued host request intact.
+  ASSERT_NO_FATAL_FAILURE(QueueBulkVmoRequest(host_ep, 1, kDataSize));
+  ASSERT_NO_FATAL_FAILURE(FenceEndpoint(host_ep));
+  ASSERT_TRUE(dci->DisableEndpoint({kOutEp}).is_ok());
+  ASSERT_NO_FATAL_FAILURE(FenceEndpoint(host_ep));
+  {
+    zx_signals_t observed = 0;
+    EXPECT_EQ(host_ep.client_end().channel().wait_one(ZX_CHANNEL_READABLE,
+                                                      zx::time::infinite_past(), &observed),
+              ZX_ERR_TIMED_OUT);
+  }
+  ASSERT_NO_FATAL_FAILURE(QueueBulkVmoRequest(dev_ep, 1, kDataSize));
+  host_handler.ExpectOnCompletion(EndpointHandler::ExpectOnCompletionVmo(kDataSize));
+  dev_handler.ExpectOnCompletion([kDataSize](const fendpoint::EndpointOnCompletionRequest& event) {
+    ASSERT_EQ(event.completion().size(), 1u);
+    EXPECT_EQ(event.completion()[0].status(), ZX_OK);
+    EXPECT_EQ(event.completion()[0].transfer_size(), kDataSize);
+    ExpectCompletionVmoId(event.completion()[0], 1UL);
+  });
+  ASSERT_TRUE(host_ep.HandleOneEvent(host_handler).ok());
+  ASSERT_TRUE(dev_ep.HandleOneEvent(dev_handler).ok());
+
+  for (uint8_t invalid_ep : {uint8_t{0x00}, uint8_t{0x80}, uint8_t{0x11}}) {
+    auto res = dci->DisableEndpoint({invalid_ep});
+    ASSERT_TRUE(res.is_error());
+    ASSERT_TRUE(res.error_value().is_domain_error()) << res.error_value().FormatDescription();
+    EXPECT_EQ(res.error_value().domain_error(), ZX_ERR_INVALID_ARGS);
+  }
+
+  // 5. Bus Disconnect while stalled drains pre-halt and parked device requests in FIFO order with
+  //    ZX_ERR_IO_NOT_PRESENT, and closing a stalled endpoint channel cleans up halted_reqs_
+  //    cleanly.
+  ASSERT_NO_FATAL_FAILURE(QueueBulkVmoRequest(dev_ep, 1, kDataSize));
+  ASSERT_NO_FATAL_FAILURE(FenceEndpoint(dev_ep));
+  ASSERT_TRUE(dci->EndpointSetStall({kOutEp}).is_ok());
+  ASSERT_NO_FATAL_FAILURE(QueueBulkVmoRequest(dev_ep, 2, kDataSize));
+  ASSERT_NO_FATAL_FAILURE(FenceEndpoint(dev_ep));
+  {
+    auto disc_res = virtual_bus().sync()->Disconnect();
+    ASSERT_TRUE(disc_res.ok());
+    ASSERT_EQ(disc_res->status, ZX_OK);
+  }
+  dev_handler.ExpectOnCompletion([](const fendpoint::EndpointOnCompletionRequest& event) {
+    ASSERT_EQ(event.completion().size(), 1u);
+    EXPECT_EQ(event.completion()[0].status(), ZX_ERR_IO_NOT_PRESENT);
+    ExpectCompletionVmoId(event.completion()[0], 1UL);
+  });
+  ASSERT_TRUE(dev_ep.HandleOneEvent(dev_handler).ok());
+  dev_handler.ExpectOnCompletion([](const fendpoint::EndpointOnCompletionRequest& event) {
+    ASSERT_EQ(event.completion().size(), 1u);
+    EXPECT_EQ(event.completion()[0].status(), ZX_ERR_IO_NOT_PRESENT);
+    ExpectCompletionVmoId(event.completion()[0], 2UL);
+  });
+  ASSERT_TRUE(dev_ep.HandleOneEvent(dev_handler).ok());
+
+  // Reconnect, stall with a pre-halt request, drop the device endpoint channel, rebind dev_ep2,
+  // and call EndpointClearStall before teardown to prove peer close alone drained halted_reqs_.
+  {
+    auto conn_res = virtual_bus().sync()->Connect();
+    ASSERT_TRUE(conn_res.ok());
+    ASSERT_EQ(conn_res->status, ZX_OK);
+  }
+  ASSERT_NO_FATAL_FAILURE(QueueBulkVmoRequest(dev_ep, 1, kDataSize));
+  ASSERT_NO_FATAL_FAILURE(FenceEndpoint(dev_ep));
+  ASSERT_TRUE(dci->EndpointSetStall({kOutEp}).is_ok());
+  dev_ep = {};
+
+  fidl::SyncClient<fendpoint::Endpoint> dev_ep2;
+  driver_test().runtime().RunUntil([&] {
+    auto [client_end, server_end] = fidl::Endpoints<fendpoint::Endpoint>::Create();
+    auto res = dci->ConnectToEndpoint({kOutEp, std::move(server_end)});
+    if (res.is_ok()) {
+      dev_ep2.Bind(std::move(client_end));
+      return true;
+    }
+    return false;
+  });
+
+  ASSERT_TRUE(dci->EndpointClearStall({kOutEp}).is_ok());
+  ASSERT_NO_FATAL_FAILURE(FenceEndpoint(dev_ep2));
+  {
+    zx_signals_t observed = 0;
+    EXPECT_EQ(dev_ep2.client_end().channel().wait_one(ZX_CHANNEL_READABLE,
+                                                      zx::time::infinite_past(), &observed),
+              ZX_ERR_TIMED_OUT);
+  }
 }
 
 }  // namespace
