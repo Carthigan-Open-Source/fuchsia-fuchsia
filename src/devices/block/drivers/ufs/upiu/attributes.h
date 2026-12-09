@@ -59,7 +59,7 @@ enum BackgroundOpStatus {
 };
 
 struct ExceptionEventControl {
-  uint16_t value;
+  uint16_t value = 0;
 
   DEF_SUBBIT(value, 0, dyncap_event_en);
   DEF_SUBBIT(value, 1, syspool_event_en);
@@ -71,7 +71,7 @@ struct ExceptionEventControl {
 };
 
 struct ExceptionEventStatus {
-  uint16_t value;
+  uint16_t value = 0;
 
   DEF_SUBBIT(value, 0, dyncap_needed);
   DEF_SUBBIT(value, 1, syspool_exhausted);

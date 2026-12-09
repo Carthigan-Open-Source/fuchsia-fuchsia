@@ -4,6 +4,8 @@
 
 #include <lib/driver/logging/cpp/logger.h>
 
+#include <utility>
+
 #include "ufs-mock-device.h"
 
 namespace ufs {
@@ -133,6 +135,10 @@ zx_status_t QueryRequestProcessor::DefaultSetFlagHandler(UfsMockDevice &mock_dev
   mock_device.SetFlag(static_cast<Flags>(req_upiu.idn), true);
   if (req_upiu.idn == static_cast<uint8_t>(Flags::fDeviceInit)) {
     mock_device.SetFlag(Flags::fDeviceInit, false);
+    mock_device.SetAttribute(Attributes::bCurrentPowerMode,
+                             std::to_underlying(mock_device.GetDeviceDesc().bInitPowerMode == 0x01
+                                                    ? UfsPowerMode::kActive
+                                                    : UfsPowerMode::kSleep));
     rsp_upiu.flag_value = 0;
   } else {
     rsp_upiu.flag_value = 1;

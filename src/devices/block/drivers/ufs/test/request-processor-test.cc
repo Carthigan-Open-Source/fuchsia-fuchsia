@@ -2,6 +2,9 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <lib/sync/cpp/completion.h>
+
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <memory>
@@ -648,18 +651,15 @@ TEST_F(RequestProcessorTest, ZeroLengthWithValidVmo) {
   zx::vmo vmo;
   ASSERT_OK(zx::vmo::create(zx_system_get_page_size(), 0, &vmo));
 
-  bool callback_called = false;
+  libsync::Completion done;
   zx_status_t callback_status = ZX_ERR_INTERNAL;
   dut_->GetTransferRequestProcessor().SendIoScsiCmd(upiu, kTestLun, slot.value(), vmo.borrow(), 0,
                                                     0, [&](zx_status_t status) {
-                                                      callback_called = true;
                                                       callback_status = status;
+                                                      done.Signal();
                                                     });
 
-  // Hardware completion
-  dut_->GetTransferRequestProcessor().ProcessCompletionOfIoRequests();
-
-  EXPECT_TRUE(callback_called);
+  done.Wait();
   EXPECT_OK(callback_status);
 }
 
@@ -697,6 +697,33 @@ TEST_F(RequestProcessorTest, SyncRequestPanicsOnIoWorkerDispatcher) {
         done.Wait();
       },
       "Synchronous UFS request cannot be issued from inside IO or Admin worker dispatcher thread!");
+}
+
+TEST_F(RequestProcessorTest, PreparePrdtPanicsOnInsufficientPhysicalAddresses) {
+  constexpr uint8_t kTestLun = 0;
+  zx::result<uint8_t> slot = ReserveSlot<ufs::TransferRequestProcessor>();
+  ASSERT_OK(slot);
+
+  uint8_t cdb_buffer[6] = {};
+  auto *cdb = reinterpret_cast<scsi::TestUnitReadyCDB *>(cdb_buffer);
+  cdb->opcode = scsi::Opcode::TEST_UNIT_READY;
+
+  // A transfer spanning two pages requires 2 PRDT entries, while only 1 physical address is
+  // supplied.
+  const uint32_t transfer_bytes = zx_system_get_page_size() + 512;
+  ScsiCommandUpiu upiu(cdb_buffer, sizeof(*cdb), DataDirection::kDeviceToHost, transfer_bytes);
+  const std::array<zx_paddr_t, 1> buffer_phys = {0x1000};
+
+  ASSERT_DEATH(
+      {
+        ufs::TransferRequestProcessor &processor = dut_->GetTransferRequestProcessor();
+        std::scoped_lock lock(processor.GetSlotLock());
+        processor.PreparePrdt<ScsiCommandUpiu>(upiu, kTestLun, slot.value(), buffer_phys,
+                                               upiu.GetResponseOffset(), upiu.GetResponseLength());
+      },
+      "Insufficient physical addresses");
+
+  ASSERT_OK(ClearSlot(slot.value()));
 }
 
 }  // namespace ufs

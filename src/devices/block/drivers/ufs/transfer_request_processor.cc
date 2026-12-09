@@ -42,6 +42,9 @@ void WriteToUncachedDescriptor(T *dest, const T &src) {
 void FillPrdt(PhysicalRegionDescriptionTableEntry *prdt,
               std::span<const zx_paddr_t> buffer_physical_addresses, uint32_t prdt_count,
               uint32_t data_length) {
+  ZX_ASSERT_MSG(buffer_physical_addresses.size() >= prdt_count,
+                ": Insufficient physical addresses (%zu) for PRDT entry count (%u)",
+                buffer_physical_addresses.size(), prdt_count);
   for (uint32_t i = 0; i < prdt_count; ++i) {
     // It only supports 4KB data buffers for each entry in the scatter-gather.
     ZX_ASSERT(buffer_physical_addresses[i] != 0);

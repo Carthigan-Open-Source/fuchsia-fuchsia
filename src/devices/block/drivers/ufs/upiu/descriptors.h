@@ -84,7 +84,7 @@ static_assert(sizeof(DeviceDescriptor) == 89, "DeviceDescriptor struct must be 8
 // Accessing the bits inside DeviceDescriptor::dExtendedUfsFeaturesSupport causes an unaligned
 // access error, so we need to copy it to a separate struct and access it.
 struct ExtendedUfsFeaturesSupport {
-  uint32_t value;
+  uint32_t value = 0;
 
   DEF_SUBBIT(value, 0, field_firmware_update_support);
   DEF_SUBBIT(value, 1, production_state_awareness_support);

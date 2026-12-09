@@ -253,6 +253,9 @@ TEST_F(PowerTest, PowerSuspendResume) {
   ASSERT_FALSE(dut_->IsResumed());
   UfsPowerMode power_mode = UfsPowerMode::kSleep;
   ASSERT_EQ(dut_->GetDeviceManager().GetCurrentPowerMode(), power_mode);
+  // UFS 4.0 Table 14.28 defines UFS-Sleep as 0x22 (0x21 is Reserved).
+  EXPECT_EQ(std::to_underlying(dut_->GetDeviceManager().GetCurrentPowerMode()), 0x22u);
+  EXPECT_EQ(mock_device_.GetAttribute(Attributes::bCurrentPowerMode), 0x22u);
   ASSERT_EQ(dut_->GetDeviceManager().GetCurrentPowerCondition(),
             GetPowerModeInfo(power_mode).power_condition);
   ASSERT_EQ(dut_->GetDeviceManager().GetCurrentLinkState(),
@@ -271,6 +274,13 @@ TEST_F(PowerTest, PowerSuspendResume) {
       ufs->node().get_property<inspect::BoolPropertyValue>("power_suspended");
   ASSERT_NE(power_suspended, nullptr);
   EXPECT_TRUE(power_suspended->value());
+
+  const auto* attributes = hierarchy.value().GetByPath({"ufs", "controller", "attributes"});
+  ASSERT_NE(attributes, nullptr);
+  const auto* b_current_power_mode =
+      attributes->node().get_property<inspect::UintPropertyValue>("bCurrentPowerMode");
+  ASSERT_NE(b_current_power_mode, nullptr);
+  EXPECT_EQ(b_current_power_mode->value(), 0x22u);
 
   // 2. Issue request while power is suspended.
   awake_complete.Reset();
@@ -381,6 +391,13 @@ TEST_F(PowerTest, PowerSuspendResume) {
   power_suspended = ufs->node().get_property<inspect::BoolPropertyValue>("power_suspended");
   ASSERT_NE(power_suspended, nullptr);
   EXPECT_FALSE(power_suspended->value());
+  EXPECT_EQ(mock_device_.GetAttribute(Attributes::bCurrentPowerMode), 0x11u);
+  attributes = hierarchy.value().GetByPath({"ufs", "controller", "attributes"});
+  ASSERT_NE(attributes, nullptr);
+  b_current_power_mode =
+      attributes->node().get_property<inspect::UintPropertyValue>("bCurrentPowerMode");
+  ASSERT_NE(b_current_power_mode, nullptr);
+  EXPECT_EQ(b_current_power_mode->value(), 0x11u);
 
   // 4. Trigger power level change to kPowerLevelOff.
   sleep_complete.Reset();
@@ -457,6 +474,9 @@ TEST_F(PowerTest, BackgroundOperations) {
   ASSERT_FALSE(dut_->IsResumed());
   UfsPowerMode power_mode = UfsPowerMode::kSleep;
   ASSERT_EQ(dut_->GetDeviceManager().GetCurrentPowerMode(), power_mode);
+  // UFS 4.0 Table 14.28 defines UFS-Sleep as 0x22 (0x21 is Reserved).
+  EXPECT_EQ(std::to_underlying(dut_->GetDeviceManager().GetCurrentPowerMode()), 0x22u);
+  EXPECT_EQ(mock_device_.GetAttribute(Attributes::bCurrentPowerMode), 0x22u);
   ASSERT_EQ(dut_->GetDeviceManager().GetCurrentPowerCondition(),
             GetPowerModeInfo(power_mode).power_condition);
   ASSERT_EQ(dut_->GetDeviceManager().GetCurrentLinkState(),
@@ -475,6 +495,13 @@ TEST_F(PowerTest, BackgroundOperations) {
       ufs->node().get_property<inspect::BoolPropertyValue>("power_suspended");
   ASSERT_NE(power_suspended, nullptr);
   EXPECT_TRUE(power_suspended->value());
+
+  const auto* attributes = hierarchy.value().GetByPath({"ufs", "controller", "attributes"});
+  ASSERT_NE(attributes, nullptr);
+  const auto* b_current_power_mode =
+      attributes->node().get_property<inspect::UintPropertyValue>("bCurrentPowerMode");
+  ASSERT_NE(b_current_power_mode, nullptr);
+  EXPECT_EQ(b_current_power_mode->value(), 0x22u);
 
   const auto* bkop_node = ufs->GetByPath({"controller"})->GetByPath({"background_operations"});
   const auto* is_background_op_enabled =
@@ -516,7 +543,25 @@ TEST_F(PowerTest, BackgroundOperations) {
 
   // 3. Background operations change from disabled to enabled when an Urgent Background Operation
   // Exception Event occurs.
+  static_assert([] {
+    ExceptionEventControl c;
+    return c.value;
+  }() == 0);
+  static_assert([] {
+    ExceptionEventStatus s;
+    return s.value;
+  }() == 0);
+  static_assert([] {
+    ExtendedUfsFeaturesSupport f;
+    return f.value;
+  }() == 0);
   ASSERT_OK(DisableBackgroundOp());
+  {
+    ExceptionEventControl expected_ee_control{};
+    expected_ee_control.set_urgent_bkops_en(true);
+    EXPECT_EQ(mock_device_.GetAttribute(Attributes::wExceptionEventControl),
+              expected_ee_control.value);
+  }
 
   hierarchy = fpromise::run_single_threaded(inspect::ReadFromInspector(dut_->inspect()));
   ASSERT_TRUE(hierarchy.is_ok());
