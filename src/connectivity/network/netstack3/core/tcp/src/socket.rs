@@ -553,11 +553,6 @@ impl<D, BC> TcpBindingsContext<D> for BC where
 pub trait TcpDemuxContext<I: DualStackIpExt, D: WeakDeviceIdentifier, BT: TcpBindingsTypes>:
     TcpCoreTimerContext<I, D, BT>
 {
-    /// The inner IP transport context.
-    type IpTransportCtx<'a>: TransportIpContext<I, BT, DeviceId = D::Strong, WeakDeviceId = D>
-        + DeviceIpSocketHandler<I, BT>
-        + TcpCoreTimerContext<I, D, BT>;
-
     /// Calls `f` with non-mutable access to the demux state.
     fn with_demux<O, F: FnOnce(&DemuxState<I, D, BT>) -> O>(&mut self, cb: F) -> O;
 
@@ -894,14 +889,6 @@ impl DualStackDemuxIdConverter<Ipv6> for Ipv6SocketIdToIpv4DemuxIdConverter {
 
 /// A provider of dualstack socket functionality required by TCP sockets.
 pub trait TcpDualStackContext<I: DualStackIpExt, D: WeakDeviceIdentifier, BT: TcpBindingsTypes> {
-    /// The inner IP transport context,
-    type DualStackIpTransportCtx<'a>: TransportIpContext<I, BT, DeviceId = D::Strong, WeakDeviceId = D>
-        + DeviceIpSocketHandler<I, BT>
-        + TcpCoreTimerContext<I, D, BT>
-        + TransportIpContext<I::OtherVersion, BT, DeviceId = D::Strong, WeakDeviceId = D>
-        + DeviceIpSocketHandler<I::OtherVersion, BT>
-        + TcpCoreTimerContext<I::OtherVersion, D, BT>;
-
     /// Gets a converter to get the demux socket ID for the other stack.
     fn other_demux_id_converter(&self) -> impl DualStackDemuxIdConverter<I>;
 
@@ -6023,7 +6010,8 @@ mod tests {
     use netstack3_ip::nud::testutil::FakeLinkResolutionNotifier;
     use netstack3_ip::socket::testutil::{FakeDeviceConfig, FakeDualStackIpSocketCtx};
     use netstack3_ip::socket::{
-        IpSockSendError, MmsError, RouteResolutionOptions, SendAndRouteOptions, TransportGsoInfo,
+        IpSockSendError, IpSocketCreator, MmsError, RouteResolutionOptions, SendAndRouteOptions,
+        TransportGsoInfo,
     };
     use netstack3_ip::testutil::DualStackSendIpPacketMeta;
     use netstack3_ip::{
@@ -6496,17 +6484,27 @@ mod tests {
     }
 
     /// Delegate implementation to inner context.
-    impl<I: TcpTestIpExt, D: FakeStrongDeviceId, BC: TcpTestBindingsTypes<D>> IpSocketHandler<I, BC>
-        for TcpCoreCtx<D, BC>
+    impl<I, D, BC> IpSocketCreator<I, BC> for TcpCoreCtx<D, BC>
+    where
+        I: TcpTestIpExt,
+        D: FakeStrongDeviceId,
+        BC: TcpTestBindingsTypes<D>,
     {
         fn new_ip_socket(
             &mut self,
             bindings_ctx: &mut BC,
             args: IpSocketArgs<'_, Self::DeviceId, I, dyn RouteResolutionOptions<I> + '_>,
         ) -> Result<IpSock<I, Self::WeakDeviceId>, IpSockCreationError> {
-            IpSocketHandler::<I, BC>::new_ip_socket(&mut self.ip_socket_ctx, bindings_ctx, args)
+            IpSocketCreator::<I, BC>::new_ip_socket(&mut self.ip_socket_ctx, bindings_ctx, args)
         }
+    }
 
+    impl<I, D, BC> IpSocketHandler<I, BC> for TcpCoreCtx<D, BC>
+    where
+        I: TcpTestIpExt,
+        D: FakeStrongDeviceId,
+        BC: TcpTestBindingsTypes<D>,
+    {
         fn send_ip_packet<S>(
             &mut self,
             bindings_ctx: &mut BC,
@@ -6564,7 +6562,6 @@ mod tests {
         D: FakeStrongDeviceId,
         BC: TcpTestBindingsTypes<D>,
     {
-        type IpTransportCtx<'a> = Self;
         fn with_demux<O, F: FnOnce(&DemuxState<Ipv4, D::Weak, BC>) -> O>(&mut self, cb: F) -> O {
             cb(&self.tcp.v4.demux.borrow())
         }
@@ -6582,7 +6579,6 @@ mod tests {
         D: FakeStrongDeviceId,
         BC: TcpTestBindingsTypes<D>,
     {
-        type IpTransportCtx<'a> = Self;
         fn with_demux<O, F: FnOnce(&DemuxState<Ipv6, D::Weak, BC>) -> O>(&mut self, cb: F) -> O {
             cb(&self.tcp.v6.demux.borrow())
         }
@@ -6775,7 +6771,6 @@ mod tests {
     impl<D: FakeStrongDeviceId, BT: TcpTestBindingsTypes<D>>
         TcpDualStackContext<Ipv6, FakeWeakDeviceId<D>, BT> for TcpCoreCtx<D, BT>
     {
-        type DualStackIpTransportCtx<'a> = Self;
         fn other_demux_id_converter(&self) -> impl DualStackDemuxIdConverter<Ipv6> {
             Ipv6SocketIdToIpv4DemuxIdConverter
         }

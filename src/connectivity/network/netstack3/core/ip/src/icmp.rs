@@ -2705,8 +2705,8 @@ mod tests {
     };
     use crate::internal::socket::testutil::{FakeDeviceConfig, FakeIpSocketCtx};
     use crate::internal::socket::{
-        IpSock, IpSockCreationError, IpSockSendError, IpSocketHandler, SendAndRouteOptions,
-        TransportGsoInfo,
+        IpSock, IpSockCreationError, IpSockSendError, IpSocketCreator, IpSocketHandler,
+        SendAndRouteOptions, TransportGsoInfo,
     };
     use crate::socket::RouteResolutionOptions;
 
@@ -3090,7 +3090,7 @@ mod tests {
         }
     }
 
-    impl<I: IcmpTestIpExt> IpSocketHandler<I, FakeIcmpBindingsCtx<I>> for FakeIcmpCoreCtx<I> {
+    impl<I: IcmpTestIpExt> IpSocketCreator<I, FakeIcmpBindingsCtx<I>> for FakeIcmpCoreCtx<I> {
         fn new_ip_socket(
             &mut self,
             bindings_ctx: &mut FakeIcmpBindingsCtx<I>,
@@ -3098,7 +3098,9 @@ mod tests {
         ) -> Result<IpSock<I, Self::WeakDeviceId>, IpSockCreationError> {
             self.ip_socket_ctx.new_ip_socket(bindings_ctx, args)
         }
+    }
 
+    impl<I: IcmpTestIpExt> IpSocketHandler<I, FakeIcmpBindingsCtx<I>> for FakeIcmpCoreCtx<I> {
         fn send_ip_packet<S>(
             &mut self,
             bindings_ctx: &mut FakeIcmpBindingsCtx<I>,

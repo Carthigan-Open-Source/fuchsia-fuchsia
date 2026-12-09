@@ -16,7 +16,8 @@ use crate::internal::device::Ipv6LinkLayerAddr;
 use crate::internal::path_mtu::{PmtuDstAddr, PmtuHandler, PmtuSrcAddr};
 use crate::internal::socket::{
     DeviceIpSocketHandler, IpSock, IpSockCreationError, IpSockSendError, IpSocketArgs,
-    IpSocketHandler, MmsError, RouteResolutionOptions, SendAndRouteOptions, TransportGsoInfo,
+    IpSocketCreator, IpSocketHandler, MmsError, RouteResolutionOptions, SendAndRouteOptions,
+    TransportGsoInfo,
 };
 
 impl<I: IpExt, C, P: DeviceIdContext<AnyDevice>> BaseTransportIpContext<I, C>
@@ -38,8 +39,10 @@ impl<I: IpExt, C, P: DeviceIdContext<AnyDevice>> BaseTransportIpContext<I, C>
     }
 }
 
-impl<I: IpExt + FilterIpExt, BC: TxMetadataBindingsTypes, P: DeviceIdContext<AnyDevice>>
-    IpSocketHandler<I, BC> for UninstantiableWrapper<P>
+impl<I, BC, P> IpSocketCreator<I, BC> for UninstantiableWrapper<P>
+where
+    I: IpExt,
+    P: DeviceIdContext<AnyDevice>,
 {
     fn new_ip_socket(
         &mut self,
@@ -48,7 +51,11 @@ impl<I: IpExt + FilterIpExt, BC: TxMetadataBindingsTypes, P: DeviceIdContext<Any
     ) -> Result<IpSock<I, Self::WeakDeviceId>, IpSockCreationError> {
         self.uninstantiable_unreachable()
     }
+}
 
+impl<I: IpExt + FilterIpExt, BC: TxMetadataBindingsTypes, P: DeviceIdContext<AnyDevice>>
+    IpSocketHandler<I, BC> for UninstantiableWrapper<P>
+{
     fn send_ip_packet<S>(
         &mut self,
         _ctx: &mut BC,

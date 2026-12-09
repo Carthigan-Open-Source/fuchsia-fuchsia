@@ -105,7 +105,9 @@ use crate::internal::routing::{
     IpRoutingBindingsTypes, IpRoutingDeviceContext, NonLocalSrcAddrPolicy, PacketOrigin,
     RoutingTable,
 };
-use crate::internal::socket::{IpSocketBindingsContext, IpSocketContext, IpSocketHandler};
+use crate::internal::socket::{
+    IpSocketBindingsContext, IpSocketContext, IpSocketHandler, IpSocketRouteContext,
+};
 use crate::internal::types::{
     self, Destination, InternalForwarding, NextHop, ResolvedRoute, RoutableIpAddr,
 };
@@ -661,7 +663,6 @@ impl<
     I: IpLayerIpExt,
     BC: FilterBindingsContext<CC::DeviceId> + TxMetadataBindingsTypes + IpRoutingBindingsTypes,
     CC: IpDeviceContext<I>
-        + IpSocketHandler<I, BC>
         + IpStateContext<I, BC>
         + FilterIpContext<I, BC>
         + UseTransportIpContextBlanket,
@@ -1700,25 +1701,21 @@ pub fn resolve_output_route_to_destination<
     })
 }
 
-/// Enables a blanket implementation of [`IpSocketContext`].
+/// Enables blanket implementations of [`IpSocketRouteContext`] and
+/// [`IpSocketContext`].
 ///
-/// Implementing this marker trait for a type enables a blanket implementation
-/// of `IpSocketContext` given the other requirements are met.
+/// Implementing this marker trait for a type enables blanket implementations
+/// of [`IpSocketRouteContext`] and [`IpSocketContext`] given the other
+/// requirements are met.
 pub trait UseIpSocketContextBlanket {}
 
-impl<I, BC, CC> IpSocketContext<I, BC> for CC
+impl<I, BC, CC> IpSocketRouteContext<I, BC> for CC
 where
     I: Ip + IpDeviceStateIpExt + IpDeviceIpExt + IpLayerIpExt,
-    BC: IpDeviceBindingsContext<I, CC::DeviceId>
-        + IpLayerBindingsContext<I, CC::DeviceId>
-        + IpSocketBindingsContext<CC::DeviceId>,
-    CC: IpLayerEgressContext<I, BC>
-        + IpStateContext<I, BC>
+    BC: IpDeviceBindingsContext<I, CC::DeviceId> + IpLayerBindingsContext<I, CC::DeviceId>,
+    CC: IpStateContext<I, BC>
         + IpDeviceContext<I>
-        + IpDeviceConfirmReachableContext<I, BC>
-        + IpDeviceMtuContext<I>
         + device::IpDeviceConfigurationContext<I, BC>
-        + IcmpErrorHandler<I, BC>
         + UseIpSocketContextBlanket,
 {
     fn lookup_route(
@@ -1752,7 +1749,24 @@ where
         );
         res
     }
+}
 
+impl<I, BC, CC> IpSocketContext<I, BC> for CC
+where
+    I: Ip + IpDeviceStateIpExt + IpDeviceIpExt + IpLayerIpExt,
+    BC: IpDeviceBindingsContext<I, CC::DeviceId>
+        + IpLayerBindingsContext<I, CC::DeviceId>
+        + IpSocketBindingsContext<CC::DeviceId>,
+    CC: IpSocketRouteContext<I, BC>
+        + IpLayerEgressContext<I, BC>
+        + IpStateContext<I, BC>
+        + IpDeviceContext<I>
+        + IpDeviceConfirmReachableContext<I, BC>
+        + IpDeviceMtuContext<I>
+        + device::IpDeviceConfigurationContext<I, BC>
+        + IcmpErrorHandler<I, BC>
+        + UseIpSocketContextBlanket,
+{
     fn send_ip_packet<S>(
         &mut self,
         bindings_ctx: &mut BC,

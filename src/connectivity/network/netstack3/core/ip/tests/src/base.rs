@@ -87,7 +87,7 @@ use netstack3_ip::device::{
 use netstack3_ip::multicast_forwarding::{
     MulticastRoute, MulticastRouteKey, MulticastRouteTarget, MulticastRouteTargets,
 };
-use netstack3_ip::socket::IpSocketContext;
+use netstack3_ip::socket::IpSocketRouteContext;
 use netstack3_ip::testutil::IpCounterExpectations;
 use netstack3_ip::{
     self as ip, AddableEntryEither, AddableMetric, AddressStatus, Destination, DropReason,
@@ -3567,7 +3567,7 @@ fn do_route_lookup<I: IpExt>(
     let egress_device = egress_device.map(|d| &device_ids[d.index()]);
 
     let (mut core_ctx, bindings_ctx) = ctx.contexts();
-    IpSocketContext::<I, _>::lookup_route(
+    IpSocketRouteContext::<I, _>::lookup_route(
         &mut core_ctx,
         bindings_ctx,
         egress_device,

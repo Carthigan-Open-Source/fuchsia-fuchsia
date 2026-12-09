@@ -54,12 +54,13 @@ use netstack3_datagram::{
 use netstack3_filter::{SocketIngressFilterResult, SocketOpsFilter, SocketOpsFilterBindingContext};
 use netstack3_ip::icmp::IcmpError;
 use netstack3_ip::socket::{
-    IpSockCreateAndSendError, IpSockCreationError, IpSockSendError, SocketHopLimits,
+    IpSockCreateAndSendError, IpSockCreationError, IpSockSendError, IpSocketCreator,
+    SocketHopLimits,
 };
 use netstack3_ip::{
-    HopLimits, IpHeaderInfo, IpTransportContext, LocalDeliveryPacketInfo, MarksBindingsContext,
-    MulticastMembershipHandler, PmtuHandler, PmtuSrcAddr, ReceiveIpPacketMeta, SocketMetadata,
-    TransparentLocalDelivery, TransportIpContext, path_mtu,
+    BaseTransportIpContext, HopLimits, IpHeaderInfo, IpTransportContext, LocalDeliveryPacketInfo,
+    MarksBindingsContext, MulticastMembershipHandler, PmtuHandler, PmtuSrcAddr,
+    ReceiveIpPacketMeta, SocketMetadata, TransparentLocalDelivery, TransportIpContext, path_mtu,
 };
 use netstack3_trace::trace_duration;
 use packet::{
@@ -1244,8 +1245,14 @@ impl<
 pub trait BoundStateContext<I: IpExt, BC: UdpBindingsContext<I, Self::DeviceId>>:
     DeviceIdContext<AnyDevice> + UdpStateContext
 {
-    /// The core context passed to the callback provided to methods.
-    type IpSocketsCtx<'a>: TransportIpContext<I, BC>
+    /// The core context passed to [`Self::with_bound_sockets`] and
+    /// [`Self::with_bound_sockets_mut`].
+    type IpSocketsCtx<'a>: BaseTransportIpContext<I, BC>
+        + IpSocketCreator<I, BC>
+        + DeviceIdContext<AnyDevice, DeviceId = Self::DeviceId, WeakDeviceId = Self::WeakDeviceId>;
+
+    /// The core context passed to [`Self::with_transport_context`].
+    type TransportCtx<'a>: TransportIpContext<I, BC>
         + MulticastMembershipHandler<I, BC>
         + CoreTxMetadataContext<UdpSocketTxMetadata<I, Self::WeakDeviceId, BC>, BC>
         + DeviceIdContext<AnyDevice, DeviceId = Self::DeviceId, WeakDeviceId = Self::WeakDeviceId>;
@@ -1296,7 +1303,7 @@ pub trait BoundStateContext<I: IpExt, BC: UdpBindingsContext<I, Self::DeviceId>>
     ) -> MaybeDualStack<&mut Self::DualStackContext, &mut Self::NonDualStackContext>;
 
     /// Calls the function without access to the UDP bound socket state.
-    fn with_transport_context<O, F: FnOnce(&mut Self::IpSocketsCtx<'_>) -> O>(
+    fn with_transport_context<O, F: FnOnce(&mut Self::TransportCtx<'_>) -> O>(
         &mut self,
         cb: F,
     ) -> O;
@@ -1378,11 +1385,20 @@ pub trait UdpStateContext {}
 pub trait DualStackBoundStateContext<I: IpExt, BC: UdpBindingsContext<I, Self::DeviceId>>:
     DeviceIdContext<AnyDevice>
 {
-    /// The core context passed to the callbacks to methods.
-    type IpSocketsCtx<'a>: TransportIpContext<I, BC>
+    /// The core context passed to [`Self::with_both_bound_sockets_mut`] and
+    /// [`Self::with_other_bound_sockets_mut`].
+    type IpSocketsCtx<'a>: BaseTransportIpContext<I, BC>
+        + IpSocketCreator<I, BC>
+        + DeviceIdContext<AnyDevice, DeviceId = Self::DeviceId, WeakDeviceId = Self::WeakDeviceId>
+        // Allow creating IP sockets for the other IP version.
+        + BaseTransportIpContext<I::OtherVersion, BC>
+        + IpSocketCreator<I::OtherVersion, BC>;
+
+    /// The core context passed to [`Self::with_transport_context`].
+    type TransportCtx<'a>: TransportIpContext<I, BC>
         + DeviceIdContext<AnyDevice, DeviceId = Self::DeviceId, WeakDeviceId = Self::WeakDeviceId>
         + CoreTxMetadataContext<UdpSocketTxMetadata<I, Self::WeakDeviceId, BC>, BC>
-        // Allow creating IP sockets for the other IP version.
+        // Allow sending IP packets for the other IP version.
         + TransportIpContext<I::OtherVersion, BC>
         + CoreTxMetadataContext<UdpSocketTxMetadata<I::OtherVersion, Self::WeakDeviceId, BC>, BC>;
 
@@ -1413,8 +1429,8 @@ pub trait DualStackBoundStateContext<I: IpExt, BC: UdpBindingsContext<I, Self::D
         cb: F,
     ) -> O;
 
-    /// Calls the provided callback with access to the `IpSocketsCtx`.
-    fn with_transport_context<O, F: FnOnce(&mut Self::IpSocketsCtx<'_>) -> O>(
+    /// Calls the provided callback with access to [`Self::TransportCtx`].
+    fn with_transport_context<O, F: FnOnce(&mut Self::TransportCtx<'_>) -> O>(
         &mut self,
         cb: F,
     ) -> O;
@@ -3012,6 +3028,7 @@ impl<
 > DatagramSpecBoundStateContext<I, CC, BC> for Udp<BC>
 {
     type IpSocketsCtx<'a> = CC::IpSocketsCtx<'a>;
+    type TransportCtx<'a> = CC::TransportCtx<'a>;
 
     fn with_bound_sockets<O, F>(core_ctx: &mut CC, cb: F) -> O
     where
@@ -3050,7 +3067,7 @@ impl<
 
     fn with_transport_context<O, F>(core_ctx: &mut CC, cb: F) -> O
     where
-        F: FnOnce(&mut Self::IpSocketsCtx<'_>) -> O,
+        F: FnOnce(&mut Self::TransportCtx<'_>) -> O,
     {
         core_ctx.with_transport_context(cb)
     }
@@ -3062,6 +3079,7 @@ impl<
 > DualStackDatagramSpecBoundStateContext<Ipv6, CC, BC> for Udp<BC>
 {
     type IpSocketsCtx<'a> = CC::IpSocketsCtx<'a>;
+    type TransportCtx<'a> = CC::TransportCtx<'a>;
     fn dual_stack_enabled(
         _core_ctx: &CC,
         ip_options: &IpOptions<Ipv6, CC::WeakDeviceId, Udp<BC>>,
@@ -3120,7 +3138,7 @@ impl<
         })
     }
 
-    fn with_transport_context<O, F: FnOnce(&mut Self::IpSocketsCtx<'_>) -> O>(
+    fn with_transport_context<O, F: FnOnce(&mut Self::TransportCtx<'_>) -> O>(
         core_ctx: &mut CC,
         cb: F,
     ) -> O {
@@ -3484,6 +3502,7 @@ pub(crate) mod testutils {
         for FakeUdpBoundSocketsCtx<D>
     {
         type IpSocketsCtx<'a> = InnerIpSocketCtx<D>;
+        type TransportCtx<'a> = InnerIpSocketCtx<D>;
         type DualStackContext = I::UdpDualStackBoundStateContext<D>;
         type NonDualStackContext = I::UdpNonDualStackBoundStateContext<D>;
 
@@ -3515,7 +3534,7 @@ pub(crate) mod testutils {
             cb(ip_socket_ctx, bound_sockets.bound_sockets_mut())
         }
 
-        fn with_transport_context<O, F: FnOnce(&mut Self::IpSocketsCtx<'_>) -> O>(
+        fn with_transport_context<O, F: FnOnce(&mut Self::TransportCtx<'_>) -> O>(
             &mut self,
             cb: F,
         ) -> O {
@@ -3582,6 +3601,7 @@ pub(crate) mod testutils {
         for FakeUdpBoundSocketsCtx<D>
     {
         type IpSocketsCtx<'a> = InnerIpSocketCtx<D>;
+        type TransportCtx<'a> = InnerIpSocketCtx<D>;
 
         fn with_both_bound_sockets_mut<
             O,
@@ -3614,7 +3634,7 @@ pub(crate) mod testutils {
             )
         }
 
-        fn with_transport_context<O, F: FnOnce(&mut Self::IpSocketsCtx<'_>) -> O>(
+        fn with_transport_context<O, F: FnOnce(&mut Self::TransportCtx<'_>) -> O>(
             &mut self,
             cb: F,
         ) -> O {
