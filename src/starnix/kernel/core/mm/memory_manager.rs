@@ -1574,9 +1574,127 @@ impl MemoryManagerState {
         Ok(true)
     }
 
+    /// Enforces `CAP_IPC_LOCK` and `RLIMIT_MEMLOCK` for `mremap` when growing a locked mapping or
+    /// duplicating a locked `MAP_SHARED` mapping (`old_length == 0`).
+    fn check_mremap_memlock_limit(
+        &self,
+        current_task: &CurrentTask,
+        src_mapping: &Mapping,
+        old_length: usize,
+        new_length: usize,
+    ) -> Result<(), Errno> {
+        if !src_mapping.flags().contains(MappingFlags::LOCKED) {
+            return Ok(());
+        }
+        let added_locked_bytes = if old_length == 0 {
+            new_length
+        } else if new_length > old_length {
+            new_length - old_length
+        } else {
+            return Ok(());
+        };
+        // Check `CAP_IPC_LOCK` before falling back to `RLIMIT_MEMLOCK`, matching Linux
+        // `mremap(2)` capability/audit ordering.
+        if crate::security::check_task_capable(current_task, CAP_IPC_LOCK).is_ok() {
+            return Ok(());
+        }
+        let memlock_rlimit = current_task.thread_group().get_rlimit(Resource::MEMLOCK);
+        if (self.mappings.locked_usage as u64).saturating_add(added_locked_bytes as u64)
+            > memlock_rlimit
+        {
+            return error!(EAGAIN);
+        }
+        Ok(())
+    }
+
+    /// Re-establishes the lock pin over `dst_range` and opportunistically populates
+    /// `populate_range` when `mlock_always_onfault` is disabled.
+    ///
+    /// Called only after the remap has already been committed to `user_vmar` and `self.mappings`,
+    /// so failures are logged rather than propagated: returning an error after moving or unmapping
+    /// the source would hide the new destination address from userspace, and Linux `mremap(2)`
+    /// ignores post-commit page-population failures.
+    fn repin_and_populate_remapped(
+        &mut self,
+        current_task: &CurrentTask,
+        mm: &MemoryManager,
+        dst_range: &Range<UserAddress>,
+        dst_mapping: &Mapping,
+        populate_range: Range<UserAddress>,
+        released_mappings: &mut ReleasedMappings,
+    ) {
+        if !dst_mapping.flags().contains(MappingFlags::LOCKED) {
+            return;
+        }
+        if let Err(e) = self.repin_locked_mapping(
+            current_task.kernel(),
+            &mm.mapping_context,
+            dst_range,
+            dst_mapping,
+            released_mappings,
+        ) {
+            log_warn!("Failed to re-pin locked mapping after mremap: {:?}", e);
+        }
+        // TODO(https://fxbug.dev/591128691): Skip population when the mapping was locked with
+        // `MLOCK_ONFAULT` once per-mapping lock-on-fault state is tracked.
+        if !current_task.kernel().features.mlock_always_onfault
+            && populate_range.start < populate_range.end
+        {
+            match self.populate_locked_range(&mm.mapping_context, populate_range) {
+                // Invalidate cached stats while `self` still holds the state write lock
+                // (see `MemoryManager::map_memory`).
+                Ok(()) => mm.invalidate_cached_stats(),
+                Err(e) => log_warn!("Failed to populate locked mapping after mremap: {:?}", e),
+            }
+        }
+    }
+
+    /// Synchronizes `LOCKED` state, shadow-process pins, `VmarAlwaysNeed` hints, and page
+    /// population after moving, copying, or `MREMAP_DONTUNMAP`ing `src_mapping`.
+    fn sync_locked_after_remap_move(
+        &mut self,
+        current_task: &CurrentTask,
+        mm: &MemoryManager,
+        src_range: Range<UserAddress>,
+        src_mapping: &Mapping,
+        dst_range: Range<UserAddress>,
+        dst_mapping: &Mapping,
+        keep_source: bool,
+        released_mappings: &mut ReleasedMappings,
+    ) -> Result<(), Errno> {
+        let src_length = src_range.end - src_range.start;
+        if src_length != 0 {
+            if keep_source {
+                if src_mapping.flags().contains(MappingFlags::LOCKED) {
+                    let mut unlocked_src = src_mapping.clone();
+                    unlocked_src.clear_mlock();
+                    released_mappings.extend(self.mappings.insert(src_range.clone(), unlocked_src));
+                    self.remove_shadow_pins_in_range(
+                        &mm.mapping_context,
+                        src_range,
+                        released_mappings,
+                    );
+                }
+            } else {
+                self.unmap(mm, src_range.start, src_length, released_mappings)?;
+            }
+        }
+
+        let populate_start = dst_range.start.checked_add(src_length).unwrap_or(dst_range.end);
+        self.repin_and_populate_remapped(
+            current_task,
+            mm,
+            &dst_range,
+            dst_mapping,
+            populate_start..dst_range.end,
+            released_mappings,
+        );
+        Ok(())
+    }
+
     fn remap(
         &mut self,
-        _current_task: &CurrentTask,
+        current_task: &CurrentTask,
         mm: &MemoryManager,
         old_addr: UserAddress,
         old_length: usize,
@@ -1628,24 +1746,32 @@ impl MemoryManagerState {
             return error!(EINVAL);
         }
 
+        let may_move = flags.contains(MremapFlags::MAYMOVE);
         if !flags.contains(MremapFlags::DONTUNMAP)
             && !flags.contains(MremapFlags::FIXED)
             && old_length != 0
         {
             // We are not requested to remap to a specific address, so first we see if we can remap
             // in-place. In-place copies (old_length == 0) are not allowed.
-            if let Some(new_addr) =
-                self.try_remap_in_place(mm, old_addr, old_length, new_length, released_mappings)?
-            {
+            if let Some(new_addr) = self.try_remap_in_place(
+                current_task,
+                mm,
+                old_addr,
+                old_length,
+                new_length,
+                may_move,
+                released_mappings,
+            )? {
                 return Ok(new_addr);
             }
         }
 
         // There is no space to grow in place, or there is an explicit request to move.
-        if flags.contains(MremapFlags::MAYMOVE) {
+        if may_move {
             let dst_address =
                 if flags.contains(MremapFlags::FIXED) { Some(new_addr) } else { None };
             self.remap_move(
+                current_task,
                 mm,
                 old_addr,
                 old_length,
@@ -1663,10 +1789,12 @@ impl MemoryManagerState {
     /// successful. Returns `Ok(None)` if there was no space to grow.
     fn try_remap_in_place(
         &mut self,
+        current_task: &CurrentTask,
         mm: &MemoryManager,
         old_addr: UserAddress,
         old_length: usize,
         new_length: usize,
+        may_move: bool,
         released_mappings: &mut ReleasedMappings,
     ) -> Result<Option<UserAddress>, Errno> {
         let old_range = old_addr..old_addr.checked_add(old_length).ok_or_else(|| errno!(EINVAL))?;
@@ -1695,12 +1823,17 @@ impl MemoryManagerState {
             return error!(EFAULT);
         }
 
-        if self.mappings.range(old_range.end..new_range_in_place.end).next().is_some() {
-            // There is some mapping in the growth range preventing an in-place growth.
+        // When we can't move, check `RLIMIT_MEMLOCK` (EAGAIN) before reporting missing space
+        // (ENOMEM). When we can move, `remap_move` performs the check after any `MREMAP_FIXED`
+        // unmaps.
+        let no_in_place_space =
+            self.mappings.range(old_range.end..new_range_in_place.end).next().is_some()
+                || new_range_in_place.end > mm.mapping_context.max_address();
+        if no_in_place_space && may_move {
             return Ok(None);
         }
-
-        if new_range_in_place.end > mm.mapping_context.max_address() {
+        self.check_mremap_memlock_limit(current_task, mapping, old_length, new_length)?;
+        if no_in_place_space {
             return Ok(None);
         }
 
@@ -1713,6 +1846,9 @@ impl MemoryManagerState {
 
         // Compute the new length of the entire mapping once it has grown.
         let final_length = (original_range.end - original_range.start) + (new_length - old_length);
+        let growth_start = original_range.end;
+        let growth_length = new_length - old_length;
+        let final_end = (original_range.start + final_length)?;
 
         match self.get_mapping_backing(&original_mapping) {
             MappingBacking::Memory(backing) => {
@@ -1734,9 +1870,6 @@ impl MemoryManagerState {
                 )?;
             }
             MappingBacking::PrivateAnonymous => {
-                let growth_start = original_range.end;
-                let growth_length = new_length - old_length;
-                let final_end = (original_range.start + final_length)?;
                 if original_mapping.mapping_mode() == MappingMode::Eager {
                     // Map new pages to back the growth.
                     mm.mapping_context.map_in_user_vmar(
@@ -1750,16 +1883,26 @@ impl MemoryManagerState {
                 }
                 // Overwrite the mapping entry with the new larger size.
                 released_mappings.extend(
-                    self.mappings.insert(original_range.start..final_end, original_mapping),
+                    self.mappings.insert(original_range.start..final_end, original_mapping.clone()),
                 );
             }
         }
+
+        self.repin_and_populate_remapped(
+            current_task,
+            mm,
+            &(original_range.start..final_end),
+            &original_mapping,
+            growth_start..final_end,
+            released_mappings,
+        );
         Ok(Some(old_addr))
     }
 
     /// Grows or shrinks the mapping while moving it to a new destination.
     fn remap_move(
         &mut self,
+        current_task: &CurrentTask,
         mm: &MemoryManager,
         src_addr: UserAddress,
         src_length: usize,
@@ -1830,7 +1973,9 @@ impl MemoryManagerState {
         }
         let src_uffd = src_uffd?;
 
-        match self.get_mapping_backing(&src_mapping) {
+        self.check_mremap_memlock_limit(current_task, &src_mapping, src_length, dst_length)?;
+
+        let (dst_addr, dst_mapping) = match self.get_mapping_backing(&src_mapping) {
             MappingBacking::PrivateAnonymous => {
                 let dst_addr =
                     self.select_address(dst_addr_for_map, dst_length, src_mapping.flags())?.addr();
@@ -1841,35 +1986,34 @@ impl MemoryManagerState {
                 let src_move_end = (src_range.start + length_to_move)?;
                 let range_to_move = src_range.start..src_move_end;
 
-                if dst_addr != src_addr {
-                    debug_assert_ne!(length_to_move, 0);
-                    if keep_source
-                        && src_mapping.flags().contains(MappingFlags::UFFD)
-                        && src_mapping.mapping_mode() == MappingMode::Eager
-                    {
-                        // Strip user VMAR permissions on the source range before moving pages or
-                        // committing the destination mapping so concurrent accesses fault via
-                        // `userfaultfd` and any VMAR error aborts before mutating state.
-                        mm.mapping_context.protect_vmar_range(
-                            src_addr,
-                            length_to_move as usize,
-                            ProtectionFlags::empty(),
-                        )?;
-                    }
-                    // Move the previously mapped pages into their new location while retargeting
-                    // any in-flight `vmsplice` payloads referencing `range_to_move` to `dst_addr`.
-                    // `self` already holds the `MemoryManagerState` write lock, excluding
-                    // concurrent `get_mappings_for_vmsplice` calls.
-                    mm.inflight_vmspliced_payloads.handle_remapping(
-                        &mm.mapping_context.private_anonymous,
-                        &range_to_move,
-                        dst_addr,
+                debug_assert_ne!(length_to_move, 0);
+                debug_assert_ne!(dst_addr, src_addr);
+                if keep_source
+                    && src_mapping.flags().contains(MappingFlags::UFFD)
+                    && src_mapping.mapping_mode() == MappingMode::Eager
+                {
+                    // Strip user VMAR permissions on the source range before moving pages or
+                    // committing the destination mapping so concurrent accesses fault via
+                    // `userfaultfd` and any VMAR error aborts before mutating state.
+                    mm.mapping_context.protect_vmar_range(
+                        src_addr,
+                        length_to_move as usize,
+                        ProtectionFlags::empty(),
                     )?;
                 }
+                // Move the previously mapped pages into their new location while retargeting any
+                // in-flight `vmsplice` payloads referencing `range_to_move` to `dst_addr`. `self`
+                // already holds the `MemoryManagerState` write lock, excluding concurrent
+                // `get_mappings_for_vmsplice` calls.
+                mm.inflight_vmspliced_payloads.handle_remapping(
+                    &mm.mapping_context.private_anonymous,
+                    &range_to_move,
+                    dst_addr,
+                )?;
 
                 // The destination mapping does not inherit `userfaultfd` registration; for remap
-                // modes other than `MREMAP_DONTUNMAP`, `self.unmap()` below also clears the source
-                // range's registration.
+                // modes other than `MREMAP_DONTUNMAP`, `sync_locked_after_remap_move` unmaps the
+                // source range and clears its registration.
                 let new_flags =
                     src_mapping.flags().difference(MappingFlags::UFFD | MappingFlags::UFFD_MISSING);
                 if src_mapping.mapping_mode() == MappingMode::Eager {
@@ -1883,26 +2027,21 @@ impl MemoryManagerState {
                     )?;
                 }
 
-                released_mappings.extend(self.mappings.insert(
-                    dst_addr..dst_end,
-                    Mapping::new_private_anonymous(
-                        new_flags,
-                        src_mapping.name().to_owned(),
-                        src_mapping.mapping_mode(),
-                    ),
-                ));
+                let dst_mapping = Mapping::new_private_anonymous(
+                    new_flags,
+                    src_mapping.name().to_owned(),
+                    src_mapping.mapping_mode(),
+                );
+                released_mappings
+                    .extend(self.mappings.insert(dst_addr..dst_end, dst_mapping.clone()));
 
-                if dst_addr != src_addr && src_length != 0 {
-                    if keep_source {
-                        if let Some(userfault) = src_uffd {
-                            userfault.insert_pages(range_to_move, false);
-                        }
-                    } else {
-                        self.unmap(mm, src_addr, src_length, released_mappings)?;
+                if keep_source {
+                    if let Some(userfault) = src_uffd {
+                        userfault.insert_pages(range_to_move, false);
                     }
                 }
 
-                return Ok(dst_addr);
+                (dst_addr, dst_mapping)
             }
             MappingBacking::Memory(backing) => {
                 // This mapping is backed by an FD or is a shared anonymous mapping. Just map the
@@ -1934,16 +2073,25 @@ impl MemoryManagerState {
                     mm.set_vdso_base(new_address);
                 }
 
-                if src_length != 0 && !keep_source {
-                    // Only unmap the source range if this is not a copy and if there was not a specific
-                    // request to not unmap. It was checked earlier that in case of src_length == 0
-                    // this mapping is MAP_SHARED.
-                    self.unmap(mm, src_addr, src_length, released_mappings)?;
-                }
-
-                return Ok(new_address);
+                let dst_mapping =
+                    self.mappings.get(new_address).expect("remapped mapping must exist").1.clone();
+                (new_address, dst_mapping)
             }
         };
+
+        let dst_end = (dst_addr + dst_length)?;
+        self.sync_locked_after_remap_move(
+            current_task,
+            mm,
+            src_range,
+            &src_mapping,
+            dst_addr..dst_end,
+            &dst_mapping,
+            keep_source,
+            released_mappings,
+        )?;
+
+        Ok(dst_addr)
     }
 
     // Checks if an operation may be performed over the target mapping that may
@@ -2051,8 +2199,13 @@ impl MemoryManagerState {
         let end_addr = addr.checked_add(length).expect("address overflow during unmap");
         let unmap_range = addr..end_addr;
 
-        // Remove any shadow mappings for mlock()'d pages that are now unmapped.
-        released_mappings.extend_pins(self.shadow_mappings_for_mlock.remove(unmap_range.clone()));
+        // Remove any shadow mappings for mlock()'d pages that are now unmapped, trimming any
+        // remaining sub-ranges.
+        self.remove_shadow_pins_in_range(
+            &mm.mapping_context,
+            unmap_range.clone(),
+            released_mappings,
+        );
 
         if !preserve_vdso_base {
             let vdso_base = mm.vdso_base();
@@ -2973,6 +3126,23 @@ impl MemoryManagerState {
         }
     }
 
+    fn locked_mapping_vmo<'a>(
+        &self,
+        context: &'a MappingContext,
+        start: UserAddress,
+        mapping: &'a Mapping,
+    ) -> Result<(&'a zx::Vmo, u64), Errno> {
+        match self.get_mapping_backing(mapping) {
+            MappingBacking::Memory(m) => {
+                Ok((m.memory().as_vmo().ok_or_else(|| errno!(ENOMEM))?, m.address_to_offset(start)))
+            }
+            MappingBacking::PrivateAnonymous => Ok((
+                context.private_anonymous.backing.as_vmo().ok_or_else(|| errno!(ENOMEM))?,
+                start.ptr() as u64,
+            )),
+        }
+    }
+
     /// Pins the memory backing `range` of `mapping` by mapping it into the mlock shadow process,
     /// for `MlockPinFlavor::ShadowProcess`.
     fn pin_in_mlock_shadow_process(
@@ -2983,18 +3153,68 @@ impl MemoryManagerState {
         mapping: &Mapping,
     ) -> Result<Arc<PinnedMapping>, Errno> {
         let shadow_process = MlockShadowProcess::get_or_try_init(kernel)?;
-
-        let (vmo, offset) = match self.get_mapping_backing(mapping) {
-            MappingBacking::Memory(m) => (
-                m.memory().as_vmo().ok_or_else(|| errno!(ENOMEM))?,
-                m.address_to_offset(range.start),
-            ),
-            MappingBacking::PrivateAnonymous => (
-                context.private_anonymous.backing.as_vmo().ok_or_else(|| errno!(ENOMEM))?,
-                range.start.ptr() as u64,
-            ),
-        };
+        let (vmo, offset) = self.locked_mapping_vmo(context, range.start, mapping)?;
         shadow_process.pin_pages(vmo, offset, range.end - range.start)
+    }
+
+    /// Unpins `unpin_range` from `shadow_mappings_for_mlock` and re-pins any surviving locked
+    /// prefix or suffix sub-ranges so shrinking or splitting does not leave oversized pins mapped.
+    fn remove_shadow_pins_in_range(
+        &mut self,
+        context: &MappingContext,
+        unpin_range: Range<UserAddress>,
+        released_mappings: &mut ReleasedMappings,
+    ) {
+        let partial_pins: Vec<(Range<UserAddress>, Arc<PinnedMapping>)> = self
+            .shadow_mappings_for_mlock
+            .range(unpin_range.clone())
+            .filter(|(pin_range, _)| {
+                pin_range.start < unpin_range.start || pin_range.end > unpin_range.end
+            })
+            .map(|(pin_range, pin)| (pin_range.clone(), pin.clone()))
+            .collect();
+
+        for (pin_range, old_pin) in partial_pins {
+            let mut replacements = Vec::new();
+            let mut repin_failed = false;
+            let surviving_ranges = [
+                (pin_range.start < unpin_range.start).then_some(pin_range.start..unpin_range.start),
+                (pin_range.end > unpin_range.end).then_some(unpin_range.end..pin_range.end),
+            ];
+            'outer: for surviving in surviving_ranges.into_iter().flatten() {
+                for (m_range, mapping) in self.mappings.range(surviving.clone()) {
+                    if !mapping.flags().contains(MappingFlags::LOCKED) {
+                        continue;
+                    }
+                    let sub = surviving.intersect(m_range);
+                    if sub.start >= sub.end {
+                        continue;
+                    }
+                    let Ok((vmo, offset)) = self.locked_mapping_vmo(context, sub.start, mapping)
+                    else {
+                        repin_failed = true;
+                        break 'outer;
+                    };
+                    match old_pin.pin_in_same_vmar(vmo, offset, sub.end - sub.start) {
+                        Ok(new_pin) => replacements.push((sub, new_pin)),
+                        Err(e) => {
+                            log_warn!("Failed to trim mlock shadow mapping pin: {:?}", e);
+                            repin_failed = true;
+                            break 'outer;
+                        }
+                    }
+                }
+            }
+            if !repin_failed {
+                released_mappings.extend_pins(self.shadow_mappings_for_mlock.remove(pin_range));
+                for (sub, new_pin) in replacements {
+                    released_mappings
+                        .extend_pins(self.shadow_mappings_for_mlock.insert(sub, new_pin));
+                }
+            }
+        }
+
+        released_mappings.extend_pins(self.shadow_mappings_for_mlock.remove(unpin_range));
     }
 
     /// Returns whether `mapping` can be locked. The vDSO and vvar are never locked, and neither is
@@ -3029,19 +3249,31 @@ impl MemoryManagerState {
         match kernel.features.mlock_pin_flavor {
             MlockPinFlavor::ShadowProcess => {
                 let pin = self.pin_in_mlock_shadow_process(kernel, context, range, mapping)?;
+                self.remove_shadow_pins_in_range(context, range.clone(), released_mappings);
                 released_mappings
                     .extend_pins(self.shadow_mappings_for_mlock.insert(range.clone(), pin));
             }
             MlockPinFlavor::VmarAlwaysNeed => {
                 if mapping.mapping_mode() == MappingMode::Eager {
-                    context
-                        .user_vmar
-                        .op_range(
-                            zx::VmarOp::ALWAYS_NEED,
-                            range.start.ptr(),
-                            range.end - range.start,
-                        )
-                        .map_err(Self::mlock_op_range_status_to_errno)?;
+                    // Clamp to the backing memory size so re-pinning a locked file mapping that
+                    // extends past EOF (e.g. after `mremap`) still hints the in-bounds prefix
+                    // instead of failing `op_range` with `ZX_ERR_OUT_OF_RANGE`.
+                    let len = match self.get_mapping_backing(mapping) {
+                        MappingBacking::Memory(m) => {
+                            let offset = m.address_to_offset(range.start);
+                            let avail =
+                                usize::try_from(m.memory().get_size().saturating_sub(offset))
+                                    .unwrap_or(usize::MAX);
+                            std::cmp::min(range.end - range.start, avail)
+                        }
+                        MappingBacking::PrivateAnonymous => range.end - range.start,
+                    };
+                    if len > 0 {
+                        context
+                            .user_vmar
+                            .op_range(zx::VmarOp::ALWAYS_NEED, range.start.ptr(), len)
+                            .map_err(Self::mlock_op_range_status_to_errno)?;
+                    }
                 }
             }
             MlockPinFlavor::Noop => (),
@@ -3051,6 +3283,7 @@ impl MemoryManagerState {
 
     fn munlock(
         &mut self,
+        context: &MappingContext,
         _current_task: &CurrentTask,
         desired_addr: UserAddress,
         desired_length: usize,
@@ -3087,9 +3320,11 @@ impl MemoryManagerState {
             return error!(ENOMEM);
         }
 
-        for (range, mapping) in updates {
-            released_mappings.extend(self.mappings.insert(range.clone(), mapping));
-            released_mappings.extend_pins(self.shadow_mappings_for_mlock.remove(range));
+        if !updates.is_empty() {
+            for (range, mapping) in updates {
+                released_mappings.extend(self.mappings.insert(range, mapping));
+            }
+            self.remove_shadow_pins_in_range(context, start_addr..end_addr, released_mappings);
         }
 
         Ok(())
@@ -4353,20 +4588,32 @@ impl MlockShadowProcess {
     /// `Vec` if the shadow process has not been initialized.
     #[cfg(test)]
     pub fn pinned_vmo_koids(kernel: &Kernel) -> Vec<zx::Koid> {
+        Self::pinned_mappings(kernel).into_iter().map(|(koid, _, _)| koid).collect()
+    }
+
+    /// Returns `(vmo_koid, vmo_offset, size)` for each mapping currently pinned in the mlock
+    /// shadow process, sorted by `(vmo_koid, vmo_offset, size)`, or an empty `Vec` if the shadow
+    /// process has not been initialized.
+    #[cfg(test)]
+    pub fn pinned_mappings(kernel: &Kernel) -> Vec<(zx::Koid, u64, usize)> {
         let Some(shadow_process) = kernel.expando.peek::<Self>() else {
             return Vec::new();
         };
-        shadow_process
+        let mut mappings: Vec<_> = shadow_process
             .0
             .vmar()
             .maps_vec()
             .expect("maps_vec")
             .iter()
             .filter_map(|map| match map.details() {
-                zx::MapDetails::Mapping(details) => Some(details.vmo_koid),
+                zx::MapDetails::Mapping(details) => {
+                    Some((details.vmo_koid, details.vmo_offset, map.size))
+                }
                 _ => None,
             })
-            .collect()
+            .collect();
+        mappings.sort_unstable();
+        mappings
     }
 }
 
@@ -6314,8 +6561,13 @@ impl MemoryManager {
     ) -> Result<(), Errno> {
         let mut state = self.state.write();
         let mut released_mappings = ReleasedMappings::default();
-        let result =
-            state.munlock(current_task, desired_addr, desired_length, &mut released_mappings);
+        let result = state.munlock(
+            &self.mapping_context,
+            current_task,
+            desired_addr,
+            desired_length,
+            &mut released_mappings,
+        );
         // Invalidate the cached stats while the state is still locked (see `map_memory`).
         self.invalidate_cached_stats();
         released_mappings.finalize(state);
@@ -10686,6 +10938,290 @@ mod tests {
                 assert_ne!(child_koid, file_koid);
                 assert_eq!(mapping_memory_koid(&mm, third_page), child_koid);
                 check_file_unmodified(current_task, fd);
+            },
+            mlock_features(MlockPinFlavor::ShadowProcess),
+        )
+        .await;
+    }
+
+    /// Merges adjacent pinned ranges on the same VMO in `MlockShadowProcess` into sorted
+    /// `(vmo_koid, start_offset, end_offset)` tuples.
+    fn coalesced_pinned_ranges(kernel: &Kernel) -> Vec<(zx::Koid, u64, u64)> {
+        let mut ranges: Vec<(zx::Koid, u64, u64)> = Vec::new();
+        for (koid, offset, size) in MlockShadowProcess::pinned_mappings(kernel) {
+            let end = offset + size as u64;
+            if let Some(last) = ranges.last_mut()
+                && last.0 == koid
+                && last.2 == offset
+            {
+                last.2 = end;
+            } else {
+                ranges.push((koid, offset, end));
+            }
+        }
+        ranges
+    }
+
+    /// Reserves 8 pages, leaves the upper 7 pages unmapped, and maps the first page either as
+    /// `PROT_READ | PROT_WRITE` private anonymous memory or as page 0 of a 4-page read-only
+    /// private memfd.
+    fn map_page_with_free_space(current_task: &CurrentTask, file_backed: bool) -> UserAddress {
+        let page_size = *PAGE_SIZE as usize;
+        let mm = current_task.mm().unwrap();
+        let base = do_mmap(
+            current_task,
+            UserAddress::default(),
+            page_size * 8,
+            PROT_NONE,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+            FdNumber::from_raw(-1),
+            0,
+        )
+        .expect("reserve failed");
+        mm.unmap((base + page_size).unwrap(), page_size * 7).expect("unmap failed");
+
+        if file_backed {
+            let file =
+                new_memfd(current_task, b"test_memfd".into(), SealFlags::empty(), OpenFlags::RDWR)
+                    .unwrap();
+            file.node().truncate(current_task, &file.name.mount, (page_size * 4) as u64).unwrap();
+            let fd = current_task.add_file(file, FdFlags::empty()).unwrap();
+            do_mmap(current_task, base, page_size, PROT_READ, MAP_PRIVATE | MAP_FIXED, fd, 0)
+                .expect("file mmap failed")
+        } else {
+            do_mmap(
+                current_task,
+                base,
+                page_size,
+                PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+                FdNumber::from_raw(-1),
+                0,
+            )
+            .expect("anon mmap failed")
+        }
+    }
+
+    #[test_case(false ; "private_anonymous")]
+    #[test_case(true ; "file_backed")]
+    #[::fuchsia::test]
+    async fn test_mremap_locked_synchronizes_shadow_process_pins(file_backed: bool) {
+        spawn_kernel_with_features_and_run(
+            async move |current_task| {
+                let page_size = *PAGE_SIZE as usize;
+                let mm = current_task.mm().unwrap();
+
+                let addr = map_page_with_free_space(current_task, file_backed);
+
+                let expected_range =
+                    |mapped_addr: UserAddress, len: usize| -> (zx::Koid, u64, u64) {
+                        let koid = if file_backed {
+                            mapping_memory_koid(&mm, mapped_addr)
+                        } else {
+                            mm.mapping_context.private_anonymous.backing.get_koid()
+                        };
+                        let offset = if file_backed { 0 } else { mapped_addr.ptr() as u64 };
+                        (koid, offset, offset + len as u64)
+                    };
+
+                // Initial 1-page mlock.
+                mm.mlock(current_task, addr, page_size, false).expect("mlock failed");
+                assert_eq!(mm.state.read().mappings.locked_usage, page_size);
+                assert_eq!(
+                    coalesced_pinned_ranges(current_task.kernel()),
+                    [expected_range(addr, page_size)]
+                );
+
+                // In-place grow 1p -> 2p must extend the shadow pin to 2 pages.
+                let grown = mm
+                    .remap(
+                        current_task,
+                        addr,
+                        page_size,
+                        page_size * 2,
+                        MremapFlags::empty(),
+                        UserAddress::NULL,
+                    )
+                    .expect("in-place grow failed");
+                assert_eq!(grown, addr);
+                assert_eq!(mm.state.read().mappings.locked_usage, page_size * 2);
+                assert_eq!(
+                    coalesced_pinned_ranges(current_task.kernel()),
+                    [expected_range(addr, page_size * 2)]
+                );
+
+                // Relocating grow 2p -> 3p must move the shadow pin to the destination offset.
+                let moved_target = (addr + page_size * 4).unwrap();
+                let moved = mm
+                    .remap(
+                        current_task,
+                        addr,
+                        page_size * 2,
+                        page_size * 3,
+                        MremapFlags::MAYMOVE | MremapFlags::FIXED,
+                        moved_target,
+                    )
+                    .expect("move+grow failed");
+                assert_eq!(moved, moved_target);
+                assert_eq!(mm.state.read().mappings.locked_usage, page_size * 3);
+                assert_eq!(
+                    coalesced_pinned_ranges(current_task.kernel()),
+                    [expected_range(moved, page_size * 3)]
+                );
+
+                // Shrinking 3p -> 2p must unpin the trailing page and trim the shadow pin.
+                let shrunk = mm
+                    .remap(
+                        current_task,
+                        moved,
+                        page_size * 3,
+                        page_size * 2,
+                        MremapFlags::empty(),
+                        UserAddress::NULL,
+                    )
+                    .expect("in-place shrink failed");
+                assert_eq!(shrunk, moved);
+                assert_eq!(mm.state.read().mappings.locked_usage, page_size * 2);
+                assert_eq!(
+                    coalesced_pinned_ranges(current_task.kernel()),
+                    [expected_range(moved, page_size * 2)]
+                );
+
+                // MREMAP_DONTUNMAP must clear LOCKED and unpin the source, keeping only the
+                // destination pinned without doubling locked_usage.
+                let dontunmap_dst = mm
+                    .remap(
+                        current_task,
+                        moved,
+                        page_size * 2,
+                        page_size * 2,
+                        MremapFlags::MAYMOVE | MremapFlags::DONTUNMAP,
+                        UserAddress::NULL,
+                    )
+                    .expect("MREMAP_DONTUNMAP failed");
+                assert_ne!(dontunmap_dst, moved);
+                {
+                    let state = mm.state.read();
+                    assert_eq!(state.mappings.locked_usage, page_size * 2);
+                    assert!(
+                        !state
+                            .mappings
+                            .get(moved)
+                            .unwrap()
+                            .1
+                            .flags()
+                            .contains(MappingFlags::LOCKED)
+                    );
+                    assert!(
+                        state
+                            .mappings
+                            .get(dontunmap_dst)
+                            .unwrap()
+                            .1
+                            .flags()
+                            .contains(MappingFlags::LOCKED)
+                    );
+                }
+                assert_eq!(
+                    coalesced_pinned_ranges(current_task.kernel()),
+                    [expected_range(dontunmap_dst, page_size * 2)]
+                );
+
+                mm.unmap(dontunmap_dst, page_size * 2).expect("unmap dst failed");
+                assert_eq!(mm.state.read().mappings.locked_usage, 0);
+                assert_eq!(MlockShadowProcess::pinned_mappings(current_task.kernel()), []);
+            },
+            mlock_features(MlockPinFlavor::ShadowProcess),
+        )
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_mremap_locked_shared_copy_pins_both_mappings() {
+        spawn_kernel_with_features_and_run(
+            async |current_task| {
+                let page_size = *PAGE_SIZE as usize;
+                let mm = current_task.mm().unwrap();
+                let src = do_mmap(
+                    current_task,
+                    UserAddress::default(),
+                    page_size,
+                    PROT_READ | PROT_WRITE,
+                    MAP_SHARED | MAP_ANONYMOUS,
+                    FdNumber::from_raw(-1),
+                    0,
+                )
+                .expect("shared mmap failed");
+                let koid = mapping_memory_koid(&mm, src);
+
+                mm.mlock(current_task, src, page_size, false).expect("mlock failed");
+                let copy = mm
+                    .remap(current_task, src, 0, page_size, MremapFlags::MAYMOVE, UserAddress::NULL)
+                    .expect("shared copy mremap failed");
+                assert_ne!(copy, src);
+                assert_eq!(mm.state.read().mappings.locked_usage, page_size * 2);
+                assert_eq!(
+                    MlockShadowProcess::pinned_mappings(current_task.kernel()),
+                    [(koid, 0, page_size), (koid, 0, page_size)]
+                );
+
+                mm.unmap(copy, page_size).expect("unmap copy failed");
+                assert_eq!(mm.state.read().mappings.locked_usage, page_size);
+                assert_eq!(
+                    MlockShadowProcess::pinned_mappings(current_task.kernel()),
+                    [(koid, 0, page_size)]
+                );
+            },
+            mlock_features(MlockPinFlavor::ShadowProcess),
+        )
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_mremap_locked_split_in_place_grow_trims_shadow_pin() {
+        spawn_kernel_with_features_and_run(
+            async |current_task| {
+                let page_size = *PAGE_SIZE as usize;
+                let mm = current_task.mm().unwrap();
+                let addr = map_page_with_free_space(current_task, false);
+                let addr = mm
+                    .remap(
+                        current_task,
+                        addr,
+                        page_size,
+                        page_size * 2,
+                        MremapFlags::empty(),
+                        UserAddress::NULL,
+                    )
+                    .expect("initial grow failed");
+                mm.mlock(current_task, addr, page_size * 2, false).expect("mlock failed");
+
+                // Splitting the locked mapping with `mprotect` keeps one merged 2-page shadow pin;
+                // growing the second half in-place must trim the surviving first-half pin so
+                // unmapping the grown half does not leave the second page pinned.
+                mm.protect(current_task, addr, page_size, ProtectionFlags::READ)
+                    .expect("protect split failed");
+                let second_half = (addr + page_size).unwrap();
+                let grown = mm
+                    .remap(
+                        current_task,
+                        second_half,
+                        page_size,
+                        page_size * 2,
+                        MremapFlags::empty(),
+                        UserAddress::NULL,
+                    )
+                    .expect("split in-place grow failed");
+                assert_eq!(grown, second_half);
+
+                mm.unmap(second_half, page_size * 2).expect("unmap grown half failed");
+                let koid = mm.mapping_context.private_anonymous.backing.get_koid();
+                let offset = addr.ptr() as u64;
+                assert_eq!(mm.state.read().mappings.locked_usage, page_size);
+                assert_eq!(
+                    coalesced_pinned_ranges(current_task.kernel()),
+                    [(koid, offset, offset + page_size as u64)]
+                );
             },
             mlock_features(MlockPinFlavor::ShadowProcess),
         )

@@ -4,10 +4,13 @@
 
 #include <fcntl.h>
 #include <grp.h>
+#include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
+#include <unistd.h>
 
 #include <fbl/unique_fd.h>
 #include <gtest/gtest.h>
@@ -531,6 +534,70 @@ TEST(CapabilitiesTest, ChownSuidFileAuditsCapFowner) {
   ASSERT_THAT(fstat(test_file.fd(), &st), SyscallSucceeds());
   EXPECT_EQ(st.st_uid, 2u);
   EXPECT_EQ(st.st_mode & S_ISUID, 0u);
+}
+
+class MremapLockedIpcLockTest : public ::testing::TestWithParam<bool> {};
+
+/// When growing a locked mapping exceeds `RLIMIT_MEMLOCK`, `mremap()` checks `CAP_IPC_LOCK`
+/// (SELinux `capability { ipc_lock }`), succeeding when allowed and failing with `EAGAIN` when
+/// denied.
+TEST_P(MremapLockedIpcLockTest, ExceedsRlimit) {
+  auto enforce = ScopedEnforcement::SetEnforcing();
+  const bool allowed = GetParam();
+  const char* domain = allowed ? "test_u:test_r:test_capabilities_allow_ipc_lock_t:s0"
+                               : "test_u:test_r:test_capabilities_deny_ipc_lock_t:s0";
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+
+  ASSERT_TRUE(RunSubprocessAs(domain, [allowed, page_size] {
+    struct rlimit rlim;
+    ASSERT_THAT(getrlimit(RLIMIT_MEMLOCK, &rlim), SyscallSucceeds());
+    ASSERT_GE(rlim.rlim_max, page_size);
+    rlim.rlim_cur = page_size;
+    ASSERT_THAT(setrlimit(RLIMIT_MEMLOCK, &rlim), SyscallSucceeds());
+
+    auto mapping = test_helper::ScopedMMap::MMapAnon(page_size);
+    ASSERT_THAT(mapping, SyscallResultIsOk());
+    ASSERT_THAT(mlock(mapping->mapping(), page_size), SyscallSucceeds());
+
+    void* remapped = mremap(mapping->mapping(), page_size, 2 * page_size, MREMAP_MAYMOVE);
+    if (allowed) {
+      ASSERT_NE(remapped, MAP_FAILED) << strerror(errno);
+      EXPECT_THAT(munmap(remapped, 2 * page_size), SyscallSucceeds());
+    } else {
+      EXPECT_EQ(remapped, MAP_FAILED);
+      EXPECT_EQ(errno, EAGAIN);
+    }
+  }));
+}
+
+INSTANTIATE_TEST_SUITE_P(CapabilitiesTest, MremapLockedIpcLockTest, ::testing::Bool(),
+                         [](const ::testing::TestParamInfo<bool>& info) {
+                           return info.param ? "Allowed" : "Denied";
+                         });
+
+// Growing a locked mapping within `RLIMIT_MEMLOCK` succeeds even when SELinux denies
+// `capability { ipc_lock }`. Because Linux checks `CAP_IPC_LOCK` before falling back to
+// `RLIMIT_MEMLOCK` in `mremap(2)`, Linux still emits an `ipc_lock` audit denial when the task
+// holds `CAP_IPC_LOCK` in its effective capability set.
+TEST(CapabilitiesTest, MremapLockedWithinRlimitSucceedsWithoutIpcLock) {
+  auto enforce = ScopedEnforcement::SetEnforcing();
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_capabilities_deny_ipc_lock_t:s0", [page_size] {
+    struct rlimit rlim;
+    ASSERT_THAT(getrlimit(RLIMIT_MEMLOCK, &rlim), SyscallSucceeds());
+    ASSERT_GE(rlim.rlim_max, 2 * page_size);
+    rlim.rlim_cur = 2 * page_size;
+    ASSERT_THAT(setrlimit(RLIMIT_MEMLOCK, &rlim), SyscallSucceeds());
+
+    auto mapping = test_helper::ScopedMMap::MMapAnon(page_size);
+    ASSERT_THAT(mapping, SyscallResultIsOk());
+    ASSERT_THAT(mlock(mapping->mapping(), page_size), SyscallSucceeds());
+
+    void* remapped = mremap(mapping->mapping(), page_size, 2 * page_size, MREMAP_MAYMOVE);
+    ASSERT_NE(remapped, MAP_FAILED) << strerror(errno);
+    EXPECT_THAT(munmap(remapped, 2 * page_size), SyscallSucceeds());
+  }));
 }
 
 }  // namespace

@@ -451,6 +451,12 @@
             ]
         },
         {
+            "name": "CapabilitiesTest.MremapLockedWithinRlimitSucceedsWithoutIpcLock",
+            "audit_expectations": [
+                "avc:  denied  { ipc_lock } for capability=14  scontext=test_u:test_r:test_capabilities_deny_ipc_lock_t:s0 tcontext=test_u:test_r:test_capabilities_deny_ipc_lock_t:s0 tclass=capability permissive=0"
+            ]
+        },
+        {
             "name": "CapabilitiesTest.SetCapDenied",
             "audit_expectations": [
                 "avc:  denied  { setcap } for scontext=test_u:test_r:test_capabilities_deny_setcap_self_t:s0 tcontext=test_u:test_r:test_capabilities_deny_setcap_self_t:s0 tclass=process permissive=0"
@@ -461,6 +467,12 @@
             "audit_expectations": [
                 "avc:  denied  { getcap } for scontext=test_u:test_r:test_capabilities_deny_setcap_self_t:s0 tcontext=test_u:test_r:test_capabilities_deny_setcap_self_t:s0 tclass=process permissive=1",
                 "avc:  denied  { setcap } for scontext=test_u:test_r:test_capabilities_deny_setcap_self_t:s0 tcontext=test_u:test_r:test_capabilities_deny_setcap_self_t:s0 tclass=process permissive=1"
+            ]
+        },
+        {
+            "name": "CapabilitiesTest/MremapLockedIpcLockTest.ExceedsRlimit/Denied",
+            "audit_expectations": [
+                "avc:  denied  { ipc_lock } for capability=14  scontext=test_u:test_r:test_capabilities_deny_ipc_lock_t:s0 tcontext=test_u:test_r:test_capabilities_deny_ipc_lock_t:s0 tclass=capability permissive=0"
             ]
         },
         {
