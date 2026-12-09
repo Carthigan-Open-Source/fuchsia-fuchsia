@@ -24,6 +24,7 @@ idk_cc_source_library(
     # visibility is limited to actual Bazel dependents.
     visibility = [
         "//sdk/ctf/tests/pkg/svc:__pkg__",
+        "//sdk/lib/async-loop-testing/cpp/tests:__pkg__",
         "//sdk/lib/async_patterns/cpp/tests:__pkg__",
         "//src/developer/adb/bin/adb-shell:__pkg__",
         "//src/graphics/display/drivers/virtio-gpu-display:__pkg__",
