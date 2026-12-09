@@ -51,6 +51,7 @@ impl BootloaderMessageStore {
             buf[..raw_bytes.len()].copy_from_slice(raw_bytes);
             self.client.write_at(buf.as_slice().into(), 0).await?;
         }
+        self.client.flush().await?;
         Ok(())
     }
 
