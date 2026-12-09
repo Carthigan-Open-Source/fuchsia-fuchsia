@@ -48,4 +48,5 @@ py_library(
     ],
     imports = ["src"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//src/testing/end_to_end/mobly_controller/nrf52840:__subpackages__"],
 )
