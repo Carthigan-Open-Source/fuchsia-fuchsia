@@ -6,7 +6,7 @@ use async_utils::PollExt;
 use bt_channel_test_support::{Transport, create_test_channels};
 use core::task::Poll;
 use fuchsia_async as fasync;
-use futures::{SinkExt, StreamExt};
+use futures::{Future, SinkExt, StreamExt};
 use std::result;
 use test_case::test_case;
 use zx::{self as zx};
@@ -429,4 +429,80 @@ fn concurrent_commands_receive_out_of_order_responses(transport_mode: Transport)
     };
     assert_eq!(packet1.header().label(), &TxLabel::try_from(0).unwrap());
     assert_eq!(packet1.body(), &[0x01]);
+}
+
+#[test_case(Transport::Socket ; "socket")]
+#[test_case(Transport::Fidl ; "fidl")]
+#[fuchsia::test]
+fn paused_command_stream_does_not_starve_response_waiter(transport_mode: Transport) {
+    let (mut exec, mut stream, peer, mut socket) = setup_stream_test(transport_mode);
+
+    let mut cmd = peer.send_command(&[0xAA]).expect("send cmd");
+    expect_remote_recv(&mut exec, &[0x00, 0x11, 0x0e, 0xAA], &mut socket);
+
+    // Drive the response waiter on its own task so it registers its waker.
+    let mut resp_task = fasync::Task::local(async move { cmd.next().await });
+    assert!(exec.run_until_stalled(&mut resp_task).is_pending());
+
+    // Poll CommandStream once with a separate waker, then pause it without dropping.
+    let mut stream_fut = stream.next();
+    let mut noop_cx = Context::from_waker(Waker::noop());
+    assert!(Pin::new(&mut stream_fut).poll(&mut noop_cx).is_pending());
+
+    // Send the response for TxLabel 0. The response task must still be woken.
+    exec.run_until_stalled(&mut socket.send(vec![0x02, 0x11, 0x0e, 0x99]))
+        .expect("write")
+        .expect("write ok");
+    let Poll::Ready(Some(Ok(packet))) = exec.run_until_stalled(&mut resp_task) else {
+        panic!("expected response task to be woken and receive packet");
+    };
+    assert_eq!(packet.header().label(), &TxLabel::try_from(0).unwrap());
+    assert_eq!(packet.body(), &[0x99]);
+}
+
+#[test_case(Transport::Socket ; "socket")]
+#[test_case(Transport::Fidl ; "fidl")]
+#[fuchsia::test]
+fn paused_response_waiter_does_not_starve_command_stream(transport_mode: Transport) {
+    let (mut exec, mut stream, peer, mut socket) = setup_stream_test(transport_mode);
+
+    let mut cmd = peer.send_command(&[0xAA]).expect("send cmd");
+    expect_remote_recv(&mut exec, &[0x00, 0x11, 0x0e, 0xAA], &mut socket);
+
+    // Drive CommandStream on its own task so it registers its waker.
+    let mut cmd_stream_task = fasync::Task::local(async move { stream.next().await });
+    assert!(exec.run_until_stalled(&mut cmd_stream_task).is_pending());
+
+    // Poll CommandResponseStream once with a separate waker, then pause it without dropping.
+    let mut resp_fut = cmd.next();
+    let mut noop_cx = Context::from_waker(Waker::noop());
+    assert!(Pin::new(&mut resp_fut).poll(&mut noop_cx).is_pending());
+
+    // Send an incoming command from the remote peer. CommandStream must still be woken.
+    exec.run_until_stalled(&mut socket.send(vec![0x00, 0x11, 0x0e, 0x42]))
+        .expect("write")
+        .expect("write ok");
+    let Poll::Ready(Some(Ok(command))) = exec.run_until_stalled(&mut cmd_stream_task) else {
+        panic!("expected command stream task to be woken and receive command");
+    };
+    assert_eq!(command.body(), &[0x42]);
+}
+
+#[test_case(Transport::Socket ; "socket")]
+#[test_case(Transport::Fidl ; "fidl")]
+#[fuchsia::test]
+fn peer_disconnect_wakes_all_waiting_streams(transport_mode: Transport) {
+    let (mut exec, mut stream, peer, mut socket) = setup_stream_test(transport_mode);
+
+    let mut cmd = peer.send_command(&[0xAA]).expect("send cmd");
+    expect_remote_recv(&mut exec, &[0x00, 0x11, 0x0e, 0xAA], &mut socket);
+
+    let mut resp_task = fasync::Task::local(async move { cmd.next().await });
+    let mut cmd_stream_task = fasync::Task::local(async move { stream.next().await });
+    assert!(exec.run_until_stalled(&mut resp_task).is_pending());
+    assert!(exec.run_until_stalled(&mut cmd_stream_task).is_pending());
+
+    drop(socket);
+    assert!(matches!(exec.run_until_stalled(&mut resp_task), Poll::Ready(None)));
+    assert!(matches!(exec.run_until_stalled(&mut cmd_stream_task), Poll::Ready(None)));
 }
