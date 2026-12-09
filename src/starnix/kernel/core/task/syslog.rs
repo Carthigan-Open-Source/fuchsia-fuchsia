@@ -37,10 +37,17 @@ const BUFFER_SIZE: i32 = 1_049_000;
 const NANOS_PER_MICROSECOND: u64 = 1_000;
 const MICROS_PER_SECOND: u64 = 1_000_000;
 
+#[cfg(test)]
+type TestAccessorSender = futures::channel::mpsc::UnboundedSender<
+    fidl::endpoints::ServerEnd<fdiagnostics::ArchiveAccessorMarker>,
+>;
+
 #[derive(Default)]
 pub struct Syslog {
     syscall_subscription: OnceLock<LockDepMutex<LogSubscription, SyslogSubscriptionLock>>,
     state: Arc<LockDepMutex<TimelineEstimator<DefaultFetcher>, SyslogStateLock>>,
+    #[cfg(test)]
+    test_accessor_sender: starnix_sync::Mutex<Option<TestAccessorSender>>,
 }
 
 #[derive(Debug)]
@@ -115,6 +122,25 @@ impl Syslog {
 
     pub fn subscribe(kernel: &Kernel) -> Result<LogSubscription, Errno> {
         LogSubscription::subscribe(kernel)
+    }
+
+    fn connect_archive_accessor(
+        &self,
+    ) -> Result<fdiagnostics::ArchiveAccessorSynchronousProxy, Errno> {
+        #[cfg(test)]
+        {
+            let sender = self.test_accessor_sender.lock().clone();
+            if let Some(sender) = sender {
+                let (client_end, server_end) =
+                    fidl::endpoints::create_endpoints::<fdiagnostics::ArchiveAccessorMarker>();
+                if sender.unbounded_send(server_end).is_ok() {
+                    return Ok(client_end.into_sync_proxy());
+                }
+                *self.test_accessor_sender.lock() = None;
+            }
+        }
+        connect_to_protocol_sync::<fdiagnostics::ArchiveAccessorMarker>()
+            .map_err(|_| errno!(ENOENT, "Failed to connect to ArchiveAccessor"))
     }
 
     fn subscription(
@@ -330,8 +356,7 @@ struct LogIterator {
 
 impl LogIterator {
     fn new(syslog: &Syslog, mode: fdiagnostics::StreamMode) -> Result<Self, Errno> {
-        let accessor = connect_to_protocol_sync::<fdiagnostics::ArchiveAccessorMarker>()
-            .map_err(|_| errno!(ENOENT, format!("Failed to connecto to ArchiveAccessor")))?;
+        let accessor = syslog.connect_archive_accessor()?;
         let is_subscribe = matches!(mode, fdiagnostics::StreamMode::Subscribe);
         let stream_parameters = fdiagnostics::StreamParameters {
             stream_mode: Some(mode),
@@ -686,18 +711,302 @@ fn parse_fxt_record<'a, T: TimeFetcher>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod test_support {
     use super::*;
     use diagnostics_log_encoding::Record;
     use diagnostics_log_encoding::encode::{Encoder, EncoderOpts, ResizableBuffer};
+    use fidl::endpoints::{ControlHandle as _, RequestStream as _};
+    use futures::StreamExt as _;
+    use futures::channel::mpsc as futures_mpsc;
+    use futures::future::BoxFuture;
     use std::io::Cursor;
 
-    fn encode_fxt_record(record: Record<'_>) -> Vec<u8> {
+    type StreamHandler = Box<
+        dyn FnOnce(
+                fidl::endpoints::ServerEnd<fdiagnostics::BatchIteratorMarker>,
+            ) -> BoxFuture<'static, ()>
+            + Send,
+    >;
+
+    pub(crate) fn encode_fxt_record(record: Record<'_>) -> Vec<u8> {
         let mut encoder =
             Encoder::new(Cursor::new(ResizableBuffer::default()), EncoderOpts::default());
         encoder.write_record(record).expect("encode FXT record");
         encoder.take().into_inner().into_inner()
     }
+
+    pub(crate) fn fxt_bytes_to_content(bytes: &[u8]) -> fdiagnostics::FormattedContent {
+        let vmo = zx::Vmo::create(bytes.len() as u64).expect("create FXT VMO");
+        vmo.set_content_size(&(bytes.len() as u64)).expect("set FXT VMO content size");
+        vmo.write(bytes, 0).expect("write FXT VMO");
+        fdiagnostics::FormattedContent::Fxt(vmo)
+    }
+
+    #[derive(Clone, Debug)]
+    pub(crate) struct MockFxtRecord {
+        pub severity: Severity,
+        pub kmsg: bool,
+        pub message: String,
+    }
+
+    impl MockFxtRecord {
+        pub(crate) fn plain(message: impl Into<String>) -> Self {
+            Self { severity: Severity::Info, kmsg: false, message: message.into() }
+        }
+
+        pub(crate) fn encode_fxt_vmo(&self) -> fdiagnostics::FormattedContent {
+            let mut arguments = Vec::new();
+            if self.kmsg {
+                arguments.push(Argument::tag("kmsg"));
+            }
+            arguments.push(Argument::message(&self.message));
+            let bytes = encode_fxt_record(Record {
+                timestamp: zx::BootInstant::from_nanos(0),
+                severity: self.severity as u8,
+                arguments,
+            });
+            fxt_bytes_to_content(&bytes)
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    pub(crate) enum MockSnapshotBatch {
+        Records(Vec<MockFxtRecord>),
+        ReaderError(fdiagnostics::ReaderError),
+    }
+
+    impl MockSnapshotBatch {
+        fn into_response(
+            self,
+        ) -> Result<Vec<fdiagnostics::FormattedContent>, fdiagnostics::ReaderError> {
+            match self {
+                Self::Records(records) => {
+                    assert!(
+                        records.len() <= fdiagnostics::MAXIMUM_ENTRIES_PER_BATCH as usize,
+                        "MockSnapshotBatch exceeds MAXIMUM_ENTRIES_PER_BATCH"
+                    );
+                    Ok(records.iter().map(MockFxtRecord::encode_fxt_vmo).collect())
+                }
+                Self::ReaderError(err) => Err(err),
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct MockArchiveState {
+        snapshot_batches: Vec<MockSnapshotBatch>,
+        live_senders: Vec<futures_mpsc::UnboundedSender<MockFxtRecord>>,
+        closed: bool,
+        stream_handlers: VecDeque<(fdiagnostics::StreamMode, StreamHandler)>,
+    }
+
+    fn records_to_batches(records: Vec<MockFxtRecord>) -> Vec<MockSnapshotBatch> {
+        records
+            .chunks(fdiagnostics::MAXIMUM_ENTRIES_PER_BATCH as usize)
+            .map(|chunk| MockSnapshotBatch::Records(chunk.to_vec()))
+            .collect()
+    }
+
+    async fn serve_snapshot_batches(
+        batch_stream: &mut fdiagnostics::BatchIteratorRequestStream,
+        batches: Vec<MockSnapshotBatch>,
+    ) {
+        let mut pending = VecDeque::from(batches);
+        while let Some(Ok(req)) = batch_stream.next().await {
+            match req {
+                fdiagnostics::BatchIteratorRequest::WaitForReady { responder } => {
+                    let _ = responder.send();
+                }
+                fdiagnostics::BatchIteratorRequest::GetNext { responder } => {
+                    match pending.pop_front() {
+                        Some(batch) => {
+                            let _ = responder.send(batch.into_response());
+                        }
+                        None => {
+                            let _ = responder.send(Ok(Vec::new()));
+                            return;
+                        }
+                    }
+                }
+                fdiagnostics::BatchIteratorRequest::_UnknownMethod { .. } => {}
+            }
+        }
+    }
+
+    async fn serve_live_batches(
+        batch_stream: &mut fdiagnostics::BatchIteratorRequestStream,
+        mut pending: VecDeque<MockSnapshotBatch>,
+        mut live_rx: futures_mpsc::UnboundedReceiver<MockFxtRecord>,
+    ) {
+        let control_handle = batch_stream.control_handle();
+        let mut on_closed = std::pin::pin!(control_handle.on_closed());
+        while let Some(Ok(req)) = batch_stream.next().await {
+            match req {
+                fdiagnostics::BatchIteratorRequest::WaitForReady { responder } => {
+                    let _ = responder.send();
+                }
+                fdiagnostics::BatchIteratorRequest::GetNext { responder } => {
+                    if let Some(batch) = pending.pop_front() {
+                        let _ = responder.send(batch.into_response());
+                        continue;
+                    }
+                    match futures::future::select(live_rx.next(), on_closed.as_mut()).await {
+                        futures::future::Either::Left((Some(record), _)) => {
+                            let _ = responder.send(Ok(vec![record.encode_fxt_vmo()]));
+                        }
+                        _ => return,
+                    }
+                }
+                fdiagnostics::BatchIteratorRequest::_UnknownMethod { .. } => {}
+            }
+        }
+    }
+
+    async fn serve_default_stream(
+        state: &Arc<starnix_sync::Mutex<MockArchiveState>>,
+        mode: fdiagnostics::StreamMode,
+        result_stream: fidl::endpoints::ServerEnd<fdiagnostics::BatchIteratorMarker>,
+    ) {
+        let mut batch_stream = result_stream.into_stream();
+        match mode {
+            fdiagnostics::StreamMode::Snapshot => {
+                let batches = state.lock().snapshot_batches.clone();
+                serve_snapshot_batches(&mut batch_stream, batches).await;
+            }
+            fdiagnostics::StreamMode::Subscribe
+            | fdiagnostics::StreamMode::SnapshotThenSubscribe => {
+                let (batches, live_rx) = {
+                    let mut guard = state.lock();
+                    let (tx, live_rx) = futures_mpsc::unbounded();
+                    if !guard.closed {
+                        guard.live_senders.push(tx);
+                    }
+                    let batches = if mode == fdiagnostics::StreamMode::SnapshotThenSubscribe {
+                        guard.snapshot_batches.clone()
+                    } else {
+                        Vec::new()
+                    };
+                    (batches, live_rx)
+                };
+                serve_live_batches(&mut batch_stream, VecDeque::from(batches), live_rx).await;
+            }
+        }
+    }
+
+    pub(crate) struct MockArchiveAccessor {
+        state: Arc<starnix_sync::Mutex<MockArchiveState>>,
+        shutdown: Option<futures::channel::oneshot::Sender<()>>,
+        server_thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl MockArchiveAccessor {
+        pub(crate) fn install(syslog: &Syslog, snapshot: Vec<MockFxtRecord>) -> Self {
+            Self::install_batches(syslog, records_to_batches(snapshot))
+        }
+
+        pub(crate) fn install_batches(
+            syslog: &Syslog,
+            snapshot_batches: Vec<MockSnapshotBatch>,
+        ) -> Self {
+            let state = Arc::new(starnix_sync::Mutex::new(MockArchiveState {
+                snapshot_batches,
+                ..MockArchiveState::default()
+            }));
+            let (conn_tx, conn_rx) = futures_mpsc::unbounded::<
+                fidl::endpoints::ServerEnd<fdiagnostics::ArchiveAccessorMarker>,
+            >();
+            let (shutdown_tx, shutdown_rx) = futures::channel::oneshot::channel::<()>();
+            let state_for_thread = state.clone();
+            let server_thread = std::thread::spawn(move || {
+                let mut exec = fuchsia_async::LocalExecutor::default();
+                let serve = conn_rx.for_each_concurrent(None, |server_end| {
+                    let state = state_for_thread.clone();
+                    async move {
+                        server_end
+                            .into_stream()
+                            .for_each_concurrent(None, |req| {
+                                let state = state.clone();
+                                async move {
+                                    let Ok(
+                                        fdiagnostics::ArchiveAccessorRequest::StreamDiagnostics {
+                                            stream_parameters,
+                                            result_stream,
+                                            ..
+                                        },
+                                    ) = req
+                                    else {
+                                        return;
+                                    };
+                                    let mode = stream_parameters.stream_mode.expect("stream_mode");
+                                    let intercepted = {
+                                        let mut guard = state.lock();
+                                        guard
+                                            .stream_handlers
+                                            .iter()
+                                            .position(|(expected_mode, _)| *expected_mode == mode)
+                                            .and_then(|idx| guard.stream_handlers.remove(idx))
+                                            .map(|(_, handler)| handler)
+                                    };
+                                    if let Some(handler) = intercepted {
+                                        handler(result_stream).await;
+                                    } else {
+                                        serve_default_stream(&state, mode, result_stream).await;
+                                    }
+                                }
+                            })
+                            .await;
+                    }
+                });
+                exec.run_singlethreaded(async move {
+                    let _ = futures::future::select(Box::pin(serve), shutdown_rx).await;
+                });
+            });
+            *syslog.test_accessor_sender.lock() = Some(conn_tx);
+            Self { state, shutdown: Some(shutdown_tx), server_thread: Some(server_thread) }
+        }
+
+        /// Intercepts the next `StreamDiagnostics` request for `mode` with a custom handler.
+        pub(crate) fn intercept_next_stream(
+            &self,
+            mode: fdiagnostics::StreamMode,
+            handler: impl FnOnce(
+                fidl::endpoints::ServerEnd<fdiagnostics::BatchIteratorMarker>,
+            ) -> BoxFuture<'static, ()>
+            + Send
+            + 'static,
+        ) {
+            self.state.lock().stream_handlers.push_back((mode, Box::new(handler)));
+        }
+    }
+
+    impl Drop for MockArchiveAccessor {
+        fn drop(&mut self) {
+            {
+                let mut guard = self.state.lock();
+                guard.closed = true;
+                guard.live_senders.clear();
+                guard.stream_handlers.clear();
+            }
+            if let Some(shutdown) = self.shutdown.take() {
+                let _ = shutdown.send(());
+            }
+            if let Some(thread) = self.server_thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::{
+        MockArchiveAccessor, MockFxtRecord, MockSnapshotBatch, encode_fxt_record,
+    };
+    use super::*;
+    use crate::testing::spawn_kernel_and_run;
+    use crate::vfs::buffers::VecOutputBuffer;
+    use diagnostics_log_encoding::Record;
+    use futures::StreamExt as _;
 
     #[test]
     fn test_result_buffer() {
@@ -919,5 +1228,70 @@ mod tests {
             assert_eq!(formatted, expected);
             assert_eq!(record.syslog_line_len(), formatted.len());
         }
+    }
+
+    #[::fuchsia::test]
+    async fn test_connect_archive_accessor_clears_dropped_mock() {
+        spawn_kernel_and_run(async |current_task| {
+            let mock = MockArchiveAccessor::install(&current_task.kernel().syslog, Vec::new());
+            assert!(current_task.kernel().syslog.test_accessor_sender.lock().is_some());
+            drop(mock);
+            let _ = current_task.kernel().syslog.connect_archive_accessor();
+            assert!(current_task.kernel().syslog.test_accessor_sender.lock().is_none());
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_mock_archive_accessor_serves_snapshot_and_intercepts() {
+        spawn_kernel_and_run(async |current_task| {
+            let mock = MockArchiveAccessor::install(
+                &current_task.kernel().syslog,
+                vec![MockFxtRecord::plain("snap_1")],
+            );
+            current_task.kernel().syslog.init(current_task.kernel()).expect("Syslog::init");
+            let granted = current_task
+                .kernel()
+                .syslog
+                .access(&current_task, SyslogAccess::Syscall(SyslogAction::ReadAll))
+                .expect("ReadAll access");
+
+            let mut out = VecOutputBuffer::new(4096);
+            assert!(granted.read_all(current_task.kernel(), &mut out).expect("read_all") > 0);
+            assert!(String::from_utf8_lossy(out.data()).contains("snap_1\n"));
+
+            mock.intercept_next_stream(fdiagnostics::StreamMode::Snapshot, |server_end| {
+                async move {
+                    let mut stream = server_end.into_stream();
+                    if let Some(Ok(fdiagnostics::BatchIteratorRequest::GetNext { responder })) =
+                        stream.next().await
+                    {
+                        let _ = responder
+                            .send(Ok(vec![MockFxtRecord::plain("intercepted").encode_fxt_vmo()]));
+                    }
+                    if let Some(Ok(fdiagnostics::BatchIteratorRequest::GetNext { responder })) =
+                        stream.next().await
+                    {
+                        let _ = responder.send(Ok(Vec::new()));
+                    }
+                }
+                .boxed()
+            });
+            let mut intercepted_out = VecOutputBuffer::new(4096);
+            assert!(
+                granted.read_all(current_task.kernel(), &mut intercepted_out).expect("intercepted")
+                    > 0
+            );
+            assert!(String::from_utf8_lossy(intercepted_out.data()).contains("intercepted\n"));
+
+            let _err_mock = MockArchiveAccessor::install_batches(
+                &current_task.kernel().syslog,
+                vec![MockSnapshotBatch::ReaderError(fdiagnostics::ReaderError::Io)],
+            );
+            assert!(
+                granted.read_all(current_task.kernel(), &mut VecOutputBuffer::new(4096)).is_err()
+            );
+        })
+        .await;
     }
 }
