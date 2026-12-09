@@ -36,11 +36,6 @@ namespace debug_agent {
 
 namespace {
 
-constexpr zx_rights_t kSameRights = ZX_RIGHT_SAME_RIGHTS;       // NOLINT(bugprone-signed-bitwise)
-constexpr zx_signals_t kChannelReadable = ZX_CHANNEL_READABLE;  // NOLINT(bugprone-signed-bitwise)
-constexpr zx_signals_t kChannelPeerClosed =
-    ZX_CHANNEL_PEER_CLOSED;  // NOLINT(bugprone-signed-bitwise)
-
 class ZirconJobHandleTest : public debug::TestWithLoop, public JobExceptionObserver {
  public:
   // JobExceptionObserver implementation.
@@ -159,7 +154,7 @@ TEST_F(ZirconJobHandleTest, Attach_DowngradeAndUnregister) {
 
   // Duplicate the job handle so we can test exception channel availability directly.
   zx::job child_job_copy;
-  ASSERT_EQ(child_job.duplicate(kSameRights, &child_job_copy), ZX_OK);
+  ASSERT_EQ(child_job.duplicate(ZX_RIGHT_SAME_RIGHTS, &child_job_copy), ZX_OK);
 
   ZirconJobHandle job_handle(std::move(child_job));
 
@@ -192,7 +187,7 @@ TEST_F(ZirconJobHandleTest, Attach_SwitchChannelType) {
 
   // Duplicate the job handle so we can test exception channel availability directly.
   zx::job child_job_copy;
-  ASSERT_EQ(child_job.duplicate(kSameRights, &child_job_copy), ZX_OK);
+  ASSERT_EQ(child_job.duplicate(ZX_RIGHT_SAME_RIGHTS, &child_job_copy), ZX_OK);
 
   ZirconJobHandle job_handle(std::move(child_job));
 
@@ -220,9 +215,9 @@ TEST_F(ZirconJobHandleTest, DebuggerChannelIgnoresFaultAndRemainsArmed) {
   ASSERT_ZX_EQ(zx::job::create(*zx::job::default_job(), 0, &child_job), ZX_OK);
 
   zx::job debugger_job;
-  ASSERT_ZX_EQ(child_job.duplicate(kSameRights, &debugger_job), ZX_OK);
+  ASSERT_ZX_EQ(child_job.duplicate(ZX_RIGHT_SAME_RIGHTS, &debugger_job), ZX_OK);
   zx::job exception_job;
-  ASSERT_ZX_EQ(child_job.duplicate(kSameRights, &exception_job), ZX_OK);
+  ASSERT_ZX_EQ(child_job.duplicate(ZX_RIGHT_SAME_RIGHTS, &exception_job), ZX_OK);
 
   zx::process faulting_proc;
   zx_koid_t faulting_proc_koid = ZX_KOID_INVALID;
@@ -296,13 +291,14 @@ TEST_F(ZirconJobHandleTest, DebuggerChannelIgnoresFaultAndRemainsArmed) {
   // kernel debugger-channel fault delivery is enabled.
   ASSERT_ZX_EQ(faulting_proc.create_exception_channel(0, &process_exception_channel), ZX_OK);
 
-  async::Wait process_wait(process_exception_channel.get(), kChannelReadable | kChannelPeerClosed);
+  async::Wait process_wait(process_exception_channel.get(),
+                           ZX_CHANNEL_READABLE | ZX_CHANNEL_PEER_CLOSED);
   process_wait.set_handler([&](async_dispatcher_t* dispatcher, async::Wait* wait,
                                zx_status_t status, const zx_packet_signal_t* signal) {
     if (status == ZX_ERR_CANCELED) {
       return;
     }
-    if (status != ZX_OK || !(signal->observed & kChannelReadable)) {
+    if (status != ZX_OK || !(signal->observed & ZX_CHANNEL_READABLE)) {
       ADD_FAILURE() << "Unexpected wait status on process exception channel: "
                     << zx_status_get_string(status);
       loop().QuitNow();
@@ -345,9 +341,9 @@ TEST_F(ZirconJobHandleTest, DebuggerChannelCatchExceptionsToggle) {
   ASSERT_ZX_EQ(zx::job::create(*zx::job::default_job(), 0, &child_job), ZX_OK);
 
   zx::job debugger_job;
-  ASSERT_ZX_EQ(child_job.duplicate(kSameRights, &debugger_job), ZX_OK);
+  ASSERT_ZX_EQ(child_job.duplicate(ZX_RIGHT_SAME_RIGHTS, &debugger_job), ZX_OK);
   zx::job exception_job;
-  ASSERT_ZX_EQ(child_job.duplicate(kSameRights, &exception_job), ZX_OK);
+  ASSERT_ZX_EQ(child_job.duplicate(ZX_RIGHT_SAME_RIGHTS, &exception_job), ZX_OK);
 
   ZirconJobHandle job_handle(std::move(debugger_job));
   JobHandle::AttachConfig config_dbg;

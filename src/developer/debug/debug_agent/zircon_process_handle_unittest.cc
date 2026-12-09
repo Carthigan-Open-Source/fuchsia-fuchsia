@@ -80,12 +80,11 @@ void CreateChildZirconProcess(ChildZirconProcess* out) {
   std::unique_ptr<ProcessHandle> launcher_handle = out->launcher->GetProcess();
   ASSERT_TRUE(launcher_handle);
 
-  const zx_status_t child_dup_status = launcher_handle->GetNativeHandle().duplicate(
-      ZX_RIGHT_SAME_RIGHTS, &out->process);  // NOLINT(bugprone-signed-bitwise)
+  const zx_status_t child_dup_status =
+      launcher_handle->GetNativeHandle().duplicate(ZX_RIGHT_SAME_RIGHTS, &out->process);
   ASSERT_ZX_EQ(child_dup_status, ZX_OK);
   zx::process handle_copy;
-  const zx_status_t copy_dup_status = out->process.duplicate(
-      ZX_RIGHT_SAME_RIGHTS, &handle_copy);  // NOLINT(bugprone-signed-bitwise)
+  const zx_status_t copy_dup_status = out->process.duplicate(ZX_RIGHT_SAME_RIGHTS, &handle_copy);
   ASSERT_ZX_EQ(copy_dup_status, ZX_OK);
   out->handle = std::make_unique<ZirconProcessHandle>(std::move(handle_copy));
 }
@@ -193,9 +192,9 @@ TEST_F(ZirconProcessHandleTest, SuspendSuspendsAndResumesChildProcess) {
   EXPECT_EQ(threads[0]->GetState().state, debug_ipc::ThreadRecord::State::kSuspended);
 
   suspend.reset();
-  EXPECT_ZX_EQ(child.process.wait_one(ZX_PROCESS_TERMINATED,  // NOLINT(bugprone-signed-bitwise)
-                                      zx::deadline_after(zx::sec(10)), nullptr),
-               ZX_OK);
+  EXPECT_ZX_EQ(
+      child.process.wait_one(ZX_PROCESS_TERMINATED, zx::deadline_after(zx::sec(10)), nullptr),
+      ZX_OK);
 }
 
 TEST_F(ZirconProcessHandleTest, SuspendReturnsNullptrWhenProcessTerminated) {
@@ -203,9 +202,9 @@ TEST_F(ZirconProcessHandleTest, SuspendReturnsNullptrWhenProcessTerminated) {
   ASSERT_NO_FATAL_FAILURE(CreateChildZirconProcess(&child));
 
   ASSERT_ZX_EQ(child.process.kill(), ZX_OK);
-  ASSERT_ZX_EQ(child.process.wait_one(ZX_PROCESS_TERMINATED,  // NOLINT(bugprone-signed-bitwise)
-                                      zx::deadline_after(zx::sec(10)), nullptr),
-               ZX_OK);
+  ASSERT_ZX_EQ(
+      child.process.wait_one(ZX_PROCESS_TERMINATED, zx::deadline_after(zx::sec(10)), nullptr),
+      ZX_OK);
 
   EXPECT_EQ(child.handle->Suspend(), nullptr);
 }

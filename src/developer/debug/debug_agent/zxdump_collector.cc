@@ -392,8 +392,7 @@ zxdump::SegmentCallback MakeSegmentPruner(zxdump::ProcessDump& dump, uint64_t pa
   return [&dump, page_size, layout, pointers = std::move(pointers)](
              zxdump::SegmentDisposition segment, const zx_info_maps_t& mapping,
              const zx_info_vmo_t& vmo) -> fit::result<zxdump::Error, zxdump::SegmentDisposition> {
-    if (segment.filesz == 0 ||
-        (mapping.u.mapping.mmu_flags & ZX_VM_PERM_READ) == 0) {  // NOLINT(bugprone-signed-bitwise)
+    if (segment.filesz == 0 || (mapping.u.mapping.mmu_flags & ZX_VM_PERM_READ) == 0) {
       segment.filesz = 0;
       return fit::ok(segment);
     }

@@ -18,16 +18,6 @@
 #include <cstdint>
 #include <utility>
 
-namespace {
-
-// Zircon flag macros expand to signed shifts/masks that trigger bugprone-signed-bitwise.
-// NOLINTBEGIN(bugprone-signed-bitwise)
-constexpr zx_signals_t kChannelReadable = ZX_CHANNEL_READABLE;
-constexpr zx_signals_t kChannelWaitSignals = ZX_CHANNEL_READABLE | ZX_CHANNEL_PEER_CLOSED;
-// NOLINTEND(bugprone-signed-bitwise)
-
-}  // namespace
-
 zx::result<> profiler::JobWatcher::Watch(async_dispatcher_t* dispatcher) {
   TRACE_DURATION("cpu_profiler", __PRETTY_FUNCTION__);
   zx::channel exception_channel;
@@ -45,7 +35,8 @@ zx::result<> profiler::JobWatcher::WatchChannel(async_dispatcher_t* dispatcher,
                                                 zx::channel exception_channel) {
   Reset();
   exception_channel_ = std::move(exception_channel);
-  wait_.emplace(this, exception_channel_.get(), kChannelWaitSignals, /*options=*/0);
+  wait_.emplace(this, exception_channel_.get(), ZX_CHANNEL_READABLE | ZX_CHANNEL_PEER_CLOSED,
+                /*options=*/0);
   zx_status_t status = wait_->Begin(dispatcher);
   if (status != ZX_OK) {
     Reset();
@@ -66,7 +57,7 @@ void profiler::JobWatcher::HandleException(async_dispatcher_t* dispatcher, async
     Reset();
     return;
   }
-  if (!(signal->observed & kChannelReadable)) {
+  if (!(signal->observed & ZX_CHANNEL_READABLE)) {
     // ZX_CHANNEL_PEER_CLOSED:
     Reset();
     return;

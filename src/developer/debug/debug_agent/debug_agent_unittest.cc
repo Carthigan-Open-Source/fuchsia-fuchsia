@@ -183,8 +183,7 @@ void RunZirconJobStartupTest(debug::MessageLoop& loop, debug_ipc::FilterConfig f
   });
 
   zx::job job_for_handle;
-  const zx_status_t dup_status = child_job.duplicate(
-      ZX_RIGHT_SAME_RIGHTS, &job_for_handle);  // NOLINT(bugprone-signed-bitwise)
+  const zx_status_t dup_status = child_job.duplicate(ZX_RIGHT_SAME_RIGHTS, &job_for_handle);
   ASSERT_ZX_EQ(dup_status, ZX_OK);
   DebuggedJobCreateInfo create_info(std::make_unique<ZirconJobHandle>(std::move(job_for_handle)));
   create_info.priority = debug_ipc::AttachConfig::Priority::kWeak;

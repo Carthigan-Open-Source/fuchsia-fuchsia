@@ -25,7 +25,7 @@ constexpr uint64_t kMaxBlockSize = std::numeric_limits<uint32_t>::max();
 }  // namespace
 
 ZxdumpProcessSource::ZxdumpProcessSource(zxdump::Process& process) : process_(process) {
-  auto maps = process_.get_info<ZX_INFO_PROCESS_MAPS>();  // NOLINT(bugprone-signed-bitwise)
+  auto maps = process_.get_info<ZX_INFO_PROCESS_MAPS>();
   if (maps.is_error()) {
     return;
   }
@@ -41,12 +41,9 @@ ZxdumpProcessSource::ZxdumpProcessSource(zxdump::Process& process) : process_(pr
     region.vmo_koid = map.u.mapping.vmo_koid;
     region.vmo_offset = map.u.mapping.vmo_offset;
     region.committed_bytes = map.u.mapping.committed_bytes;
-    region.read =
-        (map.u.mapping.mmu_flags & ZX_VM_PERM_READ) != 0;  // NOLINT(bugprone-signed-bitwise)
-    region.write =
-        (map.u.mapping.mmu_flags & ZX_VM_PERM_WRITE) != 0;  // NOLINT(bugprone-signed-bitwise)
-    region.execute =
-        (map.u.mapping.mmu_flags & ZX_VM_PERM_EXECUTE) != 0;  // NOLINT(bugprone-signed-bitwise)
+    region.read = (map.u.mapping.mmu_flags & ZX_VM_PERM_READ) != 0;
+    region.write = (map.u.mapping.mmu_flags & ZX_VM_PERM_WRITE) != 0;
+    region.execute = (map.u.mapping.mmu_flags & ZX_VM_PERM_EXECUTE) != 0;
   }
   std::ranges::sort(regions_, [](const debug_ipc::AddressRegion& a,
                                  const debug_ipc::AddressRegion& b) { return a.base < b.base; });

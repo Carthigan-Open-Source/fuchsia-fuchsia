@@ -22,8 +22,7 @@ namespace debug_agent {
 namespace {
 
 debug_ipc::ThreadRecord::BlockedReason ThreadStateBlockedReasonToEnum(uint32_t state) {
-  FX_DCHECK(ZX_THREAD_STATE_BASIC(state) ==  // NOLINT(bugprone-signed-bitwise)
-            ZX_THREAD_STATE_BLOCKED);
+  FX_DCHECK(ZX_THREAD_STATE_BASIC(state) == ZX_THREAD_STATE_BLOCKED);
 
   switch (state) {
     case ZX_THREAD_STATE_BLOCKED_EXCEPTION:
@@ -73,7 +72,7 @@ ThreadHandle::State ThreadStateToEnums(uint32_t input) {
       {.int_state = ZX_THREAD_STATE_DEAD, .enum_state = debug_ipc::ThreadRecord::State::kDead},
   };
 
-  const uint32_t basic_state = ZX_THREAD_STATE_BASIC(input);  // NOLINT(bugprone-signed-bitwise)
+  const uint32_t basic_state = ZX_THREAD_STATE_BASIC(input);
   for (const Mapping& mapping : mappings) {
     if (mapping.int_state == basic_state) {
       if (mapping.enum_state == debug_ipc::ThreadRecord::State::kBlocked)
@@ -100,8 +99,8 @@ ThreadHandle::State ZirconThreadHandle::GetState() const {
 
 bool ZirconThreadHandle::IsInThreadStartingException() const {
   zx_exception_report_t report = {};
-  if (thread_.get_info(ZX_INFO_THREAD_EXCEPTION_REPORT,  // NOLINT(bugprone-signed-bitwise)
-                       &report, sizeof(report), nullptr, nullptr) != ZX_OK) {
+  if (thread_.get_info(ZX_INFO_THREAD_EXCEPTION_REPORT, &report, sizeof(report), nullptr,
+                       nullptr) != ZX_OK) {
     return false;
   }
   return report.header.type == ZX_EXCP_THREAD_STARTING;
@@ -154,10 +153,9 @@ bool ZirconThreadHandle::WaitForSuspensionState(TickTimePoint deadline,
 
     zx::time slice_deadline = std::min(zx::deadline_after(kPollInterval), final_deadline);
     zx_signals_t observed = 0;
-    zx_status_t status = thread_.wait_one(
-        ZX_THREAD_SUSPENDED | ZX_THREAD_TERMINATED,  // NOLINT(bugprone-signed-bitwise)
-        slice_deadline, &observed);
-    if (status == ZX_OK && (observed & ZX_THREAD_TERMINATED)) {  // NOLINT(bugprone-signed-bitwise)
+    zx_status_t status =
+        thread_.wait_one(ZX_THREAD_SUSPENDED | ZX_THREAD_TERMINATED, slice_deadline, &observed);
+    if (status == ZX_OK && (observed & ZX_THREAD_TERMINATED)) {
       return false;
     }
     if (status != ZX_ERR_TIMED_OUT || zx::clock::get_monotonic() >= final_deadline) {

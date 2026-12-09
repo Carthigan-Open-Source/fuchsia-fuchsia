@@ -40,10 +40,6 @@
 #include "src/bringup/bin/critical-services/storage-watchdog/pager_fault.h"
 #include "src/lib/fsl/handles/object_info.h"
 
-// //src/lib/debug:backtrace-request adds -I//zircon/system/public ahead of the sysroot, exposing
-// signed int shift-count literals in ZX_RIGHT_*, ZX_INFO_*, ZX_VM_*, ZX_THREAD_*, and ZX_JOB_* to
-// clang-tidy.
-// NOLINTBEGIN(bugprone-signed-bitwise)
 namespace storage_watchdog {
 namespace {
 
@@ -345,10 +341,11 @@ std::string ModuleMarkup(unsigned int id, std::string_view name, std::span<const
     if (phdr.p_type == PT_LOAD) {
       const uint64_t start = phdr.p_vaddr & -page_size;
       const uint64_t end = (phdr.p_vaddr + phdr.p_memsz + page_size - 1) & -page_size;
-      snprintf(buf, sizeof(buf),
-               "{{{mmap:0x%" PRIx64 ":0x%" PRIx64 ":load:%u:%s%s%s:0x%" PRIx64 "}}}\n",
-               bias + start, end - start, id, (phdr.p_flags & PF_R) ? "r" : "",
-               (phdr.p_flags & PF_W) ? "w" : "", (phdr.p_flags & PF_X) ? "x" : "", start);
+      snprintf(
+          buf, sizeof(buf), "{{{mmap:0x%" PRIx64 ":0x%" PRIx64 ":load:%u:%s%s%s:0x%" PRIx64 "}}}\n",
+          bias + start, end - start, id, (phdr.p_flags & static_cast<uint32_t>(PF_R)) ? "r" : "",
+          (phdr.p_flags & static_cast<uint32_t>(PF_W)) ? "w" : "",
+          (phdr.p_flags & static_cast<uint32_t>(PF_X)) ? "x" : "", start);
       text += buf;
     }
   }
@@ -797,4 +794,3 @@ void DumpWedgeDiagnosticsAndReboot(std::string_view reason, zx::job root_job,
 }
 
 }  // namespace storage_watchdog
-// NOLINTEND(bugprone-signed-bitwise)

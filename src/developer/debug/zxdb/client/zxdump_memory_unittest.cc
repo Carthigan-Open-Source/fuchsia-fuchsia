@@ -121,8 +121,7 @@ TEST(ZxdumpMemory, ZxdumpProcessSource) {
   maps[0].depth = 3;
   maps[0].type = ZX_INFO_MAPS_TYPE_MAPPING;
   strncpy(maps[0].name, "stack", sizeof(maps[0].name) - 1);
-  maps[0].u.mapping.mmu_flags =
-      ZX_VM_PERM_READ | ZX_VM_PERM_WRITE;  // NOLINT(bugprone-signed-bitwise)
+  maps[0].u.mapping.mmu_flags = ZX_VM_PERM_READ | ZX_VM_PERM_WRITE;
   maps[0].u.mapping.vmo_koid = 99;
   maps[0].u.mapping.vmo_offset = 0x100;
   maps[0].u.mapping.committed_bytes = 0x1000;
@@ -132,12 +131,11 @@ TEST(ZxdumpMemory, ZxdumpProcessSource) {
   maps[1].depth = 2;
   maps[1].type = ZX_INFO_MAPS_TYPE_MAPPING;
   strncpy(maps[1].name, "code", sizeof(maps[1].name) - 1);
-  maps[1].u.mapping.mmu_flags =
-      ZX_VM_PERM_READ | ZX_VM_PERM_EXECUTE;  // NOLINT(bugprone-signed-bitwise)
+  maps[1].u.mapping.mmu_flags = ZX_VM_PERM_READ | ZX_VM_PERM_EXECUTE;
 
   const std::string notes =
       MakeNote("ZirconProcessInfo", ZX_INFO_HANDLE_BASIC, Bytes(basic)) +
-      MakeNote("ZirconProcessInfo", ZX_INFO_PROCESS_MAPS,  // NOLINT(bugprone-signed-bitwise)
+      MakeNote("ZirconProcessInfo", ZX_INFO_PROCESS_MAPS,
                std::string_view(reinterpret_cast<const char*>(maps), sizeof(maps)));
   const std::string payload = "0123456789abcdef";
 

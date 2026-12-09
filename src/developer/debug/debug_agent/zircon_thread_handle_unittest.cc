@@ -43,7 +43,7 @@ struct LiveZirconWorker {
 
   ~LiveZirconWorker() {
     if (stop_event.is_valid()) {
-      stop_event.signal(0, ZX_USER_SIGNAL_0);  // NOLINT(bugprone-signed-bitwise)
+      stop_event.signal(0, ZX_USER_SIGNAL_0);
     }
     if (worker.joinable()) {
       worker.join();
@@ -61,8 +61,7 @@ void StartLiveZirconWorker(LiveZirconWorker* out) {
 
   out->worker = std::thread([out, &mutex, &ready_cv, &ready, &dup_status] {
     zx::thread self_dup;
-    zx_status_t status = zx::thread::self()->duplicate(
-        ZX_RIGHT_SAME_RIGHTS, &self_dup);  // NOLINT(bugprone-signed-bitwise)
+    zx_status_t status = zx::thread::self()->duplicate(ZX_RIGHT_SAME_RIGHTS, &self_dup);
     {
       std::scoped_lock lock(mutex);
       dup_status = status;
@@ -71,8 +70,7 @@ void StartLiveZirconWorker(LiveZirconWorker* out) {
       ready_cv.notify_one();
     }
     if (status == ZX_OK) {
-      out->stop_event.wait_one(ZX_USER_SIGNAL_0,  // NOLINT(bugprone-signed-bitwise)
-                               zx::time::infinite(), nullptr);
+      out->stop_event.wait_one(ZX_USER_SIGNAL_0, zx::time::infinite(), nullptr);
     }
   });
 
@@ -117,10 +115,10 @@ struct ExceptionBlockedChild {
 
 void WaitAndReadException(ExceptionBlockedChild* out, zx_excp_type_t expected_type) {
   zx_signals_t observed = 0;
-  ASSERT_ZX_EQ(out->exc_channel.wait_one(ZX_CHANNEL_READABLE,  // NOLINT(bugprone-signed-bitwise)
-                                         zx::deadline_after(zx::sec(10)), &observed),
-               ZX_OK);
-  ASSERT_TRUE(observed & ZX_CHANNEL_READABLE);  // NOLINT(bugprone-signed-bitwise)
+  ASSERT_ZX_EQ(
+      out->exc_channel.wait_one(ZX_CHANNEL_READABLE, zx::deadline_after(zx::sec(10)), &observed),
+      ZX_OK);
+  ASSERT_TRUE(observed & ZX_CHANNEL_READABLE);
 
   zx_exception_info_t info = {};
   uint32_t actual_bytes = 0;
@@ -145,8 +143,8 @@ void StartChildBlockedInStartException(ExceptionBlockedChild* out) {
   out->process_handle = launcher.GetProcess();
   ASSERT_TRUE(out->process_handle);
 
-  const zx_status_t dup_status = out->process_handle->GetNativeHandle().duplicate(
-      ZX_RIGHT_SAME_RIGHTS, &out->child_process);  // NOLINT(bugprone-signed-bitwise)
+  const zx_status_t dup_status =
+      out->process_handle->GetNativeHandle().duplicate(ZX_RIGHT_SAME_RIGHTS, &out->child_process);
   ASSERT_ZX_EQ(dup_status, ZX_OK);
 
   ASSERT_ZX_EQ(
@@ -184,16 +182,13 @@ TEST(ZirconThreadHandleTest, WaitForSuspensionSignalReturnsFalseWhenBlockedOnExc
 
 void CreateTerminatedZirconThread(zx::thread* out) {
   zx_status_t dup_status = ZX_ERR_INTERNAL;
-  std::thread worker([&] {
-    // NOLINTNEXTLINE(bugprone-signed-bitwise)
-    dup_status = zx::thread::self()->duplicate(ZX_RIGHT_SAME_RIGHTS, out);
-  });
+  std::thread worker(
+      [&] { dup_status = zx::thread::self()->duplicate(ZX_RIGHT_SAME_RIGHTS, out); });
   worker.join();
 
   ASSERT_ZX_EQ(dup_status, ZX_OK);
   ASSERT_TRUE(out->is_valid());
-  ASSERT_ZX_EQ(out->wait_one(ZX_THREAD_TERMINATED,  // NOLINT(bugprone-signed-bitwise)
-                             zx::deadline_after(zx::sec(10)), nullptr),
+  ASSERT_ZX_EQ(out->wait_one(ZX_THREAD_TERMINATED, zx::deadline_after(zx::sec(10)), nullptr),
                ZX_OK);
 }
 
@@ -228,11 +223,8 @@ TEST(ZirconThreadHandleTest, WaitForSuspensionWakesWhenThreadSuspendsMidWait) {
   ASSERT_NO_FATAL_FAILURE(StartLiveZirconWorker(&live));
 
   zx::thread suspender_target;
-  ASSERT_ZX_EQ(live.thread.duplicate(ZX_RIGHT_SAME_RIGHTS,  // NOLINT(bugprone-signed-bitwise)
-                                     &suspender_target),
-               ZX_OK);
+  ASSERT_ZX_EQ(live.thread.duplicate(ZX_RIGHT_SAME_RIGHTS, &suspender_target), ZX_OK);
   zx::thread waiter_thread;
-  // NOLINTNEXTLINE(bugprone-signed-bitwise)
   ASSERT_ZX_EQ(zx::thread::self()->duplicate(ZX_RIGHT_SAME_RIGHTS, &waiter_thread), ZX_OK);
 
   // Declare suspend_token after live so it closes and resumes the worker before live joins.
@@ -300,7 +292,6 @@ TEST(ZirconThreadHandleTest, WaitForSuspensionReturnsFalseWhenThreadTerminatesMi
   ASSERT_NO_FATAL_FAILURE(StartLiveZirconWorker(&live));
 
   zx::thread waiter_thread;
-  // NOLINTNEXTLINE(bugprone-signed-bitwise)
   ASSERT_ZX_EQ(zx::thread::self()->duplicate(ZX_RIGHT_SAME_RIGHTS, &waiter_thread), ZX_OK);
 
   ZirconThreadHandle thread_handle(std::move(live.thread));
@@ -318,7 +309,7 @@ TEST(ZirconThreadHandleTest, WaitForSuspensionReturnsFalseWhenThreadTerminatesMi
   terminator = std::thread([&] {
     wait_status = WaitForThreadBlockedWaitOne(waiter_thread.borrow(), wait_done);
     if (wait_status == ZX_OK) {
-      live.stop_event.signal(0, ZX_USER_SIGNAL_0);  // NOLINT(bugprone-signed-bitwise)
+      live.stop_event.signal(0, ZX_USER_SIGNAL_0);
     }
   });
   EXPECT_FALSE(thread_handle.WaitForSuspension(deadline));
