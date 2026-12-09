@@ -14,6 +14,7 @@ load(
     "tsan_default_options",
     "ubsan_default_options",
 )
+load("@fuchsia_rules_common//build_flags:variant_defs.bzl", "INSTRUMENTED_TAG_FEATURES")
 load("@rules_cc//cc:defs.bzl", "cc_library")
 
 visibility([
@@ -48,6 +49,27 @@ _DEFAULT_OPTIONS_BY_NAME = {
     "ubsan_default_options": ("ubsan", ubsan_default_options),
 }
 
+# ClusterFuzz-friendly default ASan options when both `asan` and `fuzzer`
+# toolchain tags are active (matches `_asan_fuzzer_toolchain_args` in
+# //build/config/BUILDCONFIG.gn).
+# LINT.IfChange(asan_fuzzer_default_options)
+_ASAN_FUZZER_DEFAULT_OPTIONS = [
+    "alloc_dealloc_mismatch=0",
+    "check_malloc_usable_size=0",
+    "detect_odr_violation=0",
+    "max_uar_stack_size_log=16",
+    "print_scariness=1",
+    "allocator_may_return_null=1",
+    "detect_leaks=0",
+    "detect_stack_use_after_return=1",
+    "malloc_context_size=128",
+    "print_summary=1",
+    "print_suppressions=0",
+    "strict_memcmp=0",
+    "symbolize=0",
+]
+# LINT.ThenChange(//build/config/BUILDCONFIG.gn:asan_fuzzer_default_options)
+
 # NOTE: This assumes is_kernel=false && zircon_toolchain=false in Bazel.
 # LINT.IfChange(common_copts)
 _COMMON_COPTS = [
@@ -67,23 +89,19 @@ _COMMON_COPTS = [
 # LINT.ThenChange(//build/config/sanitizers/sanitizer_default_options.gni:common_copts)
 
 # Toolchain features disabled on the generated cc_library targets, which
-# must never be instrumented. In variant builds, the C++ toolchain enables
-# the individual sanitizer features (e.g. "hwasan", "lsan", "ubsan") by
-# default, and each of them implies "clang_sanitizer". Disabling only
-# "clang_sanitizer" makes Bazel's configure_features() fail with "The C++
-# toolchain ... unconditionally implies feature 'clang_sanitizer'", so the
-# implying features must be disabled as well.
-_DISABLED_FEATURES = [
-    "-clang_sanitizer",
+# must never be instrumented. Disabling only "clang_sanitizer" makes Bazel's
+# configure_features() fail because default-enabled instrumentation features
+# imply "clang_sanitizer", so all instrumentation features must be disabled as
+# well.
+_DISABLED_INSTRUMENTATION_FEATURES = [
+    "-" + f
+    for f in INSTRUMENTED_TAG_FEATURES
+] + [
+    "-cfi",
     "-instrumented",
-    "-asan",
-    "-hwasan",
-    "-lsan",
-    "-msan",
-    "-tsan",
-    "-ubsan",
-    "-sancov",
 ]
+
+_DISABLED_FEATURES = ["-clang_sanitizer"] + _DISABLED_INSTRUMENTATION_FEATURES
 
 def _sanitizer_default_options_impl(name, visibility, deps, features = None, **kwargs):
     if name not in _DEFAULT_OPTIONS_BY_NAME:
@@ -93,17 +111,31 @@ def _sanitizer_default_options_impl(name, visibility, deps, features = None, **k
         ))
     _sanitizer, args = _DEFAULT_OPTIONS_BY_NAME[name]
     options_string = ":".join(args)
+    base_defines = [
+        "DEFINE_SANITIZER_DEFAULT_OPTIONS=1",
+        "SANITIZER_DEFAULT_OPTIONS_NAME=%s" % name,
+    ]
+    if name == "asan_default_options":
+        fuzzer_options_string = ":".join(_ASAN_FUZZER_DEFAULT_OPTIONS)
+        local_defines = base_defines + select({
+            Label("//build/config/sanitizers:is_asan_fuzzer"): [
+                'SANITIZER_DEFAULT_OPTIONS_STRING=\\"%s\\"' % fuzzer_options_string,
+            ],
+            "//conditions:default": [
+                'SANITIZER_DEFAULT_OPTIONS_STRING=\\"%s\\"' % options_string,
+            ],
+        })
+    else:
+        local_defines = base_defines + [
+            'SANITIZER_DEFAULT_OPTIONS_STRING=\\"%s\\"' % options_string,
+        ]
 
     cc_library(
         name = name,
         srcs = ["//build/config/sanitizers:sanitizer_default_options.c"],
         copts = _COMMON_COPTS,
         features = (features if features != None else []) + _DISABLED_FEATURES,
-        local_defines = [
-            "DEFINE_SANITIZER_DEFAULT_OPTIONS=1",
-            "SANITIZER_DEFAULT_OPTIONS_NAME=%s" % name,
-            'SANITIZER_DEFAULT_OPTIONS_STRING=\\"%s\\"' % options_string,
-        ],
+        local_defines = local_defines,
         deps = deps,
         visibility = visibility,
         alwayslink = True,
@@ -143,14 +175,14 @@ def _sanitizer_extra_options_impl(name, visibility, sanitizer, args, deps = [], 
     if unique_variant_tags:
         if len(unique_variant_tags) == 1:
             match_condition = Label(
-                "//build/bazel/config/variant_features/%s:true" % unique_variant_tags[0],
+                "//build/bazel/config/variant_features:%s_true" % unique_variant_tags[0],
             )
         else:
             match_name = name + "_variant_match"
             selects.config_setting_group(
                 name = match_name,
                 match_any = [
-                    str(Label("//build/bazel/config/variant_features/%s:true" % tag))
+                    str(Label("//build/bazel/config/variant_features:%s_true" % tag))
                     for tag in unique_variant_tags
                 ],
             )

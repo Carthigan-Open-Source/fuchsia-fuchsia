@@ -34,14 +34,14 @@ def _test_remove_command_line_option_values(env):
 def _test_normalize_features_list(env):
     cases = [
         (["foo"], ["foo"]),
-        (["foo", "bar"], ["foo", "bar"]),
+        (["foo", "bar"], ["bar", "foo"]),
         (["foo", "foo"], ["foo"]),
         (["-foo", "-foo"], ["-foo"]),
         (["foo", "-foo"], ["-foo"]),
         (["foo", "-foo", "foo"], ["foo"]),
         (["foo", "-foo", "foo", "-foo"], ["-foo"]),
-        (["foo", "bar", "-foo"], ["bar", "-foo"]),
-        (["-foo", "bar", "foo", "-bar"], ["foo", "-bar"]),
+        (["foo", "bar", "-foo"], ["-foo", "bar"]),
+        (["-foo", "bar", "foo", "-bar"], ["-bar", "foo"]),
         (["-foo", "bar", "-bar", "foo"], ["-bar", "foo"]),
     ]
     for input, expected in cases:

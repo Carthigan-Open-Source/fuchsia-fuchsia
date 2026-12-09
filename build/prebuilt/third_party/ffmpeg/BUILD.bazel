@@ -87,7 +87,7 @@ alias(
 alias(
     name = "libffmpeg_default_x64_no_sanitizer",
     actual = select({
-        "//build/bazel/config/variant_features/thinlto:true": ":libffmpeg_default_x64_thinlto",
+        "//build/bazel/config/variant_features:thinlto_true": ":libffmpeg_default_x64_thinlto",
         "//conditions:default": ":libffmpeg_default_x64_no_thinlto",
     }),
 )
@@ -95,7 +95,7 @@ alias(
 alias(
     name = "libffmpeg_default_x64_no_thinlto",
     actual = select({
-        "//build/bazel/config/variant_features/lto:true": ":libffmpeg_default_x64_lto",
+        "//build/bazel/config/variant_features:lto_true": ":libffmpeg_default_x64_lto",
         "//conditions:default": ":libffmpeg_default_x64_base",
     }),
 )
@@ -115,7 +115,7 @@ alias(
 alias(
     name = "libffmpeg_default_arm64_no_sanitizer",
     actual = select({
-        "//build/bazel/config/variant_features/thinlto:true": ":libffmpeg_default_arm64_thinlto",
+        "//build/bazel/config/variant_features:thinlto_true": ":libffmpeg_default_arm64_thinlto",
         "//conditions:default": ":libffmpeg_default_arm64_no_thinlto",
     }),
 )
@@ -123,7 +123,7 @@ alias(
 alias(
     name = "libffmpeg_default_arm64_no_thinlto",
     actual = select({
-        "//build/bazel/config/variant_features/lto:true": ":libffmpeg_default_arm64_lto",
+        "//build/bazel/config/variant_features:lto_true": ":libffmpeg_default_arm64_lto",
         "//conditions:default": ":libffmpeg_default_arm64_base",
     }),
 )

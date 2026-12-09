@@ -235,10 +235,10 @@ Bazel `select()` expressions on `build_flags()` attributes:
 
 6.  **GN Toolchain Variant Features (`toolchain_variant.tags`,
     `toolchain_variant.configs`, and `toolchain_variant.instrumented`)**:
-    - Exposed via `//build/bazel/config/variant_features/<feature>:{true,false}`
+    - Exposed via `//build/bazel/config/variant_features:<feature>_{true,false}`
       (where `toolchain_variant.instrumented` corresponds to the
       `"instrumented"` feature:
-      `//build/bazel/config/variant_features/instrumented:true`).
+      `//build/bazel/config/variant_features:instrumented_true`).
     - Composite `is_profile` and `is_coverage` conditions are exposed in
       `//build/bazel/config/select/{is_profile,is_coverage}:{true,false}`. For
       other composite conditions (e.g. `toolchain_variant.instrumented ||
@@ -247,7 +247,7 @@ Bazel `select()` expressions on `build_flags()` attributes:
     - If a required GN variant tag or config is not yet exposed under
       `//build/bazel/config/variant_features/`, follow the checklist in
       `//build/bazel/config/variant_features/README.md` (`bazel_args.gni`,
-      `feature_flag.bzl`, `//build/bazel/config/variant_features/`, and
+      `variant_defs.bzl`, `//build/bazel/config/variant_features/`, and
       `sanitizer.bzl` / `toolchain_utils.bzl`).
 
 ---

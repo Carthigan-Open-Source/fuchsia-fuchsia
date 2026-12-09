@@ -1023,7 +1023,7 @@ rustc_library("list_concatenation") {
 
 In addition to `@platforms//...` and `//build/bazel/platforms:...` conditions,
 `select()` supports the build variant predicates in
-`//build/bazel/config/variant_features/<feature>:{true,false,<feature>}` and
+`//build/bazel/config/variant_features:<feature>_{true,false}` and
 `//build/bazel/config/select/is_{coverage,profile,sanitizer}:{true,false}`,
 converting them into `toolchain_variant.tags` and `toolchain_variant.configs`
 checks matching `//build/bazel/config/bazel_args.gni`.

@@ -18,39 +18,8 @@ _coverage_c_family_flags = [
   "-fcoverage-mapping",
 ]
 
-# File extensions of the supported filetypes should match:
-# https://gn.googlesource.com/gn/+/dfcbc6fed0a8352696f92d67ccad54048ad182b3/src/gn/source_file.cc#24
-_c_family_patterns = [
-  "*.c",
-  "*.cc",
-  "*.cpp",
-  "*.cxx",
-  "*.c++",
-  "*.h",
-  "*.hh",
-  "*.hpp",
-  "*.hxx",
-  "*.inc",
-  "*.ipp",
-  "*.inl",
-  "*.def",
-]
-_rust_patterns = [ "*.rs" ]
-
-# In CI, profile_source_files is the default ["//*"] (all checked-in sources).
-# In CQ, it is passed via profile_source_files GN arg by infra.
-_has_c_files =
-    filter_include(profile_source_files, _c_family_patterns) != [] ||
-    profile_source_files == [ "//*" ] || profile_source_files_list_files != []
-
-_has_rust_files = filter_include(profile_source_files, _rust_patterns) != [] ||
-                  profile_source_files == [ "//*" ]
-
-_is_selective_coverage =
-    profile_source_files != [] && profile_source_files != [ "//*" ]
-
 _profile_source_files_lines = []
-if (_is_selective_coverage) {
+if (is_selective_coverage) {
   # Clang's ProfileList::getDefault (clang/lib/Basic/ProfileList.cpp) only
   # defaults to excluding unmatched files when the legacy `src:` or `fun:`
   # section names are used. Because //build/config/profile/ standardizes on
@@ -117,7 +86,7 @@ profile_source_files_list_files += [ _profile_source_files_file ]
 _coverage_inputs = profile_source_files_list_files
 _coverage_cflags = []
 foreach(file, profile_source_files_list_files) {
-  if (_is_selective_coverage) {
+  if (is_selective_coverage) {
     # Under selective coverage, pass -fprofile-list via cflags rather than
     # c_family_flags so that asmflags and ldflags do not depend on the per-CL
     # profile-source-files.list (cxx_remote_wrapper.py strips it from unmatched
@@ -175,7 +144,7 @@ variant("coverage") {
 
   # Only instrument C/C++ when C-family files are targeted.
   # On Rust only CLs (*.rs), this is skipped.
-  if (_has_c_files) {
+  if (profile_has_c_files) {
     deps = [ ":runtime-deps" ]
 
     c_family_flags = _coverage_c_family_flags
@@ -211,7 +180,7 @@ variant("coverage") {
 
   # Only instrument Rust when Rust files are targeted.
   # On C++ only CLs (*.c, *.cc, *.cpp, *.h), this is skipped.
-  if (_has_rust_files) {
+  if (profile_has_rust_files) {
     # TODO(https://fxbug.dev/414673148): In the current experiment, Rust coverage
     # is enabled alongside C/C++ in the unified coverage variant. The long-term
     # plan is to remove the coverage-rust variant and fold its implementation
@@ -220,7 +189,10 @@ variant("coverage") {
   }
 }
 
-# LINT.ThenChange(//build/bazel_sdk/bazel_rules_fuchsia/common/toolchains/clang/toolchain_utils.bzl:coverage)
+# LINT.ThenChange(
+#   BUILD.bazel:coverage,
+#   //build/bazel_sdk/bazel_rules_fuchsia/common/toolchains/clang/toolchain_utils.bzl:coverage,
+# )
 
 # This can be appended with:
 # ```
@@ -228,6 +200,7 @@ variant("coverage") {
 # ```
 # in any particular target where the coverage information is never
 # worth collecting, such as certain kinds of generated code.
+# LINT.IfChange(no_coverage)
 config("no-coverage") {
   if (toolchain_variant.tags + [ "coverage" ] - [ "coverage" ] !=
       toolchain_variant.tags) {
@@ -239,8 +212,11 @@ config("no-coverage") {
   }
 }
 
+# LINT.ThenChange(BUILD.bazel:no_coverage)
+
 # This variant is similar to `coverage` but only instruments sources that are
 # interesting for measuring CTS coverage.
+# LINT.IfChange(coverage_cts)
 variant("coverage-cts") {
   configs = [ ":variant-libprefix" ]
   deps = [ ":runtime-deps" ]
@@ -279,6 +255,8 @@ variant("coverage-cts") {
   }
 }
 
+# LINT.ThenChange(BUILD.bazel:coverage_cts)
+
 # Only enable either "coverage-rust" or clang coverage (variant("profile") or
 # variant("coverage")), not both.
 #
@@ -309,7 +287,7 @@ variant("coverage-rust") {
 }
 
 # LINT.ThenChange(
-#   //build/bazel/templates/template.bazelrc:rust_coverage,
+#   BUILD.bazel:coverage_rust,
 #   //build/bazel_sdk/bazel_rules_fuchsia/common/toolchains/clang/toolchain_utils.bzl:coverage_rust,
 # )
 
@@ -340,8 +318,9 @@ variant("profile") {
 }
 
 # LINT.ThenChange(
-#   //build/bazel_sdk/bazel_rules_fuchsia/common/toolchains/clang/toolchain_utils.bzl:profile,
+#   BUILD.bazel:profile,
 #   //build/config/clang/generate_config_json.py,
+#   //build/bazel_sdk/bazel_rules_fuchsia/common/toolchains/clang/toolchain_utils.bzl:profile,
 # )
 
 # LINT.IfChange(rust_profile)
@@ -357,11 +336,12 @@ variant("profile-rust") {
 }
 
 # LINT.ThenChange(
-#   //build/bazel/templates/template.bazelrc:rust_profile,
+#   BUILD.bazel:profile_rust,
 #   //build/bazel_sdk/bazel_rules_fuchsia/common/toolchains/clang/toolchain_utils.bzl:profile_rust,
 # )
 
 # Enable PGO-optimized build that uses a profile.
+# LINT.IfChange(profile_use)
 variant("profile-use") {
   configs = [ ":variant-libprefix" ]
   if (pgo_profile_path != "") {
@@ -374,7 +354,13 @@ variant("profile-use") {
   }
 }
 
+# LINT.ThenChange(
+#   BUILD.bazel:profile_use,
+#   //build/bazel_sdk/bazel_rules_fuchsia/common/toolchains/clang/toolchain_utils.bzl:profile_use,
+# )
+
 # Enable PGO-optimized build that uses a profile collected for Rust.
+# LINT.IfChange(profile_use_rust)
 variant("profile-use-rust") {
   configs = [ ":variant-libprefix" ]
   if (pgo_profile_path != "") {
@@ -383,7 +369,11 @@ variant("profile-use-rust") {
   }
 }
 
+# LINT.ThenChange(BUILD.bazel:profile_use_rust)
+
+# LINT.IfChange(heapdump)
 variant("heapdump") {
   configs = [ ":variant-libprefix" ]
   executable_deps = [ "//src/memory/heapdump/instrumentation:autobind" ]
 }
+# LINT.ThenChange(BUILD.bazel:heapdump)

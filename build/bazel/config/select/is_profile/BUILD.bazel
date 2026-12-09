@@ -9,8 +9,8 @@ package(default_applicable_licenses = ["//:license"])
 selects.config_setting_group(
     name = "true",
     match_any = [
-        "//build/bazel/config/variant_features/profile:true",
-        "//build/bazel/config/variant_features/profile-rust:true",
+        "//build/bazel/config/variant_features:profile_true",
+        "//build/bazel/config/variant_features:profile-rust_true",
     ],
     visibility = ["//:__subpackages__"],
 )
@@ -18,8 +18,8 @@ selects.config_setting_group(
 selects.config_setting_group(
     name = "false",
     match_all = [
-        "//build/bazel/config/variant_features/profile:false",
-        "//build/bazel/config/variant_features/profile-rust:false",
+        "//build/bazel/config/variant_features:profile_false",
+        "//build/bazel/config/variant_features:profile-rust_false",
     ],
     visibility = ["//:__subpackages__"],
 )

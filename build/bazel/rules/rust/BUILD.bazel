@@ -9,8 +9,8 @@ package(default_applicable_licenses = ["//:license"])
 
 # Shared fast-path executable link_deps target combining toolchain default
 # executable link dependencies with //build/config/fuchsia:maybe_scudo_default_options
-# and //build/config/sanitizers:maybe_sanitizer_default_options so fast-path
-# binaries and unit tests share one target instead of generating per-target
+# and //build/config:default_variant_executable_deps so fast-path binaries and
+# unit tests share one target instead of generating per-target
 # `.final_build_flags` helpers.
 final_rust_build_flags(
     name = "default_rust_executable_link_deps",

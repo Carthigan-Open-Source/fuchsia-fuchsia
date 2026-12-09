@@ -561,25 +561,26 @@ selects.config_setting_group(
     name = "is_uninstrumented_host_toolchain",
     match_all = [
         ":is_linux_host_flavor",
-        "//build/bazel/config/variant_features/instrumented:false",
-        "//build/bazel/config/variant_features/fuzzer:false",
-        "//build/bazel/config/variant_features/lto:false",
-        "//build/bazel/config/variant_features/cfi:false",
+        "//build/bazel/config/variant_features:instrumented_false",
+        "//build/bazel/config/variant_features:fuzzer_false",
+        "//build/bazel/config/variant_features:lto_false",
+        "//build/bazel/config/variant_features:cfi_false",
     ],
 )
 
 selects.config_setting_group(
     name = "standalone_lsan",
     match_all = [
-        "//build/bazel/config/variant_features/lsan:true",
-        "//build/bazel/config/variant_features/hwasan:false",
+        "//build/bazel/config/variant_features:lsan_true",
+        "//build/bazel/config/variant_features:asan_false",
+        "//build/bazel/config/variant_features:hwasan_false",
     ],
 )
 
 selects.config_setting_group(
     name = "sanitizer_overrides_frame_pointers",
     match_any = [
-        "//build/bazel/config/variant_features/asan:true",
+        "//build/bazel/config/variant_features:asan_true",
         ":standalone_lsan",
     ],
 )
@@ -767,8 +768,8 @@ build_flags(
 selects.config_setting_group(
     name = "toolchain_is_instrumented_or_lto",
     match_any = [
-        "//build/bazel/config/variant_features/instrumented:true",
-        "//build/bazel/config/variant_features/lto:true",
+        "//build/bazel/config/variant_features:instrumented_true",
+        "//build/bazel/config/variant_features:lto_true",
     ],
 )
 
@@ -1175,3 +1176,128 @@ compiler_build_flags(
     visibility = ["//visibility:public"],
 )
 # LINT.ThenChange(BUILD.gn:werror)
+
+selects.config_setting_group(
+    name = "ubsan_without_asan",
+    match_all = [
+        "//build/bazel/config/variant_features:ubsan_true",
+        "//build/bazel/config/variant_features:asan_false",
+        "//build/bazel/config/variant_features:hwasan_false",
+    ],
+)
+
+selects.config_setting_group(
+    name = "asan_fuzzer",
+    match_all = [
+        "//build/bazel/config/variant_features:asan_true",
+        "//build/bazel/config/variant_features:fuzzer_true",
+    ],
+)
+
+selects.config_setting_group(
+    name = "lto_full",
+    match_all = [
+        "//build/bazel/config/variant_features:lto_true",
+        "//build/bazel/config/variant_features:thinlto_false",
+    ],
+)
+
+selects.config_setting_group(
+    name = "standalone_coverage_rust",
+    match_all = [
+        "//build/bazel/config/variant_features:coverage-rust_true",
+        "//build/bazel/config/variant_features:coverage_false",
+    ],
+)
+
+# LINT.IfChange(default_variant_build_flags)
+build_flags(
+    name = "default_variant_build_flags",
+    subflags = select({
+        "//build/bazel/config/variant_features:asan_true": ["//build/config/sanitizers:asan"],
+        "//conditions:default": [],
+    }) + select({
+        "//build/bazel/config/variant_features:hwasan_true": ["//build/config/sanitizers:hwasan"],
+        "//conditions:default": [],
+    }) + select({
+        "//build/bazel/config/variant_features:ubsan_true": ["//build/config/sanitizers:ubsan"],
+        "//conditions:default": [],
+    }) + select({
+        ":standalone_lsan": ["//build/config/sanitizers:lsan"],
+        "//conditions:default": [],
+    }) + select({
+        "//build/bazel/config/variant_features:tsan_true": ["//build/config/sanitizers:tsan"],
+        "//conditions:default": [],
+    }) + select({
+        "//build/bazel/config/variant_features:sancov_true": ["//build/config/sanitizers:sancov"],
+        "//conditions:default": [],
+    }) + select({
+        "//build/bazel/config/variant_features:cfi_true": ["//build/config/sanitizers:cfi"],
+        "//conditions:default": [],
+    }) + select({
+        "//build/bazel/config/variant_features:fuzzer_true": ["//build/config/fuzzer:fuzzer"],
+        "//conditions:default": [],
+    }) + select({
+        ":asan_fuzzer": ["//build/config/sanitizers:rust-asan"],
+        "//conditions:default": [],
+    }) + select({
+        ":lto_full": ["//build/config/lto:lto"],
+        "//conditions:default": [],
+    }) + select({
+        "//build/bazel/config/variant_features:thinlto_true": ["//build/config/lto:thinlto"],
+        "//conditions:default": [],
+    }) + select({
+        "//build/bazel/config/variant_features:coverage_true": ["//build/config/profile:coverage"],
+        "//conditions:default": [],
+    }) + select({
+        ":standalone_coverage_rust": ["//build/config/profile:coverage-rust"],
+        "//conditions:default": [],
+    }) + select({
+        "//build/bazel/config/variant_features:coverage-cts_true": ["//build/config/profile:coverage-cts"],
+        "//conditions:default": [],
+    }) + select({
+        "//build/bazel/config/variant_features:profile_true": ["//build/config/profile:profile"],
+        "//conditions:default": [],
+    }) + select({
+        "//build/bazel/config/variant_features:profile-rust_true": ["//build/config/profile:profile-rust"],
+        "//conditions:default": [],
+    }) + select({
+        "//build/bazel/config/variant_features:profile-use_true": ["//build/config/profile:profile-use"],
+        "//conditions:default": [],
+    }) + select({
+        "//build/bazel/config/variant_features:profile-use-rust_true": ["//build/config/profile:profile-use-rust"],
+        "//conditions:default": [],
+    }) + select({
+        "//build/bazel/config/variant_features:heapdump_true": ["//build/config/profile:heapdump"],
+        "//conditions:default": [],
+    }),
+    visibility = [
+        "//:__subpackages__",
+        "@fuchsia_build_info//:__subpackages__",
+    ],
+)
+# LINT.ThenChange(//build/bazel/scripts/bazel_build_flags.py:default_variant_build_flags)
+
+build_flags(
+    name = "default_variant_executable_deps",
+    subflags = select({
+        "//build/bazel/config/variant_features:asan_true": ["//build/config/sanitizers:asan_executable_deps"],
+        "//conditions:default": [],
+    }) + select({
+        "//build/bazel/config/variant_features:hwasan_true": ["//build/config/sanitizers:hwasan_executable_deps"],
+        "//conditions:default": [],
+    }) + select({
+        ":ubsan_without_asan": ["//build/config/sanitizers:ubsan_executable_deps"],
+        "//conditions:default": [],
+    }) + select({
+        ":standalone_lsan": ["//build/config/sanitizers:lsan_executable_deps"],
+        "//conditions:default": [],
+    }) + select({
+        "//build/bazel/config/variant_features:tsan_true": ["//build/config/sanitizers:tsan_executable_deps"],
+        "//conditions:default": [],
+    }) + select({
+        "//build/bazel/config/variant_features:heapdump_true": ["//build/config/profile:heapdump_executable_deps"],
+        "//conditions:default": [],
+    }),
+    visibility = ["//:__subpackages__"],
+)

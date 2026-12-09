@@ -505,16 +505,6 @@ def _generate_sysroot_build_rules(
             variant, _, _ = dist_lib_subpath.rpartition("/")
             variant_config = _FUCHSIA_CLANG_VARIANT_MAP.get(variant)
             if not variant_config:
-                # Temporarily skip the remaining sysroot variants added in
-                # //sdk/lib/c/sysroot_entries.gni whose @fuchsia_clang
-                # config_setting targets are wired in a follow-up commit; this
-                # special case will be removed by that commit.
-                if variant in (
-                    "coverage-cts",
-                    "profile-use",
-                    "profile-use-rust",
-                ):
-                    continue
                 runtime.fail(
                     "Unmapped sysroot variant '%s' for %s; add it to _FUCHSIA_CLANG_VARIANT_MAP" % (
                         variant,
@@ -1009,11 +999,14 @@ _FUCHSIA_CLANG_VARIANT_MAP = {
     "ubsan-sancov": "@fuchsia_clang//:ubsan-sancov_variant",
     "coverage": "@fuchsia_clang//:coverage_variant",
     "coverage-rust": "@fuchsia_clang//:coverage-rust_variant",
+    "coverage-cts": "@fuchsia_clang//:coverage-cts_variant",
     "profile": "@fuchsia_clang//:profile_variant",
     "profile-rust": "@fuchsia_clang//:profile-rust_variant",
+    "profile-use": "@fuchsia_clang//:profile-use_variant",
+    "profile-use-rust": "@fuchsia_clang//:profile-use-rust_variant",
     "heapdump": "@fuchsia_clang//:heapdump_variant",
 }
-# LINT.ThenChange(//build/bazel_sdk/bazel_rules_fuchsia/common/toolchains/clang/sanitizer.bzl:variant_config_settings)
+# LINT.ThenChange(//build/bazel_sdk/fuchsia_rules_common/build_flags/variant_defs.bzl:sysroot_variants)
 
 def _get_variant_suffix(variant):
     return variant if variant else "novariant"

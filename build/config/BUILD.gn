@@ -696,7 +696,6 @@ config("optimize_profile") {
 
 # LINT.ThenChange(
 #   BUILD.bazel:optimize_profile,
-#   //build/bazel/templates/template.bazelrc:rust_profile,
 #   //build/bazel_sdk/bazel_rules_fuchsia/common/toolchains/clang/toolchain_utils.bzl:profile,
 # )
 
@@ -704,8 +703,8 @@ config("optimize_profile") {
 
 # Matches -O1 (plus use_default_build_flags-gated -fcoverage-prefix-map) in
 # toolchain_utils.bzl:coverage and -Copt-level=1 in
-# template.bazelrc:rust_coverage (which relies on //build/config:relative_paths
-# for ../../ remapping).
+# //build/config:optimize_coverage (which relies on
+# //build/config:relative_paths for ../../ Rust remapping).
 config("optimize_coverage") {
   cflags = [ "-O1" ]
   ldflags = cflags
@@ -714,7 +713,6 @@ config("optimize_coverage") {
 
 # LINT.ThenChange(
 #   BUILD.bazel:optimize_coverage,
-#   //build/bazel/templates/template.bazelrc:rust_coverage,
 #   //build/bazel_sdk/bazel_rules_fuchsia/common/toolchains/clang/toolchain_utils.bzl:coverage,
 # )
 

@@ -136,6 +136,70 @@ build_flags(
         ]
         self.assertEqual(build_flags_map.missing_configs, expected_missing)
 
+    def test_default_variant_build_flags_appended_when_present(self) -> None:
+        fuchsia_json = {
+            "cxx_common": ["//build/config:compiler"],
+            "rust_common": ["//build/config:rust_compiler"],
+        }
+        host_json = {
+            "cxx_common": ["//build/config:compiler"],
+            "rust_common": ["//build/config:rust_compiler"],
+        }
+        with (self.default_configs_dir / "fuchsia.json").open("w") as f:
+            json.dump(fuchsia_json, f)
+        with (self.default_configs_dir / "host.json").open("w") as f:
+            json.dump(host_json, f)
+
+        build_config_dir = self.fuchsia_dir / "build" / "config"
+        build_config_dir.mkdir(parents=True)
+
+        build_bazel_content = """
+compiler_build_flags(
+    name = "compiler",
+)
+
+build_flags(
+    name = "rust_compiler",
+)
+
+build_flags(
+    name = "default_variant_build_flags",
+)
+"""
+        (build_config_dir / "BUILD.bazel").write_text(build_bazel_content)
+
+        build_flags_map = DefaultBuildFlagsMap.new_from_gn_config(
+            self.build_dir, self.fuchsia_dir
+        )
+
+        expected_cxx = (
+            "//build/config:compiler",
+            "//build/config:default_variant_build_flags",
+        )
+        expected_rust = (
+            "//build/config:rust_compiler",
+            "//build/config:default_variant_build_flags",
+        )
+
+        self.assertSequenceEqual(
+            build_flags_map["fuchsia"].cxx_common_build_flags, expected_cxx
+        )
+        self.assertSequenceEqual(
+            build_flags_map["fuchsia"].rust_common_build_flags, expected_rust
+        )
+        self.assertSequenceEqual(
+            build_flags_map["host"].cxx_common_build_flags, expected_cxx
+        )
+        self.assertSequenceEqual(
+            build_flags_map["host"].rust_common_build_flags, expected_rust
+        )
+        for target_name in ("fuchsia", "host"):
+            self.assertSequenceEqual(
+                build_flags_map[target_name].rust_proc_macro_build_flags,
+                (),
+            )
+        self.assertSequenceEqual(build_flags_map.missing_configs, ())
+
     def test_syntax_error_in_build_bazel_raises(self) -> None:
         fuchsia_json = {
             "cxx_common": ["//build/config:compiler"],
@@ -282,10 +346,10 @@ build_flags_toolchain_instance(
     cxx_common_build_flags = [
         "@@//build/config:compiler",
     ] + select({
-        "@@//build/bazel/config/variant_features/ubsan:true": [],
+        "@@//build/bazel/config/variant_features:ubsan_true": [],
         "//conditions:default": ["@@//build/config:no_rtti"],
     }) + select({
-        "@@//build/bazel/config/variant_features/fuzzer:true": [],
+        "@@//build/bazel/config/variant_features:fuzzer_true": [],
         "//conditions:default": ["@@//build/config:icf"],
     }) + [
         "@@//build/config:werror",
@@ -295,7 +359,7 @@ build_flags_toolchain_instance(
         self.assertIn(
             """\
     rust_common_build_flags = select({
-        "@@//build/bazel/config/variant_features/ubsan:true": [],
+        "@@//build/bazel/config/variant_features:ubsan_true": [],
         "//conditions:default": ["@@//build/config:no_rtti"],
     }),""",
             generated_content,

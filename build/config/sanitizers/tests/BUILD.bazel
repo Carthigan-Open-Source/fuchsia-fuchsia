@@ -14,6 +14,7 @@ load(
 load("//build/config/sanitizers:sanitizer_extra_options.bzl", "sanitizer_extra_options")
 load(
     ":sanitizer_default_options_test.bzl",
+    "asan_fuzzer_variant_compile_test",
     "asan_variant_compile_test",
     "asan_variant_link_test",
     "hwasan_variant_compile_test",
@@ -32,6 +33,7 @@ package(default_applicable_licenses = ["//:license"])
 test_suite(
     name = "analysis_tests",
     tests = [
+        ":asan_default_options_in_asan_fuzzer_variant_test",
         ":asan_default_options_in_asan_variant_test",
         ":dependent_library_in_asan_variant_test",
         ":dependent_library_in_hwasan_variant_test",
@@ -93,6 +95,16 @@ hwasan_variant_compile_test(
 
 asan_variant_compile_test(
     name = "asan_default_options_in_asan_variant_test",
+    target_under_test = "//build/config/sanitizers:asan_default_options",
+    unexpected_flags = _ASAN_VARIANT_COMPILE_FLAGS,
+)
+
+asan_fuzzer_variant_compile_test(
+    name = "asan_default_options_in_asan_fuzzer_variant_test",
+    expected_flag_substrings = [
+        "detect_leaks=0",
+        "malloc_context_size=128",
+    ],
     target_under_test = "//build/config/sanitizers:asan_default_options",
     unexpected_flags = _ASAN_VARIANT_COMPILE_FLAGS,
 )
@@ -266,7 +278,7 @@ fx_cc_binary(
 )
 
 # Verify plain C++ and Rust executables automatically link the active
-# sanitizer's default options via maybe_sanitizer_default_options.
+# sanitizer's default options via default_variant_executable_deps.
 fx_cc_binary(
     name = "plain_cc_binary",
     srcs = ["target_for_elf_inspection.cc"],

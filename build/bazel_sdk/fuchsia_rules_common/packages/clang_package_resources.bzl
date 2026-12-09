@@ -13,409 +13,93 @@ The struct provides various values that can be used to define targets
 using the SDK's `fuchsia_package_resource_group()` rule, or using a
 similar custom in-tree rule for the "fuchsia_platform" platform.
 
-See documentation comments in the function at the end of this file for
+See documentation comments in get_clang_package_resources() below for
 details and an example.
 """
 
-# The following dictionary is used to describe the libc++ shared libraries
-# that must be added to Fuchsia package that contain binaries linked against
-# libc++. There is a similar one for sanitizer runtimes below.
-#
-# They both share the same schema where keys are cpu names, following fuchsia
-# conventions. Values are dictionaries that map the label of a Bazel
-# config_setting() to a list of label expressions to runtime files provided by
-# the Clang repository.
-#
-# The label expressions use the following template parameters:
-#
-#  - {clang_repo}: The Clang repository prefix (e.g. "@fuchsia_clang//")
-#
-#  - {clang_lib_dir}: The Clang internal library directory (e.g.
-#    lib/clang/<version>/lib) relative to the clang installation directory.
-#
-# Only the runtimes listed by the `dist` entries of Clang's runtime.json are
-# installed, like in GN. In particular, the `asan+noexcept` and
-# `hwasan+noexcept` multilibs are only link-time search directories: the
-# dynamic loader resolves `libc++.so.2` and friends from `lib/<variant>/`, so
-# copies of them installed elsewhere would never be loaded (and they are not
-# stripped in the Clang prebuilt).
-#
-# IMPORTANT: The keys in these maps depend on the config_setting() targets
-# defined through the define_clang_sanitizer_config_settings() function!
-#
-# LINT.IfChange(variant_config_settings)
-_LIBCXX_SRCS_MAP = {
-    "arm64": {
-        "{clang_repo}:arm64_novariant": [
-            "{clang_repo}:lib/aarch64-unknown-fuchsia/libc++.so.2",
-            "{clang_repo}:lib/aarch64-unknown-fuchsia/libc++abi.so.1",
-            "{clang_repo}:lib/aarch64-unknown-fuchsia/libunwind.so.1",
-        ],
-        "{clang_repo}:arm64_ubsan_variant": [
-            "{clang_repo}:lib/aarch64-unknown-fuchsia/libc++.so.2",
-            "{clang_repo}:lib/aarch64-unknown-fuchsia/libc++abi.so.1",
-            "{clang_repo}:lib/aarch64-unknown-fuchsia/libunwind.so.1",
-        ],
-        "{clang_repo}:arm64_ubsan-sancov_variant": [
-            "{clang_repo}:lib/aarch64-unknown-fuchsia/libc++.so.2",
-            "{clang_repo}:lib/aarch64-unknown-fuchsia/libc++abi.so.1",
-            "{clang_repo}:lib/aarch64-unknown-fuchsia/libunwind.so.1",
-        ],
-        "{clang_repo}:arm64_coverage_variant": [
-            "{clang_repo}:lib/aarch64-unknown-fuchsia/libc++.so.2",
-            "{clang_repo}:lib/aarch64-unknown-fuchsia/libc++abi.so.1",
-            "{clang_repo}:lib/aarch64-unknown-fuchsia/libunwind.so.1",
-        ],
-        "{clang_repo}:arm64_coverage-rust_variant": [
-            "{clang_repo}:lib/aarch64-unknown-fuchsia/libc++.so.2",
-            "{clang_repo}:lib/aarch64-unknown-fuchsia/libc++abi.so.1",
-            "{clang_repo}:lib/aarch64-unknown-fuchsia/libunwind.so.1",
-        ],
-        "{clang_repo}:arm64_profile_variant": [
-            "{clang_repo}:lib/aarch64-unknown-fuchsia/libc++.so.2",
-            "{clang_repo}:lib/aarch64-unknown-fuchsia/libc++abi.so.1",
-            "{clang_repo}:lib/aarch64-unknown-fuchsia/libunwind.so.1",
-        ],
-        "{clang_repo}:arm64_profile-rust_variant": [
-            "{clang_repo}:lib/aarch64-unknown-fuchsia/libc++.so.2",
-            "{clang_repo}:lib/aarch64-unknown-fuchsia/libc++abi.so.1",
-            "{clang_repo}:lib/aarch64-unknown-fuchsia/libunwind.so.1",
-        ],
-        "{clang_repo}:arm64_heapdump_variant": [
-            "{clang_repo}:lib/aarch64-unknown-fuchsia/libc++.so.2",
-            "{clang_repo}:lib/aarch64-unknown-fuchsia/libc++abi.so.1",
-            "{clang_repo}:lib/aarch64-unknown-fuchsia/libunwind.so.1",
-        ],
-        "{clang_repo}:arm64_asan_variant": [
-            "{clang_repo}:lib/aarch64-unknown-fuchsia/asan/libc++.so.2",
-            "{clang_repo}:lib/aarch64-unknown-fuchsia/asan/libc++abi.so.1",
-            "{clang_repo}:lib/aarch64-unknown-fuchsia/asan/libunwind.so.1",
-        ],
-        "{clang_repo}:arm64_asan-sancov_variant": [
-            "{clang_repo}:lib/aarch64-unknown-fuchsia/asan/libc++.so.2",
-            "{clang_repo}:lib/aarch64-unknown-fuchsia/asan/libc++abi.so.1",
-            "{clang_repo}:lib/aarch64-unknown-fuchsia/asan/libunwind.so.1",
-        ],
-        "{clang_repo}:arm64_asan-ubsan_variant": [
-            "{clang_repo}:lib/aarch64-unknown-fuchsia/asan/libc++.so.2",
-            "{clang_repo}:lib/aarch64-unknown-fuchsia/asan/libc++abi.so.1",
-            "{clang_repo}:lib/aarch64-unknown-fuchsia/asan/libunwind.so.1",
-        ],
-        "{clang_repo}:arm64_hwasan_variant": [
-            "{clang_repo}:lib/aarch64-unknown-fuchsia/hwasan/libc++.so.2",
-            "{clang_repo}:lib/aarch64-unknown-fuchsia/hwasan/libc++abi.so.1",
-            "{clang_repo}:lib/aarch64-unknown-fuchsia/hwasan/libunwind.so.1",
-        ],
-        "{clang_repo}:arm64_hwasan-ubsan_variant": [
-            "{clang_repo}:lib/aarch64-unknown-fuchsia/hwasan/libc++.so.2",
-            "{clang_repo}:lib/aarch64-unknown-fuchsia/hwasan/libc++abi.so.1",
-            "{clang_repo}:lib/aarch64-unknown-fuchsia/hwasan/libunwind.so.1",
-        ],
-        "//conditions:default": [],
-    },
-    "riscv64": {
-        "{clang_repo}:riscv64_novariant": [
-            "{clang_repo}:lib/riscv64-unknown-fuchsia/libc++.so.2",
-            "{clang_repo}:lib/riscv64-unknown-fuchsia/libc++abi.so.1",
-            "{clang_repo}:lib/riscv64-unknown-fuchsia/libunwind.so.1",
-        ],
-        "{clang_repo}:riscv64_ubsan_variant": [
-            "{clang_repo}:lib/riscv64-unknown-fuchsia/libc++.so.2",
-            "{clang_repo}:lib/riscv64-unknown-fuchsia/libc++abi.so.1",
-            "{clang_repo}:lib/riscv64-unknown-fuchsia/libunwind.so.1",
-        ],
-        "{clang_repo}:riscv64_ubsan-sancov_variant": [
-            "{clang_repo}:lib/riscv64-unknown-fuchsia/libc++.so.2",
-            "{clang_repo}:lib/riscv64-unknown-fuchsia/libc++abi.so.1",
-            "{clang_repo}:lib/riscv64-unknown-fuchsia/libunwind.so.1",
-        ],
-        "{clang_repo}:riscv64_coverage_variant": [
-            "{clang_repo}:lib/riscv64-unknown-fuchsia/libc++.so.2",
-            "{clang_repo}:lib/riscv64-unknown-fuchsia/libc++abi.so.1",
-            "{clang_repo}:lib/riscv64-unknown-fuchsia/libunwind.so.1",
-        ],
-        "{clang_repo}:riscv64_coverage-rust_variant": [
-            "{clang_repo}:lib/riscv64-unknown-fuchsia/libc++.so.2",
-            "{clang_repo}:lib/riscv64-unknown-fuchsia/libc++abi.so.1",
-            "{clang_repo}:lib/riscv64-unknown-fuchsia/libunwind.so.1",
-        ],
-        "{clang_repo}:riscv64_profile_variant": [
-            "{clang_repo}:lib/riscv64-unknown-fuchsia/libc++.so.2",
-            "{clang_repo}:lib/riscv64-unknown-fuchsia/libc++abi.so.1",
-            "{clang_repo}:lib/riscv64-unknown-fuchsia/libunwind.so.1",
-        ],
-        "{clang_repo}:riscv64_profile-rust_variant": [
-            "{clang_repo}:lib/riscv64-unknown-fuchsia/libc++.so.2",
-            "{clang_repo}:lib/riscv64-unknown-fuchsia/libc++abi.so.1",
-            "{clang_repo}:lib/riscv64-unknown-fuchsia/libunwind.so.1",
-        ],
-        "{clang_repo}:riscv64_heapdump_variant": [
-            "{clang_repo}:lib/riscv64-unknown-fuchsia/libc++.so.2",
-            "{clang_repo}:lib/riscv64-unknown-fuchsia/libc++abi.so.1",
-            "{clang_repo}:lib/riscv64-unknown-fuchsia/libunwind.so.1",
-        ],
-        "{clang_repo}:riscv64_asan_variant": [
-            "{clang_repo}:lib/riscv64-unknown-fuchsia/asan/libc++.so.2",
-            "{clang_repo}:lib/riscv64-unknown-fuchsia/asan/libc++abi.so.1",
-            "{clang_repo}:lib/riscv64-unknown-fuchsia/asan/libunwind.so.1",
-        ],
-        "{clang_repo}:riscv64_asan-sancov_variant": [
-            "{clang_repo}:lib/riscv64-unknown-fuchsia/asan/libc++.so.2",
-            "{clang_repo}:lib/riscv64-unknown-fuchsia/asan/libc++abi.so.1",
-            "{clang_repo}:lib/riscv64-unknown-fuchsia/asan/libunwind.so.1",
-        ],
-        "{clang_repo}:riscv64_asan-ubsan_variant": [
-            "{clang_repo}:lib/riscv64-unknown-fuchsia/asan/libc++.so.2",
-            "{clang_repo}:lib/riscv64-unknown-fuchsia/asan/libc++abi.so.1",
-            "{clang_repo}:lib/riscv64-unknown-fuchsia/asan/libunwind.so.1",
-        ],
-        "{clang_repo}:riscv64_hwasan_variant": [
-            "{clang_repo}:lib/riscv64-unknown-fuchsia/hwasan/libc++.so.2",
-            "{clang_repo}:lib/riscv64-unknown-fuchsia/hwasan/libc++abi.so.1",
-            "{clang_repo}:lib/riscv64-unknown-fuchsia/hwasan/libunwind.so.1",
-        ],
-        "{clang_repo}:riscv64_hwasan-ubsan_variant": [
-            "{clang_repo}:lib/riscv64-unknown-fuchsia/hwasan/libc++.so.2",
-            "{clang_repo}:lib/riscv64-unknown-fuchsia/hwasan/libc++abi.so.1",
-            "{clang_repo}:lib/riscv64-unknown-fuchsia/hwasan/libunwind.so.1",
-        ],
-        "//conditions:default": [],
-    },
-    "x64": {
-        "{clang_repo}:x64_novariant": [
-            "{clang_repo}:lib/x86_64-unknown-fuchsia/libc++.so.2",
-            "{clang_repo}:lib/x86_64-unknown-fuchsia/libc++abi.so.1",
-            "{clang_repo}:lib/x86_64-unknown-fuchsia/libunwind.so.1",
-        ],
-        "{clang_repo}:x64_ubsan_variant": [
-            "{clang_repo}:lib/x86_64-unknown-fuchsia/libc++.so.2",
-            "{clang_repo}:lib/x86_64-unknown-fuchsia/libc++abi.so.1",
-            "{clang_repo}:lib/x86_64-unknown-fuchsia/libunwind.so.1",
-        ],
-        "{clang_repo}:x64_ubsan-sancov_variant": [
-            "{clang_repo}:lib/x86_64-unknown-fuchsia/libc++.so.2",
-            "{clang_repo}:lib/x86_64-unknown-fuchsia/libc++abi.so.1",
-            "{clang_repo}:lib/x86_64-unknown-fuchsia/libunwind.so.1",
-        ],
-        "{clang_repo}:x64_coverage_variant": [
-            "{clang_repo}:lib/x86_64-unknown-fuchsia/libc++.so.2",
-            "{clang_repo}:lib/x86_64-unknown-fuchsia/libc++abi.so.1",
-            "{clang_repo}:lib/x86_64-unknown-fuchsia/libunwind.so.1",
-        ],
-        "{clang_repo}:x64_coverage-rust_variant": [
-            "{clang_repo}:lib/x86_64-unknown-fuchsia/libc++.so.2",
-            "{clang_repo}:lib/x86_64-unknown-fuchsia/libc++abi.so.1",
-            "{clang_repo}:lib/x86_64-unknown-fuchsia/libunwind.so.1",
-        ],
-        "{clang_repo}:x64_profile_variant": [
-            "{clang_repo}:lib/x86_64-unknown-fuchsia/libc++.so.2",
-            "{clang_repo}:lib/x86_64-unknown-fuchsia/libc++abi.so.1",
-            "{clang_repo}:lib/x86_64-unknown-fuchsia/libunwind.so.1",
-        ],
-        "{clang_repo}:x64_profile-rust_variant": [
-            "{clang_repo}:lib/x86_64-unknown-fuchsia/libc++.so.2",
-            "{clang_repo}:lib/x86_64-unknown-fuchsia/libc++abi.so.1",
-            "{clang_repo}:lib/x86_64-unknown-fuchsia/libunwind.so.1",
-        ],
-        "{clang_repo}:x64_heapdump_variant": [
-            "{clang_repo}:lib/x86_64-unknown-fuchsia/libc++.so.2",
-            "{clang_repo}:lib/x86_64-unknown-fuchsia/libc++abi.so.1",
-            "{clang_repo}:lib/x86_64-unknown-fuchsia/libunwind.so.1",
-        ],
-        "{clang_repo}:x64_asan_variant": [
-            "{clang_repo}:lib/x86_64-unknown-fuchsia/asan/libc++.so.2",
-            "{clang_repo}:lib/x86_64-unknown-fuchsia/asan/libc++abi.so.1",
-            "{clang_repo}:lib/x86_64-unknown-fuchsia/asan/libunwind.so.1",
-        ],
-        "{clang_repo}:x64_asan-sancov_variant": [
-            "{clang_repo}:lib/x86_64-unknown-fuchsia/asan/libc++.so.2",
-            "{clang_repo}:lib/x86_64-unknown-fuchsia/asan/libc++abi.so.1",
-            "{clang_repo}:lib/x86_64-unknown-fuchsia/asan/libunwind.so.1",
-        ],
-        "{clang_repo}:x64_asan-ubsan_variant": [
-            "{clang_repo}:lib/x86_64-unknown-fuchsia/asan/libc++.so.2",
-            "{clang_repo}:lib/x86_64-unknown-fuchsia/asan/libc++abi.so.1",
-            "{clang_repo}:lib/x86_64-unknown-fuchsia/asan/libunwind.so.1",
-        ],
-        # NOTE: hwasan is not supported on x64
-        "//conditions:default": [],
-    },
+load("@fuchsia_rules_common//build_flags:variant_defs.bzl", "CLANG_RUNTIME_VARIANTS")
+
+_FUCHSIA_CPU_TO_TRIPLE = {
+    "arm64": "aarch64-unknown-fuchsia",
+    "riscv64": "riscv64-unknown-fuchsia",
+    "x64": "x86_64-unknown-fuchsia",
 }
 
-# The following dictionary is used to describe the installation directory
-# of libc++ shared libraries. To be used, after applying the repository prefix,
-# in a select() statement for the "dest" field of fuchsia_package_resource_group().
-_LIBCXX_DEST_SELECT_MAP = {
-    "{clang_repo}:asan_variant": "lib/asan",
-    "{clang_repo}:asan-sancov_variant": "lib/asan-sancov",
-    "{clang_repo}:asan-ubsan_variant": "lib/asan-ubsan",
-    "{clang_repo}:hwasan_variant": "lib/hwasan",
-    "{clang_repo}:hwasan-ubsan_variant": "lib/hwasan-ubsan",
-    "{clang_repo}:ubsan_variant": "lib/ubsan",
-    "{clang_repo}:ubsan-sancov_variant": "lib/ubsan-sancov",
-    "{clang_repo}:coverage_variant": "lib/coverage",
-    "{clang_repo}:coverage-rust_variant": "lib/coverage-rust",
-    "{clang_repo}:profile_variant": "lib/profile",
-    "{clang_repo}:profile-rust_variant": "lib/profile-rust",
-    "{clang_repo}:heapdump_variant": "lib/heapdump",
-    "//conditions:default": "lib",
-}
+_LIBCXX_SHARED_LIBS = (
+    "libc++.so.2",
+    "libc++abi.so.1",
+    "libunwind.so.1",
+)
 
-# The following dictionary is used to describe the "strip_prefix" argument of a
-# fuchsia_package_resource_group(). In practice, a repository prefix must be
-# applied, then the value passed to _filter_cpu_config_label_map to remove
-# entries that are not related to a supported CPU architecture.
-_LIBCXX_STRIP_PREFIX_MAP = {
-    "arm64": {
-        "{clang_repo}:arm64_novariant": "lib/aarch64-unknown-fuchsia",
-        "{clang_repo}:arm64_ubsan_variant": "lib/aarch64-unknown-fuchsia",
-        "{clang_repo}:arm64_ubsan-sancov_variant": "lib/aarch64-unknown-fuchsia",
-        "{clang_repo}:arm64_coverage_variant": "lib/aarch64-unknown-fuchsia",
-        "{clang_repo}:arm64_coverage-rust_variant": "lib/aarch64-unknown-fuchsia",
-        "{clang_repo}:arm64_profile_variant": "lib/aarch64-unknown-fuchsia",
-        "{clang_repo}:arm64_profile-rust_variant": "lib/aarch64-unknown-fuchsia",
-        "{clang_repo}:arm64_heapdump_variant": "lib/aarch64-unknown-fuchsia",
-        "{clang_repo}:arm64_asan_variant": "lib/aarch64-unknown-fuchsia/asan",
-        "{clang_repo}:arm64_asan-sancov_variant": "lib/aarch64-unknown-fuchsia/asan",
-        "{clang_repo}:arm64_asan-ubsan_variant": "lib/aarch64-unknown-fuchsia/asan",
-        "{clang_repo}:arm64_hwasan_variant": "lib/aarch64-unknown-fuchsia/hwasan",
-        "{clang_repo}:arm64_hwasan-ubsan_variant": "lib/aarch64-unknown-fuchsia/hwasan",
-        "//conditions:default": "",
-    },
-    "riscv64": {
-        "{clang_repo}:riscv64_novariant": "lib/riscv64-unknown-fuchsia",
-        "{clang_repo}:riscv64_ubsan_variant": "lib/riscv64-unknown-fuchsia",
-        "{clang_repo}:riscv64_ubsan-sancov_variant": "lib/riscv64-unknown-fuchsia",
-        "{clang_repo}:riscv64_coverage_variant": "lib/riscv64-unknown-fuchsia",
-        "{clang_repo}:riscv64_coverage-rust_variant": "lib/riscv64-unknown-fuchsia",
-        "{clang_repo}:riscv64_profile_variant": "lib/riscv64-unknown-fuchsia",
-        "{clang_repo}:riscv64_profile-rust_variant": "lib/riscv64-unknown-fuchsia",
-        "{clang_repo}:riscv64_heapdump_variant": "lib/riscv64-unknown-fuchsia",
-        "{clang_repo}:riscv64_asan_variant": "lib/riscv64-unknown-fuchsia/asan",
-        "{clang_repo}:riscv64_asan-sancov_variant": "lib/riscv64-unknown-fuchsia/asan",
-        "{clang_repo}:riscv64_asan-ubsan_variant": "lib/riscv64-unknown-fuchsia/asan",
-        "{clang_repo}:riscv64_hwasan_variant": "lib/riscv64-unknown-fuchsia/hwasan",
-        "{clang_repo}:riscv64_hwasan-ubsan_variant": "lib/riscv64-unknown-fuchsia/hwasan",
-        "//conditions:default": "",
-    },
-    "x64": {
-        "{clang_repo}:x64_novariant": "lib/x86_64-unknown-fuchsia",
-        "{clang_repo}:x64_ubsan_variant": "lib/x86_64-unknown-fuchsia",
-        "{clang_repo}:x64_ubsan-sancov_variant": "lib/x86_64-unknown-fuchsia",
-        "{clang_repo}:x64_coverage_variant": "lib/x86_64-unknown-fuchsia",
-        "{clang_repo}:x64_coverage-rust_variant": "lib/x86_64-unknown-fuchsia",
-        "{clang_repo}:x64_profile_variant": "lib/x86_64-unknown-fuchsia",
-        "{clang_repo}:x64_profile-rust_variant": "lib/x86_64-unknown-fuchsia",
-        "{clang_repo}:x64_heapdump_variant": "lib/x86_64-unknown-fuchsia",
-        "{clang_repo}:x64_asan_variant": "lib/x86_64-unknown-fuchsia/asan",
-        "{clang_repo}:x64_asan-sancov_variant": "lib/x86_64-unknown-fuchsia/asan",
-        "{clang_repo}:x64_asan-ubsan_variant": "lib/x86_64-unknown-fuchsia/asan",
-        # NOTE: hwasan is not supported on x64.
-        "//conditions:default": "",
-    },
-}
+def _build_libcxx_srcs_map():
+    # Only the runtimes listed by the `dist` entries of Clang's runtime.json are
+    # installed, like in GN. In particular, the `asan+noexcept` and
+    # `hwasan+noexcept` multilibs are only link-time search directories: the
+    # dynamic loader resolves `libc++.so.2` and friends from `lib/<variant>/`, so
+    # copies of them installed elsewhere would never be loaded (and they are not
+    # stripped in the Clang prebuilt).
+    result = {}
+    for cpu, triple in _FUCHSIA_CPU_TO_TRIPLE.items():
+        cpu_map = {}
+        for variant in CLANG_RUNTIME_VARIANTS:
+            if cpu not in variant.supported_cpus:
+                continue
+            subdir = "/{}".format(variant.libcxx_subdir) if variant.libcxx_subdir else ""
+            cpu_map["{clang_repo}:" + cpu + "_" + variant.name] = [
+                "{clang_repo}:lib/" + triple + subdir + "/" + lib
+                for lib in _LIBCXX_SHARED_LIBS
+            ]
+        cpu_map["//conditions:default"] = []
+        result[cpu] = cpu_map
+    return result
 
-# The three dictionaries below correspond to the sanitizer runtimes.
+def _build_libcxx_strip_prefix_map():
+    result = {}
+    for cpu, triple in _FUCHSIA_CPU_TO_TRIPLE.items():
+        cpu_map = {}
+        for variant in CLANG_RUNTIME_VARIANTS:
+            if cpu not in variant.supported_cpus:
+                continue
+            subdir = "/{}".format(variant.libcxx_subdir) if variant.libcxx_subdir else ""
+            cpu_map["{clang_repo}:" + cpu + "_" + variant.name] = "lib/" + triple + subdir
+        cpu_map["//conditions:default"] = ""
+        result[cpu] = cpu_map
+    return result
 
-_SANITIZERS_SRCS_MAP = {
-    "arm64": {
-        "{clang_repo}:arm64_asan_variant": [
-            "{clang_repo}:{clang_lib_dir}/aarch64-unknown-fuchsia/libclang_rt.asan.so",
-        ],
-        "{clang_repo}:arm64_asan-sancov_variant": [
-            "{clang_repo}:{clang_lib_dir}/aarch64-unknown-fuchsia/libclang_rt.asan.so",
-        ],
-        "{clang_repo}:arm64_asan-ubsan_variant": [
-            "{clang_repo}:{clang_lib_dir}/aarch64-unknown-fuchsia/libclang_rt.asan.so",
-        ],
-        "{clang_repo}:arm64_hwasan_variant": [
-            "{clang_repo}:{clang_lib_dir}/aarch64-unknown-fuchsia/libclang_rt.hwasan.so",
-        ],
-        "{clang_repo}:arm64_hwasan-ubsan_variant": [
-            "{clang_repo}:{clang_lib_dir}/aarch64-unknown-fuchsia/libclang_rt.hwasan.so",
-        ],
-        "{clang_repo}:arm64_ubsan_variant": [
-            "{clang_repo}:{clang_lib_dir}/aarch64-unknown-fuchsia/libclang_rt.ubsan_standalone.so",
-        ],
-        "{clang_repo}:arm64_ubsan-sancov_variant": [
-            "{clang_repo}:{clang_lib_dir}/aarch64-unknown-fuchsia/libclang_rt.ubsan_standalone.so",
-        ],
-        "//conditions:default": [],
-    },
-    "riscv64": {
-        "{clang_repo}:riscv64_asan_variant": [
-            "{clang_repo}:{clang_lib_dir}/riscv64-unknown-fuchsia/libclang_rt.asan.so",
-        ],
-        "{clang_repo}:riscv64_asan-sancov_variant": [
-            "{clang_repo}:{clang_lib_dir}/riscv64-unknown-fuchsia/libclang_rt.asan.so",
-        ],
-        "{clang_repo}:riscv64_asan-ubsan_variant": [
-            "{clang_repo}:{clang_lib_dir}/riscv64-unknown-fuchsia/libclang_rt.asan.so",
-        ],
-        "{clang_repo}:riscv64_hwasan_variant": [
-            "{clang_repo}:{clang_lib_dir}/riscv64-unknown-fuchsia/libclang_rt.hwasan.so",
-        ],
-        "{clang_repo}:riscv64_hwasan-ubsan_variant": [
-            "{clang_repo}:{clang_lib_dir}/riscv64-unknown-fuchsia/libclang_rt.hwasan.so",
-        ],
-        "{clang_repo}:riscv64_ubsan_variant": [
-            "{clang_repo}:{clang_lib_dir}/riscv64-unknown-fuchsia/libclang_rt.ubsan_standalone.so",
-        ],
-        "{clang_repo}:riscv64_ubsan-sancov_variant": [
-            "{clang_repo}:{clang_lib_dir}/riscv64-unknown-fuchsia/libclang_rt.ubsan_standalone.so",
-        ],
-        "//conditions:default": [],
-    },
-    "x64": {
-        "{clang_repo}:x64_asan_variant": [
-            "{clang_repo}:{clang_lib_dir}/x86_64-unknown-fuchsia/libclang_rt.asan.so",
-        ],
-        "{clang_repo}:x64_asan-sancov_variant": [
-            "{clang_repo}:{clang_lib_dir}/x86_64-unknown-fuchsia/libclang_rt.asan.so",
-        ],
-        "{clang_repo}:x64_asan-ubsan_variant": [
-            "{clang_repo}:{clang_lib_dir}/x86_64-unknown-fuchsia/libclang_rt.asan.so",
-        ],
-        "{clang_repo}:x64_ubsan_variant": [
-            "{clang_repo}:{clang_lib_dir}/x86_64-unknown-fuchsia/libclang_rt.ubsan_standalone.so",
-        ],
-        "{clang_repo}:x64_ubsan-sancov_variant": [
-            "{clang_repo}:{clang_lib_dir}/x86_64-unknown-fuchsia/libclang_rt.ubsan_standalone.so",
-        ],
-        "//conditions:default": [],
-    },
-}
+def _build_sanitizers_srcs_map():
+    result = {}
+    for cpu, triple in _FUCHSIA_CPU_TO_TRIPLE.items():
+        cpu_map = {}
+        for variant in CLANG_RUNTIME_VARIANTS:
+            if variant.runtime_lib == None or cpu not in variant.supported_cpus:
+                continue
+            cpu_map["{clang_repo}:" + cpu + "_" + variant.name] = [
+                "{clang_repo}:{clang_lib_dir}/" + triple + "/" + variant.runtime_lib,
+            ]
+        cpu_map["//conditions:default"] = []
+        result[cpu] = cpu_map
+    return result
 
-_SANITIZERS_DEST_SELECT_MAP = {
-    "{clang_repo}:asan_variant": "lib/asan",
-    "{clang_repo}:asan-sancov_variant": "lib/asan-sancov",
-    "{clang_repo}:asan-ubsan_variant": "lib/asan-ubsan",
-    "{clang_repo}:hwasan_variant": "lib/hwasan",
-    "{clang_repo}:hwasan-ubsan_variant": "lib/hwasan-ubsan",
-    "{clang_repo}:ubsan_variant": "lib/ubsan",
-    "{clang_repo}:ubsan-sancov_variant": "lib/ubsan-sancov",
-    "{clang_repo}:coverage_variant": "lib/coverage",
-    "{clang_repo}:coverage-rust_variant": "lib/coverage-rust",
-    "{clang_repo}:profile_variant": "lib/profile",
-    "{clang_repo}:profile-rust_variant": "lib/profile-rust",
-    "{clang_repo}:heapdump_variant": "lib/heapdump",
-    "//conditions:default": "lib",
-}
+def _build_dest_select_map():
+    result = {
+        "{clang_repo}:" + variant.name: variant.dest
+        for variant in CLANG_RUNTIME_VARIANTS
+        if variant.name != "novariant"
+    }
+    result["//conditions:default"] = "lib"
+    return result
+
+_LIBCXX_SRCS_MAP = _build_libcxx_srcs_map()
+_LIBCXX_STRIP_PREFIX_MAP = _build_libcxx_strip_prefix_map()
+_SANITIZERS_SRCS_MAP = _build_sanitizers_srcs_map()
+_VARIANT_DEST_SELECT_MAP = _build_dest_select_map()
 
 _SANITIZERS_STRIP_PREFIX_MAP = {
-    "arm64": {
-        "{clang_repo}:arm64_build": "{clang_lib_dir}/aarch64-unknown-fuchsia",
-    },
-    "riscv64": {
-        "{clang_repo}:riscv64_build": "{clang_lib_dir}/riscv64-unknown-fuchsia",
-    },
-    "x64": {
-        "{clang_repo}:x64_build": "{clang_lib_dir}/x86_64-unknown-fuchsia",
-    },
+    cpu: {
+        "{clang_repo}:" + cpu + "_build": "{clang_lib_dir}/" + triple,
+    }
+    for cpu, triple in _FUCHSIA_CPU_TO_TRIPLE.items()
 }
-# LINT.ThenChange(
-#   //build/bazel_sdk/bazel_rules_fuchsia/common/toolchains/clang/sanitizer.bzl:variant_config_settings,
-# )
 
 def _filter_cpu_config_label_map(d, supported_cpus):
     """Filter a { cpu -> { config_label -> value } } map according to a list of valid cpus.
@@ -546,12 +230,13 @@ def get_clang_package_resources(clang_repo_prefix, lib_clang_internal_dir, suppo
         "clang_repo": clang_repo_prefix,
         "clang_lib_dir": "{}/lib".format(lib_clang_internal_dir),
     }
+    dest_select_map = _format_dest_selects(_VARIANT_DEST_SELECT_MAP, **format_args)
     return struct(
         libcxx_srcs_select_map = _filter_and_format_srcs(_LIBCXX_SRCS_MAP, supported_cpus, **format_args),
-        libcxx_dest_select_map = _format_dest_selects(_LIBCXX_DEST_SELECT_MAP, **format_args),
+        libcxx_dest_select_map = dest_select_map,
         libcxx_strip_prefix_select_map = _filter_and_format_strip_prefixes(_LIBCXX_STRIP_PREFIX_MAP, supported_cpus, **format_args),
         sanitizers_srcs_select_map = _filter_and_format_srcs(_SANITIZERS_SRCS_MAP, supported_cpus, **format_args),
-        sanitizers_dest_select_map = _format_dest_selects(_SANITIZERS_DEST_SELECT_MAP, **format_args),
+        sanitizers_dest_select_map = dest_select_map,
         sanitizers_strip_prefix_select_map = _filter_and_format_strip_prefixes(_SANITIZERS_STRIP_PREFIX_MAP, supported_cpus, **format_args),
     )
 
@@ -566,4 +251,4 @@ def get_variant_dest_select_map(clang_repo_prefix):
     """
     if clang_repo_prefix and not clang_repo_prefix.endswith("//"):
         clang_repo_prefix = clang_repo_prefix + "//"
-    return _format_dest_selects(_SANITIZERS_DEST_SELECT_MAP, clang_repo = clang_repo_prefix)
+    return _format_dest_selects(_VARIANT_DEST_SELECT_MAP, clang_repo = clang_repo_prefix)

@@ -110,8 +110,8 @@ fx_test(
     # test build_only under asan and hwasan variants.
     # @bazel2gn:skip
     build_only = select({
-        "//build/bazel/config/variant_features/asan:true": True,
-        "//build/bazel/config/variant_features/hwasan:true": True,
+        "//build/bazel/config/variant_features:asan_true": True,
+        "//build/bazel/config/variant_features:hwasan_true": True,
         "//conditions:default": False,
     }),
     package = ":perfetto_consumer_tests_package",

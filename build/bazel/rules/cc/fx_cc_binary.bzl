@@ -171,15 +171,15 @@ def _fx_cc_binary_impl(
         name = cc_binary_name,
         cc_rule_name = "cc_binary",
         # LINT.IfChange(fdio_config)
-        # Link default executable dependencies (libfdio.so and Scudo/sanitizer
-        # default runtime options) into executables. These are no-ops for shared
-        # libraries (executable_link_deps are ignored for them) and when the
-        # corresponding OS or variant feature is inactive. Targets can opt out
-        # with disable_build_flags.
+        # Link default executable dependencies (libfdio.so, Scudo default
+        # options, and active variant runtime options) into executables. These
+        # are no-ops for shared libraries (executable_link_deps are ignored for
+        # them) and when the corresponding OS or variant feature is inactive.
+        # Targets can opt out with disable_build_flags.
         build_flags = [
             Label("//build/config/fuchsia:fdio_config"),
             Label("//build/config/fuchsia:maybe_scudo_default_options"),
-            Label("//build/config/sanitizers:maybe_sanitizer_default_options"),
+            Label("//build/config:default_variant_executable_deps"),
         ] + build_flags,
         # LINT.ThenChange(//build/bazel/config/BUILD.gn:fdio_config)
         disable_build_flags = disable_build_flags,

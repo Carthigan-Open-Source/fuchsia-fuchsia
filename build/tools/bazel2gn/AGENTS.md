@@ -107,7 +107,7 @@ motivation, and comment annotations.
     `rustenv = ["KEY=VALUE", ...]` lists (supporting `#
     @bazel2gn:value_overwrite:`).
 -   [`select.go`](./select.go): Converts `select()` (including
-    `//build/bazel/config/variant_features/*` and
+    `//build/bazel/config/variant_features:<feature>_{true,false}` and
     `//build/bazel/config/select/is_{coverage,profile,sanitizer}`), conditional
     expressions (`CondExpr`), and `+` list concatenations into GN
     `if / else if / else` statements.

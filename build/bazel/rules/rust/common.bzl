@@ -9,6 +9,14 @@ load(
 )
 load("//build/bazel/rbe:rbe.bzl", "RBE_USE_LARGE_WORKER")
 
+# Default build_flags() applied to Fuchsia Rust executables and unit tests.
+# Kept separate from `//build/config/fuchsia:maybe_scudo_default_options` so
+# opting out of Scudo does not drop sanitizer/heapdump executable runtime deps.
+DEFAULT_RUST_EXECUTABLE_BUILD_FLAGS = [
+    Label("//build/config/fuchsia:maybe_scudo_default_options"),
+    Label("//build/config:default_variant_executable_deps"),
+]
+
 def with_fuchsia_rustc_flags(rustc_flags):
     """Add a list of Fuchsia-specific rustc flags to input rustc_flags."""
     return (rustc_flags or []) + [
@@ -63,11 +71,6 @@ def with_fuchsia_rust_tags(tags, disable_clippy):
     if "noclippy" not in tags:
         tags.append("noclippy")
     return tags
-
-DEFAULT_RUST_EXECUTABLE_BUILD_FLAGS = [
-    Label("//build/config/fuchsia:maybe_scudo_default_options"),
-    Label("//build/config/sanitizers:maybe_sanitizer_default_options"),
-]
 
 def wrap_fuchsia_rust_executable_build_flags(
         *,

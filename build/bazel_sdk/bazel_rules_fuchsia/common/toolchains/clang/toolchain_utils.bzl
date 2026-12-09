@@ -18,6 +18,10 @@ load(
     "@fuchsia_rules_common//build_flags:cc.bzl",
     "compute_cc_toolchain_feature_for_default_build_flags",
 )
+load(
+    "@fuchsia_rules_common//build_flags:toolchain.bzl",
+    "is_exec_configuration",
+)
 load("@rules_cc//cc/common:cc_common.bzl", "cc_common")
 load("@rules_cc//cc/toolchains:cc_toolchain.bzl", "cc_toolchain")
 load(
@@ -240,6 +244,27 @@ def compute_clang_features(
         ],
     )
 
+    # Enabled by default for C/C++/Rust actions, and explicitly disabled by
+    # @io_bazel_rules_go (`_UNSUPPORTED_FEATURES` in `go/private/context.bzl`)
+    # when configuring the C++ toolchain for CGo / GoStdlib compilations (such
+    # as `runtime/cgo` in `@@rules_go+//:stdlib`), which do not support C/C++
+    # coverage or profile instrumentation and invoke `clang` outside the Bazel
+    # execroot where relative `-fprofile-list=...` paths cannot be resolved.
+    rules_go_unsupported_feature = feature(
+        name = "rules_go_unsupported_feature",
+        enabled = True,
+    )
+
+    no_coverage_clang_feature = feature(
+        name = "no_coverage_clang",
+        enabled = "no_coverage_clang" in enabled_features,
+    )
+
+    has_pgo_profile_path_feature = feature(
+        name = "has_pgo_profile_path",
+        enabled = "has_pgo_profile_path" in enabled_features,
+    )
+
     # LINT.IfChange(in_tree_clang_prefix_map)
     # The list of "-fcoverage-prefix-map={FROM}={TO}" flags below ensures that
     # the source file paths embedded in coverage sections within instrumented
@@ -279,19 +304,19 @@ def compute_clang_features(
         enabled = "coverage" in enabled_features,
         flag_sets = [
             flag_set(
-                actions = [
-                    ACTION_NAMES.c_compile,
-                    ACTION_NAMES.cpp_compile,
-                    ACTION_NAMES.cpp_link_dynamic_library,
-                    ACTION_NAMES.cpp_link_executable,
-                    ACTION_NAMES.cpp_link_nodeps_dynamic_library,
-                ],
+                actions = action_names.all_compile_actions + action_names.all_link_actions,
                 flag_groups = [
                     flag_group(
                         flags = [
                             "-fprofile-instr-generate",
                             "-fcoverage-mapping",
                         ],
+                    ),
+                ],
+                with_features = [
+                    with_feature_set(
+                        features = ["rules_go_unsupported_feature"],
+                        not_features = ["no_coverage_clang"],
                     ),
                 ],
             ),
@@ -304,10 +329,13 @@ def compute_clang_features(
                 flag_groups = [
                     flag_group(
                         flags = ([] if use_default_build_flags else ["-O1"]) + (
-                            # For in-tree builds (use_default_build_flags=True), rewrite
-                            # checked-in source paths to ../../<path> while guarding
-                            # external/, bazel-out/, and fuchsia_build_generated/.
-                            _IN_TREE_COVERAGE_PREFIX_MAP_FLAGS if use_default_build_flags else []
+                            # For in-tree builds (use_default_build_flags=True), apply the
+                            # workspace-rebased selective profile list and rewrite checked-in
+                            # source paths to ../../<path> while guarding external/,
+                            # bazel-out/, and fuchsia_build_generated/.
+                            ([
+                                "-fprofile-list=external/fuchsia_build_info+/profile-source-files.list",
+                            ] + _IN_TREE_COVERAGE_PREFIX_MAP_FLAGS) if use_default_build_flags else []
                         ) + [
                             # Enable binary profile correlation required by ffx coverage.
                             "-mllvm",
@@ -325,6 +353,12 @@ def compute_clang_features(
                         ),
                     ),
                 ],
+                with_features = [
+                    with_feature_set(
+                        features = ["rules_go_unsupported_feature"],
+                        not_features = ["no_coverage_clang"],
+                    ),
+                ],
             ),
         ] + (
             [
@@ -336,6 +370,12 @@ def compute_clang_features(
                                 # The statically-linked profiling runtime depends on libzircon.
                                 "-lzircon",
                             ],
+                        ),
+                    ],
+                    with_features = [
+                        with_feature_set(
+                            features = ["rules_go_unsupported_feature"],
+                            not_features = ["no_coverage_clang"],
                         ),
                     ],
                 ),
@@ -352,7 +392,10 @@ def compute_clang_features(
                         ),
                     ],
                     with_features = [
-                        with_feature_set(not_features = ["asan", "hwasan", "ubsan", "sancov"]),
+                        with_feature_set(
+                            features = ["rules_go_unsupported_feature"],
+                            not_features = ["asan", "hwasan", "ubsan", "sancov"],
+                        ),
                     ],
                 ),
             ] if is_fuchsia else []
@@ -362,6 +405,102 @@ def compute_clang_features(
     #   //build/config/BUILD.gn:optimize_coverage,
     #   //build/config/profile/BUILD.gn:coverage,
     # )
+
+    coverage_cts_flag_sets = [
+        flag_set(
+            actions = action_names.all_compile_actions + action_names.all_link_actions,
+            flag_groups = [
+                flag_group(
+                    flags = [
+                        "-fprofile-instr-generate",
+                        "-fcoverage-mapping",
+                    ],
+                ),
+            ],
+            with_features = [
+                with_feature_set(features = ["rules_go_unsupported_feature"]),
+            ],
+        ),
+        flag_set(
+            actions = [
+                ACTION_NAMES.c_compile,
+                ACTION_NAMES.cpp_compile,
+                ACTION_NAMES.cpp_module_compile,
+            ],
+            flag_groups = [
+                flag_group(
+                    flags = ([] if use_default_build_flags else ["-O1"]) + (
+                        ([
+                            "-fprofile-list=external/fuchsia_build_info+/profile-source-files.list",
+                            "-fprofile-list=external/fuchsia_build_info+/profile-cts.list",
+                        ] + _IN_TREE_COVERAGE_PREFIX_MAP_FLAGS) if use_default_build_flags else []
+                    ) + [
+                        "-mllvm",
+                        "-profile-correlate=binary",
+                    ] + (
+                        [
+                            "-mllvm",
+                            "-runtime-counter-relocation",
+                        ] if is_linux else [
+                            "-mllvm",
+                            "-system-headers-coverage",
+                        ] if is_fuchsia else []
+                    ),
+                ),
+            ],
+            with_features = [
+                with_feature_set(features = ["rules_go_unsupported_feature"]),
+            ],
+        ),
+    ] + (
+        [
+            flag_set(
+                actions = action_names.all_link_actions,
+                flag_groups = [
+                    flag_group(
+                        flags = [
+                            "-lzircon",
+                        ],
+                    ),
+                ],
+                with_features = [
+                    with_feature_set(features = ["rules_go_unsupported_feature"]),
+                ],
+            ),
+            flag_set(
+                actions = action_names.all_link_actions,
+                flag_groups = [
+                    flag_group(
+                        flags = [
+                            "-Wl,-dynamic-linker=coverage-cts/ld.so.1",
+                        ],
+                    ),
+                ],
+                with_features = [
+                    with_feature_set(
+                        features = ["rules_go_unsupported_feature"],
+                        not_features = [
+                            "asan",
+                            "hwasan",
+                            "ubsan",
+                            "sancov",
+                            "coverage",
+                            "coverage-rust",
+                            "profile",
+                            "profile-rust",
+                            "profile-use",
+                            "profile-use-rust",
+                        ],
+                    ),
+                ],
+            ),
+        ] if is_fuchsia else []
+    )
+    coverage_cts_feature = feature(
+        name = "coverage-cts",
+        enabled = "coverage-cts" in enabled_features,
+        flag_sets = coverage_cts_flag_sets,
+    )
 
     # LINT.IfChange(coverage_rust)
     coverage_rust_flag_sets = []
@@ -382,7 +521,7 @@ def compute_clang_features(
             ),
         )
     if is_fuchsia:
-        coverage_rust_flag_sets.append(
+        coverage_rust_flag_sets.extend([
             flag_set(
                 actions = action_names.all_link_actions,
                 flag_groups = [
@@ -393,10 +532,29 @@ def compute_clang_features(
                     ),
                 ],
                 with_features = [
-                    with_feature_set(not_features = ["asan", "hwasan", "ubsan", "sancov", "coverage"]),
+                    with_feature_set(
+                        features = ["rules_go_unsupported_feature"],
+                        not_features = ["asan", "hwasan", "ubsan", "sancov", "coverage"],
+                    ),
                 ],
             ),
-        )
+            flag_set(
+                actions = action_names.all_link_actions,
+                flag_groups = [
+                    flag_group(
+                        flags = [
+                            "-lzircon",
+                        ],
+                    ),
+                ],
+                with_features = [
+                    with_feature_set(
+                        features = ["rules_go_unsupported_feature"],
+                        not_features = ["coverage"],
+                    ),
+                ],
+            ),
+        ])
     coverage_rust_feature = feature(
         name = "coverage-rust",
         enabled = "coverage-rust" in enabled_features,
@@ -421,11 +579,18 @@ def compute_clang_features(
                         ] + ([] if use_default_build_flags else ["-O1"]),
                     ),
                 ],
+                with_features = [
+                    with_feature_set(features = ["rules_go_unsupported_feature"]),
+                ],
             ),
         ] + (
             [
                 flag_set(
-                    actions = action_names.all_compile_actions,
+                    actions = [
+                        ACTION_NAMES.c_compile,
+                        ACTION_NAMES.cpp_compile,
+                        ACTION_NAMES.cpp_module_compile,
+                    ],
                     flag_groups = [
                         flag_group(
                             flags = [
@@ -433,6 +598,9 @@ def compute_clang_features(
                                 "-disable-vp",
                             ],
                         ),
+                    ],
+                    with_features = [
+                        with_feature_set(features = ["rules_go_unsupported_feature"]),
                     ],
                 ),
                 flag_set(
@@ -443,6 +611,9 @@ def compute_clang_features(
                                 "-lzircon",
                             ],
                         ),
+                    ],
+                    with_features = [
+                        with_feature_set(features = ["rules_go_unsupported_feature"]),
                     ],
                 ),
                 flag_set(
@@ -455,7 +626,10 @@ def compute_clang_features(
                         ),
                     ],
                     with_features = [
-                        with_feature_set(not_features = ["asan", "hwasan", "ubsan", "sancov"]),
+                        with_feature_set(
+                            features = ["rules_go_unsupported_feature"],
+                            not_features = ["asan", "hwasan", "ubsan", "sancov"],
+                        ),
                     ],
                 ),
             ] if is_fuchsia else []
@@ -485,7 +659,7 @@ def compute_clang_features(
             ),
         )
     if is_fuchsia:
-        profile_rust_flag_sets.append(
+        profile_rust_flag_sets.extend([
             flag_set(
                 actions = action_names.all_link_actions,
                 flag_groups = [
@@ -496,10 +670,29 @@ def compute_clang_features(
                     ),
                 ],
                 with_features = [
-                    with_feature_set(not_features = ["asan", "hwasan", "ubsan", "sancov", "profile"]),
+                    with_feature_set(
+                        features = ["rules_go_unsupported_feature"],
+                        not_features = ["asan", "hwasan", "ubsan", "sancov", "profile"],
+                    ),
                 ],
             ),
-        )
+            flag_set(
+                actions = action_names.all_link_actions,
+                flag_groups = [
+                    flag_group(
+                        flags = [
+                            "-lzircon",
+                        ],
+                    ),
+                ],
+                with_features = [
+                    with_feature_set(
+                        features = ["rules_go_unsupported_feature"],
+                        not_features = ["profile"],
+                    ),
+                ],
+            ),
+        ])
     profile_rust_feature = feature(
         name = "profile-rust",
         enabled = "profile-rust" in enabled_features,
@@ -509,6 +702,135 @@ def compute_clang_features(
     #   //build/config/BUILD.gn:optimize_profile,
     #   //build/config/profile/BUILD.gn:rust_profile,
     # )
+
+    # LINT.IfChange(profile_use)
+    profile_use_flag_sets = []
+    if use_default_build_flags:
+        profile_use_flag_sets.append(
+            flag_set(
+                actions = [
+                    ACTION_NAMES.c_compile,
+                    ACTION_NAMES.cpp_compile,
+                    ACTION_NAMES.cpp_module_compile,
+                ],
+                flag_groups = [
+                    flag_group(
+                        flags = [
+                            "-fprofile-use=external/fuchsia_build_info+/pgo.profdata",
+                            "-Wno-backend-plugin",
+                        ],
+                    ),
+                ],
+                with_features = [
+                    with_feature_set(
+                        features = [
+                            "rules_go_unsupported_feature",
+                            "has_pgo_profile_path",
+                        ],
+                    ),
+                ],
+            ),
+        )
+    if is_fuchsia:
+        profile_use_flag_sets.append(
+            flag_set(
+                actions = action_names.all_link_actions,
+                flag_groups = [
+                    flag_group(
+                        flags = [
+                            "-Wl,-dynamic-linker=profile-use/ld.so.1",
+                        ],
+                    ),
+                ],
+                with_features = [
+                    with_feature_set(
+                        features = ["rules_go_unsupported_feature"],
+                        not_features = [
+                            "asan",
+                            "hwasan",
+                            "ubsan",
+                            "sancov",
+                            "coverage",
+                            "coverage-cts",
+                            "coverage-rust",
+                            "profile",
+                            "profile-rust",
+                            "profile-use-rust",
+                        ],
+                    ),
+                ],
+            ),
+        )
+    profile_use_feature = feature(
+        name = "profile-use",
+        enabled = "profile-use" in enabled_features,
+        flag_sets = profile_use_flag_sets,
+    )
+    # LINT.ThenChange(//build/config/profile/BUILD.gn:profile_use)
+
+    profile_use_rust_flag_sets = []
+    if is_fuchsia:
+        profile_use_rust_flag_sets.append(
+            flag_set(
+                actions = action_names.all_link_actions,
+                flag_groups = [
+                    flag_group(
+                        flags = [
+                            "-Wl,-dynamic-linker=profile-use-rust/ld.so.1",
+                        ],
+                    ),
+                ],
+                with_features = [
+                    with_feature_set(
+                        features = ["rules_go_unsupported_feature"],
+                        not_features = ["asan", "hwasan", "ubsan", "sancov", "profile-use"],
+                    ),
+                ],
+            ),
+        )
+    profile_use_rust_feature = feature(
+        name = "profile-use-rust",
+        enabled = "profile-use-rust" in enabled_features,
+        flag_sets = profile_use_rust_flag_sets,
+    )
+
+    heapdump_flag_sets = []
+    if is_fuchsia:
+        heapdump_flag_sets.append(
+            flag_set(
+                actions = action_names.all_link_actions,
+                flag_groups = [
+                    flag_group(
+                        flags = [
+                            "-Wl,-dynamic-linker=heapdump/ld.so.1",
+                        ],
+                    ),
+                ],
+                with_features = [
+                    with_feature_set(
+                        features = ["rules_go_unsupported_feature"],
+                        not_features = [
+                            "asan",
+                            "hwasan",
+                            "ubsan",
+                            "sancov",
+                            "coverage",
+                            "coverage-cts",
+                            "coverage-rust",
+                            "profile",
+                            "profile-rust",
+                            "profile-use",
+                            "profile-use-rust",
+                        ],
+                    ),
+                ],
+            ),
+        )
+    heapdump_feature = feature(
+        name = "heapdump",
+        enabled = "heapdump" in enabled_features,
+        flag_sets = heapdump_flag_sets,
+    )
 
     generate_linkmap_feature = feature(
         name = "generate_linkmap",
@@ -575,38 +897,10 @@ def compute_clang_features(
         ],
     )
 
-    heapdump_feature = feature(
-        name = "heapdump",
-        enabled = "heapdump" in enabled_features,
-        flag_sets = [
-            flag_set(
-                actions = action_names.all_link_actions,
-                flag_groups = [
-                    flag_group(
-                        flags = [
-                            "-Wl,-dynamic-linker=heapdump/ld.so.1",
-                        ],
-                    ),
-                ],
-                with_features = [
-                    with_feature_set(
-                        not_features = [
-                            "asan",
-                            "hwasan",
-                            "ubsan",
-                            "sancov",
-                            "coverage",
-                            "coverage-rust",
-                            "profile",
-                            "profile-rust",
-                        ],
-                    ),
-                ],
-            ),
-        ] if is_fuchsia else [],
-    )
-
     features = [
+        rules_go_unsupported_feature,
+        no_coverage_clang_feature,
+        has_pgo_profile_path_feature,
         default_compile_flags_feature,
         target_system_name_feature,
         supports_pic_feature,
@@ -614,8 +908,11 @@ def compute_clang_features(
         pic_feature,
         coverage_feature,
         coverage_rust_feature,
+        coverage_cts_feature,
         profile_feature,
         profile_rust_feature,
+        profile_use_feature,
+        profile_use_rust_feature,
         heapdump_feature,
         dbg_feature,
         dependency_file_feature,
@@ -674,13 +971,8 @@ def compute_clang_features(
         )
 
     for marker in [
-        "cfi",
-        "coverage-cts",
-        "fuzzer",
         "instrumented",
         "lto",
-        "profile-use",
-        "profile-use-rust",
         "thinlto",
     ]:
         features.append(
@@ -858,7 +1150,13 @@ def _prebuilt_clang_cc_toolchain_config_impl(ctx):
     default_flags_set = (
         build_flags_toolchain.default_flags if (use_default_build_flags and build_flags_toolchain) else None
     )
-    enabled_features = [
+
+    # Exec-configured build tools and proc-macros must not inherit host platform
+    # variant features (e.g. `host_asan` on `--host_platform=//build/bazel/platforms:host`).
+    # Do not suppress `enabled_features` for Fuchsia targets (including Fuchsia
+    # analysis tests wrapped in `build_for_host`'s `cfg = "exec"`).
+    target_os = to_fuchsia_os_name(ctx.attr.target_os)
+    enabled_features = [] if (is_exec_configuration(ctx) and target_os != "fuchsia") else [
         f
         for f in ctx.attr._enabled_features[BuildSettingInfo].value
         if f
@@ -867,7 +1165,7 @@ def _prebuilt_clang_cc_toolchain_config_impl(ctx):
     features = compute_clang_features(
         clang_info,
         ctx.attr.toolchain_repo_name,
-        to_fuchsia_os_name(ctx.attr.target_os),
+        target_os,
         to_fuchsia_cpu_name(ctx.attr.target_arch),
         fuchsia_api_level = fuchsia_api_level,
         sysroot = sysroot_path,
@@ -1019,6 +1317,9 @@ def generate_clang_cc_toolchain(
         ":libcxx_runtime_libs",
     ]
 
+    extra_compiler_files = ["@fuchsia_rules_common//build_flags:extra_clang_compiler_files"]
+    extra_linker_files = ["@fuchsia_rules_common//build_flags:extra_clang_linker_files"]
+
     compiler_files = name + "_compiler_files"
     native.filegroup(
         name = compiler_files,
@@ -1030,13 +1331,13 @@ def generate_clang_cc_toolchain(
         # the correct multilib variant of include dirs.
         # If when the toolchain reverts this behavior, this workaround
         # can be removed.
-        srcs = common_compiler_files + sysroot_header_files + [":libcxx_runtime_libs"],
+        srcs = common_compiler_files + sysroot_header_files + [":libcxx_runtime_libs"] + extra_compiler_files,
     )
 
     linker_files = name + "_linker_files"
     native.filegroup(
         name = linker_files,
-        srcs = common_linker_files + sysroot_library_files,
+        srcs = common_linker_files + sysroot_library_files + extra_linker_files,
     )
 
     # Deduplicate sysroot labels before passing them to native.filegroup(srcs),
@@ -1055,7 +1356,9 @@ def generate_clang_cc_toolchain(
         srcs = native.glob(["bin/**"]) + (
             common_compiler_files +
             common_linker_files +
-            sysroot_files
+            sysroot_files +
+            extra_compiler_files +
+            extra_linker_files
         ),
     )
 

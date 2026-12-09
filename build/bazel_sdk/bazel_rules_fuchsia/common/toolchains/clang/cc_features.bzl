@@ -605,8 +605,10 @@ def get_default_compile_flags_feature(
                     ],
                 ),
             ),
-            # Apply --no-undefined to shared libraries only when no
-            # clang sanitizers are used on the host.
+            # In GN (BUILDCONFIG.gn), _sanitizer_host_only removes
+            # symbol_no_undefined for host asan, tsan, ubsan, and ubsan-sancov
+            # (all of which imply clang_sanitizer), while fuzzer removes it on
+            # both host and Fuchsia.
             flag_set(
                 actions = [
                     ACTION_NAMES.cpp_link_dynamic_library,
@@ -617,9 +619,9 @@ def get_default_compile_flags_feature(
                 ]),
                 with_features = [
                     with_feature_set(
-                        not_features = ["clang_sanitizer"],
+                        not_features = ["clang_sanitizer"] if is_host else ["fuzzer"],
                     ),
-                ] if is_host else [],
+                ],
             ),
             # LINT.ThenChange(
             #   //build/config/BUILD.bazel:symbol_no_undefined,

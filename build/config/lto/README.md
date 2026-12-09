@@ -35,9 +35,9 @@ In Fuchsia, LTO/ThinLTO can be enabled in two ways:
      in `--@fuchsia_rules_common//build_flags:enabled_features` (`"lto"` for
      full LTO, or `"thinlto"` for ThinLTO, spelled without an underscore so it
      does not trigger upstream Bazel's `"thin_lto"` distributed LTO indexing
-     paths). `feature_flag()` derives `//build/bazel/config/variant_features/lto:true`
+     paths). `feature_flag()` derives `//build/bazel/config/variant_features:lto_true`
      when `"thinlto"` or `"cfi"` is active, alongside
-     `//build/bazel/config/variant_features/thinlto:true`.
+     `//build/bazel/config/variant_features:thinlto_true`.
 
 2. **Compilation Optimization Modes (`optimize`)**:
    - Global or per-toolchain `optimize` settings in `//build/config/BUILD.gn`

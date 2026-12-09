@@ -10,11 +10,11 @@ package(default_applicable_licenses = ["//:license"])
 selects.config_setting_group(
     name = "true",
     match_any = [
-        "//build/bazel/config/variant_features/asan:true",
-        "//build/bazel/config/variant_features/lsan:true",
-        "//build/bazel/config/variant_features/ubsan:true",
-        "//build/bazel/config/variant_features/tsan:true",
-        "//build/bazel/config/variant_features/hwasan:true",
+        "//build/bazel/config/variant_features:asan_true",
+        "//build/bazel/config/variant_features:lsan_true",
+        "//build/bazel/config/variant_features:ubsan_true",
+        "//build/bazel/config/variant_features:tsan_true",
+        "//build/bazel/config/variant_features:hwasan_true",
     ],
     visibility = ["//:__subpackages__"],
 )
@@ -22,11 +22,11 @@ selects.config_setting_group(
 selects.config_setting_group(
     name = "false",
     match_all = [
-        "//build/bazel/config/variant_features/asan:false",
-        "//build/bazel/config/variant_features/lsan:false",
-        "//build/bazel/config/variant_features/ubsan:false",
-        "//build/bazel/config/variant_features/tsan:false",
-        "//build/bazel/config/variant_features/hwasan:false",
+        "//build/bazel/config/variant_features:asan_false",
+        "//build/bazel/config/variant_features:lsan_false",
+        "//build/bazel/config/variant_features:ubsan_false",
+        "//build/bazel/config/variant_features:tsan_false",
+        "//build/bazel/config/variant_features:hwasan_false",
     ],
     visibility = ["//:__subpackages__"],
 )

@@ -167,6 +167,7 @@ _kasan_variant = {
 
 # When fuzzing with ASan, we configure it to be ClusterFuzz-friendly
 # (https://google.github.io/clusterfuzz).
+# LINT.IfChange(asan_fuzzer_default_options)
 _asan_fuzzer_toolchain_args = {
   forward_variables_from(_asan_variant.toolchain_args, "*")
   asan_default_options = string_join(
@@ -190,6 +191,8 @@ _asan_fuzzer_toolchain_args = {
             "symbolize=0",
           ])
 }
+
+# LINT.ThenChange(//build/config/sanitizers/sanitizer_default_options.bzl:asan_fuzzer_default_options)
 
 # This is the basic hwasan variant. Other configs can use this for mixing
 # other variants (like hwasan-ubsan).

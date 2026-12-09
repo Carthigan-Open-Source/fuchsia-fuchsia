@@ -345,7 +345,7 @@ verify_build_flags_labels_test(
         "//build/config:relative_paths",
         "//build/config:executable_config",
         "//build/config/fuchsia:maybe_scudo_default_options",
-        "//build/config/sanitizers:maybe_sanitizer_default_options",
+        "//build/config:default_variant_executable_deps",
     ],
     target_under_test = ":check_rust_rules_test_bin",
 )
@@ -356,7 +356,7 @@ verify_build_flags_labels_test(
         "//build/config:relative_paths",
         "//build/config:executable_config",
         "//build/config/fuchsia:maybe_scudo_default_options",
-        "//build/config/sanitizers:maybe_sanitizer_default_options",
+        "//build/config:default_variant_executable_deps",
         ":flags_rust",
     ],
     target_under_test = ":check_rustc_binary_disable_build_flags_bin",
@@ -476,7 +476,7 @@ verify_build_flags_labels_test(
         "//build/config:relative_paths",
         "//build/config:executable_config",
         "//build/config/fuchsia:maybe_scudo_default_options",
-        "//build/config/sanitizers:maybe_sanitizer_default_options",
+        "//build/config:default_variant_executable_deps",
         ":flags_rust",
     ],
     target_under_test = ":check_wrapped_crate_with_build_flags_test_bin",
@@ -488,7 +488,7 @@ verify_build_flags_labels_test(
         "//build/config:relative_paths",
         "//build/config:executable_config",
         "//build/config/fuchsia:maybe_scudo_default_options",
-        "//build/config/sanitizers:maybe_sanitizer_default_options",
+        "//build/config:default_variant_executable_deps",
     ],
     target_under_test = ":check_wrapped_crate_inherits_disable_werror_test_bin",
     unexpected_labels = ["//build/config:werror"],
@@ -517,7 +517,7 @@ verify_build_flags_labels_test(
         "//build/config:relative_paths",
         "//build/config:executable_config",
         "//build/config/fuchsia:maybe_scudo_default_options",
-        "//build/config/sanitizers:maybe_sanitizer_default_options",
+        "//build/config:default_variant_executable_deps",
         ":flags_rust",
     ],
     target_under_test = ":check_wrapped_crate_own_disable_build_flags_test_bin",
@@ -541,7 +541,7 @@ verify_build_flags_labels_test(
         "//build/config:relative_paths",
         "//build/config:executable_config",
         "//build/config/fuchsia:maybe_scudo_default_options",
-        "//build/config/sanitizers:maybe_sanitizer_default_options",
+        "//build/config:default_variant_executable_deps",
         "//build/config:werror",
     ],
     target_under_test = ":check_wrapped_crate_reenable_disabled_flag_test_bin",
@@ -993,4 +993,31 @@ host_rustc_test(
         ":check_rustc_cdylib_slow_path_lib",
     ],
     deps = [],
+)
+
+# Verify rustc_proc_macro omits default_variant_build_flags while keeping werror
+# on both the fast and slow paths.
+rustc_proc_macro(
+    name = "check_rustc_proc_macro_fast_path_lib",
+    srcs = ["check_rustc_proc_macro.rs"],
+    edition = "2024",
+    rustc_env = {"RUSTENV_TEST_VAR": "hello_world"},
+    rustc_flags = ["--cfg=rustflags_work"],
+)
+
+verify_build_flags_labels_test(
+    name = "verify_rustc_proc_macro_slow_path_labels",
+    expected_ordered_labels = [
+        "//build/config:werror",
+        ":flags_rust",
+    ],
+    target_under_test = ":check_rustc_proc_macro_lib",
+    unexpected_labels = ["//build/config:default_variant_build_flags"],
+)
+
+verify_build_flags_labels_test(
+    name = "verify_rustc_proc_macro_fast_path_labels",
+    expected_ordered_labels = ["//build/config:werror"],
+    target_under_test = ":check_rustc_proc_macro_fast_path_lib",
+    unexpected_labels = ["//build/config:default_variant_build_flags"],
 )

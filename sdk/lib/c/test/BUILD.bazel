@@ -142,8 +142,8 @@ fx_cc_test_binary(
     srcs = ["gwp-asan-test.cc"],
     # Whether GWP-ASan is enabled.
     defines = select({
-        "//build/bazel/config/variant_features/asan:true": ["HAS_GWP_ASAN=false"],
-        "//build/bazel/config/variant_features/hwasan:true": ["HAS_GWP_ASAN=false"],
+        "//build/bazel/config/variant_features:asan_true": ["HAS_GWP_ASAN=false"],
+        "//build/bazel/config/variant_features:hwasan_true": ["HAS_GWP_ASAN=false"],
         "//conditions:default": ["HAS_GWP_ASAN=true"],
     }),
     deps = [

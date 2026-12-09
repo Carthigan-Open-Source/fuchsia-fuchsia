@@ -50,13 +50,13 @@ These macros are currently intended for `bazel2gn` migration and dual-building
 fuzzing features are not yet implemented in Bazel, so fuzzers are not expected
 to run as instrumented fuzzers natively from Bazel yet:
 
-- **C++ and Rust fuzzer instrumentation:** `variant_features:fuzzer` is
-  currently marker-only; C++ `-fsanitize=fuzzer-no-link`,
-  `FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION`, `-fsanitize=fuzzer`, and Rust
-  sanitizer/SanitizerCoverage flags are missing (https://fxbug.dev/447095455).
-- **Per-target fuzzer variant transitions and runtime DSOs:** Automatic
-  `asan-fuzzer`/`ubsan-fuzzer` transitions and runtime DSO packaging are still
-  GN-only.
+- **Per-target fuzzer variant transitions:** Compiler, sanitizer, and
+  linker flags (`-fsanitize=fuzzer-no-link`,
+  `FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION`, `-fsanitize=fuzzer`, Rust
+  sanitizer/SanitizerCoverage flags, and sanitizer/fuzzer runtime deps) are
+  applied when `fuzzer` variants (`asan-fuzzer`, `ubsan-fuzzer`) are enabled
+  globally via `select_variant`, but automatic per-target fuzzer variant
+  transitions are still GN-only (https://fxbug.dev/447095455).
 - **`tests.json` discovery metadata:** `bazel_tests_utils.py` currently emits
   `build_rule = "fx_test"` rather than `"fuchsia_fuzzer_package"`, which
   `ffx fuzz` and ClusterFuzz rely on for fuzzer discovery.
