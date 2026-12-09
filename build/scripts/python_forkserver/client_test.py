@@ -24,6 +24,7 @@ from build.scripts.python_forkserver import client
 
 _SRC_DIR = pathlib.Path(__file__).resolve().parent
 _CLIENT = str(_SRC_DIR / "client.py")
+_CLIENT_MAIN = str(_SRC_DIR / "client_main.py")
 
 
 def _msg(tag: bytes, value: int) -> bytes:
@@ -102,6 +103,8 @@ class _FakeServer:
 
 
 class LauncherTest(unittest.TestCase):
+    client = _CLIENT
+
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -119,7 +122,14 @@ class LauncherTest(unittest.TestCase):
         env = dict(os.environ)
         # LD_PRELOAD: under action tracing, fsatrace's preload opens an fd at
         # startup, which would take the closed-stdio slot in these children.
-        for key in ("FX_PYTHON_FORKSERVER_SOCKET", "LD_PRELOAD", "PYTHONPATH"):
+        # PYTHONSAFEPATH: Bazel's py_binary bootstrap sets it, which omits
+        # client_main.py's directory from sys.path so it cannot import client.
+        for key in (
+            "FX_PYTHON_FORKSERVER_SOCKET",
+            "LD_PRELOAD",
+            "PYTHONPATH",
+            "PYTHONSAFEPATH",
+        ):
             env.pop(key, None)
         stdlib_zip = os.path.join(
             os.path.dirname(sys.executable),
@@ -134,7 +144,7 @@ class LauncherTest(unittest.TestCase):
         return [
             sys.executable,
             "-S",
-            _CLIENT,
+            self.client,
             str(self.script),
             str(self.marker),
             "a",
@@ -172,7 +182,7 @@ class LauncherTest(unittest.TestCase):
             "print(sys.flags.no_site, sys.flags.optimize, sys.argv)\n"
         )
         res = subprocess.run(
-            [sys.executable, "-S", "-O", _CLIENT, str(self.script), "x"],
+            [sys.executable, "-S", "-O", self.client, str(self.script), "x"],
             cwd=self.dir,
             capture_output=True,
             text=True,
@@ -270,6 +280,12 @@ class LauncherTest(unittest.TestCase):
         self.assertTrue(sent_pid.wait(20))
         proc.send_signal(signal.SIGTERM)
         self.assertEqual(proc.wait(timeout=20), -signal.SIGTERM)
+
+
+class MainLauncherTest(LauncherTest):
+    """The same tests through client_main.py, the file build commands run."""
+
+    client = _CLIENT_MAIN
 
 
 if __name__ == "__main__":

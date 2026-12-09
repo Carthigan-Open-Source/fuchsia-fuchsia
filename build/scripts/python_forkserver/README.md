@@ -16,6 +16,9 @@ Design doc: [go/fuchsia-python-forkserver](http://go/fuchsia-python-forkserver).
 * `client.py`: the launcher. `python3 -S client.py SCRIPT ARGS` runs `SCRIPT` on
   the server when one is advertised, or execs `python3 -S SCRIPT ARGS`
   otherwise.
+* `client_main.py`: what build commands run instead of `client.py`. It imports
+  `client.py`, so `client.py` loads from its bytecode cache rather than being
+  compiled from source by every action.
 * `forkserver_wrap.py`: runs a command with a server for it.
 * `setting.py`: reads the `//.fx/config/python_forkserver` opt-in,
   with the same rule as `python_forkserver.gni`. `fx build` uses it to decide
@@ -51,11 +54,11 @@ uploads and `main_build.py`'s `--output-metadata-json` when enabled).
 Individual build directories (including infra builds via fint `gn_args`) can
 also override the checkout setting directly with
 `enable_python_forkserver = true` (or `false`) in `args.gn`, which writes the
-value into `args.json` so both GN (`client.py` in Ninja commands) and
+value into `args.json` so both GN (`client_main.py` in Ninja commands) and
 `main_build.py` stay in sync.
 
 To turn it off, run `fx build-forkserver disable`, which empties the file.
-`fx build-forkserver status` shows the setting. Only builds with it on have `client.py` in their commands, so toggling
+`fx build-forkserver status` shows the setting. Only builds with it on have `client_main.py` in their commands, so toggling
 it reruns the actions that use it.
 
 The command empties the file rather than deleting it, and regenerates, because
@@ -124,7 +127,7 @@ directory, umask, stdio, bytecode settings (`PYTHONDONTWRITEBYTECODE`,
 `SIGHUP` sent to the client reach the worker's process group, and the client
 exits with the worker's status (or dies from the same signal).
 
-So in GN, only put `client.py` in `python_exe_src -S` commands, right after
+So in GN, only put `client_main.py` in `python_exe_src -S` commands, right after
 the interpreter flags. A served script gets the server's flags, including
 `-W error::SyntaxWarning`, even if its command line only has `-S`.
 
