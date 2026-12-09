@@ -416,6 +416,22 @@
             ]
         },
         {
+            "name": "CapabilitiesTest.ChownAuditsCapChownOnlyWhenNeeded",
+            "audit_expectations": [
+                "avc:  denied  { chown } for capability=0  scontext=test_u:test_r:test_capabilities_deny_chown_t:s0 tcontext=test_u:test_r:test_capabilities_deny_chown_t:s0 tclass=capability permissive=0",
+                "avc:  denied  { chown } for capability=0  scontext=test_u:test_r:test_capabilities_deny_chown_t:s0 tcontext=test_u:test_r:test_capabilities_deny_chown_t:s0 tclass=capability permissive=0"
+            ]
+        },
+        {
+            "name": "CapabilitiesTest.ChownSuidFileAuditsCapFowner",
+            "audit_expectations": [
+                "avc:  denied  { chown } for capability=0  scontext=test_u:test_r:test_capabilities_deny_chown_t:s0 tcontext=test_u:test_r:test_capabilities_deny_chown_t:s0 tclass=capability permissive=0",
+                "avc:  denied  { fowner } for capability=3  scontext=test_u:test_r:test_capabilities_allow_chown_t:s0 tcontext=test_u:test_r:test_capabilities_allow_chown_t:s0 tclass=capability permissive=0",
+                "avc:  denied  { fowner } for capability=3  scontext=test_u:test_r:test_capabilities_allow_chown_t:s0 tcontext=test_u:test_r:test_capabilities_allow_chown_t:s0 tclass=capability permissive=0",
+                "avc:  denied  { chown } for capability=0  scontext=test_u:test_r:test_capabilities_allow_fowner_t:s0 tcontext=test_u:test_r:test_capabilities_allow_fowner_t:s0 tclass=capability permissive=0"
+            ]
+        },
+        {
             "name": "CapabilitiesTest.CreateFileInSgidDirRequiresFsetid",
             "audit_expectations": [
                 "avc:  denied  { fsetid } for capability=4  scontext=test_u:test_r:test_capabilities_fowner_without_fsetid_t:s0 tcontext=test_u:test_r:test_capabilities_fowner_without_fsetid_t:s0 tclass=capability permissive=0"

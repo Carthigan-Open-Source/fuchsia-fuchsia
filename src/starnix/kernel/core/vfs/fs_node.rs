@@ -2573,48 +2573,46 @@ impl FsNode {
     ) -> Result<(), Errno> {
         mount.check_readonly_filesystem()?;
         self.update_attributes(current_task, FsNodeAttrFlags::empty(), |info| {
-            if security::is_task_capable_noaudit(current_task, CAP_CHOWN) {
-                info.chown(owner, group);
-                return Ok(());
-            }
-
-            // Nobody can change the owner.
-            if let Some(uid) = owner {
-                if info.uid != uid {
-                    return error!(EPERM);
-                }
-            }
-
-            let (fsuid, is_in_group) = {
+            let original_gid = info.gid;
+            let (is_owner, needs_cap_chown) = {
                 let current_creds = current_task.current_creds();
-                (current_creds.fsuid, group.map(|gid| current_creds.is_in_fs_group(gid)))
+                let is_owner = current_creds.fsuid == info.uid;
+                // Check owner/group DAC permissions before falling back to audited `CAP_CHOWN`.
+                // File owners may specify the file's existing GID even when not a member of it.
+                let needs_cap_chown = if is_owner {
+                    owner.is_some_and(|uid| uid != info.uid)
+                        || group.is_some_and(|gid| {
+                            gid != info.gid && !current_creds.is_in_fs_group(gid)
+                        })
+                } else {
+                    owner.is_some() || group.is_some()
+                };
+                (is_owner, needs_cap_chown)
             };
-
-            // The owner can change the group. Like the other file permission checks, ownership is
-            // determined by the filesystem user ID.
-            if info.uid == fsuid {
-                // To a group that it belongs.
-                if let Some(is_in_group) = is_in_group {
-                    if !is_in_group {
-                        return error!(EPERM);
-                    }
-                }
-                info.chown(None, group);
-                return Ok(());
+            if needs_cap_chown {
+                security::check_task_capable(current_task, CAP_CHOWN)?;
             }
 
-            // Any other user can call chown(file, -1, -1)
-            if owner.is_some() || group.is_some() {
-                return error!(EPERM);
+            // `chown()` on a regular file with `S_ISUID` or `S_ISGID` set requires file ownership
+            // or `CAP_FOWNER` (not `CAP_CHOWN`), even for `chown(file, -1, -1)`, when `CAP_CHOWN`
+            // is held, or when `S_ISGID` is set without `S_IXGRP`. Checked against the original
+            // owner before mutating `info`.
+            if info.mode.is_reg()
+                && info.mode.intersects(FileMode::ISUID | FileMode::ISGID)
+                && !is_owner
+            {
+                security::check_task_capable(current_task, CAP_FOWNER)?;
             }
 
-            // But not on set-user-ID or set-group-ID files.
-            // If we were to chown them, they would drop the set-ID bit.
-            if info.has_suid_or_sgid_bits() {
-                return error!(EPERM);
+            info.chown(owner, group);
+            // If `S_ISGID` remains set on a regular file (i.e. without `S_IXGRP`), drop it unless
+            // the caller is in the file's original group or holds `CAP_FSETID`.
+            if info.mode.is_reg()
+                && info.mode.intersects(FileMode::ISGID)
+                && !can_retain_sgid(current_task, original_gid)
+            {
+                info.mode &= !FileMode::ISGID;
             }
-
-            info.chown(None, None);
             Ok(())
         })?;
         // `FsNodeInfo::chown` clears `S_ISUID` and `S_ISGID` on `FsNodeInfo` inside

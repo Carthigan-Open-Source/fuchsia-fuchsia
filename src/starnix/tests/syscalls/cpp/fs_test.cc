@@ -39,6 +39,7 @@
 #include <utility>
 #include <vector>
 
+#include <fbl/unique_fd.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include <linux/capability.h>
@@ -1495,6 +1496,246 @@ TEST_P(FsMountTest, OwnerChownChecksOwnerAgainstFsUid) {
     EXPECT_THAT(chown(user1_file.c_str(), -1, kUser1Gid), SyscallSucceeds());
   });
   EXPECT_TRUE(helper.WaitForChildren());
+}
+
+// Runs `fn` in a forked child switched to `(uid, gid)` with only `effective_caps` raised in the
+// effective capability set (or all capabilities dropped when empty).
+template <typename Fn>
+void RunAsUserWithCaps(test_helper::ForkHelper &helper, uid_t uid, gid_t gid,
+                       const std::vector<int> &effective_caps, Fn &&fn) {
+  helper.RunInForkedProcess([uid, gid, effective_caps, fn = std::forward<Fn>(fn)]() mutable {
+    ASSERT_TRUE(
+        test_helper::SwitchToUnprivilegedUser(uid, gid, /*keep_caps=*/!effective_caps.empty()));
+    if (effective_caps.empty()) {
+      test_helper::DropAllCapabilities();
+    } else {
+      for (int cap : effective_caps) {
+        test_helper::SetCapabilityEffective(cap);
+      }
+    }
+    for (int cap : {CAP_CHOWN, CAP_FOWNER, CAP_FSETID}) {
+      const bool expected =
+          std::find(effective_caps.begin(), effective_caps.end(), cap) != effective_caps.end();
+      ASSERT_EQ(test_helper::HasCapabilityEffective(cap), expected);
+    }
+    fn();
+  });
+  EXPECT_TRUE(helper.WaitForChildren());
+}
+
+void ExpectFileStat(const std::string &path, uid_t expected_uid, gid_t expected_gid,
+                    mode_t mode_mask, mode_t expected_mode_bits) {
+  struct stat file_stat{};
+  ASSERT_THAT(stat(path.c_str(), &file_stat), SyscallSucceeds());
+  EXPECT_EQ(file_stat.st_uid, expected_uid);
+  EXPECT_EQ(file_stat.st_gid, expected_gid);
+  EXPECT_EQ(file_stat.st_mode & mode_mask, expected_mode_bits);
+}
+
+// The owner of a file may pass the file's existing GID to `chown()` even when not a member of that
+// group, while changing to another group they do not belong to still fails with `EPERM`.
+TEST_P(FsMountTest, OwnerChownExistingGroupWithoutMembershipSucceeds) {
+  std::string user1_file = files::JoinPath(mount_path_, "user1_file");
+  fbl::unique_fd fd(creat(user1_file.c_str(), S_IRWXU));
+  ASSERT_THAT(fd.get(), SyscallSucceeds());
+  fd.reset();
+  auto cleanup = fit::defer([&] { unlink(user1_file.c_str()); });
+  ASSERT_THAT(chown(user1_file.c_str(), kUser1Uid, kUser2Gid), SyscallSucceeds());
+  ASSERT_THAT(chmod(user1_file.c_str(), S_ISUID | S_IRWXU), SyscallSucceeds());
+
+  test_helper::ForkHelper helper;
+  helper.KillChildrenOnDestroy();
+  RunAsUserWithCaps(helper, kUser1Uid, kUser1Gid, {}, [user1_file] {
+    EXPECT_THAT(chown(user1_file.c_str(), -1, kUser2Gid), SyscallSucceeds());
+    EXPECT_THAT(chown(user1_file.c_str(), kUser1Uid, kUser2Gid), SyscallSucceeds());
+    EXPECT_THAT(chown(user1_file.c_str(), -1, kOwnerGid), SyscallFailsWithErrno(EPERM));
+  });
+
+  ASSERT_NO_FATAL_FAILURE(ExpectFileStat(user1_file, kUser1Uid, kUser2Gid, S_ISUID, 0U));
+}
+
+// Clearing `S_ISUID` or `S_ISGID` (with `S_IXGRP`) during `chown()` requires either file ownership
+// or `CAP_FOWNER`, not `CAP_CHOWN`.
+TEST_P(FsMountTest, ChownSuidFileCapabilityRequirements) {
+  if (!test_helper::IsStarnix() &&
+      (!test_helper::HasCapability(CAP_SETUID) || !test_helper::HasCapability(CAP_SETGID) ||
+       !test_helper::HasCapability(CAP_CHOWN) || !test_helper::HasCapability(CAP_FOWNER))) {
+    GTEST_SKIP() << "Requires CAP_SETUID, CAP_SETGID, CAP_CHOWN, and CAP_FOWNER";
+  }
+
+  std::string user1_file = files::JoinPath(mount_path_, "user1_suid_file");
+  fbl::unique_fd fd(creat(user1_file.c_str(), 0));
+  ASSERT_THAT(fd.get(), SyscallSucceeds());
+  fd.reset();
+  auto cleanup = fit::defer([&] { unlink(user1_file.c_str()); });
+  auto reset_file = [&](mode_t mode) {
+    ASSERT_THAT(chown(user1_file.c_str(), kUser1Uid, kUser1Gid), SyscallSucceeds());
+    ASSERT_THAT(chmod(user1_file.c_str(), mode), SyscallSucceeds());
+  };
+
+  test_helper::ForkHelper helper;
+  helper.KillChildrenOnDestroy();
+
+  constexpr mode_t kSidMask = S_ISUID | S_ISGID;
+  const mode_t kSidModes[] = {
+      static_cast<mode_t>(S_ISUID | S_IRWXU),
+      static_cast<mode_t>(S_ISGID | S_IRWXU | S_IXGRP),
+  };
+
+  // Non-owner with only `CAP_CHOWN` cannot `chown()` a SUID/SGID file, even with `(-1, -1)` or
+  // when changing ownership to themselves.
+  for (const mode_t sid_mode : kSidModes) {
+    SCOPED_TRACE(fxl::StringPrintf("Mode: %o", sid_mode));
+    ASSERT_NO_FATAL_FAILURE(reset_file(sid_mode));
+    RunAsUserWithCaps(helper, kUser2Uid, kUser2Gid, {CAP_CHOWN}, [user1_file] {
+      EXPECT_THAT(chown(user1_file.c_str(), -1, -1), SyscallFailsWithErrno(EPERM));
+      EXPECT_THAT(chown(user1_file.c_str(), kUser2Uid, -1), SyscallFailsWithErrno(EPERM));
+      EXPECT_THAT(chown(user1_file.c_str(), -1, kUser2Gid), SyscallFailsWithErrno(EPERM));
+    });
+    ASSERT_NO_FATAL_FAILURE(
+        ExpectFileStat(user1_file, kUser1Uid, kUser1Gid, kSidMask, sid_mode & kSidMask));
+  }
+
+  // Non-owner with only `CAP_FOWNER` fails when specifying an explicit UID (requires `CAP_CHOWN`),
+  // but succeeds on `chown(-1, -1)` and clears `S_ISUID` / `S_ISGID`.
+  for (const mode_t sid_mode : kSidModes) {
+    SCOPED_TRACE(fxl::StringPrintf("Mode: %o", sid_mode));
+    ASSERT_NO_FATAL_FAILURE(reset_file(sid_mode));
+    RunAsUserWithCaps(helper, kUser2Uid, kUser2Gid, {CAP_FOWNER}, [user1_file] {
+      EXPECT_THAT(chown(user1_file.c_str(), kUser1Uid, -1), SyscallFailsWithErrno(EPERM));
+      EXPECT_THAT(chown(user1_file.c_str(), -1, -1), SyscallSucceeds());
+    });
+    ASSERT_NO_FATAL_FAILURE(ExpectFileStat(user1_file, kUser1Uid, kUser1Gid, kSidMask, 0U));
+  }
+
+  // Non-owner with both `CAP_CHOWN` and `CAP_FOWNER` can change ownership and clear `S_ISUID`.
+  ASSERT_NO_FATAL_FAILURE(reset_file(S_ISUID | S_IRWXU));
+  RunAsUserWithCaps(helper, kUser2Uid, kUser2Gid, {CAP_CHOWN, CAP_FOWNER}, [user1_file] {
+    EXPECT_THAT(chown(user1_file.c_str(), kUser2Uid, -1), SyscallSucceeds());
+  });
+  ASSERT_NO_FATAL_FAILURE(ExpectFileStat(user1_file, kUser2Uid, kUser1Gid, S_ISUID, 0U));
+
+  // File owner with only `CAP_CHOWN` (no `CAP_FOWNER`) can change ownership and clear `S_ISUID`.
+  ASSERT_NO_FATAL_FAILURE(reset_file(S_ISUID | S_IRWXU));
+  RunAsUserWithCaps(helper, kUser1Uid, kUser1Gid, {CAP_CHOWN}, [user1_file] {
+    EXPECT_THAT(chown(user1_file.c_str(), kUser2Uid, -1), SyscallSucceeds());
+  });
+  ASSERT_NO_FATAL_FAILURE(ExpectFileStat(user1_file, kUser2Uid, kUser1Gid, S_ISUID, 0U));
+}
+
+// `S_ISGID` without `S_IXGRP` indicates mandatory locking rather than set-group-ID: non-owner
+// `chown()` still requires `CAP_FOWNER`, and `S_ISGID` is only preserved if the caller is in the
+// file's original group or holds `CAP_FSETID`.
+TEST_P(FsMountTest, ChownMandatoryLockingSgidCapabilityRequirements) {
+  if (!test_helper::IsStarnix() &&
+      (!test_helper::HasCapability(CAP_SETUID) || !test_helper::HasCapability(CAP_SETGID) ||
+       !test_helper::HasCapability(CAP_CHOWN) || !test_helper::HasCapability(CAP_FOWNER) ||
+       !test_helper::HasCapability(CAP_FSETID))) {
+    GTEST_SKIP() << "Requires CAP_SETUID, CAP_SETGID, CAP_CHOWN, CAP_FOWNER, and CAP_FSETID";
+  }
+
+  std::string user1_file = files::JoinPath(mount_path_, "user1_mandatory_lock_file");
+  fbl::unique_fd fd(creat(user1_file.c_str(), 0));
+  ASSERT_THAT(fd.get(), SyscallSucceeds());
+  fd.reset();
+  auto cleanup = fit::defer([&] { unlink(user1_file.c_str()); });
+
+  struct TestCase {
+    const char *name;
+    std::vector<int> caps;
+    uid_t target_uid;
+    gid_t target_gid;
+    int expected_errno;
+    uid_t expected_uid;
+    gid_t expected_gid;
+    bool expect_sgid_preserved;
+  };
+
+  constexpr mode_t kMandatoryLockMode = S_ISGID | S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH;
+  const std::vector<TestCase> kCases = {
+      {
+          .name = "non_owner_no_caps",
+          .caps = {},
+          .target_uid = static_cast<uid_t>(-1),
+          .target_gid = static_cast<gid_t>(-1),
+          .expected_errno = EPERM,
+          .expected_uid = kUser1Uid,
+          .expected_gid = kUser1Gid,
+          .expect_sgid_preserved = true,
+      },
+      {
+          .name = "non_owner_cap_chown_only",
+          .caps = {CAP_CHOWN},
+          .target_uid = kUser2Uid,
+          .target_gid = static_cast<gid_t>(-1),
+          .expected_errno = EPERM,
+          .expected_uid = kUser1Uid,
+          .expected_gid = kUser1Gid,
+          .expect_sgid_preserved = true,
+      },
+      {
+          .name = "non_owner_cap_fowner_only",
+          .caps = {CAP_FOWNER},
+          .target_uid = static_cast<uid_t>(-1),
+          .target_gid = static_cast<gid_t>(-1),
+          .expected_errno = 0,
+          .expected_uid = kUser1Uid,
+          .expected_gid = kUser1Gid,
+          .expect_sgid_preserved = false,
+      },
+      {
+          .name = "non_owner_cap_fowner_and_fsetid",
+          .caps = {CAP_FOWNER, CAP_FSETID},
+          .target_uid = static_cast<uid_t>(-1),
+          .target_gid = static_cast<gid_t>(-1),
+          .expected_errno = 0,
+          .expected_uid = kUser1Uid,
+          .expected_gid = kUser1Gid,
+          .expect_sgid_preserved = true,
+      },
+      {
+          // Clears `S_ISGID` even when changing the file's group to the caller's own GID.
+          .name = "non_owner_cap_chown_and_fowner_to_own_gid",
+          .caps = {CAP_CHOWN, CAP_FOWNER},
+          .target_uid = kUser2Uid,
+          .target_gid = kUser2Gid,
+          .expected_errno = 0,
+          .expected_uid = kUser2Uid,
+          .expected_gid = kUser2Gid,
+          .expect_sgid_preserved = false,
+      },
+      {
+          .name = "non_owner_cap_chown_fowner_fsetid",
+          .caps = {CAP_CHOWN, CAP_FOWNER, CAP_FSETID},
+          .target_uid = kUser2Uid,
+          .target_gid = static_cast<gid_t>(-1),
+          .expected_errno = 0,
+          .expected_uid = kUser2Uid,
+          .expected_gid = kUser1Gid,
+          .expect_sgid_preserved = true,
+      },
+  };
+
+  test_helper::ForkHelper helper;
+  helper.KillChildrenOnDestroy();
+
+  for (const TestCase &tc : kCases) {
+    SCOPED_TRACE(tc.name);
+    ASSERT_THAT(chown(user1_file.c_str(), kUser1Uid, kUser1Gid), SyscallSucceeds());
+    ASSERT_THAT(chmod(user1_file.c_str(), kMandatoryLockMode), SyscallSucceeds());
+
+    RunAsUserWithCaps(helper, kUser2Uid, kUser2Gid, tc.caps, [user1_file, &tc] {
+      if (tc.expected_errno == 0) {
+        EXPECT_THAT(chown(user1_file.c_str(), tc.target_uid, tc.target_gid), SyscallSucceeds());
+      } else {
+        EXPECT_THAT(chown(user1_file.c_str(), tc.target_uid, tc.target_gid),
+                    SyscallFailsWithErrno(tc.expected_errno));
+      }
+    });
+
+    ASSERT_NO_FATAL_FAILURE(ExpectFileStat(user1_file, tc.expected_uid, tc.expected_gid, S_ISGID,
+                                           tc.expect_sgid_preserved ? S_ISGID : 0U));
+  }
 }
 
 TEST_P(FsMountTest, ChownOnSUIDFileDropsSUIDBit) {
