@@ -6559,3 +6559,69 @@ async fn test_repair_warnings_locked_encrypted_and_read_only() {
         .expect("expected fsck to pass after journal replay of repairs");
     replay_fs.close().await.expect("close replay_fs failed");
 }
+
+#[fuchsia::test]
+async fn test_blob_metadata_attribute_valid() {
+    let mut test = FsckTest::new().await;
+    {
+        let fs = test.filesystem();
+        let store = fs.root_store();
+        let root_directory =
+            Directory::open(&store, store.root_directory_object_id()).await.expect("open failed");
+        let mut transaction = store
+            .new_transaction(
+                lock_keys![LockKey::object(store.store_object_id(), root_directory.object_id())],
+                Options::default(),
+            )
+            .await
+            .expect("new_transaction failed");
+        let handle = root_directory
+            .create_child_file(&mut transaction, "blob")
+            .await
+            .expect("create_child_file failed");
+        transaction.commit().await.expect("commit failed");
+        handle
+            .write_blob_metadata_attr(b"metadata", 16384)
+            .await
+            .expect("write_blob_metadata_attr failed");
+    }
+    test.remount().await.expect("remount failed");
+    test.run(TestOptions::default()).await.expect("fsck should succeed");
+}
+
+#[fuchsia::test]
+async fn test_blob_metadata_attribute_malformed() {
+    let mut test = FsckTest::new().await;
+    {
+        let fs = test.filesystem();
+        let store = fs.root_store();
+        let root_directory =
+            Directory::open(&store, store.root_directory_object_id()).await.expect("open failed");
+        let mut transaction = store
+            .new_transaction(
+                lock_keys![LockKey::object(store.store_object_id(), root_directory.object_id())],
+                Options::default(),
+            )
+            .await
+            .expect("new_transaction failed");
+        let handle = root_directory
+            .create_child_file(&mut transaction, "bad_blob")
+            .await
+            .expect("create_child_file failed");
+        transaction.add(
+            store.store_object_id(),
+            Mutation::replace_or_insert_object(
+                ObjectKey::attribute(
+                    handle.object_id(),
+                    AttributeId::TEST_ID,
+                    AttributeKey::Attribute,
+                ),
+                ObjectValue::blob_metadata_attribute(0, 16384),
+            ),
+        );
+        transaction.commit().await.expect("commit failed");
+    }
+    test.remount().await.expect("remount failed");
+    test.run(TestOptions::default()).await.expect_err("fsck should fail");
+    assert_matches!(&test.errors()[..], [FsckIssue::Error(FsckError::MalformedObjectRecord(..))]);
+}

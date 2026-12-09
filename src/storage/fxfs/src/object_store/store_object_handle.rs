@@ -1235,7 +1235,8 @@ impl<S: LocalHandleOwner> StoreObjectHandle<S> {
             .store()
             .tree()
             .find_map(&key, |item| match item.value {
-                ObjectValue::Attribute { size, .. } => Ok(*size),
+                ObjectValue::Attribute { size, .. }
+                | ObjectValue::BlobMetadataAttribute { size, .. } => Ok(*size),
                 _ => Err(anyhow!(FxfsError::Inconsistent)),
             })
             .await?
@@ -1325,8 +1326,39 @@ impl<S: LocalHandleOwner> StoreObjectHandle<S> {
         let iter = merger.query(Query::FullRange(&key)).await?;
         match iter.get() {
             Some(item) if item.key == &key => match item.value {
-                ObjectValue::Attribute { .. } => {
+                ObjectValue::Attribute { .. } | ObjectValue::BlobMetadataAttribute { .. } => {
                     Ok(Some(self.read_attr_from_iter_impl(iter, decrypt).await?))
+                }
+                // Attribute was deleted.
+                ObjectValue::None => Ok(None),
+                _ => Err(FxfsError::Inconsistent.into()),
+            },
+            _ => Ok(None),
+        }
+    }
+
+    /// Reads `AttributeId::BLOB_METADATA` together with its inline `uncompressed_size` when stored
+    /// in an `ObjectValue::BlobMetadataAttribute` record (or `None` for the size on legacy
+    /// `ObjectValue::Attribute` records).
+    pub async fn read_blob_metadata_attr(&self) -> Result<Option<(Box<[u8]>, Option<u64>)>, Error> {
+        let store = self.store();
+        let tree = &store.tree;
+        let layer_set = tree.layer_set();
+        let mut merger = layer_set.merger();
+        let key = ObjectKey::attribute(
+            self.object_id(),
+            AttributeId::BLOB_METADATA,
+            AttributeKey::Attribute,
+        );
+        let iter = merger.query(Query::FullRange(&key)).await?;
+        match iter.get() {
+            Some(item) if item.key == &key => match item.value {
+                ObjectValue::BlobMetadataAttribute { uncompressed_size, .. } => {
+                    let uncompressed_size = *uncompressed_size;
+                    Ok(Some((self.read_attr_from_iter(iter).await?, Some(uncompressed_size))))
+                }
+                ObjectValue::Attribute { .. } => {
+                    Ok(Some((self.read_attr_from_iter(iter).await?, None)))
                 }
                 // Attribute was deleted.
                 ObjectValue::None => Ok(None),
@@ -1366,7 +1398,9 @@ impl<S: LocalHandleOwner> StoreObjectHandle<S> {
                         object_id,
                         data: ObjectKeyData::Attribute(attribute_id, AttributeKey::Attribute),
                     },
-                value: ObjectValue::Attribute { size, .. },
+                value:
+                    ObjectValue::Attribute { size, .. }
+                    | ObjectValue::BlobMetadataAttribute { size, .. },
                 ..
             }) if *object_id == self.object_id => {
                 // TODO(https://fxbug.dev/42073113): size > max buffer size
@@ -2350,6 +2384,29 @@ impl<S: LocalHandleOwner> StoreObjectHandle<S> {
         attribute_id: AttributeId,
         data: &[u8],
     ) -> Result<NeedsTrim, Error> {
+        self.write_attr_with_value(
+            transaction,
+            attribute_id,
+            data,
+            ObjectValue::attribute(data.len() as u64, false),
+        )
+        .await
+    }
+
+    // Like `write_attr`, but stores `value` (an attribute variant whose size must equal
+    // `data.len()`) as the attribute record.
+    pub(crate) async fn write_attr_with_value(
+        &self,
+        transaction: &mut Transaction<'_>,
+        attribute_id: AttributeId,
+        data: &[u8],
+        value: ObjectValue,
+    ) -> Result<NeedsTrim, Error> {
+        debug_assert!(matches!(
+            value,
+            ObjectValue::Attribute { size, .. } | ObjectValue::BlobMetadataAttribute { size, .. }
+                if size == data.len() as u64
+        ));
         let rounded_len = self.block_size().align_up(data.len() as u64).unwrap();
         let store = self.store();
         let tree = store.tree();
@@ -2361,7 +2418,10 @@ impl<S: LocalHandleOwner> StoreObjectHandle<S> {
                         Err(anyhow!(FxfsError::Inconsistent)
                             .context("write_attr on an attribute with overwrite extents"))
                     }
-                    ObjectValue::Attribute { size, .. } => Ok((data.len() as u64) < *size),
+                    ObjectValue::Attribute { size, .. }
+                    | ObjectValue::BlobMetadataAttribute { size, .. } => {
+                        Ok((data.len() as u64) < *size)
+                    }
                     _ => Err(FxfsError::Inconsistent.into()),
                 },
             )
@@ -2384,7 +2444,7 @@ impl<S: LocalHandleOwner> StoreObjectHandle<S> {
             self.store().store_object_id,
             Mutation::replace_or_insert_object(
                 ObjectKey::attribute(self.object_id(), attribute_id, AttributeKey::Attribute),
-                ObjectValue::attribute(data.len() as u64, false),
+                value,
             ),
         );
         if should_trim {

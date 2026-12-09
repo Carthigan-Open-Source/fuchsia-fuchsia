@@ -710,6 +710,47 @@ impl<'a> ScannedStore<'a> {
                             }
                         }
                     }
+                    ObjectValue::BlobMetadataAttribute { size, .. } => {
+                        if attribute_id != AttributeId::BLOB_METADATA {
+                            self.fsck.error(FsckError::MalformedObjectRecord(
+                                self.store_id,
+                                key.into(),
+                                value.into(),
+                            ))?;
+                        } else {
+                            match self.objects.get_mut(&key.object_id) {
+                                Some(ScannedObject::File(ScannedFile { attributes, .. })) => {
+                                    attributes.attributes.push(ScannedAttribute {
+                                        attribute_id,
+                                        size: *size,
+                                        has_overwrite_extents_flag: Some(false),
+                                        observed_overwrite_extents: false,
+                                    });
+                                }
+                                Some(ScannedObject::Directory(..) | ScannedObject::Symlink(..)) => {
+                                    self.fsck.error(FsckError::MalformedObjectRecord(
+                                        self.store_id,
+                                        key.into(),
+                                        value.into(),
+                                    ))?;
+                                }
+                                Some(ScannedObject::Graveyard) => { /* NOP */ }
+                                Some(ScannedObject::Tombstone) => {
+                                    self.fsck.error(FsckError::TombstonedObjectHasRecords(
+                                        self.store_id,
+                                        key.object_id,
+                                    ))?;
+                                }
+                                None => {
+                                    self.fsck.warning(FsckWarning::OrphanedAttribute(
+                                        self.store_id,
+                                        key.object_id,
+                                        attribute_id,
+                                    ))?;
+                                }
+                            }
+                        }
+                    }
                     // Deleted attribute.
                     ObjectValue::None => (),
                     _ => {

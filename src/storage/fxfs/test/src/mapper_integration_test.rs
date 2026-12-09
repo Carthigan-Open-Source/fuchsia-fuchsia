@@ -980,3 +980,130 @@ async fn test_overwrite_open_blob() -> Result<(), Error> {
     env.shutdown().await?;
     Ok(())
 }
+
+// Verifies that corrupting a blob's on-disk `BLOB_METADATA` block causes `BlobPagerAndVerifier` to
+// report `IO_DATA_INTEGRITY` (rather than hanging on page fault) and allows overwriting and
+// reopening the repaired blob cleanly.
+#[fuchsia::test(threads = 4)]
+async fn test_corrupted_blob_metadata_fails_and_recovers_on_overwrite() -> Result<(), Error> {
+    let env = TestPartitionEnv::new().await?;
+    let blob_pager = BlobPagerAndVerifier::new(&env.mapping_provider, &env.mapper_proxy)
+        .await
+        .context("Failed to create BlobPagerAndVerifier")?;
+
+    let mut raw_data = vec![0u8; 64 * 1024];
+    for (i, chunk) in raw_data.chunks_exact_mut(4096).enumerate() {
+        chunk.fill((i as u8).wrapping_mul(17).wrapping_add(1));
+    }
+    let blob = TestBlob::new_type3_compressed(raw_data.clone());
+    env.write_blob(&blob).await?;
+
+    // Locate the physical device offset of `AttributeId::BLOB_METADATA` via a temporary session.
+    let metadata_device_offset = {
+        let (session_proxy, session_server) = fidl::endpoints::create_proxy();
+        let mapping_vmo = env
+            .mapping_provider
+            .open_session(session_server)
+            .await
+            .context("FIDL error on open_session")?
+            .map_err(zx::Status::err_from_raw)
+            .context("Failed to open mapping session")?;
+        let mut receiver = vmo_fifo::Receiver::<mapping::RawMappingCommand>::new(
+            mapping_vmo,
+            mapping::PENDING_COMMANDS_CAPACITY,
+        )
+        .context("Failed to create mapping receiver")?;
+        let temp_key = 9998;
+        session_proxy
+            .open(temp_key, blob.hash.as_bytes())
+            .await
+            .context("FIDL error on MappingSession.Open")?
+            .map_err(zx::Status::err_from_raw)
+            .context("Failed to open blob in temporary mapping session")?;
+        let msg = receiver.peek().context("Failed to peek Mappings command")?;
+        let cmd = mapping::MappingCommand::try_from(*msg).context("Invalid MappingCommand")?;
+        let (offset, extent_count, metadata_count, device_offset) = match cmd {
+            mapping::MappingCommand::Mappings {
+                offset,
+                extent_count,
+                metadata_count,
+                device_offset,
+                ..
+            } => (offset, extent_count, metadata_count, device_offset),
+            other => bail!("Expected Mappings command, got {other:?}"),
+        };
+        ensure!(metadata_count > 0, "Expected metadata extents for compressed blob");
+        let extent_bytes_len = (extent_count as usize) * std::mem::size_of::<u64>();
+        let metadata_bytes_len = (metadata_count as usize) * std::mem::size_of::<u64>();
+        let payload = msg.payload_slice(offset, (extent_bytes_len + metadata_bytes_len) as u32);
+        let metadata_bytes =
+            payload.subslice(extent_bytes_len..extent_bytes_len + metadata_bytes_len);
+        let metadata_extents =
+            mapping::Extents::from_encoded(metadata_bytes.iter_as::<u64>(), device_offset)
+                .ok_or_else(|| anyhow!("Failed to decode metadata extents"))?;
+        let first_meta = metadata_extents
+            .iter_extents(0)
+            .next()
+            .ok_or_else(|| anyhow!("Expected at least one metadata extent"))?;
+        let meta_dev_offset = first_meta
+            .device_offset()
+            .ok_or_else(|| anyhow!("Expected non-sparse metadata extent"))?;
+        msg.pop().context("Failed to pop Mappings command")?;
+        session_proxy
+            .close(temp_key)
+            .await
+            .context("FIDL error on MappingSession.Close")?
+            .map_err(zx::Status::err_from_raw)
+            .context("Failed to close temporary mapping session")?;
+        meta_dev_offset
+    };
+
+    // Corrupt the on-disk `BLOB_METADATA` block directly on the block device.
+    let block_proxy = env.partition.connect_block()?.into_proxy();
+    let block_client = block_client::RemoteBlockClient::new(block_proxy)
+        .await
+        .context("Failed to create RemoteBlockClient")?;
+    let garbage = vec![0xFFu8; mapping::BLOCK_SIZE as usize];
+    block_client
+        .write_at(block_client::BufferSlice::Memory(&garbage), metadata_device_offset)
+        .await
+        .context("Failed to corrupt metadata block")?;
+    block_client.flush().await.context("Failed to flush corrupted metadata block")?;
+
+    // Opening or reading the blob must fail cleanly with `IO_DATA_INTEGRITY` (never hang).
+    let root_hash = <[u8; 32]>::from(blob.hash);
+    match blob_pager.create_vmo(&root_hash).await {
+        Err(err) => {
+            assert_eq!(err.downcast_ref::<zx::Status>(), Some(&zx::Status::IO_DATA_INTEGRITY));
+        }
+        Ok(paged_vmo) => {
+            let read_result = fasync::unblock(move || {
+                let mut buf = vec![0u8; 4096];
+                paged_vmo.read(&mut buf, 0)
+            })
+            .await;
+            assert_eq!(
+                read_result.expect_err("Reading blob with corrupt metadata must fail"),
+                zx::Status::IO_DATA_INTEGRITY
+            );
+        }
+    }
+
+    // Overwrite the corrupted blob with a clean copy (simulating system-updater repair) and
+    // verify that reopening and reading it succeeds.
+    env.write_blob_with_options(&blob, true).await?;
+    let repaired_vmo =
+        blob_pager.create_vmo(&root_hash).await.context("Failed to reopen repaired blob")?;
+    let total_len = raw_data.len();
+    let read_back = fasync::unblock(move || {
+        let mut buf = vec![0u8; total_len];
+        repaired_vmo.read(&mut buf, 0).expect("reading repaired blob failed");
+        buf
+    })
+    .await;
+    assert_eq!(read_back, raw_data);
+
+    drop(blob_pager);
+    env.shutdown().await?;
+    Ok(())
+}

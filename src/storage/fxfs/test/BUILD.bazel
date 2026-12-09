@@ -100,5 +100,8 @@ fx_test(
         "//build/testing/environments:emu_env",
         "//build/testing/environments:sorrel_env",
     ],
+    # `test_corrupted_blob_metadata_fails_and_recovers_on_overwrite` intentionally corrupts
+    # on-disk `BlobMetadata`, causing the mapper to log an error.
+    max_log_severity = "ERROR",
     package = ":fxfs-mapper-integration-test-package",
 )

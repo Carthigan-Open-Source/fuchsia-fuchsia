@@ -12,7 +12,7 @@ use crate::{
     RawMappingCommand,
 };
 use anyhow::{Error, anyhow, bail};
-use blob_metadata::{BlobMetadata, BlobMetadataV53, MerkleLeaves};
+use blob_metadata::{BlobMetadata, BlobMetadataV53, BlobMetadataV64, MerkleLeaves};
 use byteorder::{LittleEndian, ReadBytesExt};
 use delivery_blob::compression::{
     CompressionAlgorithm, CompressionInfo, DataBuffer, StreamingDecompressor,
@@ -2046,7 +2046,7 @@ const MIN_BLOB_METADATA_VERSION: u32 = 53;
 
 /// The latest version of `BlobMetadata` in Fxfs.
 /// Eventually, we'll need to integrate Fxfs's code for upgrading data structures.
-pub(crate) const BLOB_METADATA_VERSION: u32 = 64;
+pub(crate) const BLOB_METADATA_VERSION: u32 = 66;
 
 /// Deserializes versioned `BlobMetadata` from the raw on-disk bytes.
 fn deserialize_blob_metadata(mut bytes: &[u8]) -> Result<BlobMetadata, anyhow::Error> {
@@ -2060,9 +2060,10 @@ fn deserialize_blob_metadata(mut bytes: &[u8]) -> Result<BlobMetadata, anyhow::E
     // Unlike Fxfs, newer versions aren't rejected so that this doesn't need updating every time the
     // Fxfs version changes. Fxfs won't mount a filesystem that is newer than it.
     match version {
-        MIN_BLOB_METADATA_VERSION..BLOB_METADATA_VERSION => {
-            options.deserialize::<BlobMetadataV53>(bytes).map(Into::into)
-        }
+        MIN_BLOB_METADATA_VERSION..64 => options
+            .deserialize::<BlobMetadataV53>(bytes)
+            .map(|v53| BlobMetadataV64::from(v53).into()),
+        64..BLOB_METADATA_VERSION => options.deserialize::<BlobMetadataV64>(bytes).map(Into::into),
         BLOB_METADATA_VERSION.. => options.deserialize::<BlobMetadata>(bytes),
         _ => bail!(
             "Unsupported blob metadata version: {version} (expected >= {MIN_BLOB_METADATA_VERSION})"
@@ -2175,26 +2176,15 @@ fn read_blob_metadata_boxed(
             }
         };
 
-        let expected_uncompressed_size =
-            metadata.format.uncompressed_size().unwrap_or(stored_data_size);
-        if expected_uncompressed_size != uncompressed_size {
-            log::error!(
-                expected_uncompressed_size,
-                uncompressed_size;
-                "BlobMetadata uncompressed size does not match mapping command"
-            );
-            cb(Err(zx::Status::IO_DATA_INTEGRITY));
-            return ControlFlow::Break(());
-        }
-
-        let compression_info = match metadata.format.compression_info(stored_data_size) {
-            Ok(compression_info) => compression_info,
-            Err(error) => {
-                log::error!(error:?; "Failed to parse CompressionInfo");
-                cb(Err(zx::Status::IO_DATA_INTEGRITY));
-                return ControlFlow::Break(());
-            }
-        };
+        let compression_info =
+            match metadata.format.compression_info(stored_data_size, uncompressed_size) {
+                Ok(compression_info) => compression_info,
+                Err(error) => {
+                    log::error!(error:?; "Failed to parse CompressionInfo");
+                    cb(Err(zx::Status::IO_DATA_INTEGRITY));
+                    return ControlFlow::Break(());
+                }
+            };
         cb(Ok(DecodedBlobMetadata { compression_info, merkle_leaves: metadata.merkle_leaves }));
         ControlFlow::Break(())
     });
@@ -2626,7 +2616,7 @@ pub mod tests {
     use crate::{BLOCK_SIZE, Extent};
     use anyhow::Error;
     use bincode::Options;
-    use blob_metadata::BlobFormat;
+    use blob_metadata::{BlobFormat, BlobFormatV64};
     use byteorder::WriteBytesExt;
     use delivery_blob::compression::{ChunkedArchive, ChunkedArchiveError, ChunkedArchiveOptions};
     use fuchsia_async as fasync;
@@ -3226,7 +3216,6 @@ pub mod tests {
         let metadata = BlobMetadata {
             merkle_leaves: MerkleLeaves::new(),
             format: BlobFormat::ChunkedZstd {
-                uncompressed_size,
                 chunk_size,
                 compressed_offsets: compressed_offsets.clone(),
             },
@@ -3262,7 +3251,6 @@ pub mod tests {
         let metadata = BlobMetadata {
             merkle_leaves: MerkleLeaves::new(),
             format: BlobFormat::ChunkedZstd {
-                uncompressed_size: 65536,
                 chunk_size: 32768,
                 compressed_offsets: vec![0, 1200],
             },
@@ -3362,7 +3350,6 @@ pub mod tests {
         let metadata = BlobMetadata {
             merkle_leaves: MerkleLeaves::new(),
             format: BlobFormat::ChunkedZstd {
-                uncompressed_size: 65536,
                 chunk_size: 32768,
                 compressed_offsets: vec![1000, 500],
             },
@@ -3441,7 +3428,6 @@ pub mod tests {
         let metadata = BlobMetadata {
             merkle_leaves: MerkleLeaves::new(),
             format: BlobFormat::ChunkedZstd {
-                uncompressed_size: 65536,
                 chunk_size: 32768,
                 compressed_offsets: vec![1000, 500],
             },
@@ -3660,7 +3646,6 @@ pub mod tests {
         let metadata = BlobMetadata {
             merkle_leaves: MerkleLeaves::new(),
             format: BlobFormat::ChunkedZstd {
-                uncompressed_size: 65536,
                 chunk_size: 32768,
                 compressed_offsets: vec![1000, 500],
             },
@@ -4029,9 +4014,9 @@ pub mod tests {
         let metadata =
             BlobMetadata { merkle_leaves: MerkleLeaves::new(), format: BlobFormat::Uncompressed };
 
-        // Valid metadata with version 64.
+        // Valid metadata with latest version (v66).
         let bytes = serialize_metadata(&metadata);
-        let deserialized = deserialize_blob_metadata(&bytes).unwrap();
+        let deserialized = deserialize_blob_metadata(&bytes).expect("decode v66 failed");
         assert_eq!(deserialized, metadata);
 
         // Buffer too short (< 4 bytes).
@@ -4040,35 +4025,82 @@ pub mod tests {
         // Unsupported version (< 53).
         let with_version = |bytes: &[u8], version: u32| {
             let mut bytes = bytes.to_vec();
-            (&mut bytes[..4]).write_u32::<LittleEndian>(version).unwrap();
+            (&mut bytes[..4]).write_u32::<LittleEndian>(version).expect("write version failed");
             bytes
         };
         assert!(deserialize_blob_metadata(&with_version(&bytes, 52)).is_err());
 
-        // Versions before 64 are decoded with the old format and can't contain raw chunks.
-        let lz4 = |format| BlobMetadata { merkle_leaves: MerkleLeaves::new(), format };
-        let old = lz4(BlobFormat::ChunkedLz4 {
-            uncompressed_size: 65536,
-            chunk_size: 32768,
-            compressed_offsets: vec![0, 100],
-        });
+        let serialize_v64 = |v64: &BlobMetadataV64, version: u32| {
+            let mut out = Vec::new();
+            out.write_u32::<LittleEndian>(version).expect("write version failed");
+            bincode::DefaultOptions::new()
+                .allow_trailing_bytes()
+                .serialize_into(&mut out, v64)
+                .expect("serialize v64 failed");
+            out
+        };
+
+        // Versions before 64 decode legacy `BlobMetadataV53` and reject raw chunks; v64 and v65
+        // decode `BlobMetadataV64` (including raw chunks) and migrate to v66.
+        let make_old_v64 = || BlobMetadataV64 {
+            merkle_leaves: MerkleLeaves::new(),
+            format: BlobFormatV64::ChunkedLz4 {
+                uncompressed_size: 65536,
+                chunk_size: 32768,
+                compressed_offsets: vec![0, 100],
+            },
+        };
         assert_eq!(
-            deserialize_blob_metadata(&with_version(&serialize_metadata(&old), 63)).unwrap(),
-            old
+            deserialize_blob_metadata(&serialize_v64(&make_old_v64(), 63))
+                .expect("decode v63 failed"),
+            BlobMetadata::from(make_old_v64())
         );
-        let raw = lz4(BlobFormat::ChunkedLz4WithRawChunks {
-            uncompressed_size: 65536,
-            chunk_size: 32768,
-            compressed_offsets: vec![0, 100],
-        });
-        let raw_bytes = serialize_metadata(&raw);
-        assert_eq!(deserialize_blob_metadata(&raw_bytes).unwrap(), raw);
+        assert_eq!(
+            deserialize_blob_metadata(&serialize_v64(&make_old_v64(), 64))
+                .expect("decode v64 failed"),
+            BlobMetadata::from(make_old_v64())
+        );
+        assert_eq!(
+            deserialize_blob_metadata(&serialize_v64(&make_old_v64(), 65))
+                .expect("decode v65 failed"),
+            BlobMetadata::from(make_old_v64())
+        );
+
+        let make_raw_v64 = || BlobMetadataV64 {
+            merkle_leaves: MerkleLeaves::new(),
+            format: BlobFormatV64::ChunkedLz4WithRawChunks {
+                uncompressed_size: 65536,
+                chunk_size: 32768,
+                compressed_offsets: vec![0, 100],
+            },
+        };
+        assert!(deserialize_blob_metadata(&serialize_v64(&make_raw_v64(), 63)).is_err());
+        assert_eq!(
+            deserialize_blob_metadata(&serialize_v64(&make_raw_v64(), 64))
+                .expect("decode v64 raw failed"),
+            BlobMetadata::from(make_raw_v64())
+        );
+        assert_eq!(
+            deserialize_blob_metadata(&serialize_v64(&make_raw_v64(), 65))
+                .expect("decode v65 raw failed"),
+            BlobMetadata::from(make_raw_v64())
+        );
+
+        // Latest v66 (including minor versions) decodes directly without `uncompressed_size`.
+        let raw_v66 = BlobMetadata {
+            merkle_leaves: MerkleLeaves::new(),
+            format: BlobFormat::ChunkedLz4WithRawChunks {
+                chunk_size: 32768,
+                compressed_offsets: vec![0, 100],
+            },
+        };
+        let raw_bytes = serialize_metadata(&raw_v66);
+        assert_eq!(deserialize_blob_metadata(&raw_bytes).expect("decode v66 raw failed"), raw_v66);
         assert_eq!(
             deserialize_blob_metadata(&with_version(&raw_bytes, BLOB_METADATA_VERSION | (1 << 24)))
-                .unwrap(),
-            raw
+                .expect("decode v66.1 raw failed"),
+            raw_v66
         );
-        assert!(deserialize_blob_metadata(&with_version(&raw_bytes, 63)).is_err());
     }
 
     #[fuchsia::test]

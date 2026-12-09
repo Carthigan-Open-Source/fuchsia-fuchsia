@@ -7,7 +7,8 @@ mod legacy;
 pub use legacy::ObjectKeyDataV54;
 pub use legacy::{
     EncryptionKeyV56, EncryptionKeysV56, ObjectItemV56, ObjectItemV59, ObjectItemV62,
-    ObjectItemV63, ObjectKeyV54, ObjectKindV59, ObjectValueV56, ObjectValueV59, ObjectValueV62,
+    ObjectItemV63, ObjectItemV65, ObjectKeyV54, ObjectKindV59, ObjectValueV56, ObjectValueV59,
+    ObjectValueV62, ObjectValueV65,
 };
 
 // TODO(https://fxbug.dev/294069602): need validation after deserialization.
@@ -1149,14 +1150,14 @@ impl std::ops::Deref for EncryptionKeys {
 /// ObjectValue is the value of an item in the object store.
 /// Note that the tree stores deltas on objects, so these values describe deltas. Unless specified
 /// otherwise, a value indicates an insert/replace mutation.
-pub type ObjectValue = ObjectValueV65;
+pub type ObjectValue = ObjectValueV66;
 impl Value for ObjectValue {
     const DELETED_MARKER: Self = Self::None;
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, TypeFingerprint, Versioned)]
 #[cfg_attr(fuzz, derive(arbitrary::Arbitrary))]
-pub enum ObjectValueV65 {
+pub enum ObjectValueV66 {
     /// Some keys have no value (this often indicates a tombstone of some sort).  Records with this
     /// value are always filtered when a major compaction is performed, so the meaning must be the
     /// same as if the item was not present.
@@ -1186,6 +1187,9 @@ pub enum ObjectValueV65 {
     /// An attribute associated with a verified file object. |size| is the size of the attribute
     /// in bytes.
     VerifiedAttribute { size: u64, fsverity_metadata: FsverityMetadataV50 },
+    /// A `BLOB_METADATA` attribute. `size` is the size of the attribute in bytes;
+    /// `uncompressed_size` is the blob's uncompressed size in bytes.
+    BlobMetadataAttribute { size: u64, uncompressed_size: u64 },
 }
 
 /// Storage for a pair of related byte and node values.
@@ -1258,6 +1262,10 @@ impl ObjectValue {
     pub fn verified_attribute(size: u64, fsverity_metadata: FsverityMetadata) -> ObjectValue {
         ObjectValue::VerifiedAttribute { size, fsverity_metadata }
     }
+    /// Creates an ObjectValue for a `BLOB_METADATA` attribute.
+    pub fn blob_metadata_attribute(size: u64, uncompressed_size: u64) -> ObjectValue {
+        ObjectValue::BlobMetadataAttribute { size, uncompressed_size }
+    }
     /// Creates an ObjectValue for an insertion/replacement of an object extent.
     pub fn extent(device_offset: u64, key_id: u64) -> ObjectValue {
         ObjectValue::Extent(ExtentValue::new_raw(device_offset, key_id))
@@ -1329,9 +1337,9 @@ impl ObjectValue {
     }
 }
 
-pub type ObjectItem = ObjectItemV65;
+pub type ObjectItem = ObjectItemV66;
 
-pub type ObjectItemV65 = Item<ObjectKeyV63, ObjectValueV65>;
+pub type ObjectItemV66 = Item<ObjectKeyV63, ObjectValueV66>;
 
 impl ObjectItem {
     pub fn is_tombstone(&self) -> bool {
