@@ -208,20 +208,6 @@
         },
         {
             "bug": "https://fxbug.dev/584376026",
-            "path": "src/media/lib/internal_buffer/BUILD.bazel",
-            "targets": [
-                "internal_buffer"
-            ]
-        },
-        {
-            "bug": "https://fxbug.dev/584376026",
-            "path": "src/media/lib/test/BUILD.bazel",
-            "targets": [
-                "codec_client"
-            ]
-        },
-        {
-            "bug": "https://fxbug.dev/584376026",
             "path": "src/security/lib/kms-stateless/BUILD.bazel",
             "targets": [
                 "kms-stateless"
@@ -365,13 +351,6 @@
             "path": "zircon/system/ulib/bitmap/BUILD.bazel",
             "targets": [
                 "bitmap"
-            ]
-        },
-        {
-            "bug": "https://fxbug.dev/584376026",
-            "path": "zircon/system/ulib/sysmem-version/BUILD.bazel",
-            "targets": [
-                "sysmem-version"
             ]
         },
         {
