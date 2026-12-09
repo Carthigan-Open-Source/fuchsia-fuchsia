@@ -8,7 +8,7 @@ const CONCURRENT_INTERLEAVED_TASKS: usize = 16;
 const RANDOM_CONFIG_COMBINATIONS: usize = 32;
 const RANDOM_STEPS_PER_CONFIG: usize = 32;
 const RANDOM_OVERLAP_WINDOW: usize = 4;
-const RANDOM_CHOICE_COUNT: u64 = 10;
+const RANDOM_CHOICE_COUNT: u64 = 11;
 const RANDOM_VBUS_CHOICE_COUNT: u64 = 5;
 const RANDOM_CC_ERR_PERIOD: u64 = 8;
 const RANDOM_FAIL_ATTACH_PERIOD: u64 = 11;
@@ -515,6 +515,10 @@ async fn test_randomized_state_machine_invariants() {
             tcpc.fail_role_write.store(next_u64() % RANDOM_FAIL_ROLE_PERIOD == 0, Ordering::SeqCst);
             tcpc.fail_sink_write
                 .store(next_u64() % RANDOM_FAIL_POWER_WRITE_PERIOD == 0, Ordering::SeqCst);
+            tcpc.fail_source_write
+                .store(next_u64() % RANDOM_FAIL_POWER_WRITE_PERIOD == 0, Ordering::SeqCst);
+            tcpc.fail_source_disable
+                .store(next_u64() % RANDOM_FAIL_POWER_WRITE_PERIOD == 0, Ordering::SeqCst);
             tcpc.fail_discharge_write
                 .store(next_u64() % RANDOM_FAIL_POWER_WRITE_PERIOD == 0, Ordering::SeqCst);
 
@@ -539,6 +543,11 @@ async fn test_randomized_state_machine_invariants() {
                 8 => {
                     let _ = tcpc.set_enabled(next_u64() & 1 == 0, None).await;
                 }
+                9 => {
+                    let port_type =
+                        if next_u64() & 1 == 0 { PortType::Sink } else { PortType::Drp };
+                    let _ = tcpc.set_port_type(port_type, None).await;
+                }
                 _ => {
                     let _ = tcpc.recover_from_reset(None).await;
                 }
@@ -557,6 +566,49 @@ async fn test_randomized_state_machine_invariants() {
                 }
             }
 
+            let check_power_invariants = || {
+                let state = tcpc.typec_state();
+                let sourcing = tcpc.is_vbus_source_enabled();
+                if sourcing {
+                    assert!(
+                        matches!(state, TypecState::AttachedSrc | TypecState::Disabled),
+                        "{state:?}"
+                    );
+                    assert!(!tcpc.is_vbus_discharge_armed());
+                    assert!(!tcpc.port.state.lock().runner.hw.vbus_sink.is_enabled());
+                }
+                if state == TypecState::AttachedSrc {
+                    assert!(sourcing);
+                }
+                if matches!(state, TypecState::AttachedSnk | TypecState::DebugAccessorySnk) {
+                    let state = tcpc.port.state.lock();
+                    assert_eq!(
+                        state.runner.hw.vbus_sink,
+                        PowerPathState::Enabled { confirmed: true }
+                    );
+                    assert_ne!(
+                        state.runner.hw.vbus_discharge,
+                        PowerPathState::Enabled { confirmed: true }
+                    );
+                }
+                if state == TypecState::AttachedSrc {
+                    assert_eq!(
+                        tcpc.port.state.lock().runner.hw.vbus_sink,
+                        PowerPathState::Disabled
+                    );
+                    assert!(!tcpc.is_vbus_discharge_armed());
+                }
+                if state == TypecState::Disabled {
+                    assert_ne!(
+                        tcpc.port.state.lock().runner.hw.vbus_sink,
+                        PowerPathState::Enabled { confirmed: true }
+                    );
+                }
+            };
+            if !tcpc.is_busy() {
+                check_power_invariants();
+            }
+
             if step % RANDOM_OVERLAP_WINDOW == RANDOM_OVERLAP_WINDOW - 1
                 || step == RANDOM_STEPS_PER_CONFIG - 1
             {
@@ -564,8 +616,20 @@ async fn test_randomized_state_machine_invariants() {
                 assert!(!tcpc.is_busy());
                 assert_eq!(tcpc.active_callbacks.load(Ordering::SeqCst), 0);
                 assert_eq!(tcpc.active_debounce_direction(), None);
+                check_power_invariants();
             }
         }
+
+        tcpc.fail_attach.store(false, Ordering::SeqCst);
+        tcpc.fail_role_write.store(false, Ordering::SeqCst);
+        tcpc.fail_sink_write.store(false, Ordering::SeqCst);
+        tcpc.fail_source_write.store(false, Ordering::SeqCst);
+        tcpc.fail_source_disable.store(false, Ordering::SeqCst);
+        tcpc.fail_discharge_write.store(false, Ordering::SeqCst);
+        if tcpc.is_disabled() && tcpc.is_vbus_source_enabled() {
+            tcpc.set_enabled(false, None).await.unwrap();
+        }
+        assert_eq!(tcpc.is_vbus_source_enabled(), tcpc.typec_state() == TypecState::AttachedSrc);
     }
 }
 

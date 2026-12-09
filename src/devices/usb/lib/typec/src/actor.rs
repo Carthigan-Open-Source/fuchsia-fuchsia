@@ -4,7 +4,7 @@
 
 //! Per-port sequential FIFO actor loop and timers.
 
-use crate::port::{PortConfig, TypecPort};
+use crate::port::{PortConfig, PortType, TypecPort};
 use crate::runner::{PortState, RunnerState};
 use crate::state::DebounceTimer;
 use crate::typec::Typec;
@@ -136,7 +136,7 @@ impl<'a, T: Typec> PortActor<'a, T> {
     }
 }
 
-/// Action dispatched to the per-port actor loop on `port.scope`.
+/// Operation dispatched onto the per-port sequential actor loop on `port.scope`.
 pub(crate) enum Action {
     /// Sample `CC_STATUS` for an alert or initial hardware sync.
     CcStatus(CcSampleMode),
@@ -144,6 +144,8 @@ pub(crate) enum Action {
     VbusChange,
     /// Read `ROLE_CONTROL` from hardware and record it.
     RefreshRoleControl,
+    /// Switch the port between [`PortType::Sink`] and [`PortType::Drp`].
+    SetPortType(PortType),
     /// Enable (`true`) or disable (`false`) port CC terminations.
     SetEnabled(bool),
     /// Restore port state after a controller register reset.
@@ -165,6 +167,8 @@ pub(crate) enum TimerKind {
     Debounce { allow_recovery: bool },
     /// Remaining `tErrorRecovery` hold before [`PortActor::finish_enable_port`] re-enables CC.
     EnableHold,
+    /// `tErrorRecovery` CC-open hold before `ErrorRecovery -> Unattached`.
+    ErrorRecovery,
     /// Post-`vSafe0V` noise filter (`vsafe0v_debounce`), keeping an active countdown across
     /// duplicate alerts.
     Vsafe0v,
@@ -182,6 +186,7 @@ impl TimerKind {
         match self {
             Self::Debounce { .. } => &runner.timer,
             Self::EnableHold => &runner.enable_hold_timer,
+            Self::ErrorRecovery => &runner.error_recovery_timer,
             Self::Vsafe0v => &runner.vsafe0v_timer,
             Self::DischargeTimeout { .. } => &runner.discharge_timer,
             Self::DetectionRetry { .. } => &runner.detection_retry_timer,
@@ -192,6 +197,7 @@ impl TimerKind {
         match self {
             Self::Debounce { .. } => &mut runner.timer,
             Self::EnableHold => &mut runner.enable_hold_timer,
+            Self::ErrorRecovery => &mut runner.error_recovery_timer,
             Self::Vsafe0v => &mut runner.vsafe0v_timer,
             Self::DischargeTimeout { .. } => &mut runner.discharge_timer,
             Self::DetectionRetry { .. } => &mut runner.detection_retry_timer,
@@ -203,6 +209,10 @@ impl TimerKind {
             Self::Debounce { .. } => !state.machine.is_disabled(),
             Self::EnableHold => {
                 state.machine.is_disabled() && state.runner.pending_enable_until.is_some()
+            }
+            Self::ErrorRecovery => {
+                !state.machine.is_disabled()
+                    && state.machine.typec_state() == crate::port::TypecState::ErrorRecovery
             }
             Self::Vsafe0v => state.can_disarm_vsafe0v(),
             Self::DischargeTimeout { .. } => state.runner.hw.vbus_discharge.is_enabled(),
@@ -233,6 +243,7 @@ impl TimerKind {
                     until.into_zx().into_nanos().saturating_sub(now.into_nanos()).max(0),
                 )
             }),
+            Self::ErrorRecovery => Some(config.error_recovery),
             Self::Vsafe0v => Some(config.vsafe0v_debounce),
             Self::DischargeTimeout { .. } => (config.discharge_timeout
                 != zx::BootDuration::INFINITE)
@@ -244,7 +255,13 @@ impl TimerKind {
     /// Whether arming `self` replaces an already-running timer (`true`) or preserves its
     /// countdown (`false`).
     const fn replaces_existing(self) -> bool {
-        matches!(self, Self::Debounce { .. } | Self::EnableHold | Self::DetectionRetry { .. })
+        matches!(
+            self,
+            Self::Debounce { .. }
+                | Self::EnableHold
+                | Self::ErrorRecovery
+                | Self::DetectionRetry { .. }
+        )
     }
 }
 
@@ -351,6 +368,9 @@ async fn execute_command<T: Typec>(driver: &Arc<T>, cmd: Command) -> CommandRepl
                 Action::VbusChange => vec![(reply, actor.handle_vbus_change().await)],
                 Action::RefreshRoleControl => {
                     return vec![(reply, actor.handle_refresh_role_control().await)];
+                }
+                Action::SetPortType(port_type) => {
+                    vec![(reply, actor.handle_set_port_type(port_type).await)]
                 }
                 Action::SetEnabled(true) => actor.enable_port(reply).await,
                 Action::SetEnabled(false) => actor.disable_port(reply).await,
@@ -479,14 +499,9 @@ fn capture_debounce_gate(
     port: &TypecPort,
     kind: TimerKind,
 ) -> Option<Arc<futures::lock::Mutex<()>>> {
-    (!matches!(
-        kind,
-        TimerKind::DischargeTimeout { .. }
-            | TimerKind::EnableHold
-            | TimerKind::DetectionRetry { .. }
-    ))
-    .then(|| port.debounce_gate.get().cloned())
-    .flatten()
+    matches!(kind, TimerKind::Debounce { .. } | TimerKind::Vsafe0v)
+        .then(|| port.debounce_gate.get().cloned())
+        .flatten()
 }
 
 #[cfg(test)]

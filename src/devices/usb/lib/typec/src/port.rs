@@ -43,7 +43,8 @@ pub(crate) const DEFAULT_T_RP_VALUE_CHANGE: zx::BootDuration = zx::BootDuration:
 const T_ERROR_RECOVERY_MIN: zx::BootDuration = zx::BootDuration::from_millis(25);
 
 /// Default `tErrorRecovery` (`100ms`; `25ms` minimum in R2.5 Table 4-34): how long CC stays open
-/// after [`crate::TypecExt::set_enabled`]`(false)` so slower partners reliably observe a detach.
+/// in `ErrorRecovery` or after [`crate::TypecExt::set_enabled`]`(false)` so slower partners
+/// reliably observe a detach.
 pub(crate) const DEFAULT_T_ERROR_RECOVERY: zx::BootDuration = zx::BootDuration::from_millis(100);
 
 /// Default safety bound on a VBUS discharge that never reaches `vSafe0V`: 650ms, matching
@@ -86,7 +87,11 @@ pub enum TypecState {
     /// A partner whose attach failed is held the same way.
     AttachWaitSrc,
     /// `Attached.SRC`: attached to a Sink (R2.5 §4.5.2.2.9).
+    /// The only state in which [`crate::TypecPort`] enables VBUS sourcing.
     AttachedSrc,
+    /// `ErrorRecovery`: CC open for `tErrorRecovery` so the partner detaches before entering
+    /// `Unattached`.
+    ErrorRecovery,
     /// `Disabled`: CC terminations removed (`ROLE_CONTROL = FORCE_OPEN`).
     /// [`crate::TypecExt::set_enabled`]`(true)` re-enables the port.
     Disabled,
@@ -103,6 +108,7 @@ impl TypecState {
             Self::DebugAccessorySnk => "DebugAccessory.SNK",
             Self::AttachWaitSrc => "AttachWait.SRC",
             Self::AttachedSrc => "Attached.SRC",
+            Self::ErrorRecovery => "ErrorRecovery",
             Self::Disabled => "Disabled",
         }
     }
@@ -116,6 +122,7 @@ impl TypecState {
             | Self::DebugAccessorySnk
             | Self::AttachWaitSrc
             | Self::AttachedSrc
+            | Self::ErrorRecovery
             | Self::Disabled => false,
         }
     }
@@ -136,11 +143,13 @@ impl TypecState {
             | Self::AttachedSnk
             | Self::DebugAccessorySnk
             | Self::AttachWaitSrc
+            | Self::ErrorRecovery
             | Self::Disabled => false,
         }
     }
 
-    /// Returns the attached [`PowerRole`], or `None` while unattached, disabled, or debouncing.
+    /// Returns the attached [`PowerRole`], or `None` while unattached, disabled, recovering, or
+    /// debouncing.
     pub const fn power_role(self) -> Option<PowerRole> {
         match self {
             Self::AttachedSnk | Self::DebugAccessorySnk => Some(PowerRole::Sink),
@@ -149,6 +158,7 @@ impl TypecState {
             | Self::UnattachedSrc
             | Self::AttachWaitSnk
             | Self::AttachWaitSrc
+            | Self::ErrorRecovery
             | Self::Disabled => None,
         }
     }
@@ -162,8 +172,8 @@ pub enum PortType {
     /// Sink-only port presenting static `Rd` on both CC pins ([`RoleControl::STATIC_RD`]).
     #[default]
     Sink,
-    /// Dual-Role Power port toggling between `Rp` and `Rd` ([`RoleControl::DRP_RD`]) and
-    /// attaching as Source or Sink.
+    /// Dual-Role Power port toggling between `Rp` and `Rd` ([`RoleControl::DRP_RD`]) and sourcing
+    /// VBUS through [`crate::PortController::write_vbus_source`] once attached as a Source.
     ///
     /// Without `Try.SNK` (USB Type-C R2.5 §4.5.1.4.1), a DRP-to-DRP connection resolves roles at
     /// random, so a battery-powered device may attach as Source.
@@ -312,6 +322,7 @@ impl fmt::Debug for TypecPort {
                 .field("attached_power_role", &typec_state.power_role())
                 .field("is_connected", &typec_state.is_attached())
                 .field("is_sourcing_vbus", &typec_state.is_sourcing_vbus())
+                .field("vbus_source_enabled", &state.runner.hw.is_source_enabled())
                 .field("vbus_discharge_armed", &state.runner.hw.vbus_discharge.is_enabled())
                 .field("vbus_seen_below_present", &state.runner.hw.vbus_seen_below_present)
                 .field("vbus_sink_enabled", &state.runner.hw.vbus_sink.is_enabled())
@@ -423,7 +434,7 @@ impl TypecPort {
         self
     }
 
-    /// Configures `tErrorRecovery`: how long CC stays open after
+    /// Configures `tErrorRecovery`: how long CC stays open in `ErrorRecovery` or after
     /// [`crate::TypecExt::set_enabled`]`(false)` so the partner observes a detach.
     ///
     /// Defaults to `100ms` (`25ms` minimum in USB Type-C R2.5 Table 4-34), and logs a warning below
@@ -471,7 +482,8 @@ impl TypecPort {
         self
     }
 
-    /// Configures the [`PortType`] (defaults to [`PortType::Sink`]).
+    /// Configures the initial [`PortType`] (defaults to [`PortType::Sink`]); change it at runtime
+    /// with [`crate::TypecExt::set_port_type`].
     pub fn with_port_type(self, port_type: PortType) -> Self {
         self.state.lock().machine.port_type = port_type;
         self

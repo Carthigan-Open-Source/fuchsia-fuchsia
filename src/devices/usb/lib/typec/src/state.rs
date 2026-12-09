@@ -25,6 +25,8 @@ enum Phase {
     /// `Attached.SRC`: `cc_status` fixes the attach-time CC pins (`orientation`), while
     /// `disconnecting` tracks an active `tSRCDisconnect` debounce.
     AttachedSrc { cc_status: CcStatus, disconnecting: bool },
+    /// `ErrorRecovery`: CC open for `tErrorRecovery` before entering `Unattached`.
+    ErrorRecovery,
 }
 
 impl Phase {
@@ -64,6 +66,24 @@ enum AttachWaitStage {
     Held,
 }
 
+/// Inspect label describing why the port is disabled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DisabledReasonLabel {
+    Requested,
+    EnableFailed,
+    VbusSourceStuck,
+}
+
+impl DisabledReasonLabel {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Requested => "requested",
+            Self::EnableFailed => "enable_failed",
+            Self::VbusSourceStuck => "vbus_source_stuck",
+        }
+    }
+}
+
 /// Synchronous USB Type-C connection state machine (USB Type-C R2.5, Section 4.5.2).
 pub(crate) struct Machine {
     /// Most recent `CC_STATUS` sample; use [`Self::visible_cc_status`] to report `Open` while
@@ -71,6 +91,8 @@ pub(crate) struct Machine {
     pub(crate) cc_status: CcStatus,
     /// Whether port CC terminations are currently disabled.
     pub(crate) disabled: bool,
+    /// Why the port is disabled, emitted as Inspect `disabled_reason` while `disabled` is true.
+    pub(crate) disabled_reason: Option<DisabledReasonLabel>,
     /// Current connection lifecycle phase; [`Self::typec_state`] projects it onto [`TypecState`].
     phase: Phase,
     /// Whether an `Rp/Rp` Sink Debug Accessory (e.g. SuzyQ) may enter `Attached.SNK`.
@@ -91,6 +113,7 @@ impl Machine {
         Self {
             cc_status: CcStatus::new(CcPinState::Open, CcPinState::Open),
             disabled: false,
+            disabled_reason: None,
             phase: Phase::Unattached(PowerRole::Sink),
             sink_debug_accessory_mode: false,
             port_type: PortType::Sink,
@@ -114,6 +137,7 @@ impl Machine {
             }
             Phase::AttachedSnk { .. } => TypecState::AttachedSnk,
             Phase::AttachedSrc { .. } => TypecState::AttachedSrc,
+            Phase::ErrorRecovery => TypecState::ErrorRecovery,
         }
     }
 
@@ -133,13 +157,20 @@ impl Machine {
     }
 
     /// Returns the [`PowerRole`] of an active or debouncing session (`AttachWait.*` or
-    /// `Attached.*`), or `None` in `Unattached`.
+    /// `Attached.*`), or `None` in `Unattached` or `ErrorRecovery`.
     pub(crate) const fn session_role(&self) -> Option<PowerRole> {
         match self.phase {
-            Phase::Unattached(_) => None,
+            Phase::Unattached(_) | Phase::ErrorRecovery => None,
             Phase::AttachWait { role, .. } => Some(role),
             Phase::AttachedSnk { .. } => Some(PowerRole::Sink),
             Phase::AttachedSrc { .. } => Some(PowerRole::Source),
+        }
+    }
+
+    /// Replaces the `Unattached` toggle seed when currently in `Phase::Unattached`.
+    pub(crate) fn set_unattached_seed(&mut self, role: PowerRole) {
+        if matches!(self.phase, Phase::Unattached(_)) {
+            self.set_phase(Phase::Unattached(role));
         }
     }
 
@@ -223,6 +254,7 @@ impl Machine {
                 ..
             } => Some(self.cc_status),
             Phase::Unattached(_)
+            | Phase::ErrorRecovery
             | Phase::AttachWait {
                 stage: AttachWaitStage::DebouncingSnkExit | AttachWaitStage::Held,
                 ..
@@ -290,6 +322,25 @@ impl Machine {
         self.set_phase(Phase::AttachWait { role: PowerRole::Source, stage: AttachWaitStage::Held });
     }
 
+    /// Clears `cc_status` and enters [`Phase::ErrorRecovery`].
+    pub(crate) fn enter_error_recovery(&mut self) {
+        if self.uncommitted_debounce_direction().is_some() {
+            self.telemetry.debounce_cancelled_count += 1;
+        }
+        self.cc_status = CcStatus::default();
+        self.set_phase(Phase::ErrorRecovery);
+    }
+
+    /// Leaves [`Phase::ErrorRecovery`] for `Unattached.SNK` if still enabled in `ErrorRecovery`,
+    /// returning whether the phase changed.
+    pub(crate) fn exit_error_recovery(&mut self) -> bool {
+        if self.disabled || self.phase != Phase::ErrorRecovery {
+            return false;
+        }
+        self.set_phase(Phase::Unattached(PowerRole::Sink));
+        true
+    }
+
     /// Enters `Phase::Unattached(role)`, clearing any pre-`Unattached` partner termination from
     /// [`Self::cc_status`] and reporting whether one was present (`resample_cc`).
     fn enter_unattached(&mut self, role: PowerRole, detached_from: Option<PowerRole>) -> Step {
@@ -320,7 +371,7 @@ impl Machine {
             } => {
                 self.set_sink_stage(cc_status, rp, SinkStage::Steady);
             }
-            Phase::AttachedSnk { stage: SinkStage::Steady, .. } => {}
+            Phase::AttachedSnk { stage: SinkStage::Steady, .. } | Phase::ErrorRecovery => {}
             Phase::Unattached(_) => {
                 self.cc_status = CcStatus::default();
             }
@@ -338,6 +389,8 @@ impl Machine {
         }
         if disabled {
             self.cancel_debounce();
+        } else {
+            self.disabled_reason = None;
         }
         self.disabled = disabled;
         true
@@ -372,13 +425,15 @@ impl Machine {
             Phase::AttachedSrc { cc_status: committed_cc, disconnecting } => {
                 self.source_attached_transition(committed_cc, disconnecting, event)
             }
+            // CC is open for `tErrorRecovery`; the runner leaves this state.
+            Phase::ErrorRecovery => Step::Absorbed,
         }
     }
 
     /// Returns `true` when the current [`Phase`] ignores `event` without updating
     /// [`Self::cc_status`] or touching any running debounce timer.
     const fn ignores_event(&self, event: Event) -> bool {
-        if self.disabled {
+        if self.disabled || matches!(self.phase, Phase::ErrorRecovery) {
             return true;
         }
         match event {
@@ -707,6 +762,9 @@ impl Machine {
     /// A fresh Sink partner always debounces `tCCDebounce` first (R2.5 §4.5.2.2.8.2), so `vSafe0V`
     /// is pre-sampled only when the port is already waiting in `AttachWait.SRC` (`WaitingForVbus`).
     pub(crate) fn initial_vbus_role(&self, cc: CcStatus) -> Option<PowerRole> {
+        if self.is_attached_phase() {
+            return None;
+        }
         match self.attachable_role(cc) {
             Some(PowerRole::Source)
                 if !matches!(
@@ -738,12 +796,16 @@ impl Machine {
     }
 
     /// Returns `true` if the current phase permits disarming an armed VBUS discharge once
-    /// `vSafe0V` is debounced (`Unattached`, including while `Disabled`, or `AttachWait.SRC`,
-    /// where residual VBUS from a prior session may still be decaying toward `vSafe0V`).
+    /// `vSafe0V` is debounced (`Unattached`, including while `Disabled`, `AttachWait.SRC`, or
+    /// `ErrorRecovery`, where residual VBUS from a prior session may still be decaying toward
+    /// `vSafe0V`).
     pub(crate) const fn allows_vsafe0v_disarm(&self) -> bool {
         matches!(self.phase, Phase::Unattached(_))
             || (!self.disabled
-                && matches!(self.phase, Phase::AttachWait { role: PowerRole::Source, .. }))
+                && matches!(
+                    self.phase,
+                    Phase::AttachWait { role: PowerRole::Source, .. } | Phase::ErrorRecovery
+                ))
     }
 
     /// Returns `true` when the current phase must not keep VBUS discharge armed and is not
@@ -886,13 +948,17 @@ pub(crate) struct Telemetry {
     pub(crate) sink_attach_failure_count: u64,
     /// DRP Sink attaches whose `ROLE_CONTROL` commit (`DRP = 0`) failed after retry.
     pub(crate) sink_role_commit_failure_count: u64,
-    /// Source attaches whose `ROLE_CONTROL` commit, discharge disarm, sink path close, or
-    /// `on_partner_attached` failed, holding the partner.
+    /// Source attaches whose `ROLE_CONTROL` commit, discharge disarm, sink path close, VBUS source
+    /// enable, or `on_partner_attached` failed, holding the partner.
     pub(crate) source_attach_failure_count: u64,
-    /// Failed `ROLE_CONTROL` `FORCE_OPEN` writes while disabling or recovering from reset.
+    /// Times VBUS sourcing could not be cut, so the port disabled itself.
+    pub(crate) vbus_source_stuck_count: u64,
+    /// Failed `ROLE_CONTROL` `FORCE_OPEN` writes while disabling, entering `ErrorRecovery`, or
+    /// recovering from reset.
     pub(crate) disable_failure_count: u64,
-    /// Failed active `ROLE_CONTROL` or `Look4Connection` writes triggered by lifecycle calls or
-    /// transitions (excluding alert- and timer-driven background retries).
+    /// Failed active `ROLE_CONTROL`, `Look4Connection`, or stuck-source cut writes triggered by
+    /// lifecycle calls, transitions, or debounce timers (excluding alert- and timer-driven
+    /// background retries).
     pub(crate) enable_failure_count: u64,
     /// Controller register resets recovered through `recover_from_reset`.
     pub(crate) reset_recovery_count: u64,
@@ -911,6 +977,7 @@ impl Telemetry {
             sink_attach_failure_count: 0,
             sink_role_commit_failure_count: 0,
             source_attach_failure_count: 0,
+            vbus_source_stuck_count: 0,
             disable_failure_count: 0,
             enable_failure_count: 0,
             reset_recovery_count: 0,

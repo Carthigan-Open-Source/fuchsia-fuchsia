@@ -60,6 +60,7 @@ async fn test_inspect_sink_rp_level() {
         disconnect_count: 2u64,
         debounce_cancelled_count: 0u64,
         port_type: "drp",
+        vbus_source_enabled: true,
         vbus_discharge_armed: false,
         vbus_sink_enabled: false,
         role_control_synced: true,
@@ -70,6 +71,7 @@ async fn test_inspect_sink_rp_level() {
         sink_attach_failure_count: 0u64,
         sink_role_commit_failure_count: 0u64,
         source_attach_failure_count: 0u64,
+        vbus_source_stuck_count: 0u64,
         disable_failure_count: 0u64,
         enable_failure_count: 0u64,
         reset_recovery_count: 0u64,
@@ -236,6 +238,7 @@ async fn test_port_config_and_minimal_trait_impl() {
         disconnect_count: 0u64,
         debounce_cancelled_count: 0u64,
         port_type: "drp",
+        vbus_source_enabled: false,
         vbus_discharge_armed: false,
         vbus_sink_enabled: false,
         role_control_synced: true,
@@ -246,6 +249,7 @@ async fn test_port_config_and_minimal_trait_impl() {
         sink_attach_failure_count: 0u64,
         sink_role_commit_failure_count: 0u64,
         source_attach_failure_count: 0u64,
+        vbus_source_stuck_count: 0u64,
         disable_failure_count: 0u64,
         enable_failure_count: 0u64,
         reset_recovery_count: 0u64,
@@ -254,6 +258,24 @@ async fn test_port_config_and_minimal_trait_impl() {
 
     assert_eq!(tcpc.cc_status(), CcStatus::default());
     assert_eq!(tcpc.role_control(), None);
+    crate::actor::PortActor::new(&tcpc, None).set_role_control(RoleControl::DRP_RD).await.unwrap();
+    tcpc.refresh_role_control().await.unwrap();
+    assert_eq!(tcpc.role_control(), Some(RoleControl::DRP_RD));
+    crate::actor::PortActor::new(&tcpc, None)
+        .set_role_control(RoleControl::STATIC_RD)
+        .await
+        .unwrap();
+    assert_eq!(*tcpc.role_writes.lock(), vec![RoleControl::DRP_RD, RoleControl::STATIC_RD]);
+    // A failed write keeps the previously recorded `ROLE_CONTROL`.
+    tcpc.fail_role_write.store(true, Ordering::SeqCst);
+    assert!(
+        crate::actor::PortActor::new(&tcpc, None)
+            .set_role_control(RoleControl::FORCE_OPEN)
+            .await
+            .is_err()
+    );
+    assert_eq!(tcpc.role_control(), Some(RoleControl::STATIC_RD));
+    tcpc.fail_role_write.store(false, Ordering::SeqCst);
     assert!(!tcpc.is_connected());
     assert!(!tcpc.typec_state().is_sourcing_vbus());
     assert_eq!(tcpc.attached_power_role(), None);
@@ -270,6 +292,7 @@ async fn test_port_config_and_minimal_trait_impl() {
     assert_eq!(tcpc.cc_status(), CcStatus::default());
     assert_eq!(tcpc.typec_state(), TypecState::UnattachedSnk);
 
+    crate::actor::PortActor::new(&tcpc, None).set_role_control(RESOLVED_SRC).await.unwrap();
     tcpc.set_cc(CcStatus::new(CcPinState::SrcRd, CcPinState::Open));
     assert_eq!(tcpc.sample_attachable_role().await.unwrap(), Some(PowerRole::Source));
     tcpc.set_cc(searching);
@@ -287,6 +310,9 @@ async fn test_port_config_and_minimal_trait_impl() {
     minimal.refresh_role_control().await.unwrap();
     assert_eq!(minimal.role_control(), None);
     minimal.look_for_connection().await.unwrap();
+    assert!(minimal.write_vbus_source(true).await.is_err());
+    minimal.write_vbus_source(false).await.unwrap();
+    assert!(!minimal.is_vbus_source_enabled());
     assert_eq!(minimal.port_type(), PortType::Sink);
     assert_eq!(PortType::Drp.role_control(), RoleControl::DRP_RD);
     let minimal_inspector = fuchsia_inspect::Inspector::default();
@@ -295,9 +321,13 @@ async fn test_port_config_and_minimal_trait_impl() {
     assert!(!minimal.write_vbus_discharge(true).await.unwrap());
     assert!(!minimal.write_vbus_sink(true).await.unwrap());
     assert!(!minimal.is_vbus_discharge_armed());
+    // Entering `AttachWait.SNK` on `snk_dbg` keeps VBUS discharge disarmed.
+    minimal.sync_initial_state(None).await.unwrap();
+    assert!(!minimal.is_vbus_discharge_armed());
     *minimal.cc.lock() = CcStatus::default();
     let (minimal_lease, minimal_lease_peer) = zx::EventPair::create();
-    minimal.sync_initial_state(Some(minimal_lease)).await.unwrap();
+    minimal.handle_cc_status(Some(minimal_lease)).await.unwrap();
+    minimal.wait_for_debounce().await;
     assert!(!minimal.is_vbus_discharge_armed());
     assert_eq!(minimal.port.state.lock().pending_timer(), "none");
     assert!(is_lease_closed(&minimal_lease_peer));
@@ -383,7 +413,10 @@ async fn test_role_control_tracks_enable_and_reset_recovery() {
     tcpc.fail_role_write.store(false, Ordering::SeqCst);
     tcpc.set_enabled(true, None).await.unwrap();
     assert_eq!(tcpc.role_control(), Some(RoleControl::DRP_RD));
-    assert_data_tree!(inspect_snapshot(tcpc.as_ref()), root: contains { role_control: "DRP Rd" });
+    let enabled_snapshot = inspect_snapshot(tcpc.as_ref());
+    assert_data_tree!(enabled_snapshot, root: contains { role_control: "DRP Rd" });
+    let hierarchy = fuchsia_inspect::reader::read(&enabled_snapshot).await.expect("read Inspect");
+    assert!(hierarchy.get_property("disabled_reason").is_none());
 
     // A read-only refresh after a failed reset recovery adopts hardware ROLE_CONTROL without
     // clearing `!is_role_control_synced()`.
@@ -404,6 +437,68 @@ async fn test_role_control_tracks_enable_and_reset_recovery() {
         role_control: "DRP Rp",
         role_control_synced: false,
     });
+}
+
+/// Verifies that Inspect exports `disabled_reason` (`requested`, `enable_failed`,
+/// `vbus_source_stuck`), preserves `vbus_source_stuck` if an alert clears the stuck source while
+/// disabled, updates it on an explicit `set_enabled(false)`, and omits it once enabled.
+#[fuchsia::test(logging = false)]
+async fn test_inspect_disabled_reason_tracks_disable_causes() {
+    let scope = fasync::Scope::new();
+    let tcpc = unattached_tcpc(&scope, PortType::Drp).await;
+
+    let enabled = inspect_snapshot(tcpc.as_ref());
+    let hierarchy = fuchsia_inspect::reader::read(&enabled).await.expect("read Inspect");
+    assert!(hierarchy.get_property("disabled_reason").is_none());
+
+    // 1. Explicit `set_enabled(false)` reports `"requested"`.
+    tcpc.set_enabled(false, None).await.unwrap();
+    assert_data_tree!(inspect_snapshot(tcpc.as_ref()), root: contains {
+        typec_state: "Disabled",
+        disabled_reason: "requested",
+    });
+
+    // 2. Failing `set_enabled(true)` updates `disabled_reason` to `"enable_failed"`.
+    tcpc.fail_role_write.store(true, Ordering::SeqCst);
+    assert!(tcpc.set_enabled(true, None).await.is_err());
+    assert_data_tree!(inspect_snapshot(tcpc.as_ref()), root: contains {
+        typec_state: "Disabled",
+        disabled_reason: "enable_failed",
+    });
+    tcpc.fail_role_write.store(false, Ordering::SeqCst);
+    tcpc.set_enabled(true, None).await.unwrap();
+    let reenabled = inspect_snapshot(tcpc.as_ref());
+    let hierarchy = fuchsia_inspect::reader::read(&reenabled).await.expect("read Inspect");
+    assert!(hierarchy.get_property("disabled_reason").is_none());
+
+    // 3. Stuck VBUS source reports `"vbus_source_stuck"` and keeps it across alert recovery while
+    // disabled until an explicit `set_enabled(false)` or `set_enabled(true)` succeeds.
+    settle_cc(&tcpc, SRC_CC1).await;
+    tcpc.fail_source_disable.store(true, Ordering::SeqCst);
+    settle_cc(&tcpc, OPEN).await;
+    assert_data_tree!(inspect_snapshot(tcpc.as_ref()), root: contains {
+        typec_state: "Disabled",
+        disabled_reason: "vbus_source_stuck",
+    });
+
+    tcpc.fail_source_disable.store(false, Ordering::SeqCst);
+    tcpc.handle_vbus_change(None).await.unwrap();
+    assert!(!tcpc.is_vbus_source_enabled());
+    assert_data_tree!(inspect_snapshot(tcpc.as_ref()), root: contains {
+        typec_state: "Disabled",
+        disabled_reason: "vbus_source_stuck",
+    });
+
+    tcpc.set_enabled(false, None).await.unwrap();
+    assert_data_tree!(inspect_snapshot(tcpc.as_ref()), root: contains {
+        typec_state: "Disabled",
+        disabled_reason: "requested",
+    });
+
+    tcpc.set_enabled(true, None).await.unwrap();
+    let final_snap = inspect_snapshot(tcpc.as_ref());
+    let hierarchy = fuchsia_inspect::reader::read(&final_snap).await.expect("read Inspect");
+    assert!(hierarchy.get_property("disabled_reason").is_none());
 }
 
 /// Verifies that `sync_initial_state` automatically reads `ROLE_CONTROL` once when still `None`,

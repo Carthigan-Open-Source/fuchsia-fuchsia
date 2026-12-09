@@ -17,9 +17,11 @@ const INSPECTOR_PROP_DISCONNECT_COUNT: &str = "disconnect_count";
 const INSPECTOR_PROP_DEBOUNCE_CANCELLED_COUNT: &str = "debounce_cancelled_count";
 const INSPECTOR_PROP_SINK_RP_LEVEL: &str = "sink_rp_level";
 const INSPECTOR_PROP_PORT_TYPE: &str = "port_type";
+const INSPECTOR_PROP_VBUS_SOURCE_ENABLED: &str = "vbus_source_enabled";
 const INSPECTOR_PROP_VBUS_DISCHARGE_ARMED: &str = "vbus_discharge_armed";
 const INSPECTOR_PROP_VBUS_SINK_ENABLED: &str = "vbus_sink_enabled";
 const INSPECTOR_PROP_ROLE_CONTROL_SYNCED: &str = "role_control_synced";
+const INSPECTOR_PROP_DISABLED_REASON: &str = "disabled_reason";
 const INSPECTOR_PROP_ROLE_CONTROL: &str = "role_control";
 const INSPECTOR_PROP_PENDING_TIMER: &str = "pending_timer";
 const INSPECTOR_PROP_DETECTION_PENDING: &str = "detection_pending";
@@ -27,6 +29,7 @@ const INSPECTOR_PROP_RP_CHANGE_COUNT: &str = "rp_change_count";
 const INSPECTOR_PROP_SINK_ATTACH_FAILURE_COUNT: &str = "sink_attach_failure_count";
 const INSPECTOR_PROP_SINK_ROLE_COMMIT_FAILURE_COUNT: &str = "sink_role_commit_failure_count";
 const INSPECTOR_PROP_SOURCE_ATTACH_FAILURE_COUNT: &str = "source_attach_failure_count";
+const INSPECTOR_PROP_VBUS_SOURCE_STUCK_COUNT: &str = "vbus_source_stuck_count";
 const INSPECTOR_PROP_DISABLE_FAILURE_COUNT: &str = "disable_failure_count";
 const INSPECTOR_PROP_ENABLE_FAILURE_COUNT: &str = "enable_failure_count";
 const INSPECTOR_PROP_RESET_RECOVERY_COUNT: &str = "reset_recovery_count";
@@ -52,6 +55,7 @@ pub(crate) fn record(port: &TypecPort, node: &fuchsia_inspect::Node) {
         node.record_string(INSPECTOR_PROP_SINK_RP_LEVEL, rp.as_str());
     }
     node.record_string(INSPECTOR_PROP_PORT_TYPE, machine.port_type.as_str());
+    node.record_bool(INSPECTOR_PROP_VBUS_SOURCE_ENABLED, state.runner.hw.is_source_enabled());
     node.record_bool(
         INSPECTOR_PROP_VBUS_DISCHARGE_ARMED,
         state.runner.hw.vbus_discharge.is_enabled(),
@@ -61,6 +65,9 @@ pub(crate) fn record(port: &TypecPort, node: &fuchsia_inspect::Node) {
         INSPECTOR_PROP_ROLE_CONTROL_SYNCED,
         state.runner.hw.role_sync.is_role_synced(),
     );
+    if let Some(reason) = machine.disabled_reason {
+        node.record_string(INSPECTOR_PROP_DISABLED_REASON, reason.as_str());
+    }
     match state.runner.hw.role_control {
         Some(rc) => node.record_string(INSPECTOR_PROP_ROLE_CONTROL, rc.to_string()),
         None => node.record_string(INSPECTOR_PROP_ROLE_CONTROL, "unknown"),
@@ -76,6 +83,7 @@ pub(crate) fn record(port: &TypecPort, node: &fuchsia_inspect::Node) {
         (INSPECTOR_PROP_SINK_ATTACH_FAILURE_COUNT, telemetry.sink_attach_failure_count),
         (INSPECTOR_PROP_SINK_ROLE_COMMIT_FAILURE_COUNT, telemetry.sink_role_commit_failure_count),
         (INSPECTOR_PROP_SOURCE_ATTACH_FAILURE_COUNT, telemetry.source_attach_failure_count),
+        (INSPECTOR_PROP_VBUS_SOURCE_STUCK_COUNT, telemetry.vbus_source_stuck_count),
         (INSPECTOR_PROP_DISABLE_FAILURE_COUNT, telemetry.disable_failure_count),
         (INSPECTOR_PROP_ENABLE_FAILURE_COUNT, telemetry.enable_failure_count),
         (INSPECTOR_PROP_RESET_RECOVERY_COUNT, telemetry.reset_recovery_count),

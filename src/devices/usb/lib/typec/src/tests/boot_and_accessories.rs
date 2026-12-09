@@ -503,7 +503,7 @@ async fn test_sync_initial_state_future_drop_completes_attach() {
     tcpc.wait_for_debounce().await;
     assert!(tcpc.is_connected());
     assert!(tcpc.typec_state().is_sourcing_vbus());
-    assert!(tcpc.vbus_sourced.load(Ordering::SeqCst));
+    assert!(tcpc.is_vbus_source_enabled());
     assert_eq!(tcpc.typec_state(), TypecState::AttachedSrc);
     assert_eq!(tcpc.active_debounce_direction(), None);
     assert_eq!(*tcpc.events.lock(), vec!["attached:Source:lease=false"]);

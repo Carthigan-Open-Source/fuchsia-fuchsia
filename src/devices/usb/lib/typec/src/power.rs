@@ -6,7 +6,7 @@
 
 use crate::actor::{PortActor, TimerKind};
 use crate::cc::{CcTermination, PowerRole, RoleControl};
-use crate::port::PortType;
+use crate::port::{PortType, TypecState};
 use crate::runner::{PortState, retry_once};
 use crate::typec::{Typec, TypecExt};
 use anyhow::Result;
@@ -93,6 +93,18 @@ impl RoleSync {
     }
 }
 
+/// Cached VBUS source state written through [`crate::PortController::write_vbus_source`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SourceState {
+    /// Initial or post-reset state before `write_vbus_source(false)` has been confirmed.
+    Unknown,
+    /// Confirmed off (`write_vbus_source(false)` succeeded).
+    Off,
+    /// `write_vbus_source(true)` was issued (succeeded, or failed with a failed recovery cut), or
+    /// an initial or post-reset cut failed.
+    Enabled,
+}
+
 /// Cached power-path and `ROLE_CONTROL` sync state controlled by [`crate::TypecPort`].
 pub(crate) struct HardwareState {
     /// Last `ROLE_CONTROL` confirmed written to or read from hardware, or `None` before the first
@@ -101,6 +113,8 @@ pub(crate) struct HardwareState {
     /// When hardware `ROLE_CONTROL` last changed via [`PortActor::set_role_control`], for settling
     /// static (`DRP = 0`) CC terminations before re-sampling `CC_STATUS`.
     pub(crate) last_role_write_at: Option<fasync::BootInstant>,
+    /// Cached state written through [`crate::PortController::write_vbus_source`].
+    pub(crate) vbus_source: SourceState,
     /// Cached state of [`crate::PortController::write_vbus_discharge`].
     pub(crate) vbus_discharge: PowerPathState,
     /// Cached state of [`crate::PortController::write_vbus_sink`].
@@ -118,6 +132,7 @@ impl HardwareState {
         Self {
             role_control: None,
             last_role_write_at: None,
+            vbus_source: SourceState::Unknown,
             vbus_discharge: PowerPathState::Unknown,
             vbus_sink: PowerPathState::Unknown,
             vbus_seen_below_present: false,
@@ -125,11 +140,24 @@ impl HardwareState {
         }
     }
 
+    pub(crate) const fn is_source_enabled(&self) -> bool {
+        matches!(self.vbus_source, SourceState::Enabled)
+    }
+
+    pub(crate) const fn is_source_confirmed_off(&self) -> bool {
+        matches!(self.vbus_source, SourceState::Off)
+    }
+
     /// Invalidates cached hardware power-path and termination assumptions after a controller
-    /// register reset.
+    /// register reset, preserving [`SourceState::Enabled`] so recovery still cuts an active VBUS
+    /// source and resetting other states to [`SourceState::Unknown`] so recovery re-confirms
+    /// sourcing is off.
     pub(crate) fn invalidate_after_controller_reset(&mut self) {
         self.role_control = None;
         self.last_role_write_at = None;
+        if self.vbus_source != SourceState::Enabled {
+            self.vbus_source = SourceState::Unknown;
+        }
         self.vbus_discharge = PowerPathState::Unknown;
         self.vbus_sink = PowerPathState::Unknown;
         self.vbus_seen_below_present = false;
@@ -506,6 +534,30 @@ impl<T: Typec> PortActor<'_, T> {
         Ok(())
     }
 
+    /// Retries stopping a stuck VBUS source outside `Attached.SRC`, arming residual discharge and
+    /// `vSafe0V` monitoring once cut.
+    pub(crate) async fn retry_stuck_vbus_source(self, context: &str) {
+        if !self.is_vbus_source_enabled() || self.typec_state() == TypecState::AttachedSrc {
+            return;
+        }
+        if self.ensure_vbus_source_off().await.is_ok()
+            && self.state().machine.allows_vsafe0v_disarm()
+        {
+            let _ = self.arm_residual_vbus_discharge(context).await;
+            self.maybe_start_vsafe0v_timer(context).await;
+        }
+    }
+
+    /// Ensures VBUS sourcing is off ([`SourceState::Off`]), retrying once on a transient error.
+    pub(crate) async fn ensure_vbus_source_off(self) -> Result<()> {
+        if self.state().runner.hw.is_source_confirmed_off() {
+            return Ok(());
+        }
+        retry_once("stop sourcing VBUS", || self.set_vbus_source(false))
+            .await
+            .inspect_err(|e| log::error!("Failed to stop sourcing VBUS: {e:?}"))
+    }
+
     /// Bleeds residual VBUS on our own rail toward `vSafe0V`, returning `true` when VBUS was
     /// above `vSafe0V`.
     pub(crate) async fn arm_residual_vbus_discharge(self, context: &str) -> bool {
@@ -516,6 +568,105 @@ impl<T: Typec> PortActor<'_, T> {
             .reconcile_hw(DesiredHw { discharge: Some(Target::once(true)), ..DesiredHw::default() })
             .await;
         true
+    }
+
+    /// Cuts VBUS this port was sourcing and starts discharging residual VBUS toward `vSafe0V`
+    /// before partner callbacks run (R2.5 §4.5.2.2.9.2: VBUS must be off within `tVBUSOFF` of
+    /// leaving `Attached.SRC`), returning whether VBUS sourcing is now off.
+    pub(crate) async fn cut_sourced_vbus(self, context: &str) -> bool {
+        if !self.is_vbus_source_enabled() {
+            return true;
+        }
+        if self.ensure_vbus_source_off().await.is_ok() {
+            let _ = self.arm_residual_vbus_discharge(context).await;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Enables or disables VBUS sourcing through [`crate::PortController::write_vbus_source`].
+    ///
+    /// If enabling fails, performs a best-effort `write_vbus_source(false)` in case the hardware
+    /// began sourcing before returning an error, marking [`SourceState::Off`] if that recovery
+    /// cut succeeds or [`SourceState::Enabled`] if it fails.
+    pub(crate) async fn set_vbus_source(self, enable: bool) -> Result<()> {
+        let current = self.state().runner.hw.vbus_source;
+        if !enable && current == SourceState::Off {
+            return Ok(());
+        }
+        if enable {
+            if self.typec_state() != TypecState::AttachedSrc {
+                return Err(anyhow::anyhow!("VBUS is sourced only in Attached.SRC"));
+            }
+            if current == SourceState::Enabled {
+                return Ok(());
+            }
+            if !self.is_role_control_synced() {
+                return Err(anyhow::anyhow!(
+                    "refusing to source VBUS while ROLE_CONTROL is not synchronized"
+                ));
+            }
+            if self.role_control().is_none_or(|rc| {
+                rc.drp || rc.cc1 != CcTermination::Rp || rc.cc2 != CcTermination::Rp
+            }) {
+                return Err(anyhow::anyhow!(
+                    "refusing to source VBUS without static Rp/Rp ROLE_CONTROL"
+                ));
+            }
+            if !self.state().runner.hw.vbus_sink.matches_confirmed(false) {
+                return Err(anyhow::anyhow!(
+                    "refusing to source VBUS while VBUS sink path is not closed"
+                ));
+            }
+            if self.is_vbus_discharge_armed() {
+                return Err(anyhow::anyhow!(
+                    "refusing to source VBUS while VBUS discharge is armed"
+                ));
+            }
+            if let Err(e) = self.write_vbus_source(true).await {
+                match retry_once("stop sourcing VBUS after failed enable", || {
+                    self.write_vbus_source(false)
+                })
+                .await
+                {
+                    Ok(()) => {
+                        self.state().runner.hw.vbus_source = SourceState::Off;
+                    }
+                    Err(stop_err) => {
+                        log::error!(
+                            "Failed to stop sourcing VBUS after failed enable: {stop_err:?}"
+                        );
+                        self.state().runner.hw.vbus_source = SourceState::Enabled;
+                    }
+                }
+                return Err(e);
+            }
+            let mut state = self.state();
+            state.runner.hw.vbus_source = SourceState::Enabled;
+            debug_assert!(
+                !(state.runner.hw.is_source_enabled()
+                    && (state.runner.hw.vbus_discharge.is_enabled()
+                        || !state.runner.hw.vbus_sink.matches_confirmed(false)))
+            );
+            return Ok(());
+        }
+        if let Err(e) = self.write_vbus_source(false).await {
+            let mut state = self.state();
+            // A caller may invoke `sync_initial_state` after an earlier lifecycle call (for
+            // example `set_port_type`) already armed discharge or opened the sink path while
+            // `vbus_source` was still `Unknown`; only mark sourcing active when neither path is
+            // engaged so mutual exclusion holds.
+            if state.runner.hw.vbus_source == SourceState::Unknown
+                && !state.runner.hw.vbus_discharge.is_enabled()
+                && !state.runner.hw.vbus_sink.is_enabled()
+            {
+                state.runner.hw.vbus_source = SourceState::Enabled;
+            }
+            return Err(e);
+        }
+        self.state().runner.hw.vbus_source = SourceState::Off;
+        Ok(())
     }
 
     /// Restarts connection detection with `COMMAND.Look4Connection` once the port is enabled and
@@ -692,6 +843,9 @@ impl<T: Typec> PortActor<'_, T> {
     /// records whether hardware discharge is active, invalidating the cached confirmation on error
     /// and returning any wake lease held by cancelled `vSafe0V` or discharge-timeout timers.
     pub(crate) async fn set_vbus_discharge(self, armed: bool) -> Result<Option<zx::EventPair>> {
+        if armed && self.is_vbus_source_enabled() {
+            return Err(anyhow::anyhow!("refusing to arm VBUS discharge while sourcing VBUS"));
+        }
         if self.state().runner.hw.vbus_discharge.matches_confirmed(armed) {
             return Ok(None);
         }
@@ -729,6 +883,9 @@ impl<T: Typec> PortActor<'_, T> {
         } else {
             None
         };
+        debug_assert!(
+            !(state.runner.hw.is_source_enabled() && state.runner.hw.vbus_discharge.is_enabled())
+        );
         Ok(lease)
     }
 
@@ -737,6 +894,9 @@ impl<T: Typec> PortActor<'_, T> {
     /// unconfirmed enabled so `vbus_sink_enabled` stays `true` and neither direction is skipped on
     /// retry.
     pub(crate) async fn set_vbus_sink(self, enable: bool) -> Result<()> {
+        if enable && self.is_vbus_source_enabled() {
+            return Err(anyhow::anyhow!("refusing to open VBUS sink path while sourcing VBUS"));
+        }
         if self.state().runner.hw.vbus_sink.matches_confirmed(enable) {
             return Ok(());
         }
@@ -754,11 +914,15 @@ impl<T: Typec> PortActor<'_, T> {
                 return Err(e);
             }
         };
-        self.state().runner.hw.vbus_sink = if now_enabled {
+        let mut state = self.state();
+        state.runner.hw.vbus_sink = if now_enabled {
             PowerPathState::Enabled { confirmed: true }
         } else {
             PowerPathState::Disabled
         };
+        debug_assert!(
+            !(state.runner.hw.is_source_enabled() && state.runner.hw.vbus_sink.is_enabled())
+        );
         Ok(())
     }
 
@@ -797,8 +961,14 @@ impl<T: Typec> PortActor<'_, T> {
     /// for [`PowerRole::Source`], `is_vbus_present` for [`PowerRole::Sink`]).
     pub(crate) async fn is_vbus_ready(self, role: Option<PowerRole>) -> Result<bool> {
         match role {
-            Some(PowerRole::Source) => self.is_vbus_safe0v().await,
-            Some(PowerRole::Sink) => self.is_vbus_present().await,
+            Some(PowerRole::Source) => {
+                debug_assert!(!self.is_vbus_source_enabled());
+                self.is_vbus_safe0v().await
+            }
+            Some(PowerRole::Sink) => {
+                debug_assert!(!self.is_vbus_source_enabled());
+                self.is_vbus_present().await
+            }
             None => Ok(false),
         }
     }

@@ -722,7 +722,7 @@ fn test_source_detach_discharges_vbus_until_vsafe0v() {
     h.cc_alert(SRC_CC1, None).unwrap();
     assert!(h.advance(CC_DEBOUNCE));
     assert_eq!(h.tcpc.typec_state(), TypecState::AttachedSrc);
-    assert!(h.tcpc.vbus_sourced.load(Ordering::SeqCst));
+    assert!(h.tcpc.is_vbus_source_enabled());
     assert_eq!(*h.tcpc.sink_writes.lock(), vec![false]);
 
     // Unplug the Sink while our 5 V rail is still above `VbusPresent` (`> 4.0 V`): because
@@ -734,7 +734,7 @@ fn test_source_detach_discharges_vbus_until_vsafe0v() {
     let (detach_lease, detach_observer) = zx::EventPair::create();
     h.cc_alert(OPEN, Some(detach_lease)).unwrap();
     assert_eq!(h.tcpc.typec_state(), TypecState::UnattachedSnk);
-    assert!(!h.tcpc.vbus_sourced.load(Ordering::SeqCst));
+    assert!(!h.tcpc.is_vbus_source_enabled());
     assert!(h.tcpc.is_vbus_discharge_armed());
     assert_eq!(*h.tcpc.discharge_writes.lock(), vec![true]);
     assert_eq!(h.tcpc.port.state.lock().pending_timer(), "discharge_timeout");
@@ -1265,7 +1265,7 @@ async fn test_persistent_discharge_disarm_failure_on_attach() {
         assert!(tcpc.port.state.lock().machine.is_partner_held());
         assert!(!tcpc.is_connected());
         assert!(tcpc.is_vbus_discharge_armed());
-        assert!(!tcpc.vbus_sourced.load(Ordering::SeqCst));
+        assert!(!tcpc.is_vbus_source_enabled());
         assert!(tcpc.sink_writes.lock().is_empty());
         assert!(tcpc.events.lock().is_empty());
         {
@@ -2017,6 +2017,7 @@ async fn test_reconcile_hw_write_ordering() {
             role: Some(RoleTarget::BeforePower(Target::once(RoleControl::STATIC_RD))),
             sink: Some(Target::once(false)),
             discharge: Some(Target::once(true)),
+            ..DesiredHw::default()
         })
         .await;
     assert!(outcome.role_err.is_none());
@@ -2033,6 +2034,7 @@ async fn test_reconcile_hw_write_ordering() {
             role: Some(RoleTarget::Unattached(Target::once(RoleControl::DRP_RP))),
             sink: Some(Target::once(false)),
             discharge: Some(Target::once(false)),
+            ..DesiredHw::default()
         })
         .await;
     assert!(outcome.role_err.is_none());
@@ -2049,6 +2051,7 @@ async fn test_reconcile_hw_write_ordering() {
             role: Some(RoleTarget::BeforePower(Target::once(RoleControl::STATIC_RD))),
             sink: Some(Target::once(true)),
             discharge: Some(Target::once(false)),
+            ..DesiredHw::default()
         })
         .await;
     assert!(outcome.role_err.is_none());
@@ -2072,6 +2075,7 @@ async fn test_reconcile_hw_strict_aborts_on_first_error() {
             role: Some(RoleTarget::BeforePower(Target::retry(RoleControl::STATIC_RD))),
             sink: Some(Target::retry(false)),
             discharge: Some(Target::retry(false)),
+            ..DesiredHw::default()
         })
         .await
         .expect("transient role error should recover on retry");
@@ -2091,6 +2095,7 @@ async fn test_reconcile_hw_strict_aborts_on_first_error() {
             role: Some(RoleTarget::BeforePower(Target::retry(RoleControl::STATIC_RD))),
             sink: Some(Target::retry(false)),
             discharge: Some(Target::retry(false)),
+            ..DesiredHw::default()
         })
         .await;
     assert!(res.is_err());
@@ -2104,6 +2109,7 @@ async fn test_reconcile_hw_strict_aborts_on_first_error() {
             role: Some(RoleTarget::BeforePower(Target::once(RoleControl::STATIC_RD))),
             sink: Some(Target::once(false)),
             discharge: Some(Target::once(false)),
+            ..DesiredHw::default()
         })
         .await;
     assert!(res.is_err());
@@ -2124,6 +2130,7 @@ async fn test_reconcile_hw_best_effort_continues_and_records_errors() {
             role: Some(RoleTarget::BeforePower(Target::once(RoleControl::STATIC_RD))),
             sink: Some(Target::once(false)),
             discharge: Some(Target::once(true)),
+            ..DesiredHw::default()
         })
         .await;
     assert!(outcome.role_err.is_some());
