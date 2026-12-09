@@ -49,6 +49,11 @@ source_set("tests") {
   } else {
     deps += [ "//zircon/system/public" ]
   }
+  visibility = [
+    ":*",
+    "//src/developer/debug/debug_agent:*",
+    "//src/developer/debug/zxdb:*",
+  ]
   public_deps = [ ":ipc" ]
 }
 

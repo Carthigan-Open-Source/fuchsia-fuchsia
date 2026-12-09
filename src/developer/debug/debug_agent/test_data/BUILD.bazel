@@ -115,10 +115,10 @@ fx_cc_test_binary(
 # Inferior used by zxdump_collector_unittest.cc.
 # Don't sanitize the test program in ways that give it too much accessible
 # memory (e.g. multi-terabyte ASan shadow VMOs) to fit into a dump.
-# @bazel2gn:raw_attribute:exclude_toolchain_tags = [ "uses-shadow" ]
 fx_cc_test_binary(
     name = "zxdump_test_child",
     srcs = ["zxdump_test_child.cc"],
+    disable_instrumentation = True,
     visibility = ["//src/developer/debug/debug_agent:__pkg__"],
 )
 

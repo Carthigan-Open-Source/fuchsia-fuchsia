@@ -66,6 +66,13 @@
         },
         {
             "bug": "https://fxbug.dev/584376026",
+            "path": "src/developer/debug/debug_agent/BUILD.bazel",
+            "targets": [
+                "lib"
+            ]
+        },
+        {
+            "bug": "https://fxbug.dev/584376026",
             "path": "src/developer/debug/zxdb/client/BUILD.bazel",
             "targets": [
                 "client"

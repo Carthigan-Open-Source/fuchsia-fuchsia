@@ -39,6 +39,10 @@ cc_library(
         "@platforms//os:linux": ["linux.h"],
         "//conditions:default": [],
     }),
+    visibility = [
+        "//src/developer/debug/debug_agent:__pkg__",
+        "//src/developer/debug/zxdb/client:__pkg__",
+    ],
     deps = ["//sdk/lib/fit"],
 )
 

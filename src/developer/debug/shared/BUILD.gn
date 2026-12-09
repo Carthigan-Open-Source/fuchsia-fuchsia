@@ -72,6 +72,11 @@ source_set("tests") {
     ":shared",
     "//third_party/googletest:gtest",
   ]
+  visibility = [
+    ":*",
+    "//src/developer/debug/debug_agent:*",
+    "//src/developer/debug/zxdb:*",
+  ]
 }
 
 source_set("shared") {
