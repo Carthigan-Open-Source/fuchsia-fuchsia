@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.85.0"
 name = "lru"
-version = "0.19.1"
+version = "0.19.2"
 authors = ["Jerome Froelich <jeromefroelic@hotmail.com>"]
 build = false
 autolib = false
