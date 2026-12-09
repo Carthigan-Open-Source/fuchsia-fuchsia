@@ -13,9 +13,10 @@
 //! `DeviceDescriptor`, `GeometryDescriptor`).
 
 use crate::constants::{
-    CDB_FUA_BIT, MAX_LUN_INDEX, RPMB_SECURITY_PROTOCOL_SPECIFIC, SCSI_WELL_KNOWN_LUN_ID,
-    SCSI_WELL_KNOWN_LUN_MASK, SERVICE_ACTION_READ_CAPACITY_16, START_STOP_POWER_CONDITION_SHIFT,
-    UFS_SECURITY_PROTOCOL, UFS_WELL_KNOWN_LUN_ID,
+    CDB_FUA_BIT, CDB_SYNC_CACHE_IMMED_BIT, MAX_LUN_INDEX, MAX_REGULAR_LUNS,
+    RPMB_SECURITY_PROTOCOL_SPECIFIC, SCSI_WELL_KNOWN_LUN_ID, SCSI_WELL_KNOWN_LUN_MASK,
+    SERVICE_ACTION_READ_CAPACITY_16, START_STOP_POWER_CONDITION_SHIFT, UFS_SECURITY_PROTOCOL,
+    UFS_WELL_KNOWN_LUN_ID,
 };
 use crate::request_list::DataDirection;
 use static_assertions::const_assert_eq;
@@ -477,6 +478,34 @@ impl ScsiOpcode {
         cdb[6..10].copy_from_slice(&transfer_len.to_be_bytes());
         cdb
     }
+}
+
+/// Returns whether `lun` is a regular LU (`0..=31`), as opposed to a well-known LU
+/// (`0x80` bit set, such as Boot `0xB0`, RPMB `0xC4`, or UFS Device `0xD0`).
+///
+/// The device does not cache data written to the Boot and RPMB well-known LUs (UFS 4.0 section
+/// 13.5), so only regular LUs can hold unflushed writes.
+pub const fn is_regular_lun(lun: u8) -> bool {
+    (lun as usize) < MAX_REGULAR_LUNS
+}
+
+/// Returns whether `cdb` is a `WRITE (10)` or `WRITE (16)` without `FUA = 1`.
+pub const fn is_non_fua_write_cdb(cdb: &[u8; 16]) -> bool {
+    let is_write = cdb[0] == ScsiOpcode::Write10 as u8 || cdb[0] == ScsiOpcode::Write16 as u8;
+    is_write && (cdb[1] & CDB_FUA_BIT) == 0
+}
+
+/// Returns whether `cdb` is a blocking whole-LU `SYNCHRONIZE CACHE (10)` (`IMMED = 0`,
+/// `LBA = 0`, `NUMBER OF LOGICAL BLOCKS = 0`, UFS 4.0 section 11.3.24, Table 11.43).
+pub const fn is_full_lu_sync_cache_cdb(cdb: &[u8; 16]) -> bool {
+    cdb[0] == ScsiOpcode::SynchronizeCache10 as u8
+        && (cdb[1] & CDB_SYNC_CACHE_IMMED_BIT) == 0
+        && cdb[2] == 0
+        && cdb[3] == 0
+        && cdb[4] == 0
+        && cdb[5] == 0
+        && cdb[7] == 0
+        && cdb[8] == 0
 }
 
 /// SCSI UNMAP block descriptor (16 bytes).

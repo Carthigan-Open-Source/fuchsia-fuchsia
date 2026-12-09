@@ -471,10 +471,14 @@ pub const SCSI_WELL_KNOWN_LUN_MASK: u16 = 0xFF00;
 pub const UFS_WELL_KNOWN_LUN_ID: u8 = 0x80;
 /// Highest regular LUN a UFS device can expose (UFS 3.1/4.0 section 10.8.5 allows 32 LUs).
 pub const MAX_LUN_INDEX: u16 = 31;
+/// Number of regular LUNs a UFS device can expose (`0..=MAX_LUN_INDEX`).
+pub const MAX_REGULAR_LUNS: usize = (MAX_LUN_INDEX as usize) + 1;
 /// `SERVICE ACTION IN (16)` service action selecting `READ CAPACITY (16)` (SBC-3 section 5.16).
 pub const SERVICE_ACTION_READ_CAPACITY_16: u8 = 0x10;
 /// `FUA` bit in byte 1 of `READ`/`WRITE (10)/(16)` CDBs (SBC-3 sections 5.11 and 5.33).
 pub const CDB_FUA_BIT: u8 = 0x08;
+/// `IMMED` bit in byte 1 of `SYNCHRONIZE CACHE (10)` (UFS 4.0 section 11.3.24, Table 11.42).
+pub const CDB_SYNC_CACHE_IMMED_BIT: u8 = 0x02;
 /// `SECURITY PROTOCOL` value for UFS RPMB in `SECURITY PROTOCOL IN/OUT` (UFS 3.1 section
 /// 12.4.5.1 / UFS 4.0 section 12.4.6.1).
 pub const UFS_SECURITY_PROTOCOL: u8 = 0xEC;

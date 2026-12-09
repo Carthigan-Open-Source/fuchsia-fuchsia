@@ -31,7 +31,7 @@
 
 use crate::UfsError;
 use crate::constants::{
-    MAX_REQUEST_LIST_SIZE, UTP_COMMAND_DESCRIPTOR_SIZE, UTRD_COMMAND_TYPE_MASK,
+    MAX_REGULAR_LUNS, MAX_REQUEST_LIST_SIZE, UTP_COMMAND_DESCRIPTOR_SIZE, UTRD_COMMAND_TYPE_MASK,
     UTRD_COMMAND_TYPE_SHIFT, UTRD_DATA_DIRECTION_MASK, UTRD_DATA_DIRECTION_SHIFT,
     UTRD_INTERRUPT_BIT, UTRD_OCS_MASK,
 };
@@ -242,6 +242,40 @@ pub struct SlotCompletion {
     pub io_op: Option<BlockIoOp>,
 }
 
+/// Tracks whether one regular LU may hold unflushed writes in its volatile write cache.
+///
+/// `in_flight_dirty_writes` counts scheduled non-FUA writes whose doorbell has been rung and that
+/// have not yet finished or been swept. `dirty_gen` increases when each such write finishes or is
+/// swept. `clean_gen` is the `dirty_gen` value up to which a `GOOD` whole-LU `SYNCHRONIZE CACHE`
+/// started after those writes has flushed. The LU is dirty while
+/// `in_flight_dirty_writes > 0 || dirty_gen > clean_gen`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LunCacheState {
+    dirty_gen: u64,
+    clean_gen: u64,
+    in_flight_dirty_writes: u32,
+}
+
+impl LunCacheState {
+    const CLEAN: Self = Self { dirty_gen: 0, clean_gen: 0, in_flight_dirty_writes: 0 };
+}
+
+/// Cache-tracking action attached to a scheduled transfer slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlotCacheOp {
+    None,
+    /// Non-FUA `WRITE` targeting a regular LU (`0..=31`).
+    DirtyWrite {
+        lun: u8,
+    },
+    /// Blocking whole-LU `SYNCHRONIZE CACHE (10)` targeting a regular LU, with `dirty_gen`
+    /// sampled when its doorbell was rung.
+    FullFlush {
+        lun: u8,
+        start_gen: u64,
+    },
+}
+
 /// Per-slot state and UCD buffer.
 #[derive(Debug)]
 pub struct RequestSlot {
@@ -261,6 +295,8 @@ pub struct RequestSlot {
     pub deadline: Option<zx::MonotonicInstant>,
     /// Configured timeout duration for the current command, reported in admin timeout logs.
     pub timeout: zx::MonotonicDuration,
+    /// Volatile write-cache tracking action for this slot's in-flight command.
+    pub cache_op: SlotCacheOp,
     /// Physical Memory Token (`zx::Pmt`) pinning the client data VMO for the current request.
     pub pmt: Option<zx::Pmt>,
 }
@@ -273,6 +309,7 @@ impl RequestSlot {
         self.scsi_opcode = 0;
         self.deadline = None;
         self.timeout = zx::MonotonicDuration::ZERO;
+        self.cache_op = SlotCacheOp::None;
         (self.read_back.take(), self.pmt.take())
     }
 }
@@ -303,11 +340,16 @@ pub struct RequestList {
     armed_deadline: Option<zx::MonotonicInstant>,
     /// Tasks to wake when any slot is released (async I/O and admin reservations).
     slot_wakers: Vec<Waker>,
+    /// Tasks parked on client IO admission. Kept apart from `slot_wakers` so that releasing or
+    /// sweeping a slot does not wake them while admission is still closed.
+    admission_wakers: Vec<Waker>,
     /// The driver's power state, which decides client IO admission.
     ///
     /// Kept under this lock so submitters check admission and register as waiters atomically;
     /// only `PowerGuard` changes it.
     power: DevicePowerState,
+    /// Per-LU volatile write-cache generation counters for regular LUs (`0..=31`).
+    lun_cache: [LunCacheState; MAX_REGULAR_LUNS],
 }
 
 impl RequestList {
@@ -335,6 +377,7 @@ impl RequestList {
                 scsi_opcode: 0,
                 deadline: None,
                 timeout: zx::MonotonicDuration::ZERO,
+                cache_op: SlotCacheOp::None,
                 pmt: None,
             });
         }
@@ -348,7 +391,9 @@ impl RequestList {
             stopped: false,
             armed_deadline: None,
             slot_wakers: Vec::new(),
+            admission_wakers: Vec::new(),
             power: DevicePowerState::ACTIVE,
+            lun_cache: [LunCacheState::CLEAN; MAX_REGULAR_LUNS],
         })
     }
 
@@ -416,6 +461,61 @@ impl RequestList {
         self.stopped || self.closing
     }
 
+    /// Records that a non-FUA write to regular LU `lun` is now in flight.
+    pub fn begin_dirty_write(&mut self, lun: u8) {
+        if let Some(state) = self.lun_cache.get_mut(usize::from(lun)) {
+            state.in_flight_dirty_writes = state
+                .in_flight_dirty_writes
+                .checked_add(1)
+                .expect("in_flight_dirty_writes overflow");
+        }
+    }
+
+    /// Completes (or sweeps) an in-flight non-FUA write to regular LU `lun`, decrementing its
+    /// in-flight count and advancing `dirty_gen`.
+    pub fn finish_dirty_write(&mut self, lun: u8) {
+        if let Some(state) = self.lun_cache.get_mut(usize::from(lun)) {
+            state.in_flight_dirty_writes = state
+                .in_flight_dirty_writes
+                .checked_sub(1)
+                .expect("in_flight_dirty_writes underflow");
+            state.dirty_gen = state.dirty_gen.checked_add(1).expect("dirty_gen overflow");
+        }
+    }
+
+    /// Returns the current dirty generation for regular LU `lun`.
+    pub fn dirty_gen(&self, lun: u8) -> u64 {
+        self.lun_cache.get(usize::from(lun)).map_or(0, |s| s.dirty_gen)
+    }
+
+    /// Raises the clean generation for regular LU `lun` to `start_gen`; never lowers it.
+    pub fn advance_clean_gen(&mut self, lun: u8, start_gen: u64) {
+        if let Some(state) = self.lun_cache.get_mut(usize::from(lun)) {
+            debug_assert!(start_gen <= state.dirty_gen, "clean_gen must not pass dirty_gen");
+            state.clean_gen = state.clean_gen.max(start_gen);
+        }
+    }
+
+    /// Marks every regular LU clean. Called after `START STOP UNIT` to `PowerDown` succeeds while
+    /// client IO is paused and no client request is in flight.
+    pub fn mark_all_luns_clean(&mut self) {
+        for state in &mut self.lun_cache {
+            debug_assert_eq!(state.in_flight_dirty_writes, 0);
+            state.clean_gen = state.dirty_gen;
+        }
+    }
+
+    /// Returns a bitmask of regular LUs (`0..32`) that may hold unflushed writes.
+    pub fn dirty_volatile_cache_mask(&self) -> u32 {
+        let mut mask = 0u32;
+        for (lun, state) in self.lun_cache.iter().enumerate() {
+            if state.in_flight_dirty_writes > 0 || state.dirty_gen > state.clean_gen {
+                mask |= 1u32 << lun;
+            }
+        }
+        mask
+    }
+
     /// Fails with `IoError` once submissions are closed or the processor is stopped.
     pub fn check_open(&self) -> Result<(), UfsError> {
         if self.is_closing_or_stopped() { Err(UfsError::IoError) } else { Ok(()) }
@@ -452,6 +552,21 @@ impl RequestList {
     /// Wakes every task waiting for a slot to become available.
     pub fn wake_all_slot_wakers(&mut self) {
         for waker in self.slot_wakers.drain(..) {
+            waker.wake();
+        }
+    }
+
+    /// Registers `waker` to be woken when client IO admission opens, system suspend starts, or
+    /// submissions close, unless an equivalent waker is already queued.
+    pub fn register_admission_waker(&mut self, waker: &Waker) {
+        if !self.admission_wakers.iter().any(|existing| existing.will_wake(waker)) {
+            self.admission_wakers.push(waker.clone());
+        }
+    }
+
+    /// Wakes every task parked on client IO admission.
+    pub fn wake_all_admission_wakers(&mut self) {
+        for waker in self.admission_wakers.drain(..) {
             waker.wake();
         }
     }

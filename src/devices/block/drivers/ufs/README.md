@@ -213,6 +213,10 @@ IO parked and resets the hardware on the next demand wake. If that reset fails,
 the driver tries the full hardware reset again, up to three attempts in total,
 and then panics rather than hanging client IO.
 
+The driver does not reset the hardware while a logical unit may hold unflushed
+cached writes, because a reset can discard them. It panics instead so that the
+system reboots.
+
 ## Configuration {:#configuration}
 
 `meta/ufs-rust.shard.cml` defines the structured configuration shared by
