@@ -30,7 +30,6 @@ ffx_plugin(
         "//src/developer/ffx/lib/errors:lib",
         "//src/developer/ffx/lib/fho:lib",
         "//src/developer/ffx/lib/target:lib",
-        "//src/developer/ffx/lib/target/holders:lib",
         "//src/developer/ffx/lib/writer:lib",
         "//src/developer/ffx/plugins/target/list/target_formatter",
         "//src/lib/analytics/rust:lib",
@@ -46,7 +45,6 @@ host_rustc_test(
     name = "ffx_list_test",
     crate = ":ffx_list",
     deps = [
-        "//src/developer/ffx/command:lib",
         "//src/developer/ffx/lib/addr:lib",
         "//src/developer/ffx/lib/writer:lib",
         "//src/lib/fuchsia",

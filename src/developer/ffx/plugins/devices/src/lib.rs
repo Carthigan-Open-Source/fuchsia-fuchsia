@@ -14,7 +14,6 @@ pub struct DevicesTool {
     #[command]
     cmd: DevicesCommand,
     context: EnvironmentContext,
-    fho_env: fho::FhoEnvironment,
 }
 
 fho::embedded_plugin!(DevicesTool, ffx_list::ListError);
@@ -24,7 +23,7 @@ impl FfxMain for DevicesTool {
     type Writer = VerifiedMachineWriter<Vec<JsonTarget>>;
 
     async fn main(self, writer: Self::Writer) -> std::result::Result<(), Self::Error> {
-        let list_tool = ffx_list::ListTool::new(self.cmd.into(), self.context, self.fho_env);
+        let list_tool = ffx_list::ListTool::new(self.cmd.into(), self.context);
         list_tool.main(writer).await
     }
 }
