@@ -14,21 +14,23 @@ const MAX_CLOCK_NAME_LEN uint32 = 256;
 @discoverable
 open protocol Clock {
 
-    /// Enables (ungates) this clock.
-    /// Drivers *must* call enable on all clocks they depend upon.
+    /// Votes for this resource to be enabled on behalf of this connection.
+    /// Idempotent: repeated calls on one connection do not stack.
+    /// If this connection closes, the vote is retained until the owning node's
+    /// driver is rebound and has started, at which point any vote the new
+    /// driver did not re-assert is released.
     /// Returns `ZX_ERR_NOT_SUPPORTED` if this clock type does not support `Enable`.
     /// Returns `ZX_ERR_TIMED_OUT` if an operation timed out (for instance, a PLL was unable to lock).
     /// Returns `ZX_ERR_INTERNAL` if the operation failed for any other reason.
     flexible Enable() -> () error zx.Status;
 
-    /// Disables (gates) this clock.
-    /// Drivers should call this method to indicate to the clock subsystem that
-    /// a particular clock signal is no longer necessary.
-    /// Returns `ZX_ERR_NOT_SUPPORTED` if this clock type does not support `Disable`
+    /// Withdraws this connection's vote. Succeeds (no-op) if no vote is held.
+    /// The resource is disabled only when no connection or system hold votes for it.
+    /// Returns `ZX_ERR_NOT_SUPPORTED` if this clock type does not support `Disable`.
     /// Returns `ZX_ERR_INTERNAL` if the operation failed for any other reason.
     flexible Disable() -> () error zx.Status;
 
-    /// Returns `true` if a given clock is running.
+    /// Returns the aggregate hardware state, not this connection's vote.
     /// May query the hardware or return a cached value.
     /// IsEnabled shall not alter the state of the clock tree in any way.
     /// Returns `ZX_ERR_NOT_SUPPORTED` if this clock type does not support `IsEnabled`.

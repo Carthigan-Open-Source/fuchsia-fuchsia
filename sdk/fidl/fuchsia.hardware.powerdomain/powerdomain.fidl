@@ -10,13 +10,18 @@ using zx;
 /// Provides basic enable/disable support, typically used when full power management
 /// is not required or is handled elsewhere.
 open protocol Domain {
-    /// Enable the power domain.
+    /// Votes for this resource to be enabled on behalf of this connection.
+    /// Idempotent: repeated calls on one connection do not stack.
+    /// If this connection closes, the vote is retained until the owning node's
+    /// driver is rebound and has started, at which point any vote the new
+    /// driver did not re-assert is released.
     flexible Enable() -> () error zx.Status;
 
-    /// Disable the power domain.
+    /// Withdraws this connection's vote. Succeeds (no-op) if no vote is held.
+    /// The resource is disabled only when no connection or system hold votes for it.
     flexible Disable() -> () error zx.Status;
 
-    /// Returns `true` if the power domain is enabled.
+    /// Returns the aggregate hardware state, not this connection's vote.
     flexible IsEnabled() -> (struct {
         enabled bool;
     }) error zx.Status;
