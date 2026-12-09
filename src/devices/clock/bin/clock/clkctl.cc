@@ -12,7 +12,9 @@
 #include <string.h>
 #include <sys/types.h>
 
+#include <charconv>
 #include <print>
+#include <string_view>
 
 #include "src/devices/clock/bin/clock/clock_debug.h"
 #include "src/lib/files/directory.h"
@@ -35,10 +37,15 @@ int usage(const char* cmd) {
           "   %s query-rate <id> <rate>     Query the rate\n"
           "   %s set-rate <id> <rate>       Sets the clock rate\n"
           "   %s set-input <id> <idx>       Sets the clock's input\n"
+          "   %s bench <id> [options]       Measure clock call latency\n"
+          "       --iterations <n>          Measured iterations (default 1000)\n"
+          "       --warmup <n>              Warmup iterations (default 50)\n"
+          "       --op <op>                 is-enabled (default) or get-properties\n"
+          "       --role <role>             Scheduler role for calling thread\n"
           "   %s measure                    Measures all clock values\n"
           "   %s measure -idx <idx>         Measure CLK idx\n"
           "   %s help                       Print this message\n",
-          cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd);
+          cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd, cmd);
   return -1;
 }
 
@@ -133,14 +140,13 @@ std::optional<uint32_t> parse_uint32(const char* str) {
   if (str == nullptr) {
     return std::nullopt;
   }
-  errno = 0;
-  char* end;
-  uint64_t val = strtoul(str, &end, 10);
-
-  if (errno == ERANGE || *end != '\0' || str == end || val > UINT32_MAX) {
+  std::string_view sv(str);
+  uint32_t val = 0;
+  auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), val);
+  if (ec != std::errc() || ptr != sv.data() + sv.size()) {
     return std::nullopt;
   }
-  return static_cast<uint32_t>(val);
+  return val;
 }
 
 std::optional<uint64_t> parse_uint64(const char* str) {
@@ -261,6 +267,95 @@ int main(int argc, char** argv) {
       clock_debug::Clock clock = clock_debug::GetClock(*id);
       uint32_t index = atoi(argv[3]);
       clock_debug::ClockSetInput(clock, index);
+      return 0;
+    }
+
+    if (strcmp(arg, "bench") == 0) {
+      if (argc < 3) {
+        std::println(stderr, "ERROR: Missing clock ID");
+        return usage(cmd);
+      }
+      auto id = parse_uint32(argv[2]);
+      if (!id.has_value()) {
+        std::println(stderr, "ERROR: Invalid clock ID: {}", argv[2]);
+        return -1;
+      }
+
+      clock_debug::BenchOptions options;
+      for (int i = 3; i < argc; ++i) {
+        if (strcmp(argv[i], "--iterations") == 0) {
+          if (i + 1 >= argc) {
+            std::println(stderr, "ERROR: Missing value for --iterations");
+            return -1;
+          }
+          auto iters = parse_uint32(argv[++i]);
+          if (!iters.has_value() || *iters == 0) {
+            std::println(stderr, "ERROR: Invalid --iterations value: {}", argv[i]);
+            return -1;
+          }
+          options.iterations = *iters;
+        } else if (strcmp(argv[i], "--warmup") == 0) {
+          if (i + 1 >= argc) {
+            std::println(stderr, "ERROR: Missing value for --warmup");
+            return -1;
+          }
+          auto warmup = parse_uint32(argv[++i]);
+          if (!warmup.has_value()) {
+            std::println(stderr, "ERROR: Invalid --warmup value: {}", argv[i]);
+            return -1;
+          }
+          options.warmup = *warmup;
+        } else if (strcmp(argv[i], "--op") == 0) {
+          if (i + 1 >= argc) {
+            std::println(stderr, "ERROR: Missing value for --op");
+            return -1;
+          }
+          const char* op = argv[++i];
+          if (strcmp(op, "is-enabled") == 0) {
+            options.op = clock_debug::BenchOp::kIsEnabled;
+          } else if (strcmp(op, "get-properties") == 0) {
+            options.op = clock_debug::BenchOp::kGetProperties;
+          } else {
+            std::println(stderr, "ERROR: Unknown --op value: {}", op);
+            return -1;
+          }
+        } else if (strcmp(argv[i], "--role") == 0) {
+          if (i + 1 >= argc) {
+            std::println(stderr, "ERROR: Missing value for --role");
+            return -1;
+          }
+          options.role = argv[++i];
+          if (options.role.empty()) {
+            std::println(stderr, "ERROR: --role must be non-empty");
+            return -1;
+          }
+        } else {
+          std::println(stderr, "ERROR: Unknown bench option: {}", argv[i]);
+          return usage(cmd);
+        }
+      }
+
+      clock_debug::Clock clock = clock_debug::GetClock(*id);
+      if (!clock.clock_client.is_valid()) {
+        std::println(stderr, "ERROR: Clock ID {} not found", *id);
+        return -1;
+      }
+
+      if (!options.role.empty()) {
+        if (zx_status_t status = clock_debug::SetThreadRole(options.role); status != ZX_OK) {
+          std::println(stderr, "ERROR: Failed to set role '{}': {}", options.role,
+                       zx_status_get_string(status));
+          return -1;
+        }
+      }
+
+      zx::result summary = clock_debug::BenchClock(clock, options);
+      if (summary.is_error()) {
+        std::println(stderr, "ERROR: Bench failed: {}", summary.status_string());
+        return -1;
+      }
+
+      clock_debug::PrintBenchSummary(clock, options, *summary);
       return 0;
     }
 
