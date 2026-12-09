@@ -2,13 +2,14 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#include <fuchsia/element/cpp/fidl.h>
-#include <fuchsia/logger/cpp/fidl.h>
-#include <fuchsia/sysmem/cpp/fidl.h>
-#include <fuchsia/sysmem2/cpp/fidl.h>
-#include <fuchsia/tracing/provider/cpp/fidl.h>
-#include <fuchsia/ui/input3/cpp/fidl.h>
-#include <fuchsia/vulkan/loader/cpp/fidl.h>
+#include <fidl/fuchsia.element/cpp/fidl.h>
+#include <fidl/fuchsia.logger/cpp/fidl.h>
+#include <fidl/fuchsia.sysmem/cpp/fidl.h>
+#include <fidl/fuchsia.sysmem2/cpp/fidl.h>
+#include <fidl/fuchsia.tracing.provider/cpp/fidl.h>
+#include <fidl/fuchsia.ui.composition/cpp/fidl.h>
+#include <fidl/fuchsia.ui.input3/cpp/fidl.h>
+#include <fidl/fuchsia.vulkan.loader/cpp/fidl.h>
 #include <lib/sys/component/cpp/testing/realm_builder.h>
 #include <lib/sys/component/cpp/testing/realm_builder_types.h>
 #include <lib/syslog/cpp/macros.h>
@@ -42,11 +43,12 @@ class CarnelianPixelTest : public ui_testing::PortableUITest {
         component_testing::ChildOptions{.startup_mode = component_testing::StartupMode::EAGER});
 
     realm_builder().AddRoute(
-        {.capabilities = {Protocol{fuchsia::logger::LogSink::Name_},
-                          Protocol{fuchsia::sysmem::Allocator::Name_},
-                          Protocol{fuchsia::sysmem2::Allocator::Name_},
-                          Protocol{fuchsia::tracing::provider::Registry::Name_},
-                          Protocol{fuchsia::vulkan::loader::Loader::Name_}},
+        {.capabilities = {
+             Protocol{fidl::DiscoverableProtocolName<fuchsia_logger::LogSink>},
+             Protocol{fidl::DiscoverableProtocolName<fuchsia_sysmem::Allocator>},
+             Protocol{fidl::DiscoverableProtocolName<fuchsia_sysmem2::Allocator>},
+             Protocol{fidl::DiscoverableProtocolName<fuchsia_tracing_provider::Registry>},
+             Protocol{fidl::DiscoverableProtocolName<fuchsia_vulkan_loader::Loader>}},
          .source = ParentRef(),
          .targets = {ChildRef{kCarnelianClient}}});
 
@@ -55,10 +57,11 @@ class CarnelianPixelTest : public ui_testing::PortableUITest {
                               .targets = {ChildRef{kCarnelianClient}, kTestUIStackRef}});
 
     realm_builder().AddRoute(
-        {.capabilities = {Protocol{fuchsia::element::GraphicalPresenter::Name_},
-                          Protocol{fuchsia::ui::composition::FlatlandFactory::Name_},
-                          Protocol{fuchsia::ui::composition::Allocator::Name_},
-                          Protocol{fuchsia::ui::input3::Keyboard::Name_}},
+        {.capabilities = {
+             Protocol{fidl::DiscoverableProtocolName<fuchsia_element::GraphicalPresenter>},
+             Protocol{fidl::DiscoverableProtocolName<fuchsia_ui_composition::FlatlandFactory>},
+             Protocol{fidl::DiscoverableProtocolName<fuchsia_ui_composition::Allocator>},
+             Protocol{fidl::DiscoverableProtocolName<fuchsia_ui_input3::Keyboard>}},
          .source = kTestUIStackRef,
          .targets = {ChildRef{kCarnelianClient}}});
   }
