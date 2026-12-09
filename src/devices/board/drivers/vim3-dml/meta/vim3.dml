@@ -39,6 +39,8 @@
             compat: "khadas,vim3",
         },
     },
+
+    // TODO(b/584940401): Remove metadata_mappings once driver DML schemas are assembled.
     metadata_mappings: [
         {
             metadata_id: "fuchsia.hardware.pinimpl.Metadata",

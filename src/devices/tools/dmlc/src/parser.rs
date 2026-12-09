@@ -572,15 +572,91 @@ fn parse_enums_from_defs(
     Ok(enums)
 }
 
+fn suffix_pascal_case(id: &str, segments: usize) -> String {
+    let parts: Vec<&str> = id.split('.').filter(|s| !s.is_empty()).collect();
+    if parts.is_empty() {
+        return String::new();
+    }
+    let start = parts.len().saturating_sub(segments);
+    parts[start..].iter().map(|s| to_pascal_case(s)).collect()
+}
+
+fn resolve_schema_root_names(
+    ids: &[String],
+    normalized_driver_name: &str,
+) -> HashMap<String, String> {
+    let base_names: Vec<(&String, String)> = ids
+        .iter()
+        .map(|id| {
+            let last_segment = id.rsplit('.').next().unwrap_or("");
+            let pascal = to_pascal_case(last_segment);
+            let base = if pascal.is_empty() {
+                let fallback = to_pascal_case(normalized_driver_name);
+                if fallback.is_empty() { DEFAULT_ROOT_STRUCT_NAME.to_string() } else { fallback }
+            } else {
+                pascal
+            };
+            (id, base)
+        })
+        .collect();
+
+    let mut base_counts: HashMap<String, usize> = HashMap::new();
+    for (_, base) in &base_names {
+        *base_counts.entry(base.clone()).or_insert(0) += 1;
+    }
+
+    let non_colliding: HashSet<String> =
+        base_counts.iter().filter(|(_, count)| **count == 1).map(|(b, _)| b.clone()).collect();
+
+    let mut resolved = HashMap::with_capacity(ids.len());
+    for (idx, (id, base)) in base_names.iter().enumerate() {
+        if base_counts.get(base).copied().unwrap_or(0) <= 1 {
+            resolved.insert((*id).clone(), base.clone());
+            continue;
+        }
+        let max_parts = id.split('.').filter(|s| !s.is_empty()).count().max(1);
+        let mut chosen = base.clone();
+        for segs in 2..=max_parts {
+            let candidate = suffix_pascal_case(id, segs);
+            let clashes_with_other =
+                base_names.iter().enumerate().any(|(other_idx, (other_id, other_base))| {
+                    if idx == other_idx {
+                        return false;
+                    }
+                    if non_colliding.contains(other_base) {
+                        return *other_base == candidate;
+                    }
+                    suffix_pascal_case(other_id, segs) == candidate
+                });
+            chosen = candidate;
+            if !clashes_with_other {
+                break;
+            }
+        }
+        resolved.insert((*id).clone(), chosen);
+    }
+    resolved
+}
+
 pub fn parse_driver_schemas(driver_dml: &DriverDml) -> Result<Vec<Schema>, anyhow::Error> {
+    let mut all_ids =
+        Vec::with_capacity(driver_dml.driver_configs.len() + driver_dml.service_constraints.len());
+    for config in &driver_dml.driver_configs {
+        all_ids.push(config.driver_config.clone());
+    }
+    for constraint in &driver_dml.service_constraints {
+        all_ids.push(constraint.service.clone());
+    }
+    let resolved_names = resolve_schema_root_names(&all_ids, &driver_dml.name);
+
     let mut peers: HashMap<String, PeerSchemaInfo<'_>> = HashMap::new();
 
     for config in &driver_dml.driver_configs {
         let enums = parse_enums_from_defs(config.defs.as_ref())?;
-        let last_segment = config.driver_config.rsplit('.').next().unwrap_or("");
-        let pascal = to_pascal_case(last_segment);
-        let root_struct_name =
-            if pascal.is_empty() { DEFAULT_ROOT_STRUCT_NAME.to_string() } else { pascal };
+        let root_struct_name = resolved_names
+            .get(&config.driver_config)
+            .cloned()
+            .unwrap_or_else(|| DEFAULT_ROOT_STRUCT_NAME.to_string());
         peers.insert(
             config.driver_config.clone(),
             PeerSchemaInfo { enums, defs: config.defs.as_ref(), root_struct_name },
@@ -589,8 +665,10 @@ pub fn parse_driver_schemas(driver_dml: &DriverDml) -> Result<Vec<Schema>, anyho
 
     for constraint in &driver_dml.service_constraints {
         let enums = parse_enums_from_defs(constraint.defs.as_ref())?;
-        let root_struct_name =
-            to_pascal_case(constraint.service.rsplit('.').next().unwrap_or(&constraint.service));
+        let root_struct_name = resolved_names
+            .get(&constraint.service)
+            .cloned()
+            .unwrap_or_else(|| DEFAULT_ROOT_STRUCT_NAME.to_string());
         peers.insert(
             constraint.service.clone(),
             PeerSchemaInfo { enums, defs: constraint.defs.as_ref(), root_struct_name },
@@ -599,22 +677,37 @@ pub fn parse_driver_schemas(driver_dml: &DriverDml) -> Result<Vec<Schema>, anyho
 
     let mut schemas = Vec::new();
     for config in &driver_dml.driver_configs {
-        schemas.push(parse_driver_config_schema_with_peers(config, Some(&peers))?);
+        let override_root =
+            if driver_dml.driver_configs.len() > 1 || !driver_dml.service_constraints.is_empty() {
+                resolved_names.get(&config.driver_config).map(|s| s.as_str())
+            } else {
+                None
+            };
+        schemas.push(parse_driver_config_schema_with_peers(config, Some(&peers), override_root)?);
     }
     for constraint in &driver_dml.service_constraints {
-        schemas.push(parse_service_constraint_schema_with_peers(constraint, Some(&peers))?);
+        let override_root = resolved_names
+            .get(&constraint.service)
+            .filter(|s| s.as_str() != DEFAULT_ROOT_STRUCT_NAME)
+            .map(|s| s.as_str());
+        schemas.push(parse_service_constraint_schema_with_peers(
+            constraint,
+            Some(&peers),
+            override_root,
+        )?);
     }
     Ok(schemas)
 }
 
 #[cfg(test)]
 pub fn parse_driver_config_schema(config: &DriverConfigDef) -> Result<Schema, anyhow::Error> {
-    parse_driver_config_schema_with_peers(config, None)
+    parse_driver_config_schema_with_peers(config, None, None)
 }
 
 fn parse_driver_config_schema_with_peers(
     config: &DriverConfigDef,
     peers: Option<&HashMap<String, PeerSchemaInfo<'_>>>,
+    override_root_name: Option<&str>,
 ) -> Result<Schema, anyhow::Error> {
     let enums = parse_enums_from_defs(config.defs.as_ref())?;
     let mut structs = HashMap::new();
@@ -632,7 +725,9 @@ fn parse_driver_config_schema_with_peers(
 
     let last_segment = config.driver_config.rsplit('.').next().unwrap_or("");
     let pascal = to_pascal_case(last_segment);
-    let root_name = if pascal.is_empty() { DEFAULT_ROOT_STRUCT_NAME.to_string() } else { pascal };
+    let root_name = override_root_name.map(str::to_string).unwrap_or_else(|| {
+        if pascal.is_empty() { DEFAULT_ROOT_STRUCT_NAME.to_string() } else { pascal }
+    });
     let mut root_fields = Vec::new();
     let required_set: HashSet<&str> = config
         .required
@@ -655,6 +750,7 @@ fn parse_driver_config_schema_with_peers(
 fn parse_service_constraint_schema_with_peers(
     constraint: &ServiceConstraintDef,
     peers: Option<&HashMap<String, PeerSchemaInfo<'_>>>,
+    override_root_name: Option<&str>,
 ) -> Result<Schema, anyhow::Error> {
     let enums = parse_enums_from_defs(constraint.defs.as_ref())?;
     let mut structs = HashMap::new();
@@ -674,7 +770,7 @@ fn parse_service_constraint_schema_with_peers(
         }
     }
 
-    let root_name = DEFAULT_ROOT_STRUCT_NAME.to_string();
+    let root_name = override_root_name.unwrap_or(DEFAULT_ROOT_STRUCT_NAME).to_string();
     let mut root_fields = Vec::new();
     let required_set: HashSet<&str> = constraint
         .required
@@ -1677,5 +1773,64 @@ mod tests {
         assert!(err.contains("must be strings"), "Unexpected error: {err}");
 
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_parse_driver_schemas_disambiguates_colliding_service_names() {
+        let driver_json = r#"{
+            name: "multi_svc",
+            capabilities: [
+                {
+                    service: "fuchsia.hardware.reset.Service",
+                    constraints: { reset_id: { type: "uint32" } },
+                    required: [ "reset_id" ],
+                },
+                {
+                    service: "fuchsia.hardware.mailbox.Service",
+                    constraints: { channel: { type: "uint32" } },
+                    required: [ "channel" ],
+                },
+                {
+                    driver_config: "fuchsia.hardware.reset.Metadata",
+                    properties: {
+                        resets: {
+                            type: "vector",
+                            max_count: "MAX",
+                            element: { ref: "fuchsia.hardware.reset.Service/constraints" },
+                        },
+                    },
+                },
+                {
+                    driver_config: "fuchsia.hardware.mailbox.ControllerInfo",
+                    properties: {
+                        channels: {
+                            type: "vector",
+                            max_count: "MAX",
+                            element: { ref: "fuchsia.hardware.mailbox.Service/constraints" },
+                        },
+                    },
+                },
+            ],
+        }"#;
+        let temp_dir = std::env::temp_dir().join("test_temp_colliding_svc_names");
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+        let file_path = temp_dir.join("driver.dml");
+        fs::write(&file_path, driver_json).unwrap();
+        let driver = load_driver_dml(&file_path).unwrap();
+        let _ = fs::remove_dir_all(&temp_dir);
+
+        let schemas = parse_driver_schemas(&driver).unwrap();
+        assert_eq!(schemas.len(), 4);
+        assert_eq!(
+            schemas[0].root_layout.fields[0].ty,
+            Type::Vector(Box::new(Type::Struct("ResetService".to_string())))
+        );
+        assert_eq!(
+            schemas[1].root_layout.fields[0].ty,
+            Type::Vector(Box::new(Type::Struct("MailboxService".to_string())))
+        );
+        assert_eq!(schemas[2].root_struct_name("multi_svc", 4), "ResetService");
+        assert_eq!(schemas[3].root_struct_name("multi_svc", 4), "MailboxService");
     }
 }
