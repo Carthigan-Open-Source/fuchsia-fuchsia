@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+use anyhow::{Error, bail};
 use argh::FromArgs;
 use chrono::{DateTime, TimeZone, Utc};
 use diagnostics_data::{Data, Logs, Severity};
@@ -10,7 +11,7 @@ use log_command::{
     BootTimeAccessor, LogData, LogEntry, LogError, LogFormatter, LogProcessingResult, Timestamp,
 };
 use std::borrow::Cow;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::io::{BufWriter, Stdout, Write};
 use std::path::Path;
@@ -44,6 +45,10 @@ struct LogcatCommand {
     #[argh(option, short = 't')]
     tail: Option<usize>,
 
+    /// set default filter to silent (*:S)
+    #[argh(switch, short = 's')]
+    silent: bool,
+
     /// output format (supported: threadtime)
     #[argh(option, short = 'v', from_str_fn(parse_format))]
     format: Option<()>,
@@ -51,6 +56,87 @@ struct LogcatCommand {
     /// ignored (Fuchsia exposes a single log stream)
     #[argh(option, short = 'b')]
     buffer: Vec<String>,
+
+    /// filter specs (<tag>[:V|D|I|W|E|F|S|*|1-9]); overrides ANDROID_LOG_TAGS
+    #[argh(positional)]
+    filter_specs: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FilterSpecs {
+    default_min: Option<Severity>,
+    tag_filters: HashMap<String, Option<Severity>>,
+}
+
+impl FilterSpecs {
+    fn new(default_min: Option<Severity>) -> Self {
+        Self { default_min, tag_filters: HashMap::new() }
+    }
+
+    fn apply_list(&mut self, exprs: &str) -> Result<(), Error> {
+        for token in exprs.split([' ', '\t', ',']).filter(|s| !s.is_empty()) {
+            self.apply_rule(token)?;
+        }
+        Ok(())
+    }
+
+    fn apply_rule(&mut self, spec: &str) -> Result<(), Error> {
+        let (tag, prio) = match spec.split_once(':') {
+            Some((tag, prio)) => (tag, Some(prio)),
+            None => (spec, None),
+        };
+        if tag.is_empty() {
+            bail!("logcat: invalid filter spec '{spec}'");
+        }
+        // Matches AOSP liblog: default is Debug for '*', Verbose (Trace) for named tags.
+        let default = if tag == "*" { Severity::Debug } else { Severity::Trace };
+        let min_severity = match prio {
+            Some(prio) => parse_priority(prio, default)?,
+            None => Some(default),
+        };
+        if tag == "*" {
+            self.default_min = min_severity;
+        } else {
+            self.tag_filters.insert(tag.to_string(), min_severity);
+        }
+        Ok(())
+    }
+
+    fn matches(&self, data: &Data<Logs>) -> bool {
+        let mut matched: Option<Option<Severity>> = None;
+        let component_name = data.component_name();
+        let candidates = data
+            .tags()
+            .into_iter()
+            .flatten()
+            .map(String::as_str)
+            .chain(std::iter::once(component_name.as_ref()));
+        for candidate in candidates {
+            if let Some(&min) = self.tag_filters.get(candidate) {
+                matched = Some(match (matched, min) {
+                    (None, r) | (Some(None), r) => r,
+                    (Some(Some(cur)), None) => Some(cur),
+                    (Some(Some(cur)), Some(next)) => Some(cur.min(next)),
+                });
+            }
+        }
+        matched.unwrap_or(self.default_min).is_some_and(|min| data.severity() >= min)
+    }
+}
+
+fn parse_priority(prio: &str, default: Severity) -> Result<Option<Severity>, Error> {
+    // Matches AOSP liblog's filterCharToPri, which inspects only the first character after ':'.
+    match prio.chars().next() {
+        Some('V' | 'v' | '2' | '8' | '9') => Ok(Some(Severity::Trace)),
+        Some('D' | 'd' | '3') => Ok(Some(Severity::Debug)),
+        Some('I' | 'i' | '4') => Ok(Some(Severity::Info)),
+        Some('W' | 'w' | '5') => Ok(Some(Severity::Warn)),
+        Some('E' | 'e' | '6') => Ok(Some(Severity::Error)),
+        Some('F' | 'f' | '7') => Ok(Some(Severity::Fatal)),
+        Some('S' | 's') => Ok(None),
+        Some('*' | '1') => Ok(Some(default)),
+        _ => bail!("logcat: invalid priority '{prio}'"),
+    }
 }
 
 fn tag_for_entry(data: &Data<Logs>) -> Cow<'_, str> {
@@ -127,18 +213,27 @@ fn format_threadtime(boot_ts: Timestamp, data: &Data<Logs>, tag: &str) -> String
 
 pub(crate) struct LogcatConfig {
     stream_mode: StreamMode,
+    filters: FilterSpecs,
     tail: Option<usize>,
 }
 
 impl LogcatConfig {
-    fn from_command(cmd: LogcatCommand) -> Self {
-        let LogcatCommand { dump, tail, format: _, buffer: _ } = cmd;
+    fn from_command(cmd: LogcatCommand, env_log_tags: Option<&str>) -> Result<Self, Error> {
+        let LogcatCommand { dump, tail, silent, format: _, buffer: _, filter_specs } = cmd;
+        let mut filters = FilterSpecs::new(if silent { None } else { Some(Severity::Trace) });
+        if !filter_specs.is_empty() {
+            for spec in &filter_specs {
+                filters.apply_list(spec)?;
+            }
+        } else if let Some(env_tags) = env_log_tags {
+            filters.apply_list(env_tags)?;
+        }
         let stream_mode = if dump || tail.is_some() {
             StreamMode::Snapshot
         } else {
             StreamMode::SnapshotThenSubscribe
         };
-        Self { stream_mode, tail }
+        Ok(Self { stream_mode, filters, tail })
     }
 
     pub(crate) fn stream_mode(&self) -> StreamMode {
@@ -153,6 +248,7 @@ impl LogcatConfig {
         LogcatFormatter {
             writer,
             boot_ts: Timestamp::from_nanos(0),
+            filters: self.filters,
             flush_per_entry: self.stream_mode == StreamMode::SnapshotThenSubscribe,
             tail: self.tail.map(|limit| (limit, VecDeque::new())),
         }
@@ -162,6 +258,7 @@ impl LogcatConfig {
 pub(crate) struct LogcatFormatter<W> {
     writer: W,
     boot_ts: Timestamp,
+    filters: FilterSpecs,
     flush_per_entry: bool,
     tail: Option<(usize, VecDeque<String>)>,
 }
@@ -179,6 +276,9 @@ impl<W> BootTimeAccessor for LogcatFormatter<W> {
 impl<W: Write> LogFormatter for LogcatFormatter<W> {
     async fn push_log(&mut self, log_entry: LogEntry) -> Result<LogProcessingResult, LogError> {
         let LogEntry { data: LogData::TargetLog(data) } = log_entry;
+        if !self.filters.matches(&data) {
+            return Ok(LogProcessingResult::Continue);
+        }
         let tag = tag_for_entry(&data);
         let formatted = format_threadtime(self.boot_ts, &data, &tag);
         if let Some((limit, ring)) = &mut self.tail {
@@ -215,7 +315,14 @@ impl<W: Write> LogFormatter for LogcatFormatter<W> {
 
 pub(crate) fn from_env() -> LogcatConfig {
     let cmd: LogcatCommand = argh::from_env();
-    LogcatConfig::from_command(cmd)
+    let env_log_tags = std::env::var("ANDROID_LOG_TAGS").ok();
+    match LogcatConfig::from_command(cmd, env_log_tags.as_deref()) {
+        Ok(config) => config,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -245,20 +352,24 @@ mod tests {
         LogEntry { data: LogData::TargetLog(builder.build()) }
     }
 
-    fn formatter_from_args<W: Write>(writer: W, args: &[&str]) -> LogcatFormatter<W> {
+    fn formatter_from_args<W: Write>(
+        writer: W,
+        args: &[&str],
+        env_log_tags: Option<&str>,
+    ) -> LogcatFormatter<W> {
         let cmd = LogcatCommand::from_args(&["logcat"], args).unwrap();
-        LogcatConfig::from_command(cmd).into_formatter_with_writer(writer)
+        LogcatConfig::from_command(cmd, env_log_tags).unwrap().into_formatter_with_writer(writer)
     }
 
     #[fuchsia::test]
     fn parse_basic_flags() {
         let cmd = LogcatCommand::from_args(&["logcat"], &["-d", "-b", "crash", "-v", "threadtime"])
             .unwrap();
-        let config = LogcatConfig::from_command(cmd);
+        let config = LogcatConfig::from_command(cmd, None).unwrap();
         assert_eq!(config.stream_mode(), StreamMode::Snapshot);
 
         let cmd = LogcatCommand::from_args(&["logcat"], &[]).unwrap();
-        let config = LogcatConfig::from_command(cmd);
+        let config = LogcatConfig::from_command(cmd, None).unwrap();
         assert_eq!(config.stream_mode(), StreamMode::SnapshotThenSubscribe);
 
         assert!(LogcatCommand::from_args(&["logcat"], &["-v", "brief"]).is_err());
@@ -266,9 +377,28 @@ mod tests {
     }
 
     #[fuchsia::test]
+    fn parse_filter_specs_and_env() {
+        let fmt = formatter_from_args(Vec::new(), &["-d"], Some("adb:3,*:W,net:*,*"));
+        assert_eq!(fmt.filters.default_min, Some(Severity::Debug));
+        assert_eq!(fmt.filters.tag_filters.get("adb"), Some(&Some(Severity::Debug)));
+        assert_eq!(fmt.filters.tag_filters.get("net"), Some(&Some(Severity::Trace)));
+
+        // CLI filter specs override ANDROID_LOG_TAGS and support multiple specs per arg.
+        let fmt = formatter_from_args(Vec::new(), &["-s", "adb:Info klog"], Some("*:E"));
+        assert_eq!(fmt.filters.default_min, None);
+        assert_eq!(fmt.filters.tag_filters.get("adb"), Some(&Some(Severity::Info)));
+        assert_eq!(fmt.filters.tag_filters.get("klog"), Some(&Some(Severity::Trace)));
+
+        for invalid in ["adb:Z", "adb:0", "adb:", "foo::bar", ":I"] {
+            let cmd = LogcatCommand::from_args(&["logcat"], &[invalid]).unwrap();
+            assert!(LogcatConfig::from_command(cmd, None).is_err(), "{invalid}");
+        }
+    }
+
+    #[fuchsia::test]
     async fn formats_threadtime_multiline_and_structured_fields() {
         let mut output = Vec::new();
-        let mut formatter = formatter_from_args(&mut output, &["-d"]);
+        let mut formatter = formatter_from_args(&mut output, &["-d"], None);
         // 2026-06-15 12:34:56.000 UTC
         formatter.set_boot_timestamp(Timestamp::from_nanos(1_781_526_896_000_000_000));
 
@@ -300,7 +430,7 @@ mod tests {
     #[fuchsia::test]
     async fn tails_entries() {
         let mut output = Vec::new();
-        let mut formatter = formatter_from_args(&mut output, &["-t", "2"]);
+        let mut formatter = formatter_from_args(&mut output, &["-t", "2"], None);
 
         for entry in [
             make_log("core/adb", &["adb"], Severity::Info, 1_000_000, "first"),
@@ -315,6 +445,40 @@ mod tests {
             String::from_utf8(output).unwrap(),
             "01-01 00:00:00.002   123   456 E klog    : second\n\
              01-01 00:00:00.003   123   456 W adb     : third\n"
+        );
+    }
+
+    #[fuchsia::test]
+    async fn filters_by_tag_and_severity() {
+        let mut output = Vec::new();
+        let mut formatter = formatter_from_args(
+            &mut output,
+            &["-d", "-s", "adb:Info,klog:E", "usb:*", "muted:S", "warn:W"],
+            None,
+        );
+
+        for entry in [
+            make_log("core/adb", &["adb"], Severity::Debug, 1_000_000, "ignored debug"),
+            make_log("core/adb", &["adb"], Severity::Info, 2_000_000, "kept info"),
+            make_log("core/usb", &["usb"], Severity::Trace, 3_000_000, "kept wildcard tag"),
+            make_log("klog", &[], Severity::Error, 4_000_000, "kept klog"),
+            make_log("core/multi", &["muted", "adb"], Severity::Info, 5_000_000, "silent then min"),
+            make_log("core/multi", &["adb", "muted"], Severity::Info, 6_000_000, "min then silent"),
+            make_log("core/multi", &["klog", "warn"], Severity::Warn, 7_000_000, "most permissive"),
+            make_log("core/multi", &["muted", "muted"], Severity::Error, 8_000_000, "all silent"),
+        ] {
+            formatter.push_log(entry).await.unwrap();
+        }
+        formatter.flush().await.unwrap();
+
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            "01-01 00:00:00.002   123   456 I adb     : kept info\n\
+             01-01 00:00:00.003   123   456 V usb     : kept wildcard tag\n\
+             01-01 00:00:00.004   123   456 E klog    : kept klog\n\
+             01-01 00:00:00.005   123   456 I muted,adb: silent then min\n\
+             01-01 00:00:00.006   123   456 I adb,muted: min then silent\n\
+             01-01 00:00:00.007   123   456 W klog,warn: most permissive\n"
         );
     }
 }
