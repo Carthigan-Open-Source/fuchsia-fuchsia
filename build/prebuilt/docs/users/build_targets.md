@@ -204,8 +204,10 @@ action("generate_output") {
     `if (host_os == "linux" && host_cpu == "x64")` so non-`linux-x64` host
     builds (such as `linux-arm64`) do not fail.
 -   **`host_test_data()`**: Passing `${cipd_prebuilt_root}/prebuilt/...` in
-    `sources` alongside `deps = [ "//build/prebuilt/..." ]` is supported and
-    preserves `test_runtime_deps` for isolated test execution.
+    `sources` alongside `deps = [ "//build/prebuilt/..." ]` records the staged
+    path in `test_runtime_deps` for isolated test execution (pass the staged
+    path to the test via `rustenv`, args, or env vars rather than reading
+    `//prebuilt/...` directly).
 
 ## 4. Dual-Built (`bazel2gn`) Directories
 

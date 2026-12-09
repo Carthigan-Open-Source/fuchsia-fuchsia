@@ -13,6 +13,7 @@ test_deps = []
 
 if (is_host && target_cpu == "x64") {
   _emu_dir = "${cipd_prebuilt_root}/prebuilt/third_party/qemu/${host_platform}"
+  _edk2_dir = "${cipd_prebuilt_root}/prebuilt/third_party/edk2/qemu-x64"
   _pb_label = ":product_bundle($default_toolchain)"
   _product_bundle = get_label_info(_pb_label, "target_out_dir") + "/" +
                     get_label_info(_pb_label, "name")
@@ -71,6 +72,7 @@ if (is_host && target_cpu == "x64") {
 
     rustenv = [
       "QEMU_PATH=" + rebase_path(_emu_dir, root_build_dir),
+      "EDK2_PATH=" + rebase_path(_edk2_dir, root_build_dir),
       "PRODUCT_BUNDLE=" + rebase_path(_product_bundle, root_build_dir),
       "BOOTLOADER=" + rebase_path(_bootloader, root_build_dir),
       "RUN_ZIRCON=" + rebase_path(_run_zircon, root_build_dir),

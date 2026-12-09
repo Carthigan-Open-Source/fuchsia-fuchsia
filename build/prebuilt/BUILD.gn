@@ -31,8 +31,9 @@ action("verify_cipd_prebuilt_test") {
 
 if (is_host) {
   # Verify that `host_test_data()` consuming a staged `cipd_prebuilt()` path
-  # without explicit `outputs` records the underlying `//prebuilt/...` path in
-  # `test_runtime_deps` for isolated Swarming test sandboxes.
+  # without explicit `outputs` records only the staged path under
+  # `${cipd_prebuilt_root}/prebuilt/...` (and not a nonexistent source-tree
+  # `//prebuilt/...` path) in `test_runtime_deps`.
   host_test_data("cipd_prebuilt_host_test_data_test") {
     testonly = true
     deps = [ ":cipd_prebuilt_test" ]
@@ -58,8 +59,13 @@ if (is_host) {
     outputs = [ "$target_gen_dir/${target_name}.stamp" ]
     args = [
       rebase_path(outputs[0], root_build_dir),
-      "grep",
-      "-q",
+      "sh",
+      "-c",
+      "grep -qF \"\$1\" \"\$3\" && ! grep -qF \"\$2\" \"\$3\"",
+      "--",
+      rebase_path(
+          "${cipd_prebuilt_root}/prebuilt/third_party/gn/${host_platform}/gn",
+          root_build_dir),
       rebase_path("//prebuilt/third_party/gn/${host_platform}/gn",
                   root_build_dir),
       rebase_path(inputs[0], root_build_dir),
