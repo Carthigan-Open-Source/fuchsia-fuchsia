@@ -8,8 +8,8 @@ follow these guidelines:
 * [Add a paragraph](#add-paragraph)
 * [Add an associated bug](#add-bug)
 * [Optionally indicate multiple steps](#indicate-multiple-steps)
-* [Add tests and run them automatically multiple times](#add-tests)
-* [Add a buffer line before the Change-Id](#add-buffer)
+* [Add test information](#add-tests)
+* [Keep footers in the final paragraph](#footers)
 * [Use Change-Id to refer to related changes](#use-change-id)
 
 ## General guidelines {#general-guidelines}
@@ -24,10 +24,10 @@ follow these guidelines:
     is well explained by the first line.
   * The 50 characters limit is not a hard limit.
 
-* Make use of [issue tracker integration](#add-bug), but not the in first line.
+* Make use of [issue tracker integration](#add-bug), but not in the first line.
 * Use the [imperative mood](https://en.wikipedia.org/wiki/Imperative_mood) to
   summarize the commit. For example, "Fix memory leak in file.cc", not "I fixed
-  a memory leak the file.cc".
+  a memory leak in file.cc".
 
 * Do not reference relative points in time, private URLs, individuals, private
   API keys, passwords, user names, etc.
@@ -35,8 +35,14 @@ follow these guidelines:
 ## Add paragraph {#add-paragraph}
 
 The paragraph underneath the header line describes the change in better detail.
-Ensure the *reason and intention* of the change are clear:
-[for example](https://fuchsia-review.googlesource.com/c/fuchsia/+/569681):
+Focus on the behavioral aspects of the change (at whatever level it operates),
+along with its purpose and rationale, rather than incidental details or how the
+change was developed. Describe the change in plain language instead of walking
+through files or listing internal implementation details that are clearer in the
+diff; mention specific symbols only when they are part of the external
+interface and plain prose would be ambiguous.
+
+For example, see [this commit][style-guide-example]:
 
 ```none {:.devsite-disable-click-to-copy}
 Adding Fuchsia Commit message style guide
@@ -61,7 +67,6 @@ Write the details of a commit message here.
 
 Bug: 82657
 Bug: 82658
-
 Test: Added test X.
 ```
 
@@ -84,57 +89,25 @@ the totality of the change. When possible, it is encouraged to provide all steps
 to complete the migration in each commit log (but that may be impractical in
 some cases).
 
-Here's an example of a
-[commit message](https://fuchsia-review.googlesource.com/c/fuchsia/+/423314)
+Here's an example (adapted from
+[this commit message][multi-step-example])
 with multiple steps:
 
 ```none {:.devsite-disable-click-to-copy}
 Support for flexible enums (1/3)
 
-Step 1 of 3. Adds support for flexible enums to fidlgen_go:
-
-* For all enums, emit `IsUnknown()` method indicating whether the
-  value is unknown (or known). While relevant only for flexible enums,
-  it is possible to construct unknown strict enums using type casts.
-* Emit an internal method `I_EnumIsStrict` indicating whether the enum
-  is strict or flexible. This method is read by the runtime, when
-  creating enum marshaler.
-* For flexible enums, we generate a default unknown placeholder
+Step 1 of 3. Generate flexible enum helpers and default unknown
+placeholders in Go FIDL bindings so runtimes can distinguish unknown
+strict and flexible enum values during marshaling.
 
 Step 2: I1102f244aa5ab4545fab21218c1da90be08604ec
 Step 3: If0a047a4db804a183e984676217b31e17b4af0ea
 
 Test: fx test fidl_go_conformance at If0a047a4db804a183e984676217b31e17b4af0ea
-
 Change-Id: Id71eb879e4d7dfabe228cc7b4e2fedb7f52db7b7
 ```
 
 ## Add test information {#add-tests}
-
-### Deflake using `Multiply`
-
-If you added new tests, you can get deflake runs automatically by adding the
-`Multiply:` line with the test to run multiple times.
-
-The following example shows `Multiply:` in the
-[commit message](https://fuchsia-review.googlesource.com/c/fuchsia/+/537303):
-
-```none {:.devsite-disable-click-to-copy}
-Correct internal items' visibility Part II
-
-This CL marks some internal items with pub(crate), pub(super) or leaves
-as private. Related CL: fxr/535942
-
-Bug: 72941
-Multiply: setui_service_tests
-Multiply: setui_client_interface_test
-
-Change-Id: I67e061edee1e81a6875bf26b752ba5687c4ced71
-```
-
-Note: To specify that more than one test should be retried to deflake, you can add multiple
-comma separated test names on a single line, or add multiple `Multiply:` lines as shown
-in the above example. This is optional.
 
 Developers are responsible for high-quality automated testing of their code.
 Reviewers are responsible for pushing back on changes that do not include
@@ -143,31 +116,28 @@ sufficient tests. See
 for more information on how to introduce testable and tested code in the Fuchsia
 project.
 
-For more commit message options, see the
-[Commit message options](/docs/development/source_code/commit_message_options.md)
-guide.
-
-### Describe testing procedures
-
 If the testing instructions are complex, create an issue and provide a link to
-that issue in the change description. If the change doesn't intend to change
-behavior, indicate that fact in the commit message.
+that issue in the change description.
 
 In some cases, certain behavior changes cannot be tested because Fuchsia lacks
 some particular piece of infrastructure. If so, create an issue in the tracker
 about the necessary infrastructure support and provide the bug number in the
 change description, in addition to describing how the change is tested manually.
 
-Sometimes, people will specify the `Test:` tag to indicate tests run on the change.
-This line is only an indicator to human reviewers and has no effect on the behavior
-of presubmit tests.
+Sometimes, people will specify the `Test:` tag to indicate tests run on the
+change. This line is only an indicator to human reviewers and has no effect on
+the behavior of presubmit tests.
 
-## Add a buffer line before Change-Id {#add-buffer}
+For more commit message options, see the
+[Commit message options][commit-message-options] guide.
 
-The Change-Id gets added automatically when you commit your changes. You may
-want to add a buffer line between your other lines and the Change-Id, in case
-you use `git commit --amend`, so that Gerrit doesn't parse the Change-Id as a
-regular line, and add a second ID to it.
+## Keep footers in the final paragraph {#footers}
+
+The Change-Id gets added automatically when you commit your changes. Place all
+footers (such as `Bug:`, `Fixed:`, `Test:`, and options in
+[Commit message options][commit-message-options]) in the final paragraph with
+`Change-Id:` and no blank lines between them, so Git, Gerrit, and presubmit can
+parse them.
 
 For more specific details, see the
 [Git interpret trailer rules](https://git-scm.com/docs/git-interpret-trailers).
@@ -198,4 +168,7 @@ For instance, to refer to the change that added
 
 <!-- Reference links -->
 
+[commit-message-options]: /docs/development/source_code/commit_message_options.md
 [general-guidelines]: https://git-scm.com/book/en/v2/Distributed-Git-Contributing-to-a-Project
+[multi-step-example]: https://fuchsia-review.googlesource.com/c/fuchsia/+/423314
+[style-guide-example]: https://fuchsia-review.googlesource.com/c/fuchsia/+/569681

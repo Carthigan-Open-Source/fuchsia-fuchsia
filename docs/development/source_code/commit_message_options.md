@@ -5,7 +5,9 @@ there are various options that can change the behavior of presubmit.
 These options are represented by special strings added to the commit message
 of a change.
 
-This page documents the options that can be used for Fuchsia presubmit.
+This page documents the options that can be used for Fuchsia presubmit. For
+general commit message formatting and content guidelines, see the
+[Commit message style guide][commit-message-style-guide].
 
 Important: While only some options (such as Git footers like `Depends-on`
 and `Build-Only`) *need* to be placed in the last paragraph of the commit
@@ -140,6 +142,11 @@ Multiply: socket-integration
 
 The above line reruns the "socket-integration" test multiple times.
 
+To multiply more than one test, add multiple `Multiply:` lines or list
+comma-separated test names on a single line (for example,
+`Multiply: foo_tests, bar_tests`). For full details, see
+[Testing for flakiness in CQ][testing-for-flakiness].
+
 ### Run-All-Tests
 
 `Run-All-Tests: true` runs all tests, even if static analysis
@@ -168,4 +175,6 @@ available builders.
 <!-- Reference links -->
 
 [buganizer]: https://issues.fuchsia.dev
+[commit-message-style-guide]: /docs/contribute/commit-message-style-guide.md
 [gerrit-link]: https://fuchsia-review.googlesource.com/
+[testing-for-flakiness]: /docs/development/testing/testing_for_flakiness_in_cq.md
