@@ -81,8 +81,8 @@
         // guarantees correct suspend/resume order relative to the controller of the interrupt.
         {
             name: "interrupt-controller-0",
+            service: "fuchsia.interrupt.Init",
             availability: "optional",
-            bind: { node_name: "interrupt-controller-0" },
         },
         {
             name: "pin-states-0",

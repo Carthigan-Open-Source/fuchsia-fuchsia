@@ -151,7 +151,7 @@ The `use` section serves a dual purpose:
 
 #### Special handling for initialization steps
 
-Services representing platform init steps (such as `fuchsia.gpio.Init` and `fuchsia.pwm.Init`) are automatically detected:
+Services representing platform init steps (such as `fuchsia.gpio.Init`, `fuchsia.pwm.Init`, and `fuchsia.interrupt.Init`) are automatically detected:
 
 * They generate the standard service bind rule (e.g. `fuchsia.Service == "fuchsia.gpio.Init";`).
 * They are automatically filtered out of runtime CML `use` entries because init steps are transient bind milestones rather than connectable runtime FIDL services.
@@ -308,6 +308,18 @@ offer: [
         },
       ],
     },
+  },
+]
+```
+
+For each distinct userspace interrupt controller referenced by a device's interrupts, `dml-config` synthesizes a composite parent named `"interrupt-controller-0"` (and `"interrupt-controller-1"`, etc., in first-reference order) with `fuchsia.Service = "fuchsia.interrupt.Init"`. Consumer drivers declare this optional parent with `service: "fuchsia.interrupt.Init"`, which `dmlc` treats as an init-step service (generating `fuchsia.Service == "fuchsia.interrupt.Init";` in `.bind` and omitting it from `.cml`):
+
+```json5
+use: [
+  {
+    name: "interrupt-controller-0",
+    service: "fuchsia.interrupt.Init",
+    availability: "optional",
   },
 ]
 ```
@@ -635,14 +647,14 @@ Note: If a driver is a composite driver, specifying bind rules under `program.bi
 
 ### 5.2 Explicit node name matching (node_name)
 
-`driver-index` automatically enforces `fuchsia.NAME` parity with a composite parent's `name` whenever the candidate parent publishes `fuchsia.NAME`. Therefore, on composite parents in `use`, `node_name` is only allowed when it is the **sole** bind constraint (no `service`, `protocol`, `one_of`, or other `bind` fields) and its value is a single string matching the parent's `name`, such as bare topological parents like interrupt controllers:
+`driver-index` automatically enforces `fuchsia.NAME` parity with a composite parent's `name` whenever the candidate parent publishes `fuchsia.NAME`. Therefore, on composite parents in `use`, `node_name` is only allowed when it is the **sole** bind constraint (no `service`, `protocol`, `one_of`, or other `bind` fields) and its value is a single string matching the parent's `name`, such as bare topological or partition parents that publish no service property:
 
 ```json5
 use: [
   {
-    name: "interrupt-controller-0",
+    name: "partition-0",
     bind: {
-      node_name: "interrupt-controller-0"
+      node_name: "partition-0"
     }
   }
 ]
@@ -651,8 +663,8 @@ use: [
 Generated bind rules:
 
 ```bind
-parent "interrupt-controller-0" {
-  fuchsia.NAME == "interrupt-controller-0";
+parent "partition-0" {
+  fuchsia.NAME == "partition-0";
 }
 ```
 

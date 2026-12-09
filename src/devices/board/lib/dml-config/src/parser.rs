@@ -836,6 +836,11 @@ pub fn prepare_dml_devices(
 
 /// Generates composite parent specifications for distinct userspace interrupt controllers
 /// referenced by a device's interrupts, in first-reference order.
+///
+/// Emits the synthetic init-step service `fuchsia.interrupt.Init` in `properties` so consumer
+/// drivers can bind via `service: "fuchsia.interrupt.Init"` without adding a `fuchsia.Service`
+/// bind rule against the interrupt controller's child node (which may already offer a runtime
+/// service such as `fuchsia.hardware.powerdomain.Service`).
 fn generate_interrupt_controller_parents(
     irq_controllers: &[u32],
 ) -> Vec<(fdf_framework::ParentSpec2, String)> {
@@ -849,7 +854,10 @@ fn generate_interrupt_controller_parents(
                     make_accept_bind_rule("fuchsia.NAME", property_string("interrupt-controller")),
                     make_accept_bind_rule("fuchsia.ID", property_int(controller_id)),
                 ],
-                properties: vec![make_property2("fuchsia.NAME", property_string(&key))],
+                properties: vec![
+                    make_property2("fuchsia.Service", property_string("fuchsia.interrupt.Init")),
+                    make_property2("fuchsia.NAME", property_string(&key)),
+                ],
             };
             (parent, key)
         })
@@ -1189,7 +1197,10 @@ mod tests {
         );
         assert_eq!(
             parent0.properties,
-            vec![make_property2("fuchsia.NAME", property_string("interrupt-controller-0"))]
+            vec![
+                make_property2("fuchsia.Service", property_string("fuchsia.interrupt.Init")),
+                make_property2("fuchsia.NAME", property_string("interrupt-controller-0")),
+            ]
         );
 
         let (parent1, key1) = &parents[1];
@@ -1203,7 +1214,10 @@ mod tests {
         );
         assert_eq!(
             parent1.properties,
-            vec![make_property2("fuchsia.NAME", property_string("interrupt-controller-1"))]
+            vec![
+                make_property2("fuchsia.Service", property_string("fuchsia.interrupt.Init")),
+                make_property2("fuchsia.NAME", property_string("interrupt-controller-1")),
+            ]
         );
     }
 
@@ -1446,6 +1460,13 @@ mod tests {
         }));
         assert!(parents1[1].bind_rules.iter().any(|r| {
             r.key == "fuchsia.ID" && r.values == vec![fdf_framework::NodePropertyValue::IntValue(7)]
+        }));
+        assert!(parents1[2].properties.iter().any(|p| {
+            p.key == "fuchsia.Service"
+                && p.value
+                    == fdf_framework::NodePropertyValue::StringValue(
+                        "fuchsia.interrupt.Init".to_string(),
+                    )
         }));
         assert!(parents1[2].properties.iter().any(|p| {
             p.key == "fuchsia.NAME"
