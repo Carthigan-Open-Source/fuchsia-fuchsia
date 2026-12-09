@@ -50,7 +50,7 @@ impl DeviceBlockService {
 
     /// Returns `self` paired with a future that resolves once `self` is dropped (after `device`
     /// has already been dropped).
-    fn with_drop_signal(mut self) -> (Self, impl Future<Output = ()> + Send + 'static) {
+    pub fn with_drop_signal(mut self) -> (Self, impl Future<Output = ()> + Send + 'static) {
         let (tx, rx) = oneshot::channel();
         self._drop_signal = Some(tx);
         // Dropping `tx` without sending closes the channel (`Err(Canceled)`), waking `rx`.
@@ -80,6 +80,9 @@ impl BlockService for DeviceBlockService {
         let device = self.device.clone();
         self.scope.spawn(async move {
             let res = device.read(device_offset, dest_buffer.as_mut()).await;
+            // Drop `device` before invoking `on_complete` so `with_drop_signal` cannot resolve
+            // while a completed read task is still holding a clone of `Arc<dyn Device>`.
+            drop(device);
             on_complete(res.map(|_| dest_buffer));
         });
         Ok(())
