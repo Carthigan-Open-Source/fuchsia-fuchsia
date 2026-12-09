@@ -688,6 +688,7 @@ impl BatteryManager {
     async fn process_battery_info(
         &self,
         info: fpower::BatteryInfo,
+        inspect_charge_source: Option<fpower::ChargeSource>,
         sag: Option<fsystem::ActivityGovernorProxy>,
     ) -> fpower::BatteryInfo {
         let start_time_ns = get_current_time();
@@ -738,7 +739,7 @@ impl BatteryManager {
             info.timestamp = Some(get_current_time());
         }
 
-        self.publish_to_inspect(&info, premature_charge_done);
+        self.publish_to_inspect(&info, premature_charge_done, inspect_charge_source);
 
         let elapsed_ns = (get_current_time() - start_time_ns).max(0) as u64;
         self.info_recorders.record_update_latency_us(elapsed_ns / 1_000);
@@ -896,7 +897,8 @@ impl BatteryManager {
                 None
             }
             DriverUpdate::LegacyBatteryInfo { info, wake_lease } => {
-                let info = self.process_battery_info(info, sag).await;
+                let inspect_charge_source = info.charge_source;
+                let info = self.process_battery_info(info, inspect_charge_source, sag).await;
                 self.update_cached_battery_info(info, wake_lease);
                 return true;
             }
@@ -1002,8 +1004,18 @@ impl BatteryManager {
             }
         };
 
-        let raw_info = self.cache.with_cached(|cached| fpower::BatteryInfo::from(cached));
-        let info = self.process_battery_info(raw_info, sag).await;
+        let (raw_info, inspect_charge_source) = self.cache.with_cached(|cached| {
+            // Only charger telemetry is authoritative for Inspect charge source transitions; when
+            // `cached.charger` is `None`, `battery_status_to_battery_info` infers `charge_source`
+            // from `current_ua`, which would emit synthetic transitions during startup ordering or
+            // charger FIDL disconnects.
+            let has_charger = cached.charger.is_some();
+            let info = fpower::BatteryInfo::from(cached);
+            let inspect_charge_source =
+                if has_charger { info.charge_source } else { Some(fpower::ChargeSource::Unknown) };
+            (info, inspect_charge_source)
+        });
+        let info = self.process_battery_info(raw_info, inspect_charge_source, sag).await;
         let sample_interval = needs_battery_sampling(&info).then_some(BATTERY_SAMPLE_INTERVAL);
         self.cache.set_battery_sample_interval(sample_interval);
         // Samples are taken for governors, periodic timer polling, or resume polling. Watchers
@@ -1072,8 +1084,13 @@ impl BatteryManager {
         Ok(self.cache.publish_battery_reread(&status, sequence, lease))
     }
 
-    fn publish_to_inspect(&self, info: &fpower::BatteryInfo, premature_charge_done: bool) {
-        self.info_recorders.record_battery_update(info, premature_charge_done);
+    fn publish_to_inspect(
+        &self,
+        info: &fpower::BatteryInfo,
+        premature_charge_done: bool,
+        charge_source: Option<fpower::ChargeSource>,
+    ) {
+        self.info_recorders.record_battery_update(info, premature_charge_done, charge_source);
     }
 
     pub fn get_battery_info_copy(&self) -> fpower::BatteryInfo {
@@ -1406,6 +1423,7 @@ mod tests {
     use crate::cache::testing::{HeldReads, held_battery_driver, is_released};
     use assert_matches::assert_matches;
     use async_utils::hanging_get::server::HangingGet;
+    use diagnostics_assertions::assert_data_tree;
     use fidl::endpoints::create_request_stream;
     use fuchsia_inspect::{self as inspect};
     use futures::channel::oneshot;
@@ -4406,6 +4424,210 @@ mod tests {
                     }
                 },
             }
+        });
+    }
+
+    #[fuchsia::test]
+    async fn test_battery_manager_inspect_charge_source_transitions_end_to_end() {
+        let (_dir, battery_manager) = create_manager();
+        let (charger_proxy, _) = fidl::endpoints::create_proxy::<fcharger::ChargerMarker>();
+        assert!(
+            !battery_manager
+                .apply_update(
+                    DriverUpdate::ChargerConnected {
+                        spec: None,
+                        subscription: Subscription::from_driver(None, None, None),
+                        proxy: charger_proxy,
+                    },
+                    None,
+                )
+                .await
+        );
+
+        let online_usb = fcharger::Status {
+            online: Some(true),
+            source_type: Some(fcharger::SourceType::Usb),
+            operating_mode: Some(fcharger::OperatingMode::Charging),
+            charge_phase: Some(fcharger::ChargePhase::Fast),
+            ..Default::default()
+        };
+        let offline = fcharger::Status {
+            online: Some(false),
+            operating_mode: Some(fcharger::OperatingMode::Discharging),
+            charge_phase: Some(fcharger::ChargePhase::None),
+            ..Default::default()
+        };
+        let online_unclassified = fcharger::Status {
+            online: Some(true),
+            source_type: None,
+            operating_mode: Some(fcharger::OperatingMode::Charging),
+            charge_phase: Some(fcharger::ChargePhase::Fast),
+            ..Default::default()
+        };
+        let online_ac = fcharger::Status {
+            online: Some(true),
+            source_type: Some(fcharger::SourceType::Ac),
+            operating_mode: Some(fcharger::OperatingMode::Charging),
+            charge_phase: Some(fcharger::ChargePhase::Fast),
+            ..Default::default()
+        };
+
+        assert!(
+            battery_manager
+                .apply_update(
+                    DriverUpdate::ChargerStatus { status: online_usb.clone(), wake_lease: None },
+                    None,
+                )
+                .await
+        );
+        assert!(
+            battery_manager
+                .apply_update(
+                    DriverUpdate::ChargerStatus { status: offline, wake_lease: None },
+                    None,
+                )
+                .await
+        );
+        // Charger coming online before source classification completes resolves to Unknown, then
+        // Usb -> counts as exactly 1 connect transition.
+        assert!(
+            battery_manager
+                .apply_update(
+                    DriverUpdate::ChargerStatus { status: online_unclassified, wake_lease: None },
+                    None,
+                )
+                .await
+        );
+        assert!(
+            battery_manager
+                .apply_update(
+                    DriverUpdate::ChargerStatus { status: online_usb, wake_lease: None },
+                    None,
+                )
+                .await
+        );
+        // Source-type refinement while staying online should not increment transition counters.
+        assert!(
+            battery_manager
+                .apply_update(
+                    DriverUpdate::ChargerStatus { status: online_ac, wake_lease: None },
+                    None,
+                )
+                .await
+        );
+
+        let global_inspector = inspect::component::inspector();
+        assert_data_tree!(global_inspector, root: contains {
+            diagnostics: contains {
+                state: contains {
+                    charge_source: "AcAdapter",
+                    charge_status: "Charging",
+                    charge_source_connected_count: 1u64,
+                    charge_source_disconnected_count: 1u64,
+                },
+            },
+        });
+    }
+
+    #[fuchsia::test]
+    async fn test_battery_manager_inspect_ignores_current_fallback_without_charger() {
+        let (_dir, battery_manager) = create_manager();
+        let global_inspector = inspect::component::inspector();
+        connect_unread_battery_driver(&battery_manager);
+
+        // Startup ordering: a BatteryStatus with negative current arrives before ChargerStatus.
+        // Watchers still see the current-based fallback, but Inspect must not seed
+        // `previous_charge_source_connected` from it.
+        assert!(
+            battery_manager
+                .apply_update(battery_push(&battery_manager, discharging_battery(80.0)), None)
+                .await
+        );
+        assert_eq!(
+            battery_manager.get_battery_info_copy().charge_source,
+            Some(fpower::ChargeSource::None)
+        );
+        assert_data_tree!(global_inspector, root: contains {
+            diagnostics: contains {
+                state: contains {
+                    charge_source: "Unknown",
+                    charge_source_connected_count: 0u64,
+                    charge_source_disconnected_count: 0u64,
+                },
+            },
+        });
+
+        let connect_charger = || {
+            let (charger_proxy, _) = fidl::endpoints::create_proxy::<fcharger::ChargerMarker>();
+            DriverUpdate::ChargerConnected {
+                spec: None,
+                subscription: Subscription::from_driver(None, None, None),
+                proxy: charger_proxy,
+            }
+        };
+
+        assert!(!battery_manager.apply_update(connect_charger(), None).await);
+        assert!(
+            battery_manager
+                .apply_update(charger_push(&usb_charger(fcharger::ChargePhase::Fast), None), None)
+                .await
+        );
+        assert_data_tree!(global_inspector, root: contains {
+            diagnostics: contains {
+                state: contains {
+                    charge_source: "Usb",
+                    charge_source_connected_count: 0u64,
+                    charge_source_disconnected_count: 0u64,
+                },
+            },
+        });
+
+        // Charger FIDL disconnect followed by battery telemetry must not emit synthetic edges.
+        assert!(battery_manager.apply_update(DriverUpdate::ChargerGone, None).await);
+        assert!(
+            battery_manager
+                .apply_update(battery_push(&battery_manager, discharging_battery(79.0)), None)
+                .await
+        );
+        assert_data_tree!(global_inspector, root: contains {
+            diagnostics: contains {
+                state: contains {
+                    charge_source: "Unknown",
+                    charge_source_connected_count: 0u64,
+                    charge_source_disconnected_count: 0u64,
+                },
+            },
+        });
+
+        // Reconnecting while still on USB preserves the baseline with zero transitions.
+        assert!(!battery_manager.apply_update(connect_charger(), None).await);
+        assert!(
+            battery_manager
+                .apply_update(charger_push(&usb_charger(fcharger::ChargePhase::Fast), None), None)
+                .await
+        );
+        assert_data_tree!(global_inspector, root: contains {
+            diagnostics: contains {
+                state: contains {
+                    charge_source: "Usb",
+                    charge_source_connected_count: 0u64,
+                    charge_source_disconnected_count: 0u64,
+                },
+            },
+        });
+
+        // Dropping and reconnecting unplugged counts the real disconnect once.
+        assert!(battery_manager.apply_update(DriverUpdate::ChargerGone, None).await);
+        assert!(!battery_manager.apply_update(connect_charger(), None).await);
+        assert!(battery_manager.apply_update(charger_push(&unplugged_charger(), None), None).await);
+        assert_data_tree!(global_inspector, root: contains {
+            diagnostics: contains {
+                state: contains {
+                    charge_source: "None",
+                    charge_source_connected_count: 0u64,
+                    charge_source_disconnected_count: 1u64,
+                },
+            },
         });
     }
 }

@@ -70,6 +70,11 @@ per-field votes are surfaced via Inspect rather than `ChargeControlState.governo
   closed the channel).
 - `thermal_limiter`: `client_type`, `status`, `thermal_state`, and `restarts`
   (present when `thermal_charge_limits` is configured).
+- `diagnostics/state`: latest `charge_source`, `charge_status`, and monotonic
+  `charge_source_connected_count` / `charge_source_disconnected_count` external
+  power transition counters (initial boot baseline and `Unknown` transitions
+  are excluded; distinct from `diagnostics/disconnects/{battery,charger}_disconnect_count`,
+  which track FIDL driver channel drops).
 
 ## Battery and Charger Status Cache
 
