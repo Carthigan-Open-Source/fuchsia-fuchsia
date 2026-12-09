@@ -372,17 +372,21 @@ zx_status_t MkfsWorker::InitSitArea() {
 
 zx_status_t MkfsWorker::InitNatArea() {
   BlockBuffer nat_block;
-  uint32_t segment_count_nat_blocks = (1 << LeToCpu(super_block_.log_blocks_per_seg)) *
-                                      (LeToCpu(super_block_.segment_count_nat) / 2);
+  const uint32_t blocks_per_segment = 1 << LeToCpu(super_block_.log_blocks_per_seg);
+  const uint32_t segment_count = LeToCpu(super_block_.segment_count_nat) / 2;
 
+  // The NAT area keeps the NAT blocks of a segment in one of two consecutive segments. It zeroes
+  // the first one, which a new filesystem uses.
   block_t nat_segment_block_num = LeToCpu(super_block_.nat_blkaddr);
-
-  for (block_t index = 0; index < segment_count_nat_blocks; ++index) {
-    if (zx_status_t ret = WriteToDisk(nat_block.get(), nat_segment_block_num + index);
-        ret != ZX_OK) {
-      FX_LOGS(ERROR) << "failed to zero out the nat area on disk " << zx_status_get_string(ret);
-      return ret;
+  for (uint32_t segment = 0; segment < segment_count; ++segment) {
+    for (block_t index = 0; index < blocks_per_segment; ++index) {
+      if (zx_status_t ret = WriteToDisk(nat_block.get(), nat_segment_block_num + index);
+          ret != ZX_OK) {
+        FX_LOGS(ERROR) << "failed to zero out the nat area on disk " << zx_status_get_string(ret);
+        return ret;
+      }
     }
+    nat_segment_block_num += 2 * blocks_per_segment;
   }
 
   return ZX_OK;
