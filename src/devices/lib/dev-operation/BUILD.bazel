@@ -12,6 +12,7 @@ fx_cc_source_library_zx(
     name = "dev-operation",
     srcs = ["alloc_checker.cc"],
     hdrs = [
+        "include/lib/operation/ethernet.h",
         "include/lib/operation/helpers/algorithm.h",
         "include/lib/operation/helpers/alloc_checker.h",
         "include/lib/operation/helpers/intrusive_container_node_utils.h",
@@ -40,6 +41,7 @@ fx_cc_source_library_zx(
     name = "dev-operation-dfv2-compat-logging",
     srcs = ["alloc_checker.cc"],
     hdrs = [
+        "include/lib/operation/ethernet.h",
         "include/lib/operation/helpers/algorithm.h",
         "include/lib/operation/helpers/alloc_checker.h",
         "include/lib/operation/helpers/intrusive_container_node_utils.h",
