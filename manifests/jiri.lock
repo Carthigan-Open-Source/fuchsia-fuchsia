@@ -796,8 +796,8 @@
     },
     {
         "package": "fuchsia/tools/ninjatrace/linux-amd64",
-        "version": "git_revision:b0742ac495fd607b4afbd04345eba7af758a1784",
-        "instance_id": "Zzj4ZiAFCzE0Tu9YysgP9McydkH9Pfg0EOFinj3LtIcC"
+        "version": "git_revision:644e45a34b9176f9e393a7d70fa206ff9738830c",
+        "instance_id": "thoWybujhwsvyWqLBpiXSMf1OcgbDsGLFWXfecJ7JtEC"
     },
     {
         "package": "fuchsia/tools/rsclient/linux-amd64",
