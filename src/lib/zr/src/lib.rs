@@ -20,7 +20,10 @@ mod static_assert;
 mod string;
 
 #[doc(hidden)]
-pub use assert::__assert_failed;
+pub use assert::{
+    __AssertArg, __AssertCaptureCopy, __AssertCaptureRef, __AssertKind, __assert_eq_failed,
+    __assert_eq_failed_inner, __assert_failed, __assert_ne_failed,
+};
 pub use defer::{Deferred, defer};
 pub use inline_fn::{
     DEFAULT_INLINE_FN_SIZE, FnArg, FnMutWithSig, FnOnceWithSig, FnSig, FnWithSig, Hrtb, InlineFn,
