@@ -76,6 +76,11 @@ impl<B: PacketBuffer> VsockService<B> {
         current.replace(Arc::downgrade(&conn));
     }
 
+    /// Clears the active connection reference when tearing down or resyncing the link.
+    pub fn clear_connection(&self) {
+        self.connection.lock().unwrap().take();
+    }
+
     /// Gets the current connection if one is set.
     fn get_connection(&self) -> Option<Arc<Connection<B, Socket>>> {
         self.connection.lock().unwrap().as_ref().and_then(Weak::upgrade)
