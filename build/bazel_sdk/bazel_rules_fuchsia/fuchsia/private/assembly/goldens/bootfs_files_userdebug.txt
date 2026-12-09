@@ -55,4 +55,4 @@ lib/libinspector.so
 lib/libstd-*
 lib/libtrace-engine.so
 lib/libunwind.so.1
-lib/libvfs_rust.so
+lib/libvfs-1544696939.so
