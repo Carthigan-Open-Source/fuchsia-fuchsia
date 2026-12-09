@@ -10,8 +10,8 @@ test("efi_variable_unittests") {
     "variable_tests.cc",
   ]
   deps = [
+    "//src/firmware/lib/efi/variable",
     "//src/lib/fxl/test:gtest_main",
-    "//zircon/kernel/lib/efi/variable",
   ]
 }
 

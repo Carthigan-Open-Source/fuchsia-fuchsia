@@ -7,8 +7,8 @@ import("//build/test.gni")
 test("efi_string_unittests") {
   sources = [ "string_tests.cc" ]
   deps = [
+    "//src/firmware/lib/efi/string",
     "//src/lib/fxl/test:gtest_main",
-    "//zircon/kernel/lib/efi/string",
   ]
 }
 

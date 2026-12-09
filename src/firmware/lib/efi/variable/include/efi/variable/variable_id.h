@@ -2,8 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#ifndef ZIRCON_KERNEL_LIB_EFI_STRING_INCLUDE_EFI_VARIABLE_ID_STRING_H_
-#define ZIRCON_KERNEL_LIB_EFI_STRING_INCLUDE_EFI_VARIABLE_ID_STRING_H_
+#ifndef SRC_FIRMWARE_LIB_EFI_VARIABLE_INCLUDE_EFI_VARIABLE_VARIABLE_ID_H_
+#define SRC_FIRMWARE_LIB_EFI_VARIABLE_INCLUDE_EFI_VARIABLE_VARIABLE_ID_H_
 
 #include <efi/string/string.h>
 #include <efi/types.h>
@@ -42,4 +42,4 @@ bool operator<(const efi::VariableId& l, const efi::VariableId& r);
 
 }  // namespace efi
 
-#endif  // ZIRCON_KERNEL_LIB_EFI_STRING_INCLUDE_EFI_VARIABLE_ID_STRING_H_
+#endif  // SRC_FIRMWARE_LIB_EFI_VARIABLE_INCLUDE_EFI_VARIABLE_VARIABLE_ID_H_

@@ -17,8 +17,8 @@ source_set("variable") {
   ]
   public_configs = [ ":include" ]
   public_deps = [
+    "//src/firmware/lib/efi/string",
     "//zircon/kernel/lib/efi",
-    "//zircon/kernel/lib/efi/string",
     "//zircon/system/ulib/fbl",
   ]
 }

@@ -23,8 +23,8 @@ fx_cc_library(
     visibility = [
         "//src/devices/usb/drivers/usb-bus:__pkg__",
         "//src/firmware/gigaboot/cpp:__pkg__",
+        "//src/firmware/lib/efi/string:__pkg__",
         "//src/storage/gpt:__pkg__",
-        "//zircon/kernel/lib/efi/string:__pkg__",
     ],
     deps = [
         # Needed on host in Bazel for <zircon/compiler.h>, <zircon/types.h>,

@@ -84,8 +84,8 @@ static_library("utf_conversion") {
     ":*",
     "//src/devices/usb/drivers/usb-bus:*",
     "//src/firmware/gigaboot/cpp:*",
+    "//src/firmware/lib/efi/string:*",
     "//src/storage/gpt:*",
-    "//zircon/kernel/lib/efi/string:*",
   ]
   public_deps = []
   if (is_kernel) {
