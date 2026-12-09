@@ -34,8 +34,8 @@ $ fx test log_listener_tests
 
 ## Source layout
 
-The implementation is located in `src/main.rs`. Unit tests are co-located with
-the code.
+The implementation is located in `src/main.rs` and `src/logcat.rs`. Unit tests
+are co-located with the code.
 
 ## Persisting logs to disk
 

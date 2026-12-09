@@ -7,6 +7,8 @@
 //! `log_listener` listens to messages from `fuchsia.logger.Log` and prints them to stdout and/or
 //! writes them to disk.
 
+mod logcat;
+
 use anyhow::Error;
 use fidl_fuchsia_diagnostics::{ArchiveAccessorMarker, LogSettingsMarker, StreamParameters};
 use fidl_fuchsia_sys2::RealmQueryMarker;
@@ -125,6 +127,12 @@ where
 
 #[fuchsia::main]
 async fn main() -> Result<(), Error> {
+    if logcat::is_logcat_invocation() {
+        let config = logcat::from_env();
+        let receiver = open_log_socket(config.stream_mode(), log_utils::LogEncoding::Fxt).await?;
+        let mut formatter = config.into_formatter();
+        return stream_logs(receiver, log_utils::LogEncoding::Fxt, &mut formatter, "logcat").await;
+    }
     let realm_proxy =
         connect_to_protocol_at_path::<RealmQueryMarker>("/svc/fuchsia.sys2.RealmQuery.root")
             .unwrap();
