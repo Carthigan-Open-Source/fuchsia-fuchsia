@@ -566,18 +566,18 @@
     },
     {
         "package": "fuchsia/third_party/ninja/linux-amd64",
-        "version": "git_revision:b114c5629dedbfab03be4e829b23aa863af59c52",
-        "instance_id": "aX_QfkyGd33uA5iaCoe7gVo0WHlOOO_lnZd2IK2No68C"
+        "version": "git_revision:a9d1c527c9c5b236395b07c302d0845417f1cff4",
+        "instance_id": "vy5XaCRbLvQsFS3vSf9z0TaVSxdTi-LAKcXEepO1BVUC"
     },
     {
         "package": "fuchsia/third_party/ninja/linux-arm64",
-        "version": "git_revision:b114c5629dedbfab03be4e829b23aa863af59c52",
-        "instance_id": "0gAucod48Br6IxRoddBDJB0FRtTGvkNQ7qKCABGR9DsC"
+        "version": "git_revision:a9d1c527c9c5b236395b07c302d0845417f1cff4",
+        "instance_id": "IjoF8P6a4ziK1FUZuAaO8uZQouuyMbyWrM2t4iRLz_AC"
     },
     {
         "package": "fuchsia/third_party/ninja/windows-amd64",
-        "version": "git_revision:b114c5629dedbfab03be4e829b23aa863af59c52",
-        "instance_id": "MJcDj-uaZJijdYWyr-3CvaPHBwsXurlVcPxQNPK1bm0C"
+        "version": "git_revision:a9d1c527c9c5b236395b07c302d0845417f1cff4",
+        "instance_id": "rQmgVAd7nZ5tGAzDmH888fBmLJcsghIW5XkCDO9D0K4C"
     },
     {
         "package": "fuchsia/third_party/openssh-portable/linux-amd64",
