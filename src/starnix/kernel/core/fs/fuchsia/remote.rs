@@ -682,7 +682,11 @@ impl<I: SyncIo> BaseNode<I> {
     fn fetch_and_refresh_info<'a>(
         &self,
         info: &'a DynamicLockDepRwLock<FsNodeInfo>,
+        flags: StatxFlags,
     ) -> Result<LockDepReadGuard<'a, FsNodeInfo>, Errno> {
+        if flags.contains(StatxFlags::AT_STATX_DONT_SYNC) {
+            return Ok(info.read());
+        }
         self.info_state.maybe_refresh(
             info,
             |info| {
@@ -703,29 +707,33 @@ impl<I: SyncIo> BaseNode<I> {
 
     fn update_attributes(&self, info: &FsNodeInfo, has: FsNodeAttrFlags) -> Result<(), Errno> {
         // Omit updating creation_time. By definition, there shouldn't be a change in creation_time.
+        let attributes = fio::MutableNodeAttributes {
+            modification_time: has
+                .contains(FsNodeAttrFlags::TIME_MODIFY)
+                .then_some(info.time_modify.into_nanos() as u64),
+            access_time: has
+                .contains(FsNodeAttrFlags::TIME_ACCESS)
+                .then_some(info.time_access.into_nanos() as u64),
+            mode: has.contains(FsNodeAttrFlags::MODE).then_some(info.mode.bits()),
+            uid: has.contains(FsNodeAttrFlags::UID).then_some(info.uid),
+            gid: has.contains(FsNodeAttrFlags::GID).then_some(info.gid),
+            rdev: has.contains(FsNodeAttrFlags::RDEV).then_some(info.rdev.bits()),
+            casefold: has.contains(FsNodeAttrFlags::CASEFOLD).then_some(info.casefold),
+            encryption_policy: if has.contains(FsNodeAttrFlags::ENCRYPTION_POLICY) {
+                info.encryption_policy.map(|p| fio::FscryptPolicy {
+                    key_identifier: p.key_identifier,
+                    flags: fio::FscryptPolicyFlags::from_bits_retain(p.flags.bits()),
+                })
+            } else {
+                None
+            },
+            ..Default::default()
+        };
+        if attributes == fio::MutableNodeAttributes::default() {
+            return Ok(());
+        }
         will_dirty(&[self], || {
-            let res = self.io.attr_set(fio::MutableNodeAttributes {
-                modification_time: has
-                    .contains(FsNodeAttrFlags::TIME_MODIFY)
-                    .then_some(info.time_modify.into_nanos() as u64),
-                access_time: has
-                    .contains(FsNodeAttrFlags::TIME_ACCESS)
-                    .then_some(info.time_access.into_nanos() as u64),
-                mode: has.contains(FsNodeAttrFlags::MODE).then_some(info.mode.bits()),
-                uid: has.contains(FsNodeAttrFlags::UID).then_some(info.uid),
-                gid: has.contains(FsNodeAttrFlags::GID).then_some(info.gid),
-                rdev: has.contains(FsNodeAttrFlags::RDEV).then_some(info.rdev.bits()),
-                casefold: has.contains(FsNodeAttrFlags::CASEFOLD).then_some(info.casefold),
-                encryption_policy: if has.contains(FsNodeAttrFlags::ENCRYPTION_POLICY) {
-                    info.encryption_policy.map(|p| fio::FscryptPolicy {
-                        key_identifier: p.key_identifier,
-                        flags: fio::FscryptPolicyFlags::from_bits_retain(p.flags.bits()),
-                    })
-                } else {
-                    None
-                },
-                ..Default::default()
-            });
+            let res = self.io.attr_set(attributes);
             res.map_err(|status| from_status_like_fdio!(status))
         })
     }
@@ -1586,10 +1594,7 @@ impl<I: SyncIo> FsNodeOps for RemoteNode<I> {
         info: &'a DynamicLockDepRwLock<FsNodeInfo>,
         flags: StatxFlags,
     ) -> Result<LockDepReadGuard<'a, FsNodeInfo>, Errno> {
-        if flags.contains(StatxFlags::AT_STATX_DONT_SYNC) {
-            return Ok(info.read());
-        }
-        self.node.fetch_and_refresh_info(info)
+        self.node.fetch_and_refresh_info(info, flags)
     }
 
     fn update_attributes(
@@ -1828,6 +1833,16 @@ impl<I: SyncIo> FsNodeOps for RemoteSpecialNode<I> {
     ) -> Result<Box<dyn FileOps>, Errno> {
         assert!(node.is_fifo(), "Only FIFO special nodes can create file ops.");
         Pipe::open(current_task, node.fifo(current_task), flags)
+    }
+
+    fn fetch_and_refresh_info<'a>(
+        &self,
+        _node: &FsNode,
+        _current_task: &CurrentTask,
+        info: &'a DynamicLockDepRwLock<FsNodeInfo>,
+        flags: StatxFlags,
+    ) -> Result<LockDepReadGuard<'a, FsNodeInfo>, Errno> {
+        self.node.fetch_and_refresh_info(info, flags)
     }
 
     fn update_attributes(
@@ -2565,10 +2580,7 @@ impl<I: SyncIo> FsNodeOps for RemoteSymlink<I> {
         info: &'a DynamicLockDepRwLock<FsNodeInfo>,
         flags: StatxFlags,
     ) -> Result<LockDepReadGuard<'a, FsNodeInfo>, Errno> {
-        if flags.contains(StatxFlags::AT_STATX_DONT_SYNC) {
-            return Ok(info.read());
-        }
-        self.node.fetch_and_refresh_info(info)
+        self.node.fetch_and_refresh_info(info, flags)
     }
 
     fn forget(self: Box<Self>, _current_task: &CurrentTask, info: FsNodeInfo) -> Result<(), Errno> {
@@ -3419,6 +3431,40 @@ mod test {
                     panic!("truncate failed with error {:?}", e)
                 }
             };
+
+            // Verify `chmod` and `chown` refresh `time_status_change` from Fxfs via
+            // `RemoteSpecialNode::fetch_and_refresh_info`.
+            let ctime_before = fifo_node
+                .entry
+                .node
+                .fetch_and_refresh_info(&current_task)
+                .expect("fetch_and_refresh_info failed")
+                .time_status_change;
+            fifo_node
+                .entry
+                .node
+                .chmod(&current_task, &fifo_node.mount, mode!(IFIFO, 0o640))
+                .expect("chmod failed");
+            let ctime_after_chmod = fifo_node
+                .entry
+                .node
+                .fetch_and_refresh_info(&current_task)
+                .expect("fetch_and_refresh_info failed")
+                .time_status_change;
+            assert!(ctime_after_chmod > ctime_before);
+
+            fifo_node
+                .entry
+                .node
+                .chown(&current_task, &fifo_node.mount, Some(100), Some(200))
+                .expect("chown failed");
+            let ctime_after_chown = fifo_node
+                .entry
+                .node
+                .fetch_and_refresh_info(&current_task)
+                .expect("fetch_and_refresh_info failed")
+                .time_status_change;
+            assert!(ctime_after_chown > ctime_after_chmod);
 
             // Create regular RemoteNode
             root.create_node(&current_task, "file".into(), REG_MODE, DeviceId::NONE)
@@ -4520,7 +4566,8 @@ mod test {
             // 1. Initial fetch. Should return cached info immediately.
             assert_eq!(get_attrs_count.load(Ordering::SeqCst), 0);
             {
-                let _info = node.fetch_and_refresh_info(&info).expect("fetch failed");
+                let _info =
+                    node.fetch_and_refresh_info(&info, StatxFlags::empty()).expect("fetch failed");
             }
             assert_eq!(get_attrs_count.load(Ordering::SeqCst), 0);
 
@@ -4537,13 +4584,17 @@ mod test {
 
                 // Now the node is dirty. Fetching attributes should trigger a request.
                 {
-                    let _info = node.fetch_and_refresh_info(&info).expect("fetch failed");
+                    let _info = node
+                        .fetch_and_refresh_info(&info, StatxFlags::empty())
+                        .expect("fetch failed");
                 }
                 assert_eq!(get_attrs_count.load(Ordering::SeqCst), 1);
 
                 // A second fetch should trigger another request.
                 {
-                    let _info = node.fetch_and_refresh_info(&info).expect("fetch failed");
+                    let _info = node
+                        .fetch_and_refresh_info(&info, StatxFlags::empty())
+                        .expect("fetch failed");
                 }
                 assert_eq!(get_attrs_count.load(Ordering::SeqCst), 2);
 
@@ -4553,13 +4604,15 @@ mod test {
 
             // 3. Operation finished. The next fetch should trigger a request.
             {
-                let _info = node.fetch_and_refresh_info(&info).expect("fetch failed");
+                let _info =
+                    node.fetch_and_refresh_info(&info, StatxFlags::empty()).expect("fetch failed");
             }
             assert_eq!(get_attrs_count.load(Ordering::SeqCst), 3);
 
             // 4. Subsequent fetch should return cached info.
             {
-                let _info = node.fetch_and_refresh_info(&info).expect("fetch failed");
+                let _info =
+                    node.fetch_and_refresh_info(&info, StatxFlags::empty()).expect("fetch failed");
             }
             assert_eq!(get_attrs_count.load(Ordering::SeqCst), 3);
         })
@@ -4639,7 +4692,9 @@ mod test {
             std::thread::scope(|s| {
                 // 1. Start Refresh Thread
                 let refresh_thread = s.spawn(|| {
-                    let _info = node.fetch_and_refresh_info(&info).expect("fetch failed");
+                    let _info = node
+                        .fetch_and_refresh_info(&info, StatxFlags::empty())
+                        .expect("fetch failed");
                 });
 
                 get_attrs_started.wait();
@@ -4660,7 +4715,9 @@ mod test {
 
                 // 4. Refresh #2 (Should fetch because dirty op is in flight)
                 {
-                    let _info = node.fetch_and_refresh_info(&info).expect("fetch failed");
+                    let _info = node
+                        .fetch_and_refresh_info(&info, StatxFlags::empty())
+                        .expect("fetch failed");
                 }
                 assert_eq!(get_attrs_count.load(Ordering::SeqCst), 2);
 
@@ -4670,13 +4727,17 @@ mod test {
 
                 // 6. Refresh #3 (Should fetch because dirty op finished, but state was 0)
                 {
-                    let _info = node.fetch_and_refresh_info(&info).expect("fetch failed");
+                    let _info = node
+                        .fetch_and_refresh_info(&info, StatxFlags::empty())
+                        .expect("fetch failed");
                 }
                 assert_eq!(get_attrs_count.load(Ordering::SeqCst), 3);
 
                 // 7. Refresh #4 (Should be cached)
                 {
-                    let _info = node.fetch_and_refresh_info(&info).expect("fetch failed");
+                    let _info = node
+                        .fetch_and_refresh_info(&info, StatxFlags::empty())
+                        .expect("fetch failed");
                 }
                 assert_eq!(get_attrs_count.load(Ordering::SeqCst), 3);
             });
@@ -4691,6 +4752,9 @@ mod test {
         let (client, mut stream) = create_request_stream::<fio::DirectoryMarker>();
         let get_attrs_count = Arc::new(AtomicU32::new(0));
         let get_attrs_count_clone = get_attrs_count.clone();
+        let update_attrs_count = Arc::new(AtomicU32::new(0));
+        let update_attrs_count_clone = update_attrs_count.clone();
+        const DIR_MODE: FileMode = mode!(IFDIR, 0o755);
 
         let server_task = fasync::Task::spawn(async move {
             let mut sub_tasks = Vec::new();
@@ -4699,6 +4763,7 @@ mod test {
                     fio::DirectoryRequest::Open { path, object, flags, .. } => {
                         assert_eq!(path, ".", "Unexpected open() for non-self");
                         let get_attrs_count = get_attrs_count_clone.clone();
+                        let update_attrs_count = update_attrs_count_clone.clone();
                         sub_tasks.push(fasync::Task::spawn(async move {
                             let (mut stream, control_handle) =
                                 ServerEnd::<fio::DirectoryMarker>::new(object)
@@ -4706,11 +4771,16 @@ mod test {
                             assert!(flags.contains(fio::Flags::FLAG_SEND_REPRESENTATION));
 
                             // The Representation provides the initial attributes to cache.
-                            let mutable_attributes =
-                                fio::MutableNodeAttributes { ..Default::default() };
+                            let mutable_attributes = fio::MutableNodeAttributes {
+                                mode: Some(DIR_MODE.bits()),
+                                uid: Some(0),
+                                gid: Some(0),
+                                ..Default::default()
+                            };
                             let immutable_attributes = fio::ImmutableNodeAttributes {
                                 id: Some(1),
                                 link_count: Some(1),
+                                change_time: Some(1000),
                                 ..Default::default()
                             };
                             let info = fio::DirectoryInfo {
@@ -4729,12 +4799,18 @@ mod test {
                                         query: _,
                                         responder,
                                     } => {
-                                        get_attrs_count.fetch_add(1, Ordering::SeqCst);
-                                        let mutable_attrs =
-                                            fio::MutableNodeAttributes { ..Default::default() };
+                                        let count =
+                                            get_attrs_count.fetch_add(1, Ordering::SeqCst) + 1;
+                                        let mutable_attrs = fio::MutableNodeAttributes {
+                                            mode: Some(DIR_MODE.bits()),
+                                            uid: Some(0),
+                                            gid: Some(0),
+                                            ..Default::default()
+                                        };
                                         let immutable_attrs = fio::ImmutableNodeAttributes {
                                             id: Some(1),
                                             link_count: Some(1),
+                                            change_time: Some(1000 + u64::from(count) * 1000),
                                             ..Default::default()
                                         };
                                         responder
@@ -4745,6 +4821,7 @@ mod test {
                                         payload: _,
                                         responder,
                                     } => {
+                                        update_attrs_count.fetch_add(1, Ordering::SeqCst);
                                         responder.send(Ok(())).unwrap();
                                     }
                                     fio::DirectoryRequest::Close { responder } => {
@@ -4780,34 +4857,66 @@ mod test {
                 fio::PERM_READABLE | fio::PERM_WRITABLE,
             )
             .expect("failed to mount test remote FS");
+            let ns = Namespace::new(fs);
+            let root = ns.root();
 
             // 1. Initial fetch. Should use cached information from OnRepresentation.
             {
                 let _info =
-                    fs.root().node.fetch_and_refresh_info(current_task).expect("fetch failed");
+                    root.entry.node.fetch_and_refresh_info(current_task).expect("fetch failed");
             }
             assert_eq!(get_attrs_count.load(Ordering::SeqCst), 0);
 
             // 2. Update attributes. This should dirty the node.
-            fs.root()
+            root.entry
                 .node
                 .update_attributes(current_task, FsNodeAttrFlags::empty(), |attrs| {
                     attrs.time_modify += UtcDuration::from_seconds(1);
                     Ok(())
                 })
                 .expect("update_attributes failed");
+            assert_eq!(update_attrs_count.load(Ordering::SeqCst), 1);
 
-            // 3. Fetch again. Should trigger a request.
+            // 3a. `AT_STATX_DONT_SYNC` returns cached info without refreshing while dirty.
             {
-                let _info =
-                    fs.root().node.fetch_and_refresh_info(current_task).expect("fetch failed");
+                let _info = root
+                    .entry
+                    .node
+                    .fetch_and_refresh_info_with_flags(current_task, StatxFlags::AT_STATX_DONT_SYNC)
+                    .expect("fetch with AT_STATX_DONT_SYNC failed");
             }
+            assert_eq!(get_attrs_count.load(Ordering::SeqCst), 0);
+
+            // 3b. Regular fetch should trigger a request.
+            let ctime_after_first_refresh = {
+                let info =
+                    root.entry.node.fetch_and_refresh_info(current_task).expect("fetch failed");
+                info.time_status_change
+            };
             assert_eq!(get_attrs_count.load(Ordering::SeqCst), 1);
 
             // 4. Subsequent fetch should use cached information.
             {
                 let _info =
-                    fs.root().node.fetch_and_refresh_info(current_task).expect("fetch failed");
+                    root.entry.node.fetch_and_refresh_info(current_task).expect("fetch failed");
+            }
+            assert_eq!(get_attrs_count.load(Ordering::SeqCst), 1);
+
+            // 5. Updates with no mutable remote attributes skip `UpdateAttributes` and keep cache
+            // clean.
+            {
+                let info = root.entry.node.info();
+                root.entry
+                    .node
+                    .ops()
+                    .update_attributes(&root.entry.node, current_task, &info, FsNodeAttrFlags::SIZE)
+                    .expect("empty update_attributes failed");
+            }
+            assert_eq!(update_attrs_count.load(Ordering::SeqCst), 1);
+            {
+                let info =
+                    root.entry.node.fetch_and_refresh_info(current_task).expect("fetch failed");
+                assert_eq!(info.time_status_change, ctime_after_first_refresh);
             }
             assert_eq!(get_attrs_count.load(Ordering::SeqCst), 1);
         })
