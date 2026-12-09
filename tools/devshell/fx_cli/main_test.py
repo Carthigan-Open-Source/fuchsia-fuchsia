@@ -22,6 +22,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import Any, TextIO
 from unittest import mock
 
+import builder
 import main as fx_main
 import test_utils
 
@@ -393,7 +394,7 @@ class MainTest(unittest.TestCase):
         stderr_target = io.StringIO()
         with mock.patch.dict(os.environ, inherited_target_env, clear=False):
             with mock.patch.object(
-                fx_main.builder,
+                builder,
                 "ensure_registered_host_tool",
                 autospec=True,
                 spec_set=True,
@@ -1068,7 +1069,7 @@ class MainTest(unittest.TestCase):
         fx_main.metrics, "init_command_metrics", autospec=True, spec_set=True
     )
     @mock.patch.object(
-        fx_main.builder,
+        builder,
         "ensure_registered_host_tool",
         autospec=True,
         spec_set=True,
@@ -1116,7 +1117,7 @@ class MainTest(unittest.TestCase):
             ),
             encoding="utf-8",
         )
-        mock_ensure_tool.side_effect = fx_main.builder.HostToolBuildError(
+        mock_ensure_tool.side_effect = builder.HostToolBuildError(
             "build failed"
         )
         stderr_build = io.StringIO()
@@ -2785,7 +2786,7 @@ class MainTest(unittest.TestCase):
         out_target = io.StringIO()
         with mock.patch.dict(os.environ, base_env | shell_handoff, clear=True):
             with mock.patch.object(
-                fx_main.builder,
+                builder,
                 "ensure_registered_host_tool",
                 autospec=True,
                 spec_set=True,
@@ -3523,21 +3524,35 @@ class MainTest(unittest.TestCase):
             err3.getvalue(),
         )
 
-        # 4. Bare `fx vendor`, `fx vendor -h`, and `fx vendor acme` dispatch tools/devshell/vendor directly.
-        for vendor_argv, expected_out in (
-            (("vendor",), "BARE_VENDOR:"),
-            (("vendor", "-h"), "BARE_VENDOR:-h"),
-            (("vendor", "acme"), "BARE_VENDOR:acme"),
-        ):
+        # 4. Bare `fx vendor`, `fx vendor -h`, and `fx vendor acme` execute the Python `vendor` built-in directly.
+        out_vh = io.StringIO()
+        err_vh = io.StringIO()
+        rc_vh = fx_main.main(
+            ("vendor", "-h"),
+            fuchsia_dir=self.fuchsia_dir,
+            stdout=out_vh,
+            stderr=err_vh,
+        )
+        self.assertEqual(rc_vh, 0)
+        self.assertIn(
+            "usage: fx vendor <vendor-dir> [command]", out_vh.getvalue()
+        )
+        self.assertEqual(err_vh.getvalue(), "")
+
+        for vendor_argv in (("vendor",), ("vendor", "acme")):
             out_b = io.StringIO()
+            err_b = io.StringIO()
             rc_b = fx_main.main(
                 vendor_argv,
                 fuchsia_dir=self.fuchsia_dir,
                 stdout=out_b,
-                stderr=io.StringIO(),
+                stderr=err_b,
             )
-            self.assertEqual(rc_b, 0)
-            self.assertEqual(out_b.getvalue().strip(), expected_out)
+            self.assertEqual(rc_b, 1)
+            self.assertIn(
+                "usage: fx vendor <vendor-dir> [command]", out_b.getvalue()
+            )
+            self.assertIn("commands: ", err_b.getvalue())
 
         self.assertEqual(mock_legacy.call_count, 0)
 
@@ -3729,7 +3744,7 @@ class MainTest(unittest.TestCase):
         )
 
     @mock.patch.object(
-        fx_main.builder,
+        builder,
         "ensure_registered_host_tool",
         autospec=True,
         spec_set=True,
@@ -3753,7 +3768,7 @@ class MainTest(unittest.TestCase):
         )
 
         # Unreported HostToolBuildError must be printed to stderr.
-        mock_ensure_tool.side_effect = fx_main.builder.HostToolBuildError(
+        mock_ensure_tool.side_effect = builder.HostToolBuildError(
             "Built host tool artifact not found in BEP output for @//tools/foo:bar"
         )
         stderr_unreported = io.StringIO()
@@ -3771,7 +3786,7 @@ class MainTest(unittest.TestCase):
         )
 
         # Already-reported HostToolBuildError must not be printed a second time.
-        mock_ensure_tool.side_effect = fx_main.builder.HostToolBuildError(
+        mock_ensure_tool.side_effect = builder.HostToolBuildError(
             "ERROR: already printed", reported=True
         )
         stderr_reported = io.StringIO()
@@ -3784,6 +3799,133 @@ class MainTest(unittest.TestCase):
         )
         self.assertEqual(rc_reported, 1)
         self.assertEqual(stderr_reported.getvalue(), "")
+
+    @mock.patch.object(fx_main, "exec_legacy_fx", autospec=True, spec_set=True)
+    def test_vendor_and_metrics_builtins_and_vendor_subcommand_routing(
+        self, mock_legacy: mock.MagicMock
+    ) -> None:
+        # 1. Even if fx_host_tools.json registers a "vendor" tool, `fx vendor <v> <cmd>`
+        #    still routes through full vendor subcommand dispatch (with --no-build / lookup logs).
+        v_dir = self.fuchsia_dir / "vendor" / "acme" / "scripts" / "devshell"
+        v_dir.mkdir(parents=True, exist_ok=True)
+        v_script = v_dir / "v_impl.sh"
+        v_script.write_text(
+            '#!/bin/bash\necho "V_SUBCMD:$*"\n', encoding="utf-8"
+        )
+        v_script.chmod(0o755)
+        (v_dir / "fx_host_tools.json").write_text(
+            json.dumps(
+                {
+                    "v-cmd": {
+                        "category": "Build",
+                        "script": "//vendor/acme/scripts/devshell/v_impl.sh",
+                        "summary": "vendor registered subcommand",
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        bogus_vendor = (
+            self.fuchsia_dir / "tools" / "devshell" / "bogus_vendor.sh"
+        )
+        bogus_vendor.write_text(
+            '#!/bin/bash\necho "BOGUS_VENDOR"\n', encoding="utf-8"
+        )
+        bogus_vendor.chmod(0o755)
+        (
+            self.fuchsia_dir / "tools" / "devshell" / "fx_host_tools.json"
+        ).write_text(
+            json.dumps(
+                {
+                    "vendor": {
+                        "category": "Other",
+                        "script": "//tools/devshell/bogus_vendor.sh",
+                        "summary": "should not shadow fx vendor",
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        out_vcmd = io.StringIO()
+        err_vcmd = io.StringIO()
+        with mock.patch.dict(
+            os.environ, {"FX_OUTPUT_REGISTRY_ACTIONS": "1"}, clear=False
+        ):
+            rc_vcmd = fx_main.main(
+                ["--no-build", "vendor", "acme", "v-cmd", "arg1"],
+                fuchsia_dir=self.fuchsia_dir,
+                stdout=out_vcmd,
+                stderr=err_vcmd,
+            )
+        self.assertEqual(rc_vcmd, 0)
+        self.assertEqual(out_vcmd.getvalue().strip(), "V_SUBCMD:arg1")
+        self.assertIn(
+            "lookup 'vendor acme v-cmd': found in vendor 'acme' registry",
+            err_vcmd.getvalue(),
+        )
+
+        # 2. Bare `fx vendor`, `fx vendor -h`, and `fx vendor acme` dispatch to
+        #    the Python `vendor` built-in without exec_legacy_fx.
+        out_vh = io.StringIO()
+        rc_vh = fx_main.main(
+            ["vendor", "-h"],
+            fuchsia_dir=self.fuchsia_dir,
+            stdout=out_vh,
+            stderr=io.StringIO(),
+        )
+        self.assertEqual(rc_vh, 0)
+        self.assertIn(
+            "usage: fx vendor <vendor-dir> [command]", out_vh.getvalue()
+        )
+
+        out_vlist = io.StringIO()
+        err_vlist = io.StringIO()
+        rc_vlist = fx_main.main(
+            ["vendor"],
+            fuchsia_dir=self.fuchsia_dir,
+            stdout=out_vlist,
+            stderr=err_vlist,
+        )
+        self.assertEqual(rc_vlist, 1)
+        self.assertIn("vendor acme v-cmd", out_vlist.getvalue())
+        self.assertIn("commands: ", err_vlist.getvalue())
+
+        # 3. `fx metrics -h` and `fx metrics status` dispatch directly without exec_legacy_fx.
+        with mock.patch.dict(
+            os.environ,
+            {
+                "HOSTNAME": "developer.local",
+                "XDG_DATA_HOME": str(self.fuchsia_dir / "xdg"),
+                "METRICS_CONFIG": str(
+                    self.fuchsia_dir / ".fx" / "config" / "metrics"
+                ),
+            },
+            clear=False,
+        ):
+            out_mh = io.StringIO()
+            rc_mh = fx_main.main(
+                ["metrics", "-h"],
+                fuchsia_dir=self.fuchsia_dir,
+                stdout=out_mh,
+                stderr=io.StringIO(),
+            )
+            self.assertEqual(rc_mh, 0)
+            self.assertIn("fx metrics status", out_mh.getvalue())
+
+            out_mst = io.StringIO()
+            rc_mst = fx_main.main(
+                ["metrics", "status"],
+                fuchsia_dir=self.fuchsia_dir,
+                stdout=out_mst,
+                stderr=io.StringIO(),
+            )
+            self.assertEqual(rc_mst, 0)
+            self.assertIn(
+                "Collection of metrics is currently", out_mst.getvalue()
+            )
+
+        self.assertEqual(mock_legacy.call_count, 0)
 
 
 if __name__ == "__main__":

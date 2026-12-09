@@ -10,33 +10,12 @@ import sys
 from collections.abc import Sequence
 from typing import TextIO
 
+import metadata
 import registry
 
 from . import common
 
-_GET_SRC_DIR_HELP = """\
-usage: fx get-src-dir
-
-Prints the root directory of the Fuchsia source checkout.
-"""
-
-_GET_BUILD_DIR_HELP = """\
-equivalent to `fx exec echo ${FUCHSIA_BUILD_DIR}`
-"""
-
-_LIST_BOARDS_HELP = """\
-usage: fx list-boards
-
-Lists all boards that are available for building. These are names that
-can be passed to `fx set`
-"""
-
-_LIST_PRODUCTS_HELP = """\
-usage: fx list-products
-
-Lists all products that are available for building. These are names that
-can be passed to `fx set`
-"""
+_GET_SRC_DIR_HELP = metadata.BUILTIN_DOCS["get-src-dir"].help_text
 
 
 def _list_gni_names(
@@ -63,12 +42,7 @@ def _list_gni_names(
     return tuple(name.removesuffix(".gni") for name in sorted_names)
 
 
-@common.builtin(
-    "get-src-dir",
-    category="Build",
-    summary='print the Fuchsia source directory (checkout root, aka "//")',
-    help_text=_GET_SRC_DIR_HELP,
-)
+@common.builtin("get-src-dir")
 def run_get_src_dir(
     fuchsia_dir: pathlib.Path,
     args: Sequence[str],
@@ -91,12 +65,7 @@ def run_get_src_dir(
     return 0
 
 
-@common.builtin(
-    "get-build-dir",
-    category="Build",
-    summary="print the current fuchsia build directory",
-    help_text=_GET_BUILD_DIR_HELP,
-)
+@common.builtin("get-build-dir")
 def run_get_build_dir(
     fuchsia_dir: pathlib.Path,
     args: Sequence[str],
@@ -132,11 +101,7 @@ def run_get_build_dir(
     return 0
 
 
-@common.builtin(
-    "registry",
-    category="Source tree",
-    summary="Manage fx_host_tools.json command registrations.",
-)
+@common.builtin("registry")
 def run_registry(
     fuchsia_dir: pathlib.Path,
     args: Sequence[str],
@@ -158,12 +123,7 @@ def run_registry(
             return code if isinstance(code, int) else 1
 
 
-@common.builtin(
-    "list-boards",
-    category="Build",
-    summary="list boards available for building",
-    help_text=_LIST_BOARDS_HELP,
-)
+@common.builtin("list-boards")
 def run_list_boards(
     fuchsia_dir: pathlib.Path,
     args: Sequence[str],
@@ -180,12 +140,7 @@ def run_list_boards(
     return 0
 
 
-@common.builtin(
-    "list-products",
-    category="Build",
-    summary="list products available for building",
-    help_text=_LIST_PRODUCTS_HELP,
-)
+@common.builtin("list-products")
 def run_list_products(
     fuchsia_dir: pathlib.Path,
     args: Sequence[str],

@@ -13,7 +13,9 @@ _FX_BUILTINS_SRCS = [
     "fx_builtins/common.py",
     "fx_builtins/help.py",
     "fx_builtins/host_tool.py",
+    "fx_builtins/metrics_cmd.py",
     "fx_builtins/use.py",
+    "fx_builtins/vendor.py",
     "fx_builtins/workspace.py",
 ]
 
@@ -22,6 +24,7 @@ filegroup(
     srcs = [
         "__init__.py",
         "builder.py",
+        "helpdoc.py",
         "locator.py",
         "main.py",
         "metadata.py",
@@ -118,6 +121,7 @@ host_py_test(
         "fx_builtins_test.py",
         "locator.py",
         "metadata.py",
+        "metrics.py",
         "registry.py",
     ] + _FX_BUILTINS_SRCS,
     data = [
@@ -134,12 +138,31 @@ host_py_test(
 )
 
 host_py_test(
+    name = "helpdoc_test",
+    srcs = [
+        "__init__.py",
+        "helpdoc.py",
+        "helpdoc_test.py",
+        "metadata.py",
+        "registry.py",
+    ],
+    data = [
+        "//tools/devshell:helpdoc",
+        "//tools/devshell/lib:fx-optional-features.sh",
+    ],
+    imports = ["."],
+    main = "helpdoc_test.py",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+host_py_test(
     name = "suggestions_test",
     srcs = [
         "__init__.py",
         "builder.py",
         "locator.py",
         "metadata.py",
+        "metrics.py",
         "registry.py",
         "suggestions.py",
         "suggestions_test.py",

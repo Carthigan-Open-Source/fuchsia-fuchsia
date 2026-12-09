@@ -15,27 +15,12 @@ from typing import TextIO
 
 import builder
 import locator
+import metadata
 import registry
 
 from . import common
 
-_HOST_TOOL_HELP = """\
-usage: fx host-tool [--no-build] [--print] TOOLNAME [TOOL_ARGS...]
-
-This looks for a tool named TOOLNAME in fx_host_tools.json first, then falls
-back to tool_paths.json, and executes it with the provided TOOL_ARGS.
-   --no-build       does not attempt to build the tool if it does not exist
-   --print          print the tool path instead of executing it. TOOL_ARGS
-                    is ignored, but build behaves the same.
-
-If the tool is not registered in fx_host_tools.json or known to the GN build
-graph, a proper message will be printed and the script fails.
-This script is specially useful for other scripts, via fx-command-run,
-although it can also be used directly by final users.
-
-The tool will be built if host-tool is being run interactively or invoked by
-an agent, otherwise an error will be produced if the tool is missing.
-"""
+_HOST_TOOL_HELP = metadata.BUILTIN_DOCS["host-tool"].help_text
 
 
 class _GnToolLookupError(Exception):
@@ -322,7 +307,7 @@ def _run_registered_host_tool(
         if is_target
         else f"mode=script, script={reg_script}"
     )
-    builder._emit_registry_action(
+    builder.emit_registry_action(
         f"lookup '{toolname}': found in {scope_desc} ({mode_desc})",
         stderr,
         os.environ,
@@ -374,7 +359,7 @@ def _run_registered_host_tool(
     except builder.HostToolBuildError as exc:
         if policy == _RegisteredBuildPolicy.NON_TTY_SKIP:
             clean_label = reg_target.lstrip("@")
-            builder._emit_registry_action(
+            builder.emit_registry_action(
                 f"build '{toolname}' ({reg_target}): binary missing and stderr is not a TTY",
                 stderr,
                 os.environ,
@@ -431,7 +416,7 @@ def _run_gn_host_tool(
     stdout: TextIO,
     stderr: TextIO,
 ) -> int:
-    builder._emit_registry_action(
+    builder.emit_registry_action(
         f"lookup '{toolname}': not in registry; falling back to tool_paths.json",
         stderr,
         os.environ,
@@ -530,12 +515,7 @@ def _run_gn_host_tool(
     )
 
 
-@common.builtin(
-    "host-tool",
-    category="Run, inspect and debug",
-    summary="run a host tool produced by the build",
-    help_text=_HOST_TOOL_HELP,
-)
+@common.builtin("host-tool")
 def run_host_tool(
     fuchsia_dir: pathlib.Path,
     args: Sequence[str],

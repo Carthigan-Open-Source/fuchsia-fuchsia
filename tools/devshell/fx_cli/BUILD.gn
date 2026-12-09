@@ -30,10 +30,13 @@ if (is_host) {
       "fx_builtins/common.py",
       "fx_builtins/help.py",
       "fx_builtins/host_tool.py",
+      "fx_builtins/metrics_cmd.py",
       "fx_builtins/use.py",
+      "fx_builtins/vendor.py",
       "fx_builtins/workspace.py",
       "locator.py",
       "metadata.py",
+      "metrics.py",
       "registry.py",
     ]
     library_deps = [ ":build_scripts_lock_utils_pyz_lib" ]
@@ -62,6 +65,24 @@ if (is_host) {
     ]
   }
 
+  host_test_data("helpdoc_test_data") {
+    sources = [ "//tools/devshell/helpdoc" ]
+    outputs = [ "${target_out_dir}/helpdoc_test/test_data/helpdoc" ]
+  }
+
+  python_host_test("helpdoc_test") {
+    main_source = "helpdoc_test.py"
+    sources = [
+      "__init__.py",
+      "helpdoc.py",
+      "metadata.py",
+      "registry.py",
+    ]
+    data_package_name = "data"
+    data_sources = [ "//tools/devshell/lib/fx-optional-features.sh" ]
+    test_data_deps = [ ":helpdoc_test_data" ]
+  }
+
   python_host_test("locator_test") {
     main_source = "locator_test.py"
     sources = [
@@ -81,7 +102,6 @@ if (is_host) {
     sources = [
       "__init__.py",
       "main.py",
-      "metrics.py",
       "suggestions.py",
       "test_utils.py",
     ]
@@ -139,6 +159,7 @@ group("tests") {
   deps = [
     ":builder_test($host_toolchain)",
     ":fx_builtins_test($host_toolchain)",
+    ":helpdoc_test($host_toolchain)",
     ":locator_test($host_toolchain)",
     ":main_test($host_toolchain)",
     ":metrics_test($host_toolchain)",

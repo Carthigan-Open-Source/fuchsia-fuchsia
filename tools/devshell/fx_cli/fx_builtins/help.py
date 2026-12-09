@@ -7,7 +7,6 @@
 import contextlib
 import os
 import pathlib
-import re
 import subprocess
 import sys
 from collections.abc import Sequence
@@ -15,27 +14,14 @@ from typing import TextIO
 
 import builder
 import locator
+import metadata
 import registry
 
 from . import common
 
-_HELP_HEADER = """\
-Run Fuchsia development commands. Must be run from a directory
-that is contained in a Platform Source Tree.
-
-  For full help, use `fx help --full`.
-
-  For detailed help on any command, use `fx help <command>`.
-
-
-host shell extensions: (requires "source scripts/fx-env.sh")
-  fx-update-path            Add useful tools to the PATH
-  fx-set-prompt             Display the current configuration in the shell prompt
-"""
-
 SHORT_USAGE = (
     "usage: fx [--dir BUILD_DIR] [-t DEVICE_NAME] [-i] [-x] [--build|--no-build] COMMAND [...]\n"
-    + _HELP_HEADER
+    + metadata.HELP_HEADER
     + """\
 
 configure and build
@@ -88,99 +74,15 @@ online documentation
 """
 )
 
-_HELP_OPTIONS = """
-fx help flags: fx help [OPTION]
-  --no-contrib      Hide contrib commands (see //tools/devshell/README.md)
-  --deprecated      Do not hide deprecated commands
-"""
-
-_HELP_CATEGORY_ORDER = (
-    "Source tree",
-    "Documentation",
-    "Build",
-    "Device discovery",
-    "Device management",
-    "Software delivery",
-    "Run, inspect and debug",
-    "Other",
-)
-_HELP_CATEGORY_ORDER_SET = frozenset(_HELP_CATEGORY_ORDER)
-_HELP_CATEGORY_RE = re.compile(r"^#### +CATEGORY *= *(.*)$")
-_HELP_DEPRECATED_RE = re.compile(r"^#### +DEPRECATED")
-
-
-def _is_feature_enabled(feature: str, default_enabled: bool) -> bool:
-    env_name = f"FUCHSIA_DISABLED_{feature}"
-    if env_name not in os.environ:
-        return default_enabled
-    return os.environ[env_name] != "1"
-
-
-def _format_global_options(cmd_name: str, fuchsia_dir: pathlib.Path) -> str:
-    lines = [
-        "",
-        f"Global fx options: fx [OPTION] {cmd_name} ...",
-        "  --dir=BUILD_DIR                  Path to the build directory to use when running COMMAND.",
-        "  -t|--target DEVICE[:SSH_PORT]    Target a specific device.",
-        "                                   DEVICE may be a Fuchsia device name to be resolved using",
-        "                                   ffx or an IP address.",
-        "                                   An IPv4 address must be specified directly, while an IPv6",
-        "                                   need to be surrounded by brackets.",
-        "                                   SSH_PORT, if specified, will be used for all commands",
-        "                                   that rely on SSH to connect to the device instead of the",
-        "                                   default SSH port (22).",
-        '                                   Note: See "fx help set-device" for more help and to set',
-        "                                   the default device for a BUILD_DIR.",
-        "  -i                               Iterative mode. Repeat the command whenever a file is",
-        "                                   modified under your Fuchsia directory, not including",
-        "                                   out/.",
-        "  -x                               Print commands and their arguments as they are executed.",
-        "  -xx                              Print extra logging of the fx tool itself (implies -x)",
-        "  --no-build                       Skip building registered Bazel/GN host tools; fail if missing.",
-        "  --build                          Force building registered Bazel host tools on invocation.",
-        "  --invoker=INVOKER                Override the command invoker for metrics and logging.",
-    ]
-    features = common.load_optional_features_meta(fuchsia_dir)
-    if features:
-        lines.append(
-            "  --enable|disable=FEATURE  Enable or disable a feature (non-persistent). Valid features:"
-        )
-        indent = "      "
-        for feat in features:
-            default_str = "enabled" if feat.default_enabled else "disabled"
-            current_str = (
-                "enabled"
-                if _is_feature_enabled(feat.name, feat.default_enabled)
-                else "disabled"
-            )
-            lines.append(f"{indent}{feat.name}")
-            lines.append(
-                f"{indent}{indent}(default={default_str}, current={current_str})"
-            )
-            for dline in feat.description:
-                lines.append(f"{indent}{indent}{dline}")
-    return "\n".join(lines) + "\n"
-
 
 def _extract_doc_comments(
     script_path: pathlib.Path, build_dir_str: str
 ) -> Sequence[str]:
     """Extract ## documentation lines from a script header (matching fx-print-command-help)."""
-    try:
-        raw_lines = script_path.read_text(
-            encoding="utf-8", errors="replace"
-        ).splitlines()
-    except OSError:
-        return ()
-    if not any(line.startswith("## ") for line in raw_lines):
-        return ()
-    return tuple(
-        (line[3:] if line.startswith("## ") else "").replace(
-            "_FX_BUILD_DIR", build_dir_str
-        )
-        for line in raw_lines
-        if line.startswith("## ") or line == "##"
+    text = metadata.extract_command_help_text(
+        script_path, build_dir_str=build_dir_str, fallback_no_help=False
     )
+    return tuple(text.splitlines()) if text is not None else ()
 
 
 def _resolve_legacy_help_path(exec_path: pathlib.Path) -> pathlib.Path:
@@ -189,45 +91,6 @@ def _resolve_legacy_help_path(exec_path: pathlib.Path) -> pathlib.Path:
         if sibling_fx.is_file():
             return sibling_fx
     return exec_path
-
-
-def _normalize_category(category: str | None) -> str:
-    if not category:
-        return "unknown category"
-    return category[0].upper() + category[1:].lower()
-
-
-def _parse_legacy_help_metadata(
-    file_path: pathlib.Path,
-) -> tuple[str | None, str | None, bool]:
-    """Extract (summary, normalized_category, deprecated) from a legacy script or .fx file."""
-    if not common.is_text_file(file_path):
-        return (None, None, False)
-    try:
-        raw_lines = file_path.read_text(
-            encoding="utf-8", errors="replace"
-        ).splitlines()
-    except OSError:
-        return (None, None, False)
-    summary: str | None = None
-    category: str | None = None
-    deprecated = False
-    for line in raw_lines:
-        if summary is None and line.startswith("### ") and line[4:]:
-            summary = line[4:]
-            continue
-        if (
-            category is None
-            and (match := _HELP_CATEGORY_RE.match(line)) is not None
-        ):
-            # Match awk's FS = " *= *" taking the second field.
-            raw_cat = match.group(1).split("=", 1)[0].strip()
-            if raw_cat:
-                category = _normalize_category(raw_cat)
-            continue
-        if _HELP_DEPRECATED_RE.match(line) is not None:
-            deprecated = True
-    return (summary, category, deprecated)
 
 
 def _run_full_help(
@@ -246,6 +109,7 @@ def _run_full_help(
     by_cat: dict[str, list[tuple[str, str]]] = {}
     seen_display_names: set[str] = set()
     known_cmd_names: set[str] = set()
+    registered_scripts: set[pathlib.Path] = set()
 
     # 1. Registered tools from core and vendor fx_host_tools.json.
     for source_label, reg_path in registry.discover_registry_files(fuchsia_dir):
@@ -268,6 +132,14 @@ def _run_full_help(
             )
             seen_display_names.add(display_name)
             known_cmd_names.add(entry.name)
+            if entry.is_script and entry.script:
+                clean_script = entry.script.removeprefix("@//").removeprefix(
+                    "//"
+                )
+                script_abs = fuchsia_dir / clean_script
+                registered_scripts.add(script_abs)
+                with contextlib.suppress(OSError):
+                    registered_scripts.add(script_abs.resolve())
             if not show_deprecated and entry.deprecated:
                 continue
             if hide_contrib and entry.contrib:
@@ -280,7 +152,7 @@ def _run_full_help(
                 if entry.deprecated
                 else contrib_summary
             )
-            category = _normalize_category(entry.category)
+            category = metadata.normalize_category_name(entry.category)
             by_cat.setdefault(category, []).append((display_name, summary))
 
     # 2. Legacy scripts and .fx metadata files (vendor + core + contrib).
@@ -346,12 +218,17 @@ def _run_full_help(
             )
             if display_name in seen_display_names:
                 continue
+            if file_path in registered_scripts:
+                continue
+            with contextlib.suppress(OSError):
+                if file_path.resolve() in registered_scripts:
+                    continue
             seen_display_names.add(display_name)
             (
                 parsed_summary,
                 parsed_category,
                 is_deprecated,
-            ) = _parse_legacy_help_metadata(file_path)
+            ) = metadata.parse_legacy_help_metadata(file_path)
             if not show_deprecated and is_deprecated:
                 continue
             if is_contrib and hide_contrib:
@@ -380,28 +257,13 @@ def _run_full_help(
         if cmd_name in seen_display_names:
             continue
         seen_display_names.add(cmd_name)
-        category = _normalize_category(builtin_entry.category)
+        category = metadata.normalize_category_name(builtin_entry.category)
         by_cat.setdefault(category, []).append(
             (cmd_name, builtin_entry.summary)
         )
 
-    stdout.write(_HELP_HEADER)
-    ordered_categories = (
-        *(cat for cat in _HELP_CATEGORY_ORDER if cat in by_cat),
-        *sorted(cat for cat in by_cat if cat not in _HELP_CATEGORY_ORDER_SET),
-    )
-    for category in ordered_categories:
-        rows = sorted(by_cat[category], key=lambda item: (item[0], item[1]))
-        if not rows:
-            continue
-        print(f"{category}:", file=stdout)
-        col_width = max(len(name) for name, _ in rows)
-        for name, summary in rows:
-            if summary:
-                print(f"  {name:<{col_width}}  {summary}", file=stdout)
-            else:
-                print(f"  {name}", file=stdout)
-        print("", file=stdout)
+    stdout.write(metadata.HELP_HEADER)
+    common.format_categorized_commands(by_cat, stdout)
 
     # 4. Unannotated $build_dir/host-tools binaries.
     resolved_bdir = common.resolve_build_dir(fuchsia_dir, build_dir_override)
@@ -439,8 +301,8 @@ def _run_full_help(
                 for tool_name in unannotated:
                     print(f"  {tool_name}", file=stdout)
 
-    stdout.write(_HELP_OPTIONS)
-    stdout.write(_format_global_options("", fuchsia_dir))
+    stdout.write(metadata.HELP_OPTIONS)
+    stdout.write(metadata.format_global_options("", fuchsia_dir))
     return 0
 
 
@@ -594,14 +456,18 @@ def run_help(
                         not in completed_process.stdout
                     ):
                         out.write(
-                            _format_global_options(display_cmd, fuchsia_dir)
+                            metadata.format_global_options(
+                                display_cmd, fuchsia_dir
+                            )
                         )
                     return 0
                 doc_lines = _extract_doc_comments(script_abs, bdir_str)
                 if doc_lines:
                     for dline in doc_lines:
                         print(dline, file=out)
-                    out.write(_format_global_options(display_cmd, fuchsia_dir))
+                    out.write(
+                        metadata.format_global_options(display_cmd, fuchsia_dir)
+                    )
                     return 0
                 if completed_process is not None:
                     if completed_process.stdout:
@@ -614,7 +480,9 @@ def run_help(
                         not in (completed_process.stdout or "")
                     ):
                         out.write(
-                            _format_global_options(display_cmd, fuchsia_dir)
+                            metadata.format_global_options(
+                                display_cmd, fuchsia_dir
+                            )
                         )
                     return completed_process.returncode
             print(f"{resolved_cmd.summary}\n", file=out)
@@ -623,7 +491,7 @@ def run_help(
                 f"Registry: {resolved_cmd.mode} {resolved_cmd.spec}",
                 file=out,
             )
-            out.write(_format_global_options(display_cmd, fuchsia_dir))
+            out.write(metadata.format_global_options(display_cmd, fuchsia_dir))
             return 0
         if target_label is not None:
             out_root = pathlib.Path(
@@ -670,7 +538,9 @@ def run_help(
                         not in (completed_process.stdout or "")
                     ):
                         out.write(
-                            _format_global_options(display_cmd, fuchsia_dir)
+                            metadata.format_global_options(
+                                display_cmd, fuchsia_dir
+                            )
                         )
                     return completed_process.returncode
             summary = (
@@ -685,7 +555,7 @@ def run_help(
                 f"Run fx {display_cmd} --help to build and view full flag documentation.",
                 file=out,
             )
-            out.write(_format_global_options(display_cmd, fuchsia_dir))
+            out.write(metadata.format_global_options(display_cmd, fuchsia_dir))
             return 0
     elif kind in (
         locator.CommandKind.LEGACY_SCRIPT,
@@ -708,9 +578,11 @@ def run_help(
                             f"No help found. Try `fx {display_cmd} -h`",
                             file=out,
                         )
-                    out.write(_format_global_options(display_cmd, fuchsia_dir))
+                    out.write(
+                        metadata.format_global_options(display_cmd, fuchsia_dir)
+                    )
                     return 0
-                rel_str = builder._relative(help_path, fuchsia_dir)
+                rel_str = builder.relative_path(help_path, fuchsia_dir)
                 print(
                     f"'{rel_str}' is a host tool and no metadata was found. "
                     f"Try running `fx {display_cmd} -h`",
@@ -726,7 +598,7 @@ def run_help(
         and builtin_entry.help_text is not None
     ):
         out.write(builtin_entry.help_text)
-        out.write(_format_global_options(display_cmd, fuchsia_dir))
+        out.write(metadata.format_global_options(display_cmd, fuchsia_dir))
         return 0
 
     print(f"Command {display_cmd} not found. Try `fx help`", file=out)

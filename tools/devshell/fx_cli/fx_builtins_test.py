@@ -17,6 +17,7 @@ from unittest import mock
 import builder
 import fx_builtins
 import metadata
+import metrics
 
 
 class BuiltinsTest(unittest.TestCase):
@@ -870,6 +871,8 @@ class BuiltinsTest(unittest.TestCase):
                 "list-boards",
                 "list-products",
                 "host-tool",
+                "vendor",
+                "metrics",
             },
         )
         self.assertIsNone(fx_builtins.BUILTINS["help"].can_handle)
@@ -2532,6 +2535,585 @@ class BuiltinsTest(unittest.TestCase):
                 "Building required tool 'missing-gn-tool' from \"//tools/missing_tool\"...",
             ),
         )
+
+    def test_metadata_format_redacted_fx_help(self) -> None:
+        redacted = metadata.format_redacted_fx_help(self.fuchsia_dir)
+        self.assertTrue(
+            redacted.startswith(
+                "Run Fuchsia development commands. Must be run from a directory\n"
+                "that is contained in a Platform Source Tree.\n\n"
+                "fx help flags: fx help [OPTION]\n"
+            )
+        )
+        self.assertIn("\nGlobal fx options: fx [OPTION]  ...\n", redacted)
+        self.assertNotIn("host shell extensions:", redacted)
+
+    def test_vendor_help_listing_and_direct_execution(self) -> None:
+        # 1. -h / --help exits 0 with vendor usage.
+        for flag in ("-h", "--help"):
+            out_help = io.StringIO()
+            err_help = io.StringIO()
+            rc_help = fx_builtins.run_vendor(
+                self.fuchsia_dir,
+                (flag,),
+                stdout=out_help,
+                stderr=err_help,
+            )
+            self.assertEqual(rc_help, 0)
+            self.assertIn(
+                "usage: fx vendor <vendor-dir> [command]", out_help.getvalue()
+            )
+            self.assertIn(
+                "For global options, try `fx help`.", out_help.getvalue()
+            )
+            self.assertEqual(err_help.getvalue(), "")
+
+        # 2. Categorized listing deduplicates vendor fx_host_tools.json and
+        #    backing scripts, and hides deprecated commands.
+        v_dir = self.fuchsia_dir / "vendor" / "acme" / "scripts" / "devshell"
+        v_dir.mkdir(parents=True, exist_ok=True)
+        legacy_dup = v_dir / "flash-board"
+        legacy_dup.write_text(
+            "#!/bin/bash\n"
+            "#### CATEGORY=Build\n"
+            "### legacy flash-board\n"
+            'echo "LEGACY_FLASH|$*"\n',
+            encoding="utf-8",
+        )
+        legacy_dup.chmod(0o755)
+        reg_backing = v_dir / "reg_flash.sh"
+        reg_backing.write_text(
+            "#!/bin/bash\n"
+            'echo "REG_FLASH|INJECT=${FX_INJECT_PREBUILT_PATHS}|ARGS=$*"\n',
+            encoding="utf-8",
+        )
+        reg_backing.chmod(0o755)
+        legacy_only = v_dir / "legacy-only"
+        legacy_only.write_text(
+            "#!/bin/bash\n"
+            "#### CATEGORY=Other\n"
+            "### legacy only tool\n"
+            'echo "LEGACY_ONLY|INJECT=${FX_INJECT_PREBUILT_PATHS}|ARGS=$*"\n',
+            encoding="utf-8",
+        )
+        legacy_only.chmod(0o755)
+        deprecated_cmd = v_dir / "old-tool"
+        deprecated_cmd.write_text(
+            "#!/bin/bash\n"
+            "#### CATEGORY=Other\n"
+            "#### DEPRECATED\n"
+            "### deprecated tool\n",
+            encoding="utf-8",
+        )
+        deprecated_cmd.chmod(0o755)
+        (v_dir / "fx_host_tools.json").write_text(
+            json.dumps(
+                {
+                    "flash-board": {
+                        "category": "Build",
+                        "script": "//vendor/acme/scripts/devshell/reg_flash.sh",
+                        "summary": "registered flash-board",
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        for list_args in ((), ("acme",)):
+            out_list = io.StringIO()
+            err_list = io.StringIO()
+            rc_list = fx_builtins.run_vendor(
+                self.fuchsia_dir,
+                list_args,
+                stdout=out_list,
+                stderr=err_list,
+            )
+            self.assertEqual(rc_list, 1)
+            self.assertIn("commands: ", err_list.getvalue())
+            listing = out_list.getvalue()
+            self.assertIn("vendor acme flash-board", listing)
+            self.assertIn("registered flash-board", listing)
+            self.assertEqual(listing.count("vendor acme flash-board"), 1)
+            self.assertNotIn("reg_flash.sh", listing)
+            self.assertIn("vendor acme legacy-only", listing)
+            self.assertNotIn("old-tool", listing)
+
+        # 3. Empty vendor name exits 1 with matching error.
+        err_empty = io.StringIO()
+        rc_empty = fx_builtins.run_vendor(
+            self.fuchsia_dir,
+            ("", "flash-board"),
+            stdout=io.StringIO(),
+            stderr=err_empty,
+        )
+        self.assertEqual(rc_empty, 1)
+        self.assertIn(
+            "Empty vendor directory passed to 'fx vendor'",
+            err_empty.getvalue(),
+        )
+
+        # 4. Direct <v> <cmd> execution covers registered script, legacy script,
+        #    .fx metadata command, and unknown command error.
+        out_reg = io.StringIO()
+        rc_reg = fx_builtins.run_vendor(
+            self.fuchsia_dir,
+            ("acme", "flash-board", "--fast"),
+            stdout=out_reg,
+            stderr=io.StringIO(),
+        )
+        self.assertEqual(rc_reg, 0)
+        self.assertEqual(
+            out_reg.getvalue().strip(), "REG_FLASH|INJECT=0|ARGS=--fast"
+        )
+
+        with mock.patch.object(
+            builder,
+            "ensure_registered_host_tool",
+            autospec=True,
+            spec_set=True,
+        ) as mock_ensure_vendor_tool:
+            mock_ensure_vendor_tool.side_effect = builder.HostToolBuildError(
+                "vendor tool build failed"
+            )
+            err_unreported = io.StringIO()
+            rc_unreported = fx_builtins.run_vendor(
+                self.fuchsia_dir,
+                ("acme", "flash-board"),
+                stdout=io.StringIO(),
+                stderr=err_unreported,
+            )
+            self.assertEqual(rc_unreported, 1)
+            self.assertEqual(
+                err_unreported.getvalue().strip(),
+                "ERROR: vendor tool build failed",
+            )
+
+            mock_ensure_vendor_tool.side_effect = builder.HostToolBuildError(
+                "ERROR: already printed", reported=True
+            )
+            err_reported = io.StringIO()
+            rc_reported = fx_builtins.run_vendor(
+                self.fuchsia_dir,
+                ("acme", "flash-board"),
+                stdout=io.StringIO(),
+                stderr=err_reported,
+            )
+            self.assertEqual(rc_reported, 1)
+            self.assertEqual(err_reported.getvalue(), "")
+
+        out_leg = io.StringIO()
+        rc_leg = fx_builtins.run_vendor(
+            self.fuchsia_dir,
+            ("acme", "legacy-only", "arg1"),
+            stdout=out_leg,
+            stderr=io.StringIO(),
+        )
+        self.assertEqual(rc_leg, 0)
+        self.assertEqual(
+            out_leg.getvalue().strip(), "LEGACY_ONLY|INJECT=1|ARGS=arg1"
+        )
+
+        fx_target = self.fuchsia_dir / "bin_tool.sh"
+        fx_target.write_text(
+            '#!/bin/bash\necho "FX_EXEC|$*"\n', encoding="utf-8"
+        )
+        fx_target.chmod(0o755)
+        (v_dir / "meta-cmd.fx").write_text(
+            "#### CATEGORY=Other\n"
+            f"#### EXECUTABLE={fx_target}\n"
+            "### metadata vendor cmd\n",
+            encoding="utf-8",
+        )
+        out_fx = io.StringIO()
+        rc_fx = fx_builtins.run_vendor(
+            self.fuchsia_dir,
+            ("acme", "meta-cmd", "hello"),
+            stdout=out_fx,
+            stderr=io.StringIO(),
+        )
+        self.assertEqual(rc_fx, 0)
+        self.assertEqual(out_fx.getvalue().strip(), "FX_EXEC|hello")
+
+        err_missing = io.StringIO()
+        rc_missing = fx_builtins.run_vendor(
+            self.fuchsia_dir,
+            ("acme", "does-not-exist"),
+            stdout=io.StringIO(),
+            stderr=err_missing,
+        )
+        self.assertEqual(rc_missing, 1)
+        self.assertIn(
+            "command does-not-exist not found on vendor acme!",
+            err_missing.getvalue(),
+        )
+
+    def test_vendor_shared_dispatch_parity_flush_and_fail_closed_registry(
+        self,
+    ) -> None:
+        v_dir = self.fuchsia_dir / "vendor" / "acme" / "scripts" / "devshell"
+        v_dir.mkdir(parents=True, exist_ok=True)
+        legacy_only = v_dir / "legacy-only"
+        legacy_only.write_text(
+            "#!/bin/bash\n"
+            "#### CATEGORY=Other\n"
+            "### legacy only tool\n"
+            'echo "LEGACY_ONLY_OK"\n',
+            encoding="utf-8",
+        )
+        legacy_only.chmod(0o755)
+        (v_dir / "fx_host_tools.json").write_text(
+            json.dumps(
+                {
+                    "target-tool": {
+                        "category": "Build",
+                        "summary": "registered target tool",
+                        "target": "//vendor/acme:target_tool",
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        # 1. Listing flushes stdout before printing 'commands: ' to stderr, and
+        #    flushes stderr before writing categorized vendor commands, so
+        #    combined 2>&1 redirection stays in order.
+        events: list[tuple[str, str]] = []
+
+        class _OrderRecordingStream(io.StringIO):
+            def __init__(self, tag: str) -> None:
+                super().__init__()
+                self._tag = tag
+
+            def write(self, s: str) -> int:
+                events.append((self._tag, s))
+                return super().write(s)
+
+            def flush(self) -> None:
+                events.append((f"flush_{self._tag}", ""))
+                super().flush()
+
+        out_order = _OrderRecordingStream("out")
+        err_order = _OrderRecordingStream("err")
+        rc_order = fx_builtins.run_vendor(
+            self.fuchsia_dir, (), stdout=out_order, stderr=err_order
+        )
+        self.assertEqual(rc_order, 1)
+        idx_flush_out = next(
+            i for i, (tag, _) in enumerate(events) if tag == "flush_out"
+        )
+        idx_commands_err = next(
+            i
+            for i, (tag, txt) in enumerate(events)
+            if tag == "err" and "commands:" in txt
+        )
+        idx_flush_err = next(
+            i
+            for i, (tag, _) in enumerate(events)
+            if i > idx_commands_err and tag == "flush_err"
+        )
+        idx_listing_out = next(
+            i
+            for i, (tag, txt) in enumerate(events)
+            if tag == "out" and "vendor acme target-tool" in txt
+        )
+        self.assertLess(idx_flush_out, idx_commands_err)
+        self.assertLess(idx_commands_err, idx_flush_err)
+        self.assertLess(idx_flush_err, idx_listing_out)
+
+        # 2. Legacy fallback logs // -prefixed relative paths via public builder helper.
+        out_leg = io.StringIO()
+        err_leg = io.StringIO()
+        with mock.patch.dict(
+            os.environ, {"FX_OUTPUT_REGISTRY_ACTIONS": "1"}, clear=False
+        ):
+            rc_leg = fx_builtins.run_vendor(
+                self.fuchsia_dir,
+                ("acme", "legacy-only"),
+                stdout=out_leg,
+                stderr=err_leg,
+            )
+        self.assertEqual(rc_leg, 0)
+        self.assertIn(
+            "[fx-registry] lookup 'vendor acme legacy-only': not in vendor 'acme' registry; "
+            "falling back to legacy vendor path //vendor/acme/scripts/devshell/legacy-only",
+            err_leg.getvalue(),
+        )
+
+        # 3. Direct REGISTERED_TARGET execution respects resolved_bdir.is_dir(),
+        #    exports FUCHSIA_BUILD_DIR and FUCHSIA_NODENAME (from .device), and
+        #    forwards no_build / force_build to builder.ensure_registered_host_tool.
+        staged_bin = self.fuchsia_dir / "staged_vendor_target.sh"
+        staged_bin.write_text(
+            "#!/bin/bash\n"
+            'printf "BDIR=%s\\nNODE=%s\\nFROM_FILE=%s\\nARGS=%s\\n" '
+            '"${FUCHSIA_BUILD_DIR-<unset>}" '
+            '"${FUCHSIA_NODENAME-<unset>}" '
+            '"${FUCHSIA_NODENAME_IS_FROM_FILE-<unset>}" '
+            '"$*"\n',
+            encoding="utf-8",
+        )
+        staged_bin.chmod(0o755)
+
+        real_bdir = self.fuchsia_dir / "out" / "my_bdir"
+        real_bdir.mkdir(parents=True, exist_ok=True)
+        pathlib.Path(f"{real_bdir}.device").write_text(
+            "acme-device-1\n", encoding="utf-8"
+        )
+
+        with mock.patch.object(
+            builder,
+            "ensure_registered_host_tool",
+            autospec=True,
+            spec_set=True,
+            return_value=staged_bin,
+        ) as mock_ensure:
+            out_valid = io.StringIO()
+            err_valid = io.StringIO()
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("FUCHSIA_BUILD_DIR", None)
+                os.environ.pop("FUCHSIA_NODENAME", None)
+                os.environ.pop("FUCHSIA_NODENAME_SET_BY_FX_FLAG", None)
+                os.environ.pop("FUCHSIA_NODENAME_IS_FROM_FILE", None)
+                rc_valid = fx_builtins.run_vendor(
+                    self.fuchsia_dir,
+                    ("acme", "target-tool", "--arg1"),
+                    build_dir_override="out/my_bdir",
+                    no_build=True,
+                    force_build=False,
+                    stdout=out_valid,
+                    stderr=err_valid,
+                )
+            self.assertEqual(rc_valid, 0, msg=err_valid.getvalue())
+            self.assertEqual(mock_ensure.call_args.args[0].build_dir, real_bdir)
+            self.assertIs(mock_ensure.call_args.kwargs["no_build"], True)
+            self.assertIs(mock_ensure.call_args.kwargs["force_build"], False)
+            self.assertSequenceEqual(
+                out_valid.getvalue().splitlines(),
+                [
+                    f"BDIR={real_bdir}",
+                    "NODE=acme-device-1",
+                    "FROM_FILE=true",
+                    "ARGS=--arg1",
+                ],
+            )
+
+            # Nonexistent build_dir must be filtered out via is_dir().
+            mock_ensure.reset_mock()
+            out_missing_bdir = io.StringIO()
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("FUCHSIA_BUILD_DIR", None)
+                os.environ.pop("FUCHSIA_NODENAME", None)
+                rc_missing_bdir = fx_builtins.run_vendor(
+                    self.fuchsia_dir,
+                    ("acme", "target-tool"),
+                    build_dir_override="out/does_not_exist",
+                    stdout=out_missing_bdir,
+                    stderr=io.StringIO(),
+                )
+            self.assertEqual(rc_missing_bdir, 0)
+            self.assertIsNone(mock_ensure.call_args.args[0].build_dir)
+            self.assertIn(
+                "BDIR=<unset>", out_missing_bdir.getvalue().splitlines()
+            )
+
+        # 4. Malformed vendor fx_host_tools.json fails closed (exit 2 + stderr).
+        broken_dir = (
+            self.fuchsia_dir / "vendor" / "broken" / "scripts" / "devshell"
+        )
+        broken_dir.mkdir(parents=True, exist_ok=True)
+        (broken_dir / "fx_host_tools.json").write_text(
+            "{malformed-json", encoding="utf-8"
+        )
+        err_broken = io.StringIO()
+        rc_broken = fx_builtins.run_vendor(
+            self.fuchsia_dir, (), stdout=io.StringIO(), stderr=err_broken
+        )
+        self.assertEqual(rc_broken, 2)
+        self.assertIn("ERROR:", err_broken.getvalue())
+        self.assertIn("fx_host_tools.json", err_broken.getvalue())
+
+    def test_metrics_builtin_lifecycle_and_errors(self) -> None:
+        xdg_dir = self.fuchsia_dir / "xdg"
+        xdg_dir.mkdir(parents=True, exist_ok=True)
+        cfg_file = self.fuchsia_dir / ".fx" / "config" / "metrics"
+        debug_log = self.fuchsia_dir / "metrics_debug.log"
+
+        # 1. Googler hostname check blocks before arg parsing (including -h).
+        for suffix in metrics._INTERNAL_HOST_SUFFIXES:
+            host = f"workstation{suffix}"
+            err_goog = io.StringIO()
+            with mock.patch.dict(
+                os.environ,
+                {"HOSTNAME": host, "XDG_DATA_HOME": str(xdg_dir)},
+                clear=True,
+            ):
+                rc_goog = fx_builtins.run_metrics(
+                    self.fuchsia_dir,
+                    ("-h",),
+                    stdout=io.StringIO(),
+                    stderr=err_goog,
+                )
+            self.assertEqual(rc_goog, 1)
+            self.assertIn("identified as a Googler", err_goog.getvalue())
+            self.assertIn(suffix.lstrip("."), err_goog.getvalue())
+
+        base_env = {
+            "HOSTNAME": "developer.local",
+            "XDG_DATA_HOME": str(xdg_dir),
+            "METRICS_CONFIG": str(cfg_file),
+        }
+
+        with mock.patch.dict(os.environ, base_env, clear=True):
+            # 2. -h / --help prints only help text and exits 0.
+            for flag in ("-h", "--help"):
+                out_h = io.StringIO()
+                err_h = io.StringIO()
+                rc_h = fx_builtins.run_metrics(
+                    self.fuchsia_dir, (flag,), stdout=out_h, stderr=err_h
+                )
+                self.assertEqual(rc_h, 0)
+                self.assertIn(
+                    "fx metrics [--log=LOG_FILE] enable", out_h.getvalue()
+                )
+                self.assertNotIn("For global options", out_h.getvalue())
+                self.assertEqual(err_h.getvalue(), "")
+
+            # 3. Bare `fx metrics` prints collected info + help and exits 1.
+            out_bare = io.StringIO()
+            rc_bare = fx_builtins.run_metrics(
+                self.fuchsia_dir, (), stdout=out_bare, stderr=io.StringIO()
+            )
+            self.assertEqual(rc_bare, 1)
+            self.assertIn(
+                "3. Custom events for the subcommand(s): [test worktree]",
+                out_bare.getvalue(),
+            )
+            self.assertIn(str(cfg_file), out_bare.getvalue())
+            self.assertIn(
+                "For global options, try `fx help`.", out_bare.getvalue()
+            )
+
+            # 4. Initial `status` shows disabled in ANSI red.
+            out_st0 = io.StringIO()
+            rc_st0 = fx_builtins.run_metrics(
+                self.fuchsia_dir,
+                ("status",),
+                stdout=out_st0,
+                stderr=io.StringIO(),
+            )
+            self.assertEqual(rc_st0, 0)
+            self.assertIn("\033[1;91mdisabled\033[0m", out_st0.getvalue())
+            self.assertNotIn("Custom events", out_st0.getvalue())
+
+            # 5. `disable` when config missing rewrites config and exits 0.
+            out_dis0 = io.StringIO()
+            rc_dis0 = fx_builtins.run_metrics(
+                self.fuchsia_dir,
+                ("disable",),
+                stdout=out_dis0,
+                stderr=io.StringIO(),
+            )
+            self.assertEqual(rc_dis0, 0)
+            self.assertIn(
+                "Metrics collection is already disabled.", out_dis0.getvalue()
+            )
+            self.assertTrue(cfg_file.is_file())
+            self.assertIn(
+                "METRICS_ENABLED=0", cfg_file.read_text(encoding="utf-8")
+            )
+
+            # 6. `--log` with non-enable action fails with syntax error.
+            err_log_bad = io.StringIO()
+            rc_log_bad = fx_builtins.run_metrics(
+                self.fuchsia_dir,
+                (f"--log={debug_log}", "status"),
+                stdout=io.StringIO(),
+                stderr=err_log_bad,
+            )
+            self.assertEqual(rc_log_bad, 1)
+            self.assertIn(
+                "only specify --log when enabling metrics",
+                err_log_bad.getvalue(),
+            )
+
+            # 7. Invalid syntax (including malformed `--help=foo`) fails cleanly.
+            for bad_arg in ("bogus", "--help=foo"):
+                err_bad = io.StringIO()
+                rc_bad = fx_builtins.run_metrics(
+                    self.fuchsia_dir,
+                    (bad_arg,),
+                    stdout=io.StringIO(),
+                    stderr=err_bad,
+                )
+                self.assertEqual(rc_bad, 1)
+                self.assertIn("Invalid syntax", err_bad.getvalue())
+
+            # 8. `enable --log=<file>` generates UUID, writes config, logs message.
+            out_en = io.StringIO()
+            rc_en = fx_builtins.run_metrics(
+                self.fuchsia_dir,
+                (f"--log={debug_log}", "enable"),
+                stdout=out_en,
+                stderr=io.StringIO(),
+            )
+            self.assertEqual(rc_en, 0)
+            self.assertIn(
+                f"Logging metrics collection for debugging purposes to {debug_log}",
+                out_en.getvalue(),
+            )
+            self.assertIn("Google privacy policy", out_en.getvalue())
+            self.assertIn("\033[1;92menabled\033[0m", out_en.getvalue())
+            cfg_text = cfg_file.read_text(encoding="utf-8")
+            self.assertIn("METRICS_ENABLED=1", cfg_text)
+            self.assertIn(f"_METRICS_DEBUG_LOG_FILE={debug_log}", cfg_text)
+            self.assertIn(
+                "Metrics collection enabled at user's request",
+                debug_log.read_text(encoding="utf-8"),
+            )
+
+            # 9. `status` while enabled shows green status, logfile, and collected info.
+            out_st1 = io.StringIO()
+            rc_st1 = fx_builtins.run_metrics(
+                self.fuchsia_dir,
+                ("status",),
+                stdout=out_st1,
+                stderr=io.StringIO(),
+            )
+            self.assertEqual(rc_st1, 0)
+            self.assertIn("\033[1;92menabled\033[0m", out_st1.getvalue())
+            self.assertIn(str(debug_log), out_st1.getvalue())
+            self.assertIn("Custom events", out_st1.getvalue())
+
+            # 10. Repeated `enable` reports already enabled.
+            out_en2 = io.StringIO()
+            rc_en2 = fx_builtins.run_metrics(
+                self.fuchsia_dir,
+                ("enable",),
+                stdout=out_en2,
+                stderr=io.StringIO(),
+            )
+            self.assertEqual(rc_en2, 0)
+            self.assertIn(
+                "Metrics collection is already enabled.", out_en2.getvalue()
+            )
+
+            # 11. `disable` clears UUID, logs message, writes METRICS_ENABLED=0.
+            out_dis1 = io.StringIO()
+            rc_dis1 = fx_builtins.run_metrics(
+                self.fuchsia_dir,
+                ("disable",),
+                stdout=out_dis1,
+                stderr=io.StringIO(),
+            )
+            self.assertEqual(rc_dis1, 0)
+            self.assertIn("\033[1;91mdisabled\033[0m", out_dis1.getvalue())
+            cfg_dis = cfg_file.read_text(encoding="utf-8")
+            self.assertIn("METRICS_ENABLED=0", cfg_dis)
+            self.assertIn('METRICS_UUID=""', cfg_dis)
+            self.assertIn(
+                "Metrics collection disabled at user's request",
+                debug_log.read_text(encoding="utf-8"),
+            )
 
 
 if __name__ == "__main__":

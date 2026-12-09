@@ -7,18 +7,14 @@
 
 import contextlib
 import dataclasses
-import errno
 import os
 import pathlib
 import re
 import select
 import shutil
-import signal
 import subprocess
 import sys
-import threading
 import time
-import types
 from collections.abc import Mapping, Sequence
 from typing import Callable, TextIO
 
@@ -28,11 +24,8 @@ _SCRIPT_DIR = pathlib.Path(__file__).absolute().parent
 if _SCRIPT_DIR.is_dir() and str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
-import builder  # noqa: E402
 import fx_builtins  # noqa: E402
-import locator  # noqa: E402
 import metrics  # noqa: E402
-import registry  # noqa: E402
 import suggestions  # noqa: E402
 
 _DEBUGINFOD_PUBLIC_URL = "https://storage.googleapis.com/fuchsia-artifacts"
@@ -66,15 +59,6 @@ def _pop_shell_version_env() -> Mapping[str, str]:
             shell_env[key] = value
     return shell_env
 
-
-_FORWARDED_SIGNALS = tuple(
-    sig
-    for sig in (
-        getattr(signal, "SIGTERM", None),
-        getattr(signal, "SIGHUP", None),
-    )
-    if sig is not None
-)
 
 # Matches is-valid-device in tools/devshell/lib/vars.sh
 # LINT.IfChange
@@ -350,200 +334,6 @@ def _run_iterative(
             proc.wait()
 
 
-def _apply_registered_path(
-    fuchsia_dir: pathlib.Path, inject_prebuilt_paths: int
-) -> None:
-    os.environ["FX_INJECT_PREBUILT_PATHS"] = (
-        "1" if inject_prebuilt_paths else "0"
-    )
-    prebuilt_all_paths = fx_builtins.compute_prebuilt_all_paths(fuchsia_dir)
-    current_path = os.environ.get("PATH", "")
-    saved_prebuilt = os.environ.get("_FX_SAVED_PREBUILT_ALL_PATHS", "")
-    os.environ["PATH"] = locator.compute_isolated_path(
-        inject_prebuilt_paths=1 if inject_prebuilt_paths else 0,
-        current_path=current_path,
-        prebuilt_all_paths=prebuilt_all_paths,
-        saved_prebuilt_all_paths=saved_prebuilt,
-    )
-
-
-def _emit_lookup_log(
-    cmd_name: str,
-    dispatch: locator.ResolvedCommand,
-    stderr: TextIO,
-    *,
-    fuchsia_dir: pathlib.Path,
-    explicit_vendor: str | None,
-) -> None:
-    env = os.environ
-    if not builder._fx_registry_log_enabled(env):
-        return
-    kind = dispatch.kind
-    vendor = str(dispatch.vendor or "")
-    target = str(dispatch.target or "")
-    script = str(dispatch.script or "")
-    if kind == locator.CommandKind.REGISTERED_TARGET:
-        if vendor:
-            builder._emit_registry_action(
-                f"lookup '{cmd_name}': found in vendor '{vendor}' registry (mode=target, target={target})",
-                stderr,
-                env,
-            )
-        else:
-            builder._emit_registry_action(
-                f"lookup '{cmd_name}': found in core registry (mode=target, target={target})",
-                stderr,
-                env,
-            )
-    elif kind == locator.CommandKind.REGISTERED_SCRIPT:
-        if vendor:
-            builder._emit_registry_action(
-                f"lookup '{cmd_name}': found in vendor '{vendor}' registry (mode=script, script={script})",
-                stderr,
-                env,
-            )
-        else:
-            builder._emit_registry_action(
-                f"lookup '{cmd_name}': found in core registry (mode=script, script={script})",
-                stderr,
-                env,
-            )
-    elif kind in (
-        locator.CommandKind.LEGACY_SCRIPT,
-        locator.CommandKind.LEGACY_FX_HOST_TOOL,
-    ):
-        rel_exec = (
-            builder._relative(pathlib.Path(dispatch.exec_path), fuchsia_dir)
-            if dispatch.exec_path
-            else ""
-        )
-        if explicit_vendor:
-            builder._emit_registry_action(
-                f"lookup '{cmd_name}': not in vendor '{explicit_vendor}' registry; falling back to legacy vendor path {rel_exec}",
-                stderr,
-                env,
-            )
-        elif vendor:
-            builder._emit_registry_action(
-                f"lookup '{cmd_name}': not in vendor registry; falling back to legacy vendor path {rel_exec}",
-                stderr,
-                env,
-            )
-        elif dispatch.mode == locator.ResolutionMode.LEGACY_HOST_TOOL:
-            builder._emit_registry_action(
-                f"lookup '{cmd_name}': not in registry; falling back to legacy host-tools binary {rel_exec}",
-                stderr,
-                env,
-            )
-        else:
-            builder._emit_registry_action(
-                f"lookup '{cmd_name}': not in registry; falling back to legacy path {rel_exec}",
-                stderr,
-                env,
-            )
-    elif kind == locator.CommandKind.NOT_FOUND:
-        if explicit_vendor:
-            builder._emit_registry_action(
-                f"lookup '{cmd_name}': not found in vendor '{explicit_vendor}' registry or legacy paths",
-                stderr,
-                env,
-            )
-        else:
-            builder._emit_registry_action(
-                f"lookup '{cmd_name}': not found in registry or legacy paths",
-                stderr,
-                env,
-            )
-
-
-def _normalize_returncode(returncode: int) -> int:
-    return 128 + (-returncode) if returncode < 0 else returncode
-
-
-def _is_text_script(path_str: str) -> bool:
-    """Return True if path_str appears to be a text file (no NUL bytes in header)."""
-    try:
-        with open(path_str, "rb") as f:
-            sample = f.read(256)
-        return b"\x00" not in sample
-    except OSError:
-        return False
-
-
-def _run_child_process(
-    cmd_argv: Sequence[str],
-    *,
-    stdout: TextIO,
-    stderr: TextIO,
-) -> int:
-    """Run cmd_argv as a child process, forwarding SIGTERM/SIGHUP if received."""
-    proc: subprocess.Popen[str] | None = None
-    prev_handlers: dict[
-        int, Callable[[int, types.FrameType | None], object] | int | None
-    ] = {}
-    is_main_thread = threading.current_thread() is threading.main_thread()
-
-    def _forward_signal(signum: int, _frame: object) -> None:
-        if proc is not None and proc.poll() is None:
-            with contextlib.suppress(ProcessLookupError):
-                proc.send_signal(signum)
-
-    try:
-        if is_main_thread:
-            for sig in _FORWARDED_SIGNALS:
-                prev_handlers[sig] = signal.getsignal(sig)
-                signal.signal(sig, _forward_signal)
-
-        popen_stdout = stdout if stdout is sys.stdout else subprocess.PIPE
-        popen_stderr = stderr if stderr is sys.stderr else subprocess.PIPE
-        try:
-            proc = subprocess.Popen(
-                cmd_argv,
-                stdout=popen_stdout,
-                stderr=popen_stderr,
-                text=True,
-            )
-        except OSError as exc:
-            if exc.errno == errno.ENOEXEC and _is_text_script(cmd_argv[0]):
-                # Match bash's ENOEXEC fallback for executable shell scripts
-                # lacking a column-0 `#!` shebang (e.g. indented shebang).
-                resolved_bash = shutil.which("bash")
-                bash_bin = (
-                    resolved_bash if resolved_bash is not None else "/bin/bash"
-                )
-                proc = subprocess.Popen(
-                    (bash_bin, *cmd_argv),
-                    stdout=popen_stdout,
-                    stderr=popen_stderr,
-                    text=True,
-                )
-            else:
-                raise
-        out_str, err_str = proc.communicate()
-    except FileNotFoundError as exc:
-        print(f"ERROR: Failed to execute {cmd_argv[0]}: {exc}", file=stderr)
-        return 127
-    except OSError as exc:
-        print(f"ERROR: Failed to execute {cmd_argv[0]}: {exc}", file=stderr)
-        return 126
-    except KeyboardInterrupt:
-        if proc is not None and proc.poll() is None:
-            with contextlib.suppress(ProcessLookupError):
-                proc.send_signal(signal.SIGINT)
-            proc.wait()
-        return 130
-    finally:
-        if is_main_thread:
-            for sig, handler in prev_handlers.items():
-                signal.signal(sig, handler)
-
-    if stdout is not sys.stdout and out_str:
-        stdout.write(out_str)
-    if stderr is not sys.stderr and err_str:
-        stderr.write(err_str)
-    return _normalize_returncode(proc.returncode)
-
-
 def _dispatch_direct_command(
     fuchsia_dir: pathlib.Path,
     cmd_name: str,
@@ -567,33 +357,40 @@ def _dispatch_direct_command(
     out = stdout if stdout is not None else sys.stdout
     err = stderr if stderr is not None else sys.stderr
 
-    # 1. Pure Python built-in subcommands registered via @fx_builtins.builtin
-    builtin_cmd = fx_builtins.BUILTINS.get(cmd_name)
-    if builtin_cmd is not None:
-        if builtin_cmd.can_handle is not None and not builtin_cmd.can_handle(
-            cmd_args
-        ):
-            return None
-        if before_execute is not None:
-            before_execute()
-        return builtin_cmd.handler(
-            fuchsia_dir,
-            cmd_args,
-            build_dir_override=build_dir_override,
-            stdout=out,
-            stderr=err,
-        )
-
-    # 2. Resolve subcommand (including `fx vendor <v> <cmd>`)
-    vendor: str | None
-    if (
+    is_vendor_subcommand = (
         cmd_name == "vendor"
         and len(cmd_args) >= 2
         and bool(cmd_args[0])
         and bool(cmd_args[1])
         and not cmd_args[0].startswith("-")
         and not cmd_args[1].startswith("-")
-    ):
+    )
+
+    # 1. Pure Python built-in subcommands registered via @fx_builtins.builtin.
+    #    Keep `fx vendor <v> <cmd>` routing through step 2 below so it retains
+    #    full dispatch (--no-build/--build, metrics, suggestions, and lookup
+    #    logging) ahead of any `fx_host_tools.json` "vendor" entry.
+    if not is_vendor_subcommand:
+        builtin_cmd = fx_builtins.BUILTINS.get(cmd_name)
+        if builtin_cmd is not None:
+            if (
+                builtin_cmd.can_handle is not None
+                and not builtin_cmd.can_handle(cmd_args)
+            ):
+                return None
+            if before_execute is not None:
+                before_execute()
+            return builtin_cmd.handler(
+                fuchsia_dir,
+                cmd_args,
+                build_dir_override=build_dir_override,
+                stdout=out,
+                stderr=err,
+            )
+
+    # 2. Resolve and execute subcommand (including `fx vendor <v> <cmd>`)
+    vendor: str | None
+    if is_vendor_subcommand:
         vendor = cmd_args[0]
         target_cmd = cmd_args[1]
         target_args = cmd_args[2:]
@@ -602,128 +399,28 @@ def _dispatch_direct_command(
         target_cmd = cmd_name
         target_args = cmd_args
 
-    resolved_bdir = fx_builtins.resolve_build_dir(
-        fuchsia_dir, build_dir_override
-    )
-    valid_bdir = (
-        resolved_bdir
-        if (resolved_bdir is not None and resolved_bdir.is_dir())
-        else None
-    )
-    try:
-        dispatch = locator.resolve_command(
-            fuchsia_dir,
-            target_cmd,
-            build_dir=valid_bdir,
-            vendor_name=vendor,
-        )
-    except registry.RegistryError as exc:
-        print(f"ERROR: {exc}", file=err)
-        return 2
-
-    lookup_name = f"vendor {vendor} {target_cmd}" if vendor else target_cmd
-    _emit_lookup_log(
-        lookup_name,
-        dispatch,
-        err,
-        fuchsia_dir=fuchsia_dir,
-        explicit_vendor=vendor,
-    )
-
-    kind = dispatch.kind
-    if kind == locator.CommandKind.NOT_FOUND:
-        return suggestions.report_command_not_found(
-            target_cmd,
-            fuchsia_dir,
-            build_dir=valid_bdir,
-            vendor=vendor,
-            stderr=err,
-        )
-
-    if kind in (
-        locator.CommandKind.LEGACY_SCRIPT,
-        locator.CommandKind.LEGACY_FX_HOST_TOOL,
-    ):
-        try:
-            resolved_exec = fx_builtins.resolve_legacy_exec_from_path(
-                str(dispatch.exec_path or ""),
+    return fx_builtins.dispatch_subcommand(
+        fuchsia_dir,
+        target_cmd,
+        target_args,
+        vendor=vendor,
+        build_dir_override=build_dir_override,
+        no_build=no_build,
+        force_build=force_build,
+        stdout=out,
+        stderr=err,
+        before_execute=before_execute,
+        on_not_found=lambda cmd, bdir, expected: (
+            suggestions.report_command_not_found(
+                cmd,
                 fuchsia_dir,
-                valid_bdir,
-            )
-        except fx_builtins.LegacyExecError as exc:
-            print(f"ERROR: {exc}", file=err)
-            return 1
-        if not resolved_exec.argv:
-            return suggestions.report_command_not_found(
-                target_cmd,
-                fuchsia_dir,
-                build_dir=valid_bdir,
-                expected_exec=resolved_exec.expected_exec,
+                build_dir=bdir,
+                expected_exec=expected,
                 vendor=vendor,
                 stderr=err,
             )
-        _apply_registered_path(fuchsia_dir, 1)
-        if before_execute is not None:
-            before_execute()
-        return _run_child_process(
-            (*resolved_exec.argv, *target_args), stdout=out, stderr=err
-        )
-
-    if kind == locator.CommandKind.REGISTERED_TARGET and valid_bdir is not None:
-        os.environ["FUCHSIA_BUILD_DIR"] = str(valid_bdir)
-        if not os.environ.get("FUCHSIA_NODENAME_SET_BY_FX_FLAG") and (
-            not os.environ.get("FUCHSIA_NODENAME")
-            or os.environ.get("FUCHSIA_NODENAME_IS_FROM_FILE") == "true"
-        ):
-            device_file = pathlib.Path(f"{valid_bdir}.device")
-            if device_file.is_file():
-                try:
-                    os.environ["FUCHSIA_NODENAME"] = device_file.read_text(
-                        encoding="utf-8"
-                    ).strip()
-                    os.environ["FUCHSIA_NODENAME_IS_FROM_FILE"] = "true"
-                except OSError:
-                    pass
-
-    try:
-        exec_path = builder.ensure_registered_host_tool(
-            builder.BuildContext(
-                fuchsia_dir=fuchsia_dir,
-                build_dir=valid_bdir,
-                stderr=err,
-            ),
-            target_cmd,
-            target=str(dispatch.target or ""),
-            script_rel=str(dispatch.script or ""),
-            vendor=vendor,
-            no_build=no_build,
-            force_build=force_build,
-        )
-    except builder.HostToolBuildError as exc:
-        builder.report_build_error(err, exc)
-        if os.environ.get("FX_NO_BUILD_HOST_TOOL") != "1":
-            for sub_arg in target_args:
-                if sub_arg in ("--no-build", "--build"):
-                    print(
-                        f"WARNING: Note: '{sub_arg}' is a global fx option and must precede "
-                        f"'{target_cmd}': fx {sub_arg} {target_cmd} ...",
-                        file=err,
-                    )
-                    break
-        return 1
-
-    inject_flag = 1 if dispatch.inject_prebuilt_paths else 0
-    _apply_registered_path(fuchsia_dir, inject_flag)
-
-    if before_execute is not None:
-        before_execute()
-
-    cmd_argv = (
-        (sys.executable, str(exec_path), *target_args)
-        if str(exec_path).endswith(".py")
-        else (str(exec_path), *target_args)
+        ),
     )
-    return _run_child_process(cmd_argv, stdout=out, stderr=err)
 
 
 def is_valid_device(device: str) -> bool:
@@ -945,7 +642,7 @@ def run_fx_reentry(
 
     reentry_script = fuchsia_dir / "scripts" / "fx-reentry"
     if reentry_script.is_file():
-        return _run_child_process(
+        return fx_builtins.run_subprocess(
             (str(reentry_script), *argv), stdout=out, stderr=err
         )
     return 1

@@ -9,7 +9,9 @@ BT_FILE_DEPS=(
   "scripts/fx"
   "scripts/fx-help.awk"
   "tools/devshell/fx_cli/__init__.py"
+  "tools/devshell/fx_cli/helpdoc.py"
   "tools/devshell/fx_cli/locator.py"
+  "tools/devshell/fx_cli/metadata.py"
   "tools/devshell/fx_cli/registry.py"
   "tools/devshell/fx_host_tools.json"
   "tools/devshell/helpdoc"
@@ -130,7 +132,9 @@ TEST_check-depfile() {
 
   BT_EXPECT "${fx}" helpdoc --depfile "${depfile}" "--archive" "${_dirout}"  > "${out}"
   BT_EXPECT_FILE_CONTAINS_SUBSTRING "${depfile}" "../../my_fake_subcommand"
-  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${depfile}" "../../scripts/fx-help.awk"
+  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${depfile}" "../../fx_cli/helpdoc.py"
+  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${depfile}" "../../fx_cli/metadata.py"
+  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${depfile}" "../../fx_cli/registry.py"
 }
 
 BT_RUN_TESTS "$@"

@@ -1911,8 +1911,8 @@ class BuilderHelpersTest(_BuilderTestBase):
 
     def test_env_helpers_require_explicit_env_mapping(self) -> None:
         for fn in (
-            builder._fx_registry_log_enabled,
-            builder._emit_registry_action,
+            builder.fx_registry_log_enabled,
+            builder.emit_registry_action,
             builder._find_active_build_pid,
         ):
             self.assertIs(
@@ -1922,21 +1922,28 @@ class BuilderHelpersTest(_BuilderTestBase):
             )
 
         self.assertTrue(
-            builder._fx_registry_log_enabled(
-                {"FX_OUTPUT_REGISTRY_ACTIONS": "1"}
-            )
+            builder.fx_registry_log_enabled({"FX_OUTPUT_REGISTRY_ACTIONS": "1"})
         )
         self.assertFalse(
-            builder._fx_registry_log_enabled(
-                {"FX_OUTPUT_REGISTRY_ACTIONS": "0"}
-            )
+            builder.fx_registry_log_enabled({"FX_OUTPUT_REGISTRY_ACTIONS": "0"})
         )
 
         stderr_buf = io.StringIO()
-        builder._emit_registry_action(
+        builder.emit_registry_action(
             "hello", stderr_buf, {"FX_OUTPUT_REGISTRY_ACTIONS": "1"}
         )
         self.assertIn("[fx-registry] hello", stderr_buf.getvalue())
+
+        self.assertEqual(
+            builder.relative_path(
+                self.fuchsia_dir / "tools/devshell/foo", self.fuchsia_dir
+            ),
+            "//tools/devshell/foo",
+        )
+        outside = self.fuchsia_dir.parent / "outside_tool"
+        self.assertEqual(
+            builder.relative_path(outside, self.fuchsia_dir), str(outside)
+        )
 
         self.assertEqual(
             builder._find_active_build_pid(
