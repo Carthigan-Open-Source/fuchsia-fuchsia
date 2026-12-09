@@ -11,8 +11,6 @@
 //!   explicit test-driven power level transitions, plus optional manual `LeaseToken` satisfaction
 //!   and drop waiting (see [`FakeTopology::with_auto_satisfy_leases`]).
 //! - [`FakeElementControl`] and [`BasicElementRunner`]: serve `ElementControl` and `ElementRunner`.
-//! - [`FakeLessor`] and [`FakeLeaseControl`]: serve standalone or element-attached `Lessor` and
-//!   hanging-get `LeaseControl` channels.
 //! - [`FakeElementInfoProvider`] and [`FakeStatus`]: serve `ElementInfoProviderService` and
 //!   hanging-get / FIFO-queued `Status` channels.
 //!
@@ -48,7 +46,6 @@
 
 mod element_control;
 mod element_info_provider;
-mod lessor;
 mod runner;
 mod status;
 mod topology;
@@ -58,7 +55,6 @@ pub use element_control::{
     RecordedLevelDependency,
 };
 pub use element_info_provider::FakeElementInfoProvider;
-pub use lessor::{FakeLeaseControl, FakeLessor};
 pub use runner::BasicElementRunner;
 pub use status::FakeStatus;
 pub use topology::{DirectLeaseRecord, FakeElement, FakeTopology, RecordedLeaseDependency};

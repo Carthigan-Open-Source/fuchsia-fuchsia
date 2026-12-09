@@ -3,7 +3,6 @@
 // found in the LICENSE file.
 
 use crate::element_control::{DependencyFilter, FakeElementControl, RecordedLevelDependency};
-use crate::lessor::FakeLessor;
 use fidl::endpoints::{
     ClientEnd, DiscoverableProtocolMarker, ServerEnd, create_proxy_and_stream,
     create_request_stream,
@@ -184,7 +183,6 @@ struct ElementInner {
     valid_levels: Vec<fpb::PowerLevel>,
     initial_lease_token: Option<ServerLeaseToken>,
     control: ControlBacking,
-    lessor: Option<FakeLessor>,
     arbitration_lock: AsyncMutex<()>,
     state: fasync::condition::Condition<ElementState>,
 }
@@ -192,8 +190,8 @@ struct ElementInner {
 /// Inspectable handle to an element registered via `Topology::AddElement`.
 ///
 /// Closing an element's `ElementControl` channel only closes `Status` channels opened through it;
-/// attached `ElementRunner` and `Lessor` channels remain open until [`Self::close_runner`] is
-/// called or the owning [`FakeTopology`] (or its enclosing `Scope`) is torn down.
+/// attached `ElementRunner` channels remain open until [`Self::close_runner`] is called or the
+/// owning [`FakeTopology`] (or its enclosing `Scope`) is torn down.
 #[derive(Clone)]
 pub struct FakeElement {
     inner: Arc<ElementInner>,
@@ -320,17 +318,12 @@ impl FakeElement {
     /// Returns the [`FakeElementControl`] serving this element, if `element_control` was provided.
     ///
     /// Closing the client `ElementControl` channel closes opened `Status` channels only; it does
-    /// not close this element's `ElementRunner` or `Lessor` channels.
+    /// not close this element's `ElementRunner` channel.
     pub fn control(&self) -> Option<FakeElementControl> {
         match &self.inner.control {
             ControlBacking::Attached(ctrl) => Some(ctrl.clone()),
             ControlBacking::StaticDependencies(_) => None,
         }
-    }
-
-    /// Returns the [`FakeLessor`] serving this element, if `lessor_channel` was provided.
-    pub fn lessor(&self) -> Option<FakeLessor> {
-        self.inner.lessor.clone()
     }
 
     fn has_registered_token(&self, koid: zx::Koid) -> bool {
@@ -475,7 +468,6 @@ impl Drop for RunnerTeardownGuard {
 struct TopologyState {
     scope: fasync::Scope,
     auto_satisfy_leases: bool,
-    default_lease_status: fpb::LeaseStatus,
     add_element_error: Option<fpb::AddElementError>,
     lease_error: Option<fpb::LeaseError>,
     next_lease_id: u64,
@@ -567,7 +559,6 @@ impl FakeTopology {
             state: Arc::new(fasync::condition::Condition::new(TopologyState {
                 scope: fasync::Scope::new(),
                 auto_satisfy_leases: true,
-                default_lease_status: fpb::LeaseStatus::Satisfied,
                 add_element_error: None,
                 lease_error: None,
                 next_lease_id: 1,
@@ -589,13 +580,6 @@ impl FakeTopology {
     /// `LeaseSchema.should_return_pending_lease` is `true`.
     pub fn with_auto_satisfy_leases(self, auto_satisfy: bool) -> Self {
         self.state.lock().auto_satisfy_leases = auto_satisfy;
-        self
-    }
-
-    /// Sets the default `LeaseStatus` assigned to `FakeLeaseControl` channels spawned by element
-    /// `FakeLessor` servers. Defaults to `fpb::LeaseStatus::Satisfied`.
-    pub fn with_default_lease_status(self, status: fpb::LeaseStatus) -> Self {
-        self.state.lock().default_lease_status = status;
         self
     }
 
@@ -696,7 +680,7 @@ impl FakeTopology {
         });
     }
 
-    /// Handles `Topology::AddElement` requests by wiring attached `ElementControl`, `Lessor`, and
+    /// Handles `Topology::AddElement` requests by wiring attached `ElementControl` and
     /// `ElementRunner` channels and registering the new [`FakeElement`]. Returns an
     /// `AddElementError` when configured via [`Self::set_add_element_error`] or
     /// `AddElementError::Invalid` when any entry in `dependencies` is invalid or duplicated.
@@ -708,7 +692,7 @@ impl FakeTopology {
     /// [`Self::set_add_element_error`], returning its [`FakeElement`] handle.
     ///
     /// Must be called from within the context of an active `fuchsia_async` executor whenever
-    /// channel endpoints (`element_control`, `lessor_channel`, or `element_runner`) are provided.
+    /// channel endpoints (`element_control` or `element_runner`) are provided.
     ///
     /// # Errors
     ///
@@ -726,12 +710,12 @@ impl FakeTopology {
         payload: fpb::ElementSchema,
         check_error_injection: bool,
     ) -> Result<FakeElement, fpb::AddElementError> {
-        let (auto_satisfy_leases, default_lease_status) = {
+        let auto_satisfy_leases = {
             let state = self.state.lock();
             if check_error_injection && let Some(err) = state.add_element_error {
                 return Err(err);
             }
-            (state.auto_satisfy_leases, state.default_lease_status)
+            state.auto_satisfy_leases
         };
 
         let name = payload.element_name.unwrap_or_default();
@@ -765,15 +749,9 @@ impl FakeTopology {
             None => ControlBacking::StaticDependencies(dependencies),
         };
 
-        let lessor = payload.lessor_channel.map(|server_end| {
-            let lessor = if valid_levels.is_empty() {
-                FakeLessor::new(default_lease_status)
-            } else {
-                FakeLessor::with_valid_levels(default_lease_status, valid_levels.clone())
-            };
-            lessor.serve_stream(server_end.into_stream());
-            lessor
-        });
+        if payload.lessor_channel.is_some() {
+            log::warn!("FakeTopology ignoring deprecated ElementSchema.lessor_channel");
+        }
 
         let satisfy_initial_lease_on_reach =
             match (auto_satisfy_leases, &initial_lease_token, has_runner) {
@@ -792,7 +770,6 @@ impl FakeTopology {
                 valid_levels,
                 initial_lease_token,
                 control,
-                lessor,
                 arbitration_lock: AsyncMutex::new(()),
                 state: fasync::condition::Condition::new(ElementState {
                     level_history: initial_level.into_iter().collect(),
@@ -1007,8 +984,6 @@ mod tests {
     struct WiredElementChannels {
         control_proxy: fpb::ElementControlProxy,
         status_proxy: fpb::StatusProxy,
-        lessor_proxy: fpb::LessorProxy,
-        lease_proxy: fpb::LeaseControlProxy,
         runner_stream: fpb::ElementRunnerRequestStream,
     }
 
@@ -1017,7 +992,6 @@ mod tests {
         name: &str,
     ) -> WiredElementChannels {
         let (control_client, control_server) = create_endpoints::<fpb::ElementControlMarker>();
-        let (lessor_client, lessor_server) = create_endpoints::<fpb::LessorMarker>();
         let (runner_client, runner_stream) = create_request_stream::<fpb::ElementRunnerMarker>();
         proxy
             .add_element(fpb::ElementSchema {
@@ -1025,7 +999,6 @@ mod tests {
                 initial_current_level: Some(0),
                 valid_levels: Some(vec![0, 1]),
                 element_control: Some(control_server),
-                lessor_channel: Some(lessor_server),
                 element_runner: Some(runner_client),
                 ..Default::default()
             })
@@ -1039,20 +1012,7 @@ mod tests {
         let status_proxy = status_client.into_proxy();
         assert_eq!(status_proxy.watch_power_level().await.unwrap(), Ok(0));
 
-        let lessor_proxy = lessor_client.into_proxy();
-        let lease_proxy = lessor_proxy.lease(1).await.unwrap().unwrap().into_proxy();
-        assert_eq!(
-            lease_proxy.watch_status(fpb::LeaseStatus::Unknown).await.unwrap(),
-            fpb::LeaseStatus::Satisfied
-        );
-
-        WiredElementChannels {
-            control_proxy,
-            status_proxy,
-            lessor_proxy,
-            lease_proxy,
-            runner_stream,
-        }
+        WiredElementChannels { control_proxy, status_proxy, runner_stream }
     }
 
     async fn assert_wired_channels_closed(
@@ -1069,26 +1029,15 @@ mod tests {
                 .is_closed()
         );
         assert!(channels.status_proxy.watch_power_level().await.unwrap_err().is_closed());
-        assert!(channels.lessor_proxy.lease(1).await.unwrap_err().is_closed());
-        assert!(
-            channels
-                .lease_proxy
-                .watch_status(fpb::LeaseStatus::Satisfied)
-                .await
-                .unwrap_err()
-                .is_closed()
-        );
         assert!(channels.runner_stream.next().await.is_none());
     }
 
     // Verify FakeTopology::AddElement registration and FakeElement manual level controls.
     #[fuchsia::test]
     async fn topology_add_element_and_manual_levels() {
-        let topology = FakeTopology::new().with_default_lease_status(fpb::LeaseStatus::Pending);
-        let proxy = topology.create_proxy();
+        let (topology, proxy) = FakeTopology::spawn();
         let (runner, runner_client) = BasicElementRunner::spawn();
         let (control_client, control_server) = create_endpoints::<fpb::ElementControlMarker>();
-        let (lessor_client, lessor_server) = create_endpoints::<fpb::LessorMarker>();
 
         // Verify AddElement registers the element and wakes wait_for_element / lookup helpers.
         proxy
@@ -1096,7 +1045,6 @@ mod tests {
                 element_name: Some("test_elem".to_string()),
                 initial_current_level: Some(0),
                 valid_levels: Some(vec![0, 1, 2]),
-                lessor_channel: Some(lessor_server),
                 element_control: Some(control_server),
                 element_runner: Some(runner_client),
                 ..Default::default()
@@ -1125,16 +1073,6 @@ mod tests {
         assert_eq!(runner.level_history(), vec![1, 2]);
         assert_eq!(element.level_history(), vec![0, 1, 2]);
         assert_eq!(status_proxy.watch_power_level().await.unwrap(), Ok(2));
-
-        // Verify attached FakeLessor enforces valid_levels and uses configured default_lease_status.
-        let lessor_proxy = lessor_client.into_proxy();
-        assert_eq!(lessor_proxy.lease(99).await.unwrap(), Err(fpb::LeaseError::InvalidLevel));
-        let lease_client = lessor_proxy.lease(1).await.unwrap().unwrap();
-        let lease_proxy = lease_client.into_proxy();
-        assert_eq!(
-            lease_proxy.watch_status(fpb::LeaseStatus::Unknown).await.unwrap(),
-            fpb::LeaseStatus::Pending
-        );
 
         // Verify close_runner drops the ElementRunner client channel without failing set_level.
         element.close_runner();
@@ -1277,9 +1215,9 @@ mod tests {
     }
 
     // Verify minimal ElementSchema omitting element_control, initial_current_level, and
-    // valid_levels preserves static dependencies and creates an unconstrained FakeLessor.
+    // valid_levels preserves static dependencies and closes any deprecated lessor_channel.
     #[fuchsia::test]
-    async fn topology_minimal_schema_static_deps_and_unconstrained_lessor() {
+    async fn topology_minimal_schema_static_deps_and_drops_lessor_channel() {
         let (topology, proxy) = FakeTopology::spawn();
         let dep_token = fpb::DependencyToken::create();
         let dep_koid = dep_token.koid().unwrap();
@@ -1315,7 +1253,7 @@ mod tests {
                 remove_with_required_element: None,
             }]
         );
-        let _lease = lessor_client.into_proxy().lease(42).await.unwrap().unwrap();
+        assert!(lessor_client.into_proxy().lease(1).await.unwrap_err().is_closed());
     }
 
     // Verify FakeElement::dependencies reflects dynamic AddDependency and RemoveDependency calls.
@@ -1420,7 +1358,6 @@ mod tests {
         let dep_koid = dep_token.koid().unwrap();
         let (runner, runner_client) = BasicElementRunner::spawn();
         let (_control_client, control_server) = create_endpoints::<fpb::ElementControlMarker>();
-        let (_lessor_client, lessor_server) = create_endpoints::<fpb::LessorMarker>();
         client_proxy
             .add_element(fpb::ElementSchema {
                 element_name: Some("late_elem".to_string()),
@@ -1433,7 +1370,6 @@ mod tests {
                     ..Default::default()
                 }]),
                 element_control: Some(control_server),
-                lessor_channel: Some(lessor_server),
                 element_runner: Some(runner_client),
                 ..Default::default()
             })
@@ -1444,7 +1380,6 @@ mod tests {
         let element = wait_element.await;
         assert!(topology.element("late_elem").is_some());
         assert!(element.control().is_some());
-        assert!(element.lessor().is_some());
         assert_eq!(
             element.dependencies(),
             vec![RecordedLevelDependency {
@@ -1755,7 +1690,6 @@ mod tests {
     async fn topology_drop_closes_channels_and_unretained_leases() {
         let (topology, proxy) = FakeTopology::spawn();
         let (control_client, control_server) = create_endpoints::<fpb::ElementControlMarker>();
-        let (lessor_client, lessor_server) = create_endpoints::<fpb::LessorMarker>();
         let (runner_client, mut runner_stream) =
             create_request_stream::<fpb::ElementRunnerMarker>();
         proxy
@@ -1764,7 +1698,6 @@ mod tests {
                 initial_current_level: Some(0),
                 valid_levels: Some(vec![0, 1]),
                 element_control: Some(control_server),
-                lessor_channel: Some(lessor_server),
                 element_runner: Some(runner_client),
                 ..Default::default()
             })
@@ -1821,7 +1754,6 @@ mod tests {
                 .unwrap_err()
                 .is_closed()
         );
-        assert!(lessor_client.into_proxy().lease(1).await.unwrap_err().is_closed());
         assert!(runner_stream.next().await.is_none());
         assert_eq!(unretained_client.is_closed(), Ok(true));
         assert_eq!(retained_client.is_closed(), Ok(false));
