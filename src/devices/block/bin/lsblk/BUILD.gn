@@ -2,6 +2,11 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+group("tests") {
+  testonly = true
+  deps = [ ":lsblk_test" ]
+}
+
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
 #
 #  ________  _________  ________  ________
@@ -29,7 +34,11 @@ import("//build/tools/bazel2gn/bazel_migration.gni")
 
 if (is_fuchsia) {
   executable("lsblk") {
-    sources = [ "main.cc" ]
+    sources = [
+      "lsblk.cc",
+      "lsblk.h",
+      "main.cc",
+    ]
     visibility = [
       ":*",
       "//src/devices/block/bin:*",
@@ -44,11 +53,38 @@ if (is_fuchsia) {
       "//src/storage/gpt",
       "//src/zircon/lib/zircon",
       "//zircon/system/public",
-      "//zircon/system/ulib/fbl",
-      "//zircon/system/ulib/fzl",
-      "//zircon/system/ulib/pretty",
       "//zircon/system/ulib/zx",
-      "//zircon/third_party/ulib/cksum",
     ]
   }
+}
+if (is_fuchsia) {
+  cc_test_executable("lsblk_test_bin") {
+    sources = [
+      "lsblk-test.cc",
+      "lsblk.cc",
+      "lsblk.h",
+    ]
+    output_name = "lsblk_test"
+    deps = [
+      "//sdk/fidl/fuchsia.hardware.skipblock:fuchsia.hardware.skipblock_cpp",
+      "//sdk/fidl/fuchsia.hardware.skipblock:fuchsia.hardware.skipblock_cpp_testing",
+      "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_cpp",
+      "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_cpp_testing",
+      "//sdk/lib/async-loop:async-loop-cpp",
+      "//sdk/lib/async-loop:async-loop-default",
+      "//sdk/lib/async_patterns/testing/cpp",
+      "//src/lib/fxl",
+      "//src/lib/fxl/test:gtest_main",
+      "//src/storage/gpt",
+      "//zircon/system/public",
+    ]
+    testonly = true
+    emit_tool_path = false
+  }
+}
+
+fuchsia_unittest_package("lsblk_test") {
+  package_name = "lsblk_test-gn"
+  component_name = "lsblk_test"
+  deps = [ ":lsblk_test_bin" ]
 }
