@@ -8,8 +8,7 @@ use anyhow::{Context as _, Error, format_err};
 use fidl::endpoints::{ControlHandle, DiscoverableProtocolMarker, ProtocolMarker};
 use fidl_fuchsia_bluetooth::Appearance;
 use fidl_fuchsia_bluetooth_bredr::ProfileMarker;
-use fidl_fuchsia_bluetooth_gatt::Server_Marker;
-use fidl_fuchsia_bluetooth_gatt2::{LocalServiceRequest, Server_Marker as Server_Marker2};
+use fidl_fuchsia_bluetooth_gatt2::{LocalServiceRequest, Server_Marker};
 use fidl_fuchsia_bluetooth_host::{ReceiverRequest, ReceiverRequestStream};
 use fidl_fuchsia_bluetooth_le::{CentralMarker, PeripheralMarker, PrivilegedPeripheralMarker};
 use fidl_fuchsia_device::NameProviderMarker;
@@ -184,11 +183,7 @@ async fn serve_fidl(hd: HostDispatcher, inspect: fuchsia_inspect::Inspector) -> 
         )
         .add_service_at(
             Server_Marker::PROTOCOL_NAME,
-            host_service_handler(&hd, Server_Marker::DEBUG_NAME, LeGatt),
-        )
-        .add_service_at(
-            Server_Marker2::PROTOCOL_NAME,
-            host_service_handler(&hd, Server_Marker2::DEBUG_NAME, LeGatt2),
+            host_service_handler(&hd, Server_Marker::DEBUG_NAME, LeGatt2),
         )
         .add_service_at(
             ProfileMarker::PROTOCOL_NAME,

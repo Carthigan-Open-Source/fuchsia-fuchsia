@@ -7,10 +7,7 @@ use async_utils::hanging_get::server as hanging_get;
 use fidl::endpoints::{Proxy, ServerEnd};
 use fidl_fuchsia_bluetooth::{Appearance, DeviceClass};
 use fidl_fuchsia_bluetooth_bredr::ProfileMarker;
-use fidl_fuchsia_bluetooth_gatt::Server_Marker;
-use fidl_fuchsia_bluetooth_gatt2::{
-    LocalServiceRequest, Server_Marker as Server_Marker2, Server_Proxy,
-};
+use fidl_fuchsia_bluetooth_gatt2::{LocalServiceRequest, Server_Marker, Server_Proxy};
 use fidl_fuchsia_bluetooth_host::{DiscoverySessionProxy, HostProxy, ProtocolRequest};
 use fidl_fuchsia_bluetooth_le::{CentralMarker, PeripheralMarker, PrivilegedPeripheralMarker};
 use fidl_fuchsia_bluetooth_sys::{
@@ -79,7 +76,6 @@ pub enum HostService {
     LeCentral,
     LePeripheral,
     LePrivilegedPeripheral,
-    LeGatt,
     LeGatt2,
     Profile,
 }
@@ -1353,12 +1349,8 @@ impl HostDispatcher {
                         let _ =
                             host.request_protocol(ProtocolRequest::PrivilegedPeripheral(remote));
                     }
-                    HostService::LeGatt => {
-                        let remote = ServerEnd::<Server_Marker>::new(chan.into());
-                        let _ = host.request_protocol(ProtocolRequest::GattServer(remote));
-                    }
                     HostService::LeGatt2 => {
-                        let remote = ServerEnd::<Server_Marker2>::new(chan.into());
+                        let remote = ServerEnd::<Server_Marker>::new(chan.into());
                         let _ = host.request_protocol(ProtocolRequest::Gatt2Server(remote));
                     }
                     HostService::Profile => {
