@@ -91,7 +91,7 @@ class LoadVisibilityCheck(BazelCheck):
                     url=PUBLIC_VISIBILITY_REFERENCE_URL,
                 )
             elif node.value == "//..." and not _is_broad_visibility_exempt(
-                fc.path
+                fc.workspace_path
             ):
                 fc.report_string(
                     _BROAD_WARNING_MSG,

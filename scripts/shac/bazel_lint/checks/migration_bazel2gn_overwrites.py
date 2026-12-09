@@ -8,7 +8,13 @@ import os
 import re
 from pathlib import Path
 
-from framework import BazelCheck, FileContext, FileKind, register_check
+from framework import (
+    BazelCheck,
+    FileContext,
+    FileKind,
+    normalize_repo_prefix,
+    register_check,
+)
 
 from .bazel2gn_comment_utils import (
     Bazel2gnCommentAnnotation,
@@ -36,7 +42,9 @@ def _block_at(text: str, start: int) -> str:
     return text[start:]
 
 
-def _is_fx_packaged_binary_overwrite(root: Path, d: str, line: str) -> bool:
+def _is_fx_packaged_binary_overwrite(
+    root: Path, fuchsia_dir: Path, d: str, line: str
+) -> bool:
     m_dir = re.search(r"#\s*@bazel2gn:path_overwrite:([^\s#]+)", line)
     if not m_dir:
         return False
@@ -45,7 +53,7 @@ def _is_fx_packaged_binary_overwrite(root: Path, d: str, line: str) -> bool:
     if not m_lbl:
         return False
     bz_lbl = m_lbl.group(1).strip()
-    raw_clean = bz_lbl[1:] if bz_lbl.startswith("@") else bz_lbl
+    raw_clean = normalize_repo_prefix(bz_lbl)
     if raw_clean.startswith("//"):
         body = raw_clean[2:]
         if ":" in body:
@@ -53,12 +61,14 @@ def _is_fx_packaged_binary_overwrite(root: Path, d: str, line: str) -> bool:
         else:
             dep_pkg = body.strip("/")
             dep_name = os.path.basename(dep_pkg)
+        base_dir = fuchsia_dir
     elif raw_clean.startswith(":"):
         dep_pkg, dep_name = d, raw_clean[1:]
+        base_dir = root
     else:
         return False
     dep_pkg = dep_pkg.strip("/")
-    dep_bz = root / dep_pkg / "BUILD.bazel"
+    dep_bz = base_dir / dep_pkg / "BUILD.bazel"
     dep_bz_str = str(dep_bz)
     if dep_bz_str not in _FX_PACKAGED_BIN_CACHE:
         try:
@@ -284,7 +294,7 @@ class BazelMigrationBazel2gnOverwritesCheck(BazelCheck):
                 ann.directive == "path_overwrite"
                 and (
                     _is_fx_packaged_binary_overwrite(
-                        fc.root, pkg_dir, line_text
+                        fc.root, fc.fuchsia_dir, pkg_dir, line_text
                     )
                     or _is_known_unresolved_path_overwrite(line_text)
                 )

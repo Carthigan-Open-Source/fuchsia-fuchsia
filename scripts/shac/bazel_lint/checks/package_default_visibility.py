@@ -11,6 +11,7 @@ from framework import (
     CallInfo,
     FileContext,
     FileKind,
+    normalize_repo_prefix,
     register_check,
 )
 
@@ -32,26 +33,48 @@ _NARROW_VISIBILITY_WARNING_MSG = (
 )
 
 
-def _is_broad_visibility_label(label: str) -> bool:
+def _is_broad_visibility_label(label: str, *, subrepo_prefix: str = "") -> bool:
     """Returns True if `label` grants broad package visibility."""
-    if label == "//visibility:public":
+    normalized = normalize_repo_prefix(label)
+    if normalized == "//visibility:public":
         return True
-    if label in ALLOWED_VENDOR_TARGET_VISIBILITY_LABELS:
-        return False
-    if label.startswith("//") and label.endswith(":__subpackages__"):
-        pkg = label[2 : -len(":__subpackages__")]
+    if normalized.startswith("//") and normalized.endswith(":__subpackages__"):
+        pkg = normalized[2 : -len(":__subpackages__")]
+        # Disallow the subrepo root (e.g. `//vendor/acme:__subpackages__` when
+        # running inside `vendor/acme/`) and enclosing ancestor packages (e.g.
+        # `//vendor:__subpackages__`) as broad repo-wide visibility. Even though
+        # `ALLOWED_VENDOR_TARGET_VISIBILITY_LABELS` permits these labels in
+        # `fuchsia.git` despite being broad, they are disallowed in vendor repos
+        # because vendor repos and paths are not necessarily private from each
+        # other the way they are from `fuchsia.git`.
+        if subrepo_prefix and (
+            pkg == subrepo_prefix or subrepo_prefix.startswith(f"{pkg}/")
+        ):
+            return True
+        if normalized in ALLOWED_VENDOR_TARGET_VISIBILITY_LABELS:
+            return False
+        # TODO(https://fxbug.dev/590557050): Decide whether immediate top-level
+        # directories within a subrepo (such as
+        # `//vendor/acme/boards:__subpackages__`) should also be treated as
+        # errors to match `fuchsia.git` (where `//boards:__subpackages__` has
+        # `"/" not in pkg` and is an error, whereas inside a subrepo
+        # `"/" in pkg` is True so it is currently a warning).
         # Root package ("") or top-level directory (e.g. //src:__subpackages__).
         return "/" not in pkg
     return False
 
 
-def _has_broad_visibility(value_node: ast.expr) -> bool:
+def _has_broad_visibility(
+    value_node: ast.expr, *, subrepo_prefix: str = ""
+) -> bool:
     """Returns True if `value_node` contains any broad visibility label."""
     for node in ast.walk(value_node):
         if (
             isinstance(node, ast.Constant)
             and isinstance(node.value, str)
-            and _is_broad_visibility_label(node.value)
+            and _is_broad_visibility_label(
+                node.value, subrepo_prefix=subrepo_prefix
+            )
         ):
             return True
     return False
@@ -72,7 +95,7 @@ class PackageDefaultVisibilityCheck(BazelCheck):
         ):
             return
         kw = call.keywords["default_visibility"]
-        if _has_broad_visibility(kw.value):
+        if _has_broad_visibility(kw.value, subrepo_prefix=fc.subrepo_prefix):
             fc.report(
                 _BROAD_VISIBILITY_ERROR_MSG,
                 kw,

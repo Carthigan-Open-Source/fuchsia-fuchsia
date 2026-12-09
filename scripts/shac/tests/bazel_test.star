@@ -7,6 +7,8 @@
 load(
     "//scripts/shac/bazel.star",
     "_ALL_BAZEL_FILES",
+    "_BUILD_AND_BZL_FILES",
+    "_BUILD_FILES",
     "_bazel_default_applicable_licenses",
     "_bazel_no_glob",
     "_bazel_no_recursive_glob",
@@ -779,4 +781,199 @@ def test_bazel_lint_subrepo_skips_default_allowlist_and_workspace_exemptions():
             ("allowlisted/BUILD.bazel", "error", 1),
             ("build/config/BUILD.bazel", "error", 1),
         ],
+    )
+
+def test_bazel_lint_subrepo_vendor_paths():
+    # Under vendor/acme, workspace_path starts with `vendor/`, so
+    # bazel_vendor_paths's `vendor/**` policy exemption applies.
+    res = testing.run(
+        _subrepo_lint_check("bazel_vendor_paths", _ALL_BAZEL_FILES),
+        subdir = "vendor/acme",
+        vars = {"fuchsia_dir": "../.."},
+        files = {
+            "BUILD.bazel": 'filegroup(name = "root", visibility = ["//vendor/acme/foo:__pkg__"])\n',
+            "boards/BUILD.bazel": 'filegroup(name = "board", deps = ["//vendor/acme/bar:lib", "//vendor/other/baz:bin"])\n',
+        },
+    )
+    asserts.eq(res.findings, ())
+
+    # A non-vendor subrepo is NOT exempted by `vendor/**` and still flags
+    # private vendor subpaths with findings relative to the subrepo root.
+    res = testing.run(
+        _subrepo_lint_check("bazel_vendor_paths", _ALL_BAZEL_FILES),
+        subdir = "src/other_repo",
+        vars = {"fuchsia_dir": "../.."},
+        files = {
+            "foo/BUILD.bazel": 'filegroup(name = "bad", visibility = ["//vendor/acme/private:__pkg__"])\n',
+        },
+    )
+    asserts.eq(
+        [(f.filepath, f.level, f.line) for f in res.findings],
+        [("foo/BUILD.bazel", "error", 1)],
+    )
+
+def test_bazel_lint_subrepo_fx_test_unique_package():
+    # Subrepo prefix is included when comparing same-package labels so
+    # `:shared_package` matches `//vendor/acme/pkg:shared_package` (and in
+    # the subrepo root `BUILD.bazel`, `//vendor/acme:shared_package` matches
+    # `:shared_package` while `//:shared_package` does not).
+    res = testing.run(
+        _subrepo_lint_check("bazel_fx_test_unique_package", _BUILD_FILES),
+        subdir = "vendor/acme",
+        vars = {"fuchsia_dir": "../.."},
+        files = {
+            "pkg/BUILD.bazel": """
+fx_test(name = "first_test", package = ":shared_package")
+fx_test(name = "abs_test", package = "//vendor/acme/pkg:shared_package")
+fx_test(name = "canonical_test", package = "@@//vendor/acme/pkg:shared_package")
+""",
+            "shared_package/BUILD.bazel": """
+fx_test(name = "first_test", package = ":shared_package")
+fx_test(name = "shorthand_test", package = "//vendor/acme/shared_package")
+""",
+            "BUILD.bazel": """
+fx_test(name = "first_test", package = ":shared_package")
+fx_test(name = "subrepo_root_test", package = "//vendor/acme:shared_package")
+fx_test(name = "workspace_root_test", package = "//:shared_package")
+""",
+        },
+    )
+    asserts.eq(
+        [(f.filepath, f.level, f.line) for f in res.findings],
+        [
+            ("BUILD.bazel", "error", 3),
+            ("pkg/BUILD.bazel", "error", 3),
+            ("pkg/BUILD.bazel", "error", 4),
+            ("shared_package/BUILD.bazel", "error", 3),
+        ],
+    )
+
+def test_bazel_lint_subrepo_load_visibility():
+    # Workspace-root exemptions like `build/bazel/rules/` in
+    # `bazel_load_visibility` must not exempt subrepo-relative directories.
+    res = testing.run(
+        _subrepo_lint_check("bazel_load_visibility", ["*.bzl"]),
+        subdir = "vendor/acme",
+        vars = {"fuchsia_dir": "../.."},
+        files = {
+            "build/bazel/rules/defs.bzl": 'visibility(["//..."])\n',
+        },
+    )
+    asserts.eq(
+        [(f.filepath, f.level, f.line) for f in res.findings],
+        [("build/bazel/rules/defs.bzl", "warning", 1)],
+    )
+
+def test_bazel_lint_subrepo_root_package_labels():
+    # Workspace-root external repo exemptions like
+    # `build/bazel/update-rustc-third-party/BUILD.bazel` must not exempt
+    # subrepo-relative files, while workspace-root exports (`//:fuchsia_build_generated/`)
+    # remain allowed.
+    res = testing.run(
+        _subrepo_lint_check("bazel_disallowed_workspace_root_package_labels", _ALL_BAZEL_FILES),
+        subdir = "vendor/acme",
+        vars = {"fuchsia_dir": "../.."},
+        files = {
+            "build/bazel/update-rustc-third-party/BUILD.bazel": """
+filegroup(
+    name = "test",
+    srcs = [
+        "//:rust_toolchain/bin/rustc",
+        "//:fuchsia_build_generated/foo",
+    ],
+)
+""",
+        },
+    )
+    asserts.eq(
+        [(f.filepath, f.level, f.line) for f in res.findings],
+        [("build/bazel/update-rustc-third-party/BUILD.bazel", "error", 5)],
+    )
+
+def test_bazel_lint_subrepo_migration_bazel2gn_overwrites():
+    # `//...` dep labels resolve BUILD.bazel against --fuchsia-dir (not --root),
+    # while `:target` labels resolve against the same package under --root.
+    res = testing.run(
+        _subrepo_lint_check("bazel_migration_bazel2gn_overwrites", _BUILD_AND_BZL_FILES),
+        subdir = "vendor/acme",
+        vars = {"fuchsia_dir": "../.."},
+        files = {
+            "bar/BUILD.bazel": """
+fx_packaged_binary(
+    name = "my_bin_packaged",
+)
+fx_packaged_binary(
+    name = "local_bin_packaged",
+)
+cc_library(
+    name = "uses_local",
+    deps = [
+        ":local_bin_packaged",  # @bazel2gn:path_overwrite::local_bin
+    ],
+)
+""",
+            "foo/BUILD.bazel": """
+cc_library(
+    name = "uses_deps",
+    deps = [
+        "//vendor/acme/bar:my_bin_packaged",  # @bazel2gn:path_overwrite://vendor/acme/bar:my_bin
+        "//bar:my_bin_packaged",  # @bazel2gn:path_overwrite://bar:my_bin
+    ],
+)
+""",
+        },
+    )
+
+    # `//vendor/acme/bar:my_bin_packaged` and `:local_bin_packaged` resolve
+    # to fx_packaged_binary() and are exempt; `//bar:my_bin_packaged` does not
+    # exist at the Fuchsia workspace root and is flagged.
+    asserts.eq(
+        [(f.filepath, f.level, f.line) for f in res.findings],
+        [("foo/BUILD.bazel", "error", 6)],
+    )
+
+def test_bazel_lint_subrepo_package_default_visibility():
+    # Inside vendor/acme, `//vendor/acme:__subpackages__` and
+    # `//vendor:__subpackages__` are broad repo-wide visibility (error), while
+    # `//vendor/acme:__pkg__`, `//vendor/acme/boards:__subpackages__`, and
+    # narrower subtrees remain warnings.
+    res = testing.run(
+        _subrepo_lint_check("bazel_package_default_visibility", _BUILD_FILES),
+        subdir = "vendor/acme",
+        vars = {"fuchsia_dir": "../.."},
+        files = {
+            "broad_subrepo/BUILD.bazel": 'package(default_visibility = ["//vendor/acme:__subpackages__"])\n',
+            "broad_canonical/BUILD.bazel": 'package(default_visibility = ["@@//vendor/acme:__subpackages__"])\n',
+            "broad_ancestor/BUILD.bazel": 'package(default_visibility = ["//vendor:__subpackages__"])\n',
+            "narrow_pkg/BUILD.bazel": 'package(default_visibility = ["//vendor/acme:__pkg__"])\n',
+            "narrow_top_dir/BUILD.bazel": 'package(default_visibility = ["//vendor/acme/boards:__subpackages__"])\n',
+            "narrow_subtree/BUILD.bazel": 'package(default_visibility = ["//vendor/acme/products/foo:__subpackages__"])\n',
+        },
+    )
+    asserts.eq(
+        [(f.filepath, f.level, f.line) for f in res.findings],
+        [
+            ("broad_ancestor/BUILD.bazel", "error", 1),
+            ("broad_canonical/BUILD.bazel", "error", 1),
+            ("broad_subrepo/BUILD.bazel", "error", 1),
+            ("narrow_pkg/BUILD.bazel", "warning", 1),
+            ("narrow_subtree/BUILD.bazel", "warning", 1),
+            ("narrow_top_dir/BUILD.bazel", "warning", 1),
+        ],
+    )
+
+    # Inside vendor/google, `//vendor/google:__subpackages__` (which is in
+    # ALLOWED_VENDOR_TARGET_VISIBILITY_LABELS) is still treated as broad
+    # repo-wide visibility (error) rather than exempted.
+    res = testing.run(
+        _subrepo_lint_check("bazel_package_default_visibility", _BUILD_FILES),
+        subdir = "vendor/google",
+        vars = {"fuchsia_dir": "../.."},
+        files = {
+            "broad_subrepo/BUILD.bazel": 'package(default_visibility = ["//vendor/google:__subpackages__"])\n',
+        },
+    )
+    asserts.eq(
+        [(f.filepath, f.level, f.line) for f in res.findings],
+        [("broad_subrepo/BUILD.bazel", "error", 1)],
     )

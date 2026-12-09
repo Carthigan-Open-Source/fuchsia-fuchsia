@@ -107,7 +107,7 @@ class RootPackageLabelsCheck(BazelCheck):
         if not label.startswith("//:"):
             return
         stripped = label[3:].rstrip(":")
-        if "/" not in stripped or _is_label_permitted(label, fc.path):
+        if "/" not in stripped or _is_label_permitted(label, fc.workspace_path):
             return
 
         suggested_label, target_dir = _get_correct_label(label)
