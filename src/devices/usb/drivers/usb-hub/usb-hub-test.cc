@@ -119,6 +119,15 @@ class UsbHarness : public zxtest::Test {
   bool ResetPending(uint8_t port) { return device_->ResetPending(port); }
 
   void Interrupt() { device_->Interrupt(); }
+
+  // Triggers an interrupt and waits until the next interrupt request parks,
+  // returning the new observed park count.
+  uint32_t InterruptAndWaitUntilParked(uint32_t parked_before) {
+    fake_device()->WaitForInterruptParked(parked_before);
+    Interrupt();
+    return fake_device()->WaitForInterruptParked(parked_before + 1);
+  }
+
   usb_hub::UsbHubDevice* device() { return device_->device(); }
   FakeDevice* fake_device() { return &*device_; }
 
@@ -801,6 +810,7 @@ class Port4Tracker {
       : harness_(harness), on_added_(std::move(on_added)) {
     harness_->SetConnectCallback([this](uint32_t port, usb_speed_t speed) {
       if (port != 4) {
+        unexpected_port_calls_++;
         return ZX_ERR_INVALID_ARGS;
       }
       if (speed == kDisconnectedSpeed) {
@@ -836,10 +846,12 @@ class Port4Tracker {
 
   void WaitAdded() { sync_completion_wait(&added_, ZX_TIME_INFINITE); }
   void WaitRemoved() { sync_completion_wait(&removed_, ZX_TIME_INFINITE); }
+  uint32_t unexpected_port_calls() const { return unexpected_port_calls_.load(); }
 
  private:
   SmaysHarness* const harness_;
   const fit::closure on_added_;
+  std::atomic<uint32_t> unexpected_port_calls_ = 0;
   sync_completion_t added_;
   sync_completion_t removed_;
   // Declared last so ~Port4Tracker() runs while DispatchThread is alive, then
@@ -1073,6 +1085,133 @@ TEST_F(SmaysHarness, ShortInterruptDoesNotReplayStaleBitmap) {
   EXPECT_EQ(fake_device()->get_port_status_count(), before);
   EXPECT_OK(device()->Shutdown());
   port4.WaitRemoved();
+}
+
+// A failed port reset removes the port from pending_enumeration_list_, so
+// another port can enumerate and disconnecting the failed port later (live or
+// during teardown) does not erase it from the list a second time.
+TEST_F(SmaysHarness, DisconnectAfterFailedPortResetDoesNotDoubleErase) {
+  Port4Tracker port4(this);
+  uint32_t parked = fake_device()->WaitForInterruptParked();
+
+  fake_device()->SetNextPortResetStatus(ZX_ERR_IO);
+  ConnectDevice(0, USB_SPEED_HIGH);
+  parked = InterruptAndWaitUntilParked(parked);
+  EXPECT_EQ(fake_device()->port_reset_count(), 1u);
+  EXPECT_EQ(port4.unexpected_port_calls(), 0u);
+
+  // Port 4 can only enumerate if port 1 was removed from the pending list.
+  parked = port4.ConnectAndWaitUntilParked();
+
+  // Disconnecting port 1 must not double-erase from pending_enumeration_list_.
+  DisconnectDevice(0);
+  parked = InterruptAndWaitUntilParked(parked);
+  EXPECT_EQ(port4.unexpected_port_calls(), 0u);
+
+  DisconnectDevice(3);
+  Interrupt();
+  port4.WaitRemoved();
+  parked = fake_device()->WaitForInterruptParked(parked + 1);
+
+  // Fail a reset on port 2 with ZX_ERR_IO_NOT_PRESENT and leave it connected so
+  // UnbindDevice() exercises hub teardown on a failed-reset port.
+  fake_device()->SetNextPortResetStatus(ZX_ERR_IO_NOT_PRESENT);
+  ConnectDevice(1, USB_SPEED_HIGH);
+  InterruptAndWaitUntilParked(parked);
+  EXPECT_EQ(fake_device()->port_reset_count(), 3u);
+  UnbindDevice();
+  EXPECT_EQ(port4.unexpected_port_calls(), 0u);
+}
+
+// Exercises queued port 2 failing ResetPort() with `reset_status` while port 4
+// is already queued behind it. On transient failures, BeginEnumeration()
+// advances to port 4; on ZX_ERR_IO_NOT_PRESENT (hub disconnected), it skips
+// advancing and teardown cleans up the stranded queued port.
+void RunQueuedPortResetFailure(SmaysHarness* harness, zx_status_t reset_status,
+                               bool expect_port4_enumerates) {
+  sync_completion_t port1_added;
+  sync_completion_t port4_added;
+  sync_completion_t port4_removed;
+  std::atomic<bool> unexpected_port_call = false;
+  harness->SetConnectCallback([&](uint32_t port, usb_speed_t speed) {
+    switch (port) {
+      case 1:
+        if (speed != kDisconnectedSpeed) {
+          harness->fake_device()->SetNextPortResetStatus(reset_status);
+          sync_completion_signal(&port1_added);
+        }
+        return ZX_OK;
+      case 4:
+        if (speed == kDisconnectedSpeed) {
+          sync_completion_signal(&port4_removed);
+        } else {
+          sync_completion_signal(&port4_added);
+        }
+        return ZX_OK;
+      default:
+        unexpected_port_call = true;
+        return ZX_ERR_INVALID_ARGS;
+    }
+  });
+  fit::deferred_callback dispatcher = harness->StartDispatching();
+  auto unbind = fit::defer([&] { harness->UnbindDevice(); });
+
+  uint32_t parked = harness->fake_device()->WaitForInterruptParked();
+  harness->ConnectDevice(0, USB_SPEED_HIGH);
+  harness->ConnectDevice(1, USB_SPEED_HIGH);
+  harness->ConnectDevice(3, USB_SPEED_HIGH);
+  harness->Interrupt();
+  if (expect_port4_enumerates) {
+    sync_completion_wait(&port4_added, ZX_TIME_INFINITE);
+    EXPECT_TRUE(sync_completion_signaled(&port1_added));
+    EXPECT_EQ(harness->fake_device()->port_reset_count(), 3u);
+
+    parked = harness->fake_device()->WaitForInterruptParked(parked + 1);
+    harness->DisconnectDevice(1);
+    harness->InterruptAndWaitUntilParked(parked);
+
+    harness->DisconnectDevice(0);
+    harness->DisconnectDevice(3);
+    harness->Interrupt();
+    sync_completion_wait(&port4_removed, ZX_TIME_INFINITE);
+  } else {
+    sync_completion_wait(&port1_added, ZX_TIME_INFINITE);
+    harness->fake_device()->WaitForInterruptParked(parked + 1);
+    EXPECT_FALSE(sync_completion_signaled(&port4_added));
+    EXPECT_EQ(harness->fake_device()->port_reset_count(), 2u);
+  }
+  harness->UnbindDevice();
+  EXPECT_FALSE(unexpected_port_call.load());
+}
+
+TEST_F(SmaysHarness, FailedPortResetAdvancesQueuedEnumeration) {
+  RunQueuedPortResetFailure(this, ZX_ERR_IO, /*expect_port4_enumerates=*/true);
+}
+
+TEST_F(SmaysHarness, HubDisconnectedPortResetSkipsQueuedEnumeration) {
+  RunQueuedPortResetFailure(this, ZX_ERR_IO_NOT_PRESENT, /*expect_port4_enumerates=*/false);
+}
+
+// Disconnecting a port mid-reset while it is alone in pending_enumeration_list_
+// erases it via InContainer() so the list becomes empty and subsequently
+// connected ports can enumerate.
+TEST_F(SmaysHarness, MidResetDisconnectErasesQueuedPort) {
+  Port4Tracker port4(this);
+  const uint32_t parked = fake_device()->WaitForInterruptParked();
+
+  fake_device()->SetDisconnectOnNextPortReset(true);
+  ConnectDevice(0, USB_SPEED_HIGH);
+  InterruptAndWaitUntilParked(parked);
+  EXPECT_EQ(fake_device()->port_reset_count(), 1u);
+  EXPECT_EQ(port4.unexpected_port_calls(), 0u);
+
+  port4.ConnectAndWaitUntilParked();
+
+  DisconnectDevice(3);
+  Interrupt();
+  port4.WaitRemoved();
+  UnbindDevice();
+  EXPECT_EQ(port4.unexpected_port_calls(), 0u);
 }
 
 }  // namespace

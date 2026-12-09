@@ -474,6 +474,15 @@ class FakeDevice : public ddk::UsbBusProtocol<FakeDevice>, public ddk::UsbProtoc
             return ZX_OK;
           } break;
           case USB_FEATURE_PORT_RESET: {
+            port_reset_count_++;
+            if (zx_status_t status = next_port_reset_status_.exchange(ZX_OK); status != ZX_OK) {
+              return status;
+            }
+            if (disconnect_on_next_port_reset_.exchange(false)) {
+              DisconnectDeviceDispatch(static_cast<uint8_t>(index - 1));
+              InterruptDispatch();
+              return ZX_OK;
+            }
             if (port_status_[index - 1].CheckBit(PortStatusBit::kConnected)) {
               port_status_[index - 1].SetBit(PortStatusBit::kEnabled);
               port_status_[index - 1].ClearFeature(PortStatusBit::kReset);
@@ -911,6 +920,15 @@ class FakeDevice : public ddk::UsbBusProtocol<FakeDevice>, public ddk::UsbProtoc
   // Sets the status returned by GetPortStatus control transfers.
   void SetGetPortStatusStatus(zx_status_t status) { get_port_status_status_ = status; }
 
+  // Sets the status returned by the next USB_FEATURE_PORT_RESET transfer only.
+  void SetNextPortResetStatus(zx_status_t status) { next_port_reset_status_ = status; }
+
+  // Simulates a port disconnect inside the next USB_FEATURE_PORT_RESET
+  // transfer instead of enabling the port.
+  void SetDisconnectOnNextPortReset(bool disconnect) {
+    disconnect_on_next_port_reset_ = disconnect;
+  }
+
   // Sets the length that completed interrupt requests report.
   void SetInterruptActual(size_t actual) { interrupt_actual_ = actual; }
 
@@ -939,6 +957,7 @@ class FakeDevice : public ddk::UsbBusProtocol<FakeDevice>, public ddk::UsbProtoc
   uint32_t power_on_seq() const { return power_on_seq_.load(); }
   uint32_t cancel_all_count() const { return cancel_all_count_.load(); }
   uint32_t get_port_status_count() const { return get_port_status_count_.load(); }
+  uint32_t port_reset_count() const { return port_reset_count_.load(); }
   // Queued interrupt requests not yet handed to their completion callback.
   int32_t interrupt_requests_in_flight() const { return interrupt_requests_in_flight_.load(); }
   // Waits until at least `target_count` interrupt requests have been parked
@@ -977,9 +996,12 @@ class FakeDevice : public ddk::UsbBusProtocol<FakeDevice>, public ddk::UsbProtoc
   std::atomic<zx_status_t> enable_endpoint_status_ = ZX_OK;
   std::atomic<zx_status_t> cancel_all_status_ = ZX_OK;
   std::atomic<zx_status_t> get_port_status_status_ = ZX_OK;
+  std::atomic<zx_status_t> next_port_reset_status_ = ZX_OK;
+  std::atomic<bool> disconnect_on_next_port_reset_ = false;
   std::atomic<size_t> interrupt_actual_ = 1;
   std::atomic<int32_t> interrupt_requests_in_flight_ = 0;
   std::atomic<uint32_t> get_port_status_count_ = 0;
+  std::atomic<uint32_t> port_reset_count_ = 0;
   fbl::Mutex interrupt_park_lock_;
   fbl::ConditionVariable interrupt_park_cv_ __TA_GUARDED(interrupt_park_lock_);
   uint32_t interrupt_park_count_ __TA_GUARDED(interrupt_park_lock_) = 0;

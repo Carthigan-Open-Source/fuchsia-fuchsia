@@ -62,7 +62,6 @@ struct PortStatus : public fbl::DoublyLinkedListable<PortStatus*> {
   usb_port_status_t status{};
   bool connected = false;
   bool reset_pending = false;
-  bool enumeration_pending = false;
   bool link_active = false;
   usb_speed_t GetSpeed(usb_speed_t hub_speed) const;
   void Reset();

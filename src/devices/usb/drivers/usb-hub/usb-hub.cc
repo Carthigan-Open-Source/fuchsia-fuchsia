@@ -46,7 +46,6 @@ usb_speed_t PortStatus::GetSpeed(usb_speed_t hub_speed) const {
 void PortStatus::Reset() {
   connected = false;
   reset_pending = false;
-  enumeration_pending = false;
   link_active = true;
 }
 
@@ -381,10 +380,22 @@ void UsbHubDevice::EnumerateNext() {
 
 void UsbHubDevice::BeginEnumeration(PortNumber port) {
   zx_status_t status = ResetPort(port);
-  if (status != ZX_OK) {
-    // Port reset failed -- stop enumeration and enumerate the next device.
-    fbl::AutoLock l(&async_execution_context_);
-    pending_enumeration_list_.erase(port_status_[PortNumberToIndex(port).value()]);
+  if (status == ZX_OK) {
+    return;
+  }
+  if (!shutting_down_) {
+    if (status == ZX_ERR_IO_NOT_PRESENT) {
+      zxlogf(DEBUG, "Hub disconnected while resetting port %u: %s", port.value(),
+             zx_status_get_string(status));
+    } else {
+      zxlogf(ERROR, "Failed to reset port %u: %s", port.value(), zx_status_get_string(status));
+    }
+  }
+  // Port reset failed -- remove the port and advance unless shutting down or
+  // hub disconnected.
+  fbl::AutoLock l(&async_execution_context_);
+  pending_enumeration_list_.erase(port_status_[PortNumberToIndex(port).value()]);
+  if (!shutting_down_ && status != ZX_ERR_IO_NOT_PRESENT) {
     EnumerateNext();
   }
 }
@@ -400,7 +411,6 @@ void UsbHubDevice::HandleDeviceConnected(PortNumber port) {
   status.connected = true;
   bool was_empty = pending_enumeration_list_.is_empty();
   pending_enumeration_list_.push_back(&status);
-  status.enumeration_pending = true;
   if (was_empty) {
     EnumerateNext();
   }
@@ -408,8 +418,8 @@ void UsbHubDevice::HandleDeviceConnected(PortNumber port) {
 
 void UsbHubDevice::HandleDeviceDisconnected(PortNumber port) {
   auto& status = port_status_[PortNumberToIndex(port).value()];
-  if (status.enumeration_pending) {
-    pending_enumeration_list_.erase(port_status_[PortNumberToIndex(port).value()]);
+  if (status.InContainer()) {
+    pending_enumeration_list_.erase(status);
   }
   bool link_status = status.link_active;
   status.Reset();
@@ -457,7 +467,6 @@ void UsbHubDevice::HandleResetComplete(PortNumber port) {
     }
   }
 
-  port_status_[PortNumberToIndex(port).value()].enumeration_pending = false;
   port_status_[PortNumberToIndex(port).value()].link_active = (status == ZX_OK);
   pending_enumeration_list_.erase(port_status_[PortNumberToIndex(port).value()]);
   EnumerateNext();
