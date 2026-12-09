@@ -861,13 +861,13 @@
     },
     {
         "package": "infra/3pp/tools/go/linux-amd64",
-        "version": "version:3@1.27.4",
-        "instance_id": "ljaN6a6s9yrdmDInv-C9ShWRHd9P2bpNpPK7MRHJpgQC"
+        "version": "version:3@1.27.5",
+        "instance_id": "yKhcgvuflszC6zVZSLSmZ98jRfzRE_Q8LDiDHe0CquoC"
     },
     {
         "package": "infra/3pp/tools/go/linux-arm64",
-        "version": "version:3@1.27.4",
-        "instance_id": "XMs0gNq3NEOuttDFPMjkLvsy3Opaw8xRjWyxFuxsi2MC"
+        "version": "version:3@1.27.5",
+        "instance_id": "2LmngvmlY74H5KMOx3JjuG-CsWmTelVCjh_tMq1WFkIC"
     },
     {
         "package": "infra/python/wheels/pathspec-py3",
