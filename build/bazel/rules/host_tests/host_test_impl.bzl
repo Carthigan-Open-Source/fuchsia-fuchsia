@@ -10,10 +10,14 @@ Do not load `host_test` from this file directly; use the `host_test` macro in
 """
 
 load(
+    "@fuchsia_rules_common//packages:providers.bzl",
+    "TransitionedBinaryInfo",
+)
+load(
     "@rules_cc//cc/common:debug_package_info.bzl",
     "DebugPackageInfo",
 )
-load("@rules_rust//rust:rust_common.bzl", "CrateInfo")
+load("@rules_rust//rust:rust_common.bzl", "CrateInfo", "TestCrateInfo")
 load(
     "//build/bazel/rules:current_platform_info.bzl",
     "CURRENT_PLATFORM_INFO_ATTRS",
@@ -227,12 +231,21 @@ def _host_test_impl(ctx):
 
     current_platform = get_current_platform_info(ctx)
 
-    unstripped_file = ctx.file.unstripped_binary
-    if not unstripped_file:
-        if DebugPackageInfo in ctx.attr.binary:
-            unstripped_file = ctx.attr.binary[DebugPackageInfo].unstripped_file
-        elif CrateInfo in ctx.attr.binary:
-            unstripped_file = ctx.attr.binary[CrateInfo].output
+    unstripped_target = ctx.attr.unstripped_binary or ctx.attr.binary
+    if TransitionedBinaryInfo in unstripped_target:
+        inner_unstripped = unstripped_target[TransitionedBinaryInfo].binary
+    else:
+        inner_unstripped = unstripped_target
+
+    unstripped_file = None
+    if DebugPackageInfo in inner_unstripped:
+        unstripped_file = inner_unstripped[DebugPackageInfo].unstripped_file
+    elif CrateInfo in inner_unstripped:
+        unstripped_file = inner_unstripped[CrateInfo].output
+    elif TestCrateInfo in inner_unstripped:
+        unstripped_file = inner_unstripped[TestCrateInfo].crate.output
+    elif ctx.attr.unstripped_binary:
+        unstripped_file = inner_unstripped[DefaultInfo].files.to_list()[0]
 
     default_outputs = outputs + ([unstripped_file] if unstripped_file else [])
 

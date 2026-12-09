@@ -39,6 +39,7 @@ def fuchsia_cc_dso(
         build_flags = None,
         disable_build_flags = None,
         disable_instrumentation = False,
+        exclude_toolchain_tags = None,
         tags = None,
         target_compatible_with = None,
         testonly = None,
@@ -76,6 +77,10 @@ def fuchsia_cc_dso(
             TODO(https://fxbug.dev/592686226): Passing `True` currently fails
             because `fx_cc_shared_library()` does not yet support
             `disable_instrumentation`.
+        exclude_toolchain_tags: Optional list of toolchain variant tags to exclude from this DSO.
+            TODO(https://fxbug.dev/592686226): Passing non-empty values currently fails
+            because `fx_cc_shared_library()` does not yet support
+            `exclude_toolchain_tags`.
         tags: Standard Bazel tags.
         target_compatible_with: Platform constraints (defaults to Fuchsia if unset).
         testonly: Standard Bazel meaning.
@@ -102,6 +107,7 @@ def fuchsia_cc_dso(
         build_flags = build_flags,
         disable_build_flags = disable_build_flags,
         disable_instrumentation = disable_instrumentation,
+        exclude_toolchain_tags = exclude_toolchain_tags,
         tags = tags,
         target_compatible_with = target_compatible_with,
         testonly = testonly,

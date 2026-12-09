@@ -1024,8 +1024,52 @@ var bazelAttrToGNAssignmentOps = map[string]string{
 	"disable_build_flags": "-=", // Mapped to "configs" with the same labels.
 }
 
-// disableInstrumentationAttr is the name of the `fx_cc_binary()` attribute that
-// prevents building the target with instrumented (e.g. sanitizer) variants.
+// excludeToolchainTagsAttr is the name of the attribute that prevents building
+// the target with specific toolchain tags (e.g. variants such as "asan", "heapdump").
+const excludeToolchainTagsAttr = "exclude_toolchain_tags"
+
+// excludeToolchainTagsAttrGNTemplates are the GN templates that accept
+// `exclude_toolchain_tags` in GN.
+var excludeToolchainTagsAttrGNTemplates = map[string]bool{
+	"executable":          true,
+	"loadable_module":     true,
+	"shared_library":      true,
+	"cc_test_executable":  true,
+	"fuchsia_cc_dso":      true,
+	"fuchsia_rust_driver": true,
+	"fuchsia_rust_dso":    true,
+	"icu_executable":      true,
+	"icu_rustc_binary":    true,
+	"rustc_binary":        true,
+	"rustc_cdylib":        true,
+	"rustc_dylib":         true,
+	"rustc_library":       true,
+	"rustc_test":          true,
+}
+
+// excludeToolchainTagsSupportedBazelRules are the Bazel rules that support
+// `exclude_toolchain_tags` and `disable_instrumentation`.
+var excludeToolchainTagsSupportedBazelRules = map[string]bool{
+	"cc_binary_host_tool":  true,
+	"fx_cc_binary":         true,
+	"fx_cc_shared_library": true,
+	"fx_cc_test_binary":    true,
+	"fuchsia_cc_dso":       true,
+	"fuchsia_rust_dso":     true,
+	"icu_executable":       true,
+	"icu_rustc_binary":     true,
+	"rust_driver":          true,
+	"rustc_binary":         true,
+	"rustc_cdylib":         true,
+	"rustc_dylib":          true,
+	"rustc_library":        true,
+	"rustc_test":           true,
+	"host_rustc_test":      true,
+}
+
+// disableInstrumentationAttr is the name of the attribute on rules in
+// `excludeToolchainTagsSupportedBazelRules` that prevents building the target
+// with instrumented (e.g. sanitizer, coverage) variants.
 const disableInstrumentationAttr = "disable_instrumentation"
 
 // disableInstrumentationGN is the GN statement equivalent to

@@ -7,11 +7,14 @@
 load(
     "@fuchsia_rules_common//debug_symbols:providers.bzl",
     "FuchsiaDebugSymbolInfo",
-    "FuchsiaUnstrippedBinariesInfo",
 )
 load(
     "@fuchsia_rules_common//packages:providers.bzl",
     "FuchsiaPackageResourcesInfo",
+)
+load(
+    "//build/bazel/rules/packages:providers.bzl",
+    "PackagedBinaryInfo",
 )
 load(":providers.bzl", "DriverBinaryInfo")
 
@@ -19,13 +22,12 @@ visibility("private")
 
 def _driver_binary_impl(ctx):
     packaged = ctx.attr.binary
-    unstripped_binaries = packaged[FuchsiaUnstrippedBinariesInfo].binaries
 
     # Verify that the driver's shared library dependencies are on
     # //build/drivers:driver_shared_library_allowlist, matching `_fuchsia_driver`
     # in //build/drivers/fuchsia_driver.gni.
     libs_used_file = ctx.actions.declare_file(ctx.label.name + ".driver_shlibs_used")
-    shlib_dests = [b.dest for b in unstripped_binaries[1:]]
+    shlib_dests = packaged[PackagedBinaryInfo].linked_shared_lib_dests
     ctx.actions.write(
         output = libs_used_file,
         content = "\n".join(shlib_dests) + ("\n" if shlib_dests else ""),
@@ -68,7 +70,7 @@ driver_binary = rule(
         "binary": attr.label(
             doc = "The `fx_packaged_binary()` target of the driver shared library.",
             mandatory = True,
-            providers = [FuchsiaDebugSymbolInfo, FuchsiaUnstrippedBinariesInfo],
+            providers = [FuchsiaDebugSymbolInfo, PackagedBinaryInfo],
         ),
         "binary_name": attr.string(
             doc = "File name of the driver shared library in `driver/`.",

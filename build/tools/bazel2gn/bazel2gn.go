@@ -487,6 +487,9 @@ func callExprToGNWithConfig(expr *syntax.CallExpr, stmtComments *syntax.Comments
 	var hasWithUnitTests bool
 	var isLinkShared bool
 	var hasOutputNameAttr bool
+	var hasExcludeToolchainTagsAttr bool
+	var hasDisableInstrumentationAttr bool
+	var hasExcludeToolchainTagsTag bool
 	for _, arg := range expr.Args {
 		binaryExpr, ok := arg.(*syntax.BinaryExpr)
 		if !ok || binaryExpr.Op != syntax.EQ {
@@ -512,6 +515,25 @@ func callExprToGNWithConfig(expr *syntax.CallExpr, stmtComments *syntax.Comments
 		if ident.Name == "with_unit_tests" || ident.Name == "with_host_unit_tests" {
 			if rhsIdent, ok := unwrapParenExpr(binaryExpr.Y).(*syntax.Ident); !ok || rhsIdent.Name != "False" {
 				hasWithUnitTests = true
+			}
+		}
+		if ident.Name == excludeToolchainTagsAttr {
+			hasExcludeToolchainTagsAttr = true
+		}
+		if ident.Name == disableInstrumentationAttr {
+			if rhsIdent, ok := unwrapParenExpr(binaryExpr.Y).(*syntax.Ident); ok && rhsIdent.Name == "True" {
+				hasDisableInstrumentationAttr = true
+			}
+		}
+		if ident.Name == "tags" {
+			if listExpr, ok := unwrapParenExpr(binaryExpr.Y).(*syntax.ListExpr); ok {
+				for _, elm := range listExpr.List {
+					if lit, ok := elm.(*syntax.Literal); ok {
+						if val, ok := lit.Value.(string); ok && strings.HasPrefix(val, excludeToolchainTagsTagPrefix) {
+							hasExcludeToolchainTagsTag = true
+						}
+					}
+				}
 			}
 		}
 		// Validate `testonly` on `fx_cc_test_binary` before `attrsToOmit` drops
@@ -592,6 +614,29 @@ func callExprToGNWithConfig(expr *syntax.CallExpr, stmtComments *syntax.Comments
 	}
 	if name == "" {
 		return nil, errors.New("missing `name` attribute in Bazel target")
+	}
+
+	hasRawExcludeToolchainTagsAttr := false
+	for _, r := range rawAttrs {
+		if strings.HasPrefix(strings.TrimSpace(r), "exclude_toolchain_tags") {
+			hasRawExcludeToolchainTagsAttr = true
+		}
+	}
+	countExclude := 0
+	if hasExcludeToolchainTagsAttr {
+		countExclude++
+	}
+	if hasDisableInstrumentationAttr {
+		countExclude++
+	}
+	if hasExcludeToolchainTagsTag {
+		countExclude++
+	}
+	if hasRawExcludeToolchainTagsAttr {
+		countExclude++
+	}
+	if countExclude > 1 {
+		return nil, fmt.Errorf("%s specifies multiple contradictory ways to set exclude_toolchain_tags; use exclude_toolchain_tags = [...]", bazelRule)
 	}
 	if cond, ok := implicitConditionsByRules[bazelRule]; ok && !slices.Contains(wrappingConditions, cond) {
 		wrappingConditions = append(wrappingConditions, cond)
@@ -846,13 +891,57 @@ func hasClearAnnotation(expr syntax.Expr) bool {
 	return false
 }
 
+// excludeToolchainTagsAttrToGN converts a Bazel `exclude_toolchain_tags = [...]` attribute to GN.
+func excludeToolchainTagsAttrToGN(expr syntax.Expr, bazelRule string, hasWithUnitTests bool) ([]string, error) {
+	gnTemplateName := bazelRuleToGNTemplate[bazelRule]
+	if !excludeToolchainTagsSupportedBazelRules[bazelRule] || !excludeToolchainTagsAttrGNTemplates[gnTemplateName] {
+		return nil, fmt.Errorf("exclude_toolchain_tags is not supported on %s", bazelRule)
+	}
+	if bazelRule == "rustc_library" && !hasWithUnitTests {
+		return nil, fmt.Errorf("exclude_toolchain_tags is only supported on %s when with_unit_tests is set", bazelRule)
+	}
+	listExpr, ok := unwrapParenExpr(expr).(*syntax.ListExpr)
+	if !ok {
+		return nil, fmt.Errorf("exclude_toolchain_tags must be a list of strings, got %T", expr)
+	}
+	if len(listExpr.List) == 0 {
+		return nil, fmt.Errorf("exclude_toolchain_tags cannot be empty")
+	}
+	for _, elm := range listExpr.List {
+		lit, ok := elm.(*syntax.Literal)
+		if !ok {
+			return nil, fmt.Errorf("exclude_toolchain_tags list item must be a string literal, got %T", elm)
+		}
+		val, ok := lit.Value.(string)
+		if !ok {
+			return nil, fmt.Errorf("exclude_toolchain_tags list item must be a string literal, got %T", lit.Value)
+		}
+		if val == "" {
+			return nil, fmt.Errorf("exclude_toolchain_tags list item cannot be empty string")
+		}
+	}
+	lines, err := listExprToGN(listExpr, nil)
+	if err != nil {
+		return nil, fmt.Errorf("converting exclude_toolchain_tags list to GN: %v", err)
+	}
+	lines[0] = "exclude_toolchain_tags = " + lines[0]
+	return lines, nil
+}
+
 // disableInstrumentationToGN converts the value of a Bazel
 // `disable_instrumentation` attribute to GN.
 //
 // `disable_instrumentation = True` becomes
 // `exclude_toolchain_tags = [ "instrumented" ]`, and `False` produces nothing.
 // Only literal booleans are supported.
-func disableInstrumentationToGN(expr syntax.Expr) ([]string, error) {
+func disableInstrumentationToGN(expr syntax.Expr, bazelRule string, hasWithUnitTests bool) ([]string, error) {
+	gnTemplateName := bazelRuleToGNTemplate[bazelRule]
+	if !excludeToolchainTagsSupportedBazelRules[bazelRule] || !excludeToolchainTagsAttrGNTemplates[gnTemplateName] {
+		return nil, fmt.Errorf("disable_instrumentation is not supported on %s", bazelRule)
+	}
+	if bazelRule == "rustc_library" && !hasWithUnitTests {
+		return nil, fmt.Errorf("disable_instrumentation is only supported on %s when with_unit_tests is set", bazelRule)
+	}
 	ident, ok := unwrapParenExpr(expr).(*syntax.Ident)
 	if !ok {
 		return nil, fmt.Errorf("%s must be set to True or False, got %T", disableInstrumentationAttr, expr)
@@ -1109,10 +1198,15 @@ func attrAssignmentToGNWithConfig(expr *syntax.BinaryExpr, bazelRule string, com
 		return []string{fmt.Sprintf("%s %s %s", attrName, op, raw)}, nil
 	}
 
+	// `exclude_toolchain_tags = [...]` attribute conversion.
+	if lhs.Name == excludeToolchainTagsAttr {
+		return excludeToolchainTagsAttrToGN(expr.Y, bazelRule, hasWithUnitTests)
+	}
+
 	// `disable_instrumentation = True` has no direct GN equivalent attribute, it
 	// becomes an `exclude_toolchain_tags` assignment.
 	if lhs.Name == disableInstrumentationAttr {
-		return disableInstrumentationToGN(expr.Y)
+		return disableInstrumentationToGN(expr.Y, bazelRule, hasWithUnitTests)
 	}
 
 	// Intercept genrule cmd assignment and convert it directly.

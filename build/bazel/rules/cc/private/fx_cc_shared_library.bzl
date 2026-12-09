@@ -6,13 +6,10 @@
 
 load(
     "@fuchsia_rules_common//:transition_utils.bzl",
+    "EXCLUDE_TOOLCHAIN_TAGS_ATTRS",
     "TRANSITIVE_FEATURES_ATTRS",
 )
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
-load(
-    "//build/bazel/rules/cc:instrumentation.bzl",
-    "CC_INSTRUMENTATION_ATTRS",
-)
 load(
     "//build/bazel/rules/cc:shared_library.bzl",
     "shared_library_gn_outputs",
@@ -41,6 +38,7 @@ def _fx_cc_shared_library_common_impl(
         deprecation,
         disable_build_flags,
         disable_instrumentation,
+        exclude_toolchain_tags,
         features,
         transitive_features,
         tags,
@@ -49,11 +47,11 @@ def _fx_cc_shared_library_common_impl(
         toolchains,
         **kwargs):
     """Shared implementation for `fx_cc_shared_library()` and `fx_cc_shared_library_no_import()`."""
-    if disable_instrumentation:
+    if disable_instrumentation or exclude_toolchain_tags:
         # TODO(https://fxbug.dev/592686226): Support `disable_instrumentation = True`
-        # once it is also propagated to `{name}.cc_library` (or `fx_cc_library()`
-        # supports it).
-        fail("`disable_instrumentation = True` is not yet supported on `fx_cc_shared_library()` or `fx_cc_shared_library_no_import()`.")
+        # and `exclude_toolchain_tags` once they are also propagated to
+        # `{name}.cc_library` (or `fx_cc_library()` supports them).
+        fail("`disable_instrumentation` and `exclude_toolchain_tags` are not yet supported on `fx_cc_shared_library()` or `fx_cc_shared_library_no_import()`.")
 
     if import_built_shared_library and transitive_features:
         # TODO(https://fxbug.dev/592685302): Support `transitive_features` on
@@ -134,6 +132,7 @@ def _fx_cc_shared_library_common_impl(
         deprecation = cc_shared_library_deprecation,
         disable_build_flags = disable_build_flags,
         disable_instrumentation = disable_instrumentation,
+        exclude_toolchain_tags = exclude_toolchain_tags,
         features = features,
         transitive_features = cc_shared_library_transitive_features,
         tags = cc_shared_library_tags,
@@ -207,7 +206,7 @@ _FX_CC_SHARED_LIBRARY_COMMON_ATTRS = {
     "linkstatic": None,
     # `BUILD_FLAGS_CC_MACRO_ATTRS` attributes are already inherited from
     # `fx_cc_library()`.
-} | CC_INSTRUMENTATION_ATTRS | TRANSITIVE_FEATURES_ATTRS
+} | EXCLUDE_TOOLCHAIN_TAGS_ATTRS | TRANSITIVE_FEATURES_ATTRS
 
 def _fx_cc_shared_library_no_import_impl(name, visibility, **kwargs):
     """Implementation for the fx_cc_shared_library_no_import() macro."""

@@ -234,6 +234,7 @@ template("fuchsia_rust_driver") {
                            "*",
                            [
                              "applicable_licenses",
+                             "exclude_toolchain_tags",
                              "test",
                              "visibility",
                            ])

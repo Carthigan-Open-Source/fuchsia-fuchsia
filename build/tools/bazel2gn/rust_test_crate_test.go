@@ -610,6 +610,71 @@ rustc_test("my_icu_svc_bin_test") {
 	}
 }
 
+func TestRustTestCrateWrapperSubtargets(t *testing.T) {
+	bazel := `rustc_proc_macro(
+	name = "my_macro",
+	srcs = ["src/lib.rs"],
+	edition = "2024",
+)
+
+host_rustc_test(
+	name = "my_macro_test",
+	crate = ":my_macro.actual",
+	deps = ["//third_party/rust_crates:assert_matches"],
+)
+
+rustc_dylib(
+	name = "my_dylib",
+	srcs = ["src/dylib.rs"],
+	edition = "2024",
+)
+
+rustc_test(
+	name = "my_dylib_test",
+	crate = ":my_dylib.dylib",
+)`
+	wantGN := `rustc_macro("my_macro") {
+	sources = [
+		"src/lib.rs",
+	]
+	edition = "2024"
+}
+if (is_host) {
+	rustc_test("my_macro_test") {
+		sources = [
+			"src/lib.rs",
+		]
+		edition = "2024"
+		deps = [
+			"//third_party/rust_crates:assert_matches",
+		]
+		configs += [
+			"//build/config/rust:proc_macro_test",
+		]
+	}
+}
+rustc_dylib("my_dylib") {
+	sources = [
+		"src/dylib.rs",
+	]
+	edition = "2024"
+}
+rustc_test("my_dylib_test") {
+	sources = [
+		"src/dylib.rs",
+	]
+	edition = "2024"
+}`
+	f := toSyntaxFile(t, bazel)
+	lines, err := bazel2gn.FileToGN(f)
+	if err != nil {
+		t.Fatalf("FileToGN() failed: %s", err)
+	}
+	if diff := cmp.Diff(strings.Join(lines, "\n"), wantGN); diff != "" {
+		t.Errorf("FileToGN() diff (-got +want):\n%s", diff)
+	}
+}
+
 func TestRustTestCrateErrors(t *testing.T) {
 	for _, tc := range []struct {
 		name  string

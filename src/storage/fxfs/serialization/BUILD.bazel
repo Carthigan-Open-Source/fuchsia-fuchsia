@@ -91,5 +91,5 @@ rustc_proc_macro(
 
 host_rustc_test(
     name = "fxfs_serialization_macros_test",
-    crate = ":fxfs_serialization_macros",
+    crate = ":fxfs_serialization_macros.actual",
 )

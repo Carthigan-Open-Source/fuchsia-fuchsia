@@ -148,6 +148,12 @@ func inlineRustTestCrates(f *syntax.File) error {
 		if fn, ok := call.Fn.(*syntax.Ident); ok && fn.Name == "icu_rustc_binary" {
 			targets[name+".bin"] = call
 		}
+		if fn, ok := call.Fn.(*syntax.Ident); ok && fn.Name == "rustc_proc_macro" {
+			targets[name+".actual"] = call
+		}
+		if fn, ok := call.Fn.(*syntax.Ident); ok && fn.Name == "rustc_dylib" {
+			targets[name+".dylib"] = call
+		}
 		targets[name] = call
 	}
 

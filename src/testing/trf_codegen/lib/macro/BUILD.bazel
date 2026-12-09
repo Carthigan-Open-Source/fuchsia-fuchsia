@@ -26,5 +26,5 @@ rustc_proc_macro(
 
 host_rustc_test(
     name = "trf_codegen_macro_test",
-    crate = ":trf_codegen_macro",
+    crate = ":trf_codegen_macro.actual",
 )

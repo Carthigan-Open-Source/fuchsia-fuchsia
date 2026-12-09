@@ -32,6 +32,12 @@ properties, and standard library link dependencies, and are enforced by the
   Fuchsia's wrapper macro for static libraries (`staticlib`).
 * [`rustc_test.bzl`](./rustc_test.bzl): Defines `rustc_test()`, Fuchsia's
   wrapper macro for `@rules_rust`'s `rust_test()`.
+* [`transition.bzl`](./transition.bzl): Defines Starlark transition wrappers for
+  Rust targets (`rust_binary_apply_transitive_features`,
+  `rust_test_apply_transitive_features`,
+  `rust_shared_library_apply_transitive_features`,
+  `rust_cdylib_apply_transitive_features`, and
+  `wrap_rust_target_with_transition`).
 
 ### Additional Macros and Helpers
 
@@ -53,18 +59,24 @@ properties, and standard library link dependencies, and are enforced by the
   `rustc_embed_files()`, a macro for embedding files as byte array constants in
   a Rust library.
 
-## Build Flags and Dylib Link Boundaries
+## Build Flags, Transitions, and Dylib Link Boundaries
 
-Rust rules support unified build flags and dylib link boundaries:
+Rust rules support unified build flags and variant transitions:
 
 - `build_flags` and `disable_build_flags`: Applied to compiler and linker invocations
   using `@fuchsia_rules_common//build_flags:rust.bzl`.
   See [//build/bazel_sdk/fuchsia_rules_common/build_flags/README.md](/build/bazel_sdk/fuchsia_rules_common/build_flags/README.md) for fast-path vs. slow-path mechanics, lint precedence, and RBE path-mapping details.
+- `transitive_features`: A list of feature strings to force-enable across the dependency
+  subtree using the transition rules in `transition.bzl`.
+- `exclude_toolchain_tags`: A list of variant tag strings to disable across the dependency
+  subtree (e.g. `exclude_toolchain_tags = ["coverage", "profile"]`).
+- `disable_instrumentation`: Boolean shorthand equivalent to excluding all instrumentation
+  tags.
 - `_rustc_dylib_link_boundary`: Implemented in `rustc_dylib.bzl`, strips
-  transitive static native libraries from `CcInfo` and `DepInfo` at Rust dylib
-  link boundaries (forwarding only shared libraries and dropping
-  `user_link_flags` and `additional_inputs`) so
-  downstream binaries do not re-link archives already bundled into the dylib.
+  transitive static native libraries, `user_link_flags`, and `additional_inputs`
+  from `CcInfo` and `DepInfo` at Rust dylib link boundaries (forwarding only
+  shared libraries) so downstream binaries do not re-link archives or flags
+  already applied when linking the dylib.
 
 ## Adding a New Wrapper Macro or Rule
 

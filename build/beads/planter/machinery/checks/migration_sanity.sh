@@ -10449,6 +10449,7 @@ def bazel2gn_features():
         return _bazel2gn_features
     text = BAZEL2GN_GO_SOURCES
     _bazel2gn_features = {
+        "exclude_toolchain_tags_attr": "excludeToolchainTagsAttr" in text,
         "exclude_toolchain_tags_tag": "exclude_toolchain_tags=" in text,
         "qualified_assert_no_deps_tag": bool(re.search(r"assert_no_deps_[A-Za-z0-9_]*toolchain", text)),
         "large_worker": "concurrent_jobs" in text,
@@ -10526,6 +10527,12 @@ def bazel2gn_sources(bazel_text, pkg_dir):
             for sub in ast.walk(tags_node):
                 if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
                     tags.append(sub.value)
+        excl_tags = []
+        excl_node = kws.get("exclude_toolchain_tags")
+        if excl_node is not None:
+            for sub in ast.walk(excl_node):
+                if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+                    excl_tags.append(sub.value)
         disable_instr = kws.get("disable_instrumentation")
         exec_props_seg = (
             ast.get_source_segment(bazel_text, kws["exec_properties"]) or ""
@@ -10546,6 +10553,7 @@ def bazel2gn_sources(bazel_text, pkg_dir):
         per_target[name_node.value] = {
             "ann": ann,
             "tags": tags,
+            "exclude_toolchain_tags": excl_tags,
             "disable_instrumentation": isinstance(disable_instr, ast.Constant)
             and disable_instr.value is True,
             "disable_build_flags": "disable_build_flags" in kws,
@@ -10563,6 +10571,8 @@ def gn_construct_sanctioned(key, src, ann, pkg_dir):
     if kind == "exclude_toolchain_tags":
         v = key[1]
         if any("exclude_toolchain_tags" in a and f'"{v}"' in a for a in ann):
+            return True
+        if feats["exclude_toolchain_tags_attr"] and bool(src) and v in src.get("exclude_toolchain_tags", []):
             return True
         if feats["exclude_toolchain_tags_tag"] and any(
             t.startswith("exclude_toolchain_tags=") and v in t.split("=", 1)[1].split(",")
@@ -10619,7 +10629,10 @@ def gn_unsupported_form_note(key, src):
     feats = bazel2gn_features()
     kind = key[0]
     form = ""
-    if kind == "exclude_toolchain_tags" and not feats["exclude_toolchain_tags_tag"]:
+    if kind == "exclude_toolchain_tags" and not feats["exclude_toolchain_tags_attr"]:
+        if src.get("exclude_toolchain_tags"):
+            form = "the `exclude_toolchain_tags = [...]` attribute"
+    if kind == "exclude_toolchain_tags" and not form and not feats["exclude_toolchain_tags_tag"]:
         if any(t.startswith("exclude_toolchain_tags=") for t in src["tags"]):
             form = "the `exclude_toolchain_tags=<tag>` tag"
     elif kind in ("concurrent_jobs", "forward_variables_from") and not feats["large_worker"]:
@@ -10645,8 +10658,9 @@ def gn_construct_recipe(key):
     kind = key[0]
     if kind == "exclude_toolchain_tags":
         return (
-            f'`tags = ["exclude_toolchain_tags={key[1]}"]` on supported Rust rules '
-            "(on `rustc_library` only when Starlark `with_unit_tests = True`)"
+            f'`exclude_toolchain_tags = [ "{key[1]}" ]` on supported targets (or '
+            f'`tags = ["exclude_toolchain_tags={key[1]}"]` on supported Rust rules; '
+            "on `rustc_library` only when Starlark `with_unit_tests = True`)"
             + (
                 " or `disable_instrumentation = True` on `fx_cc_binary`/"
                 "`fx_cc_shared_library`/`fuchsia_cc_dso`"

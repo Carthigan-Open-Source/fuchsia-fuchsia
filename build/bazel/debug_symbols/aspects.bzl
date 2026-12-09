@@ -111,7 +111,7 @@ def _collect_debug_symbols_manifest_aspect_impl(target, aspect_ctx):
     current_platform = get_current_platform_info(aspect_ctx)
 
     # On Fuchsia, calling the SDK fuchsia_cc_binary() macro or fx_packaged_binary()
-    # will instantiate a wrapper target (_fuchsia_cc() or _fx_packaged_binary())
+    # will instantiate a wrapper target (_fuchsia_cc() or fx_packaged_binary())
     # that depends on a native cc_binary() or rust_binary() one.
     # The wrapper exposes a FuchsiaUnstrippedBinaryInfo or FuchsiaUnstrippedBinariesInfo
     # provider, which contains 'dest' paths. The aspect will always visit the

@@ -5371,3 +5371,464 @@ icu_renamed_binary(
 		t.Errorf("FileToGN() error = %v, want icu_rustc_binary rejection. Bazel source:\n%s", err, bazel)
 	}
 }
+
+func TestExcludeToolchainTagsAttr(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		bazel   string
+		wantGN  string
+		wantErr string
+	}{
+		{
+			name: "icu_rustc_binary with exclude_toolchain_tags",
+			bazel: `icu_rustc_binary(
+	name = "bin",
+	srcs = ["src/main.rs"],
+	edition = "2024",
+	exclude_toolchain_tags = ["instrumented"],
+)`,
+			wantGN: `icu_rustc_binary("bin") {
+	sources = [
+		"src/main.rs",
+	]
+	edition = "2024"
+	exclude_toolchain_tags = [
+		"instrumented",
+	]
+}`,
+		},
+		{
+			name: "rustc_binary with exclude_toolchain_tags",
+			bazel: `rustc_binary(
+	name = "bin",
+	srcs = ["main.rs"],
+	edition = "2024",
+	exclude_toolchain_tags = ["asan", "heapdump"],
+)`,
+			wantGN: `rustc_binary("bin") {
+	sources = [
+		"main.rs",
+	]
+	edition = "2024"
+	exclude_toolchain_tags = [
+		"asan",
+		"heapdump",
+	]
+}`,
+		},
+		{
+			name: "rustc_test with exclude_toolchain_tags",
+			bazel: `rustc_test(
+	name = "my_pkg_bin_test",
+	srcs = ["main.rs"],
+	edition = "2024",
+	exclude_toolchain_tags = ["asan", "hwasan"],
+)`,
+			wantGN: `rustc_test("my_pkg_bin_test") {
+	sources = [
+		"main.rs",
+	]
+	edition = "2024"
+	exclude_toolchain_tags = [
+		"asan",
+		"hwasan",
+	]
+}`,
+		},
+		{
+			name: "host_rustc_test with exclude_toolchain_tags",
+			bazel: `host_rustc_test(
+	name = "host_test",
+	srcs = ["main.rs"],
+	edition = "2024",
+	exclude_toolchain_tags = ["asan"],
+)`,
+			wantGN: `if (is_host) {
+	rustc_test("host_test") {
+		sources = [
+			"main.rs",
+		]
+		edition = "2024"
+		exclude_toolchain_tags = [
+			"asan",
+		]
+	}
+}`,
+		},
+		{
+			name: "rustc_cdylib with exclude_toolchain_tags",
+			bazel: `rustc_cdylib(
+	name = "my_cdylib",
+	srcs = ["lib.rs"],
+	edition = "2024",
+	exclude_toolchain_tags = ["heapdump"],
+)`,
+			wantGN: `rustc_cdylib("my_cdylib") {
+	sources = [
+		"lib.rs",
+	]
+	edition = "2024"
+	exclude_toolchain_tags = [
+		"heapdump",
+	]
+}`,
+		},
+		{
+			name: "rust_driver with exclude_toolchain_tags",
+			bazel: `rust_driver(
+	name = "my_driver",
+	srcs = ["lib.rs"],
+	edition = "2024",
+	exclude_toolchain_tags = ["heapdump"],
+)`,
+			wantGN: `fuchsia_rust_driver("my_driver") {
+	sources = [
+		"lib.rs",
+	]
+	edition = "2024"
+	exclude_toolchain_tags = [
+		"heapdump",
+	]
+}`,
+		},
+		{
+			name: "rustc_dylib with exclude_toolchain_tags",
+			bazel: `rustc_dylib(
+	name = "my_dylib",
+	srcs = ["lib.rs"],
+	edition = "2024",
+	exclude_toolchain_tags = ["instrumented"],
+)`,
+			wantGN: `rustc_dylib("my_dylib") {
+	sources = [
+		"lib.rs",
+	]
+	edition = "2024"
+	exclude_toolchain_tags = [
+		"instrumented",
+	]
+}`,
+		},
+		{
+			name: "fuchsia_rust_dso with exclude_toolchain_tags",
+			bazel: `fuchsia_rust_dso(
+	name = "my_rust_dso",
+	srcs = ["lib.rs"],
+	edition = "2024",
+	exclude_toolchain_tags = ["instrumented"],
+)`,
+			wantGN: `fuchsia_rust_dso("my_rust_dso") {
+	sources = [
+		"lib.rs",
+	]
+	edition = "2024"
+	exclude_toolchain_tags = [
+		"instrumented",
+	]
+}`,
+		},
+		{
+			name: "rustc_library with with_unit_tests and exclude_toolchain_tags",
+			bazel: `rustc_library(
+	name = "my_lib",
+	srcs = ["lib.rs"],
+	edition = "2024",
+	with_unit_tests = True,
+	exclude_toolchain_tags = ["asan"],
+)`,
+			wantGN: `rustc_library("my_lib") {
+	sources = [
+		"lib.rs",
+	]
+	edition = "2024"
+	with_unit_tests = true
+	exclude_toolchain_tags = [
+		"asan",
+	]
+}`,
+		},
+		{
+			name: "rustc_library with with_host_unit_tests and disable_instrumentation",
+			bazel: `rustc_library(
+	name = "my_host_lib",
+	srcs = ["lib.rs"],
+	edition = "2024",
+	with_host_unit_tests = True,
+	disable_instrumentation = True,
+)`,
+			wantGN: `rustc_library("my_host_lib") {
+	sources = [
+		"lib.rs",
+	]
+	edition = "2024"
+	with_unit_tests = true
+	exclude_toolchain_tags = [ "instrumented" ]
+}`,
+		},
+		{
+			name: "fx_cc_binary with exclude_toolchain_tags",
+			bazel: `fx_cc_binary(
+	name = "cc_bin",
+	srcs = ["main.cc"],
+	exclude_toolchain_tags = ["custom-runtime"],
+)`,
+			wantGN: `executable("cc_bin") {
+	sources = [
+		"main.cc",
+	]
+	exclude_toolchain_tags = [
+		"custom-runtime",
+	]
+}`,
+		},
+		{
+			name: "fx_cc_shared_library with exclude_toolchain_tags",
+			bazel: `fx_cc_shared_library(
+	name = "cc_shlib",
+	deps = [":lib"],
+	exclude_toolchain_tags = ["asan"],
+)`,
+			wantGN: `shared_library("cc_shlib") {
+	public_deps = [
+		":lib",
+	]
+	exclude_toolchain_tags = [
+		"asan",
+	]
+}`,
+		},
+		{
+			name: "fx_cc_test_binary with exclude_toolchain_tags",
+			bazel: `fx_cc_test_binary(
+	name = "cc_test",
+	srcs = ["main.cc"],
+	exclude_toolchain_tags = ["asan"],
+)`,
+			wantGN: `cc_test_executable("cc_test") {
+	sources = [
+		"main.cc",
+	]
+	exclude_toolchain_tags = [
+		"asan",
+	]
+	testonly = true
+	emit_tool_path = false
+}`,
+		},
+		{
+			name: "cc_binary_host_tool with exclude_toolchain_tags",
+			bazel: `cc_binary_host_tool(
+	name = "host_cc_bin",
+	srcs = ["main.cc"],
+	exclude_toolchain_tags = ["asan"],
+)`,
+			wantGN: `executable("host_cc_bin") {
+	sources = [
+		"main.cc",
+	]
+	exclude_toolchain_tags = [
+		"asan",
+	]
+}`,
+		},
+		{
+			name: "fuchsia_cc_dso with exclude_toolchain_tags",
+			bazel: `fuchsia_cc_dso(
+	name = "my_cc_dso",
+	is_async = True,
+	srcs = ["main.cc"],
+	exclude_toolchain_tags = ["instrumented"],
+)`,
+			wantGN: `fuchsia_cc_dso("my_cc_dso") {
+	async = true
+	sources = [
+		"main.cc",
+	]
+	exclude_toolchain_tags = [
+		"instrumented",
+	]
+}`,
+		},
+		{
+			name: "fx_cc_library unsupported",
+			bazel: `fx_cc_library(
+	name = "cc_lib",
+	srcs = ["main.cc"],
+	exclude_toolchain_tags = ["asan"],
+)`,
+			wantErr: "exclude_toolchain_tags is not supported on fx_cc_library",
+		},
+		{
+			name: "rustc_proc_macro unsupported",
+			bazel: `rustc_proc_macro(
+	name = "proc_macro",
+	srcs = ["lib.rs"],
+	edition = "2024",
+	exclude_toolchain_tags = ["asan"],
+)`,
+			wantErr: "exclude_toolchain_tags is not supported on rustc_proc_macro",
+		},
+		{
+			name: "icu_rustc_library unsupported for exclude_toolchain_tags",
+			bazel: `icu_rustc_library(
+	name = "icu_lib",
+	srcs = ["lib.rs"],
+	edition = "2024",
+	exclude_toolchain_tags = ["asan"],
+)`,
+			wantErr: "exclude_toolchain_tags is not supported on icu_rustc_library",
+		},
+		{
+			name: "icu_rustc_library unsupported for disable_instrumentation",
+			bazel: `icu_rustc_library(
+	name = "icu_lib",
+	srcs = ["lib.rs"],
+	edition = "2024",
+	disable_instrumentation = True,
+)`,
+			wantErr: "disable_instrumentation is not supported on icu_rustc_library",
+		},
+		{
+			name: "rust_binary unsupported for exclude_toolchain_tags",
+			bazel: `rust_binary(
+	name = "bin",
+	srcs = ["main.rs"],
+	edition = "2024",
+	exclude_toolchain_tags = ["asan"],
+)`,
+			wantErr: "exclude_toolchain_tags is not supported on rust_binary",
+		},
+		{
+			name: "rust_binary unsupported for disable_instrumentation",
+			bazel: `rust_binary(
+	name = "bin",
+	srcs = ["main.rs"],
+	edition = "2024",
+	disable_instrumentation = True,
+)`,
+			wantErr: "disable_instrumentation is not supported on rust_binary",
+		},
+		{
+			name: "rust_library unsupported for exclude_toolchain_tags",
+			bazel: `rust_library(
+	name = "lib",
+	srcs = ["lib.rs"],
+	edition = "2024",
+	exclude_toolchain_tags = ["asan"],
+)`,
+			wantErr: "exclude_toolchain_tags is not supported on rust_library",
+		},
+		{
+			name: "rustc_library without with_unit_tests",
+			bazel: `rustc_library(
+	name = "my_lib",
+	srcs = ["lib.rs"],
+	edition = "2024",
+	exclude_toolchain_tags = ["asan"],
+)`,
+			wantErr: "exclude_toolchain_tags is only supported on rustc_library when with_unit_tests is set",
+		},
+		{
+			name: "rustc_library with with_unit_tests=False",
+			bazel: `rustc_library(
+	name = "my_lib",
+	srcs = ["lib.rs"],
+	edition = "2024",
+	with_unit_tests = False,
+	exclude_toolchain_tags = ["asan"],
+)`,
+			wantErr: "exclude_toolchain_tags is only supported on rustc_library when with_unit_tests is set",
+		},
+		{
+			name: "empty exclude_toolchain_tags",
+			bazel: `rustc_binary(
+	name = "bin",
+	srcs = ["main.rs"],
+	edition = "2024",
+	exclude_toolchain_tags = [],
+)`,
+			wantErr: "exclude_toolchain_tags cannot be empty",
+		},
+		{
+			name: "exclude_toolchain_tags empty item",
+			bazel: `rustc_binary(
+	name = "bin",
+	srcs = ["main.rs"],
+	edition = "2024",
+	exclude_toolchain_tags = [""],
+)`,
+			wantErr: "exclude_toolchain_tags list item cannot be empty string",
+		},
+		{
+			name: "exclude_toolchain_tags non-string item",
+			bazel: `rustc_binary(
+	name = "bin",
+	srcs = ["main.rs"],
+	edition = "2024",
+	exclude_toolchain_tags = [123],
+)`,
+			wantErr: "exclude_toolchain_tags list item must be a string literal",
+		},
+		{
+			name: "exclude_toolchain_tags not a list",
+			bazel: `rustc_binary(
+	name = "bin",
+	srcs = ["main.rs"],
+	edition = "2024",
+	exclude_toolchain_tags = "asan",
+)`,
+			wantErr: "exclude_toolchain_tags must be a list of strings",
+		},
+		{
+			name: "contradictory exclude_toolchain_tags and disable_instrumentation",
+			bazel: `fx_cc_binary(
+	name = "bin",
+	srcs = ["main.cc"],
+	disable_instrumentation = True,
+	exclude_toolchain_tags = ["instrumented"],
+)`,
+			wantErr: "specifies multiple contradictory ways to set exclude_toolchain_tags",
+		},
+		{
+			name: "contradictory exclude_toolchain_tags and tags",
+			bazel: `rustc_binary(
+	name = "bin",
+	srcs = ["main.rs"],
+	edition = "2024",
+	tags = ['exclude_toolchain_tags=asan'],
+	exclude_toolchain_tags = ["asan"],
+)`,
+			wantErr: "specifies multiple contradictory ways to set exclude_toolchain_tags",
+		},
+		{
+			name: "contradictory exclude_toolchain_tags and raw_attribute",
+			bazel: `# @bazel2gn:raw_attribute:exclude_toolchain_tags = [ "asan" ]
+fx_cc_binary(
+	name = "bin",
+	srcs = ["main.cc"],
+	exclude_toolchain_tags = ["asan"],
+)`,
+			wantErr: "specifies multiple contradictory ways to set exclude_toolchain_tags",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := toSyntaxFile(t, tc.bazel)
+			gotGN, err := bazelToGN(f)
+			if tc.wantErr != "" {
+				if err == nil {
+					t.Fatalf("Expected error containing %q, got nil (gotGN:\n%s)", tc.wantErr, gotGN)
+				}
+				if !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("Expected error containing %q, got: %v", tc.wantErr, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+			if diff := cmp.Diff(tc.wantGN, gotGN); diff != "" {
+				t.Errorf("Mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}

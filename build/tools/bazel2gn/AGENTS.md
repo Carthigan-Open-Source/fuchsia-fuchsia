@@ -112,9 +112,10 @@ motivation, and comment annotations.
     expressions (`CondExpr`), and `+` list concatenations into GN
     `if / else if / else` statements.
 -   [`tags.go`](./tags.go): Extracts `assert_no_deps=<label>` from Bazel `tags`
-    into GN `assert_no_deps` (preserving comments for overwrites), and
-    `exclude_toolchain_tags=<tag>` on Rust rules into GN
-    `exclude_toolchain_tags`.
+    into GN `assert_no_deps` (preserving comments for overwrites), and legacy
+    `exclude_toolchain_tags=<tag>` tags into GN `exclude_toolchain_tags` (native
+    `exclude_toolchain_tags = [...]` attribute conversion is handled in
+    [`bazel2gn.go`](./bazel2gn.go)).
 -   [`transformers.go`](./transformers.go): Attribute value transformers
     (`bazelVisibilityToGN`, `bazelCOptToGNConfig`, `bazelDepToGN`,
     `bazelExpectationsToGN`, `bazelFilePathsToGN`, `bazelLdflagsToGN`,

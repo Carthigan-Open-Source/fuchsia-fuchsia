@@ -391,11 +391,7 @@ def get_sanitizer_features(
     )
     # LINT.ThenChange(//build/config/fuzzer/BUILD.gn:fuzzer)
 
-    # Note: _INSTRUMENTATION_FEATURES in instrumentation.bzl includes the
-    # instrumented sanitizer features below (excluding "cfi") plus "coverage",
-    # "coverage-cts", "coverage-rust", "heapdump", "instrumented", "profile",
-    # "profile-rust", "profile-use", and "profile-use-rust" (defined in
-    # toolchain_utils.bzl and feature_flag.bzl).
+    # Note: Canonical variant feature lists live in variant_defs.bzl.
     # LINT.IfChange(sanitizer_features)
     instrumented_sanitizer_features = [
         clang_sanitizer_feature,
@@ -408,8 +404,8 @@ def get_sanitizer_features(
         sancov_feature,
         fuzzer_feature,
     ]
+    # LINT.ThenChange(//build/bazel_sdk/fuchsia_rules_common/build_flags/variant_defs.bzl)
 
-    # LINT.ThenChange(//build/bazel/rules/cc/instrumentation.bzl:instrumentation_features)
     return instrumented_sanitizer_features + [cfi_feature]
 
 sanitizer_features = get_sanitizer_features("fuchsia", False)

@@ -41,12 +41,11 @@ subtrees via Starlark feature transitions) rather than independent Skylib
      `variant_features/`.
    - **Command-line `--features` and Starlark transitions**: Transitions that
      rewrite `//command_line_option:features` (such as
-     `disable_instrumentation = True` on `fx_cc_binary()`,
+     `exclude_toolchain_tags`, `disable_instrumentation`, and
      `transitive_features` in `@fuchsia_rules_common//:transition_utils.bzl`,
-     `//src/starnix/containers/linux_resource.bzl`, or future transitions for
-     other GN `exclude_toolchain_tags`) update both `cc_toolchain` and
-     `feature_flag()` / `select()` evaluation across the entire dependency
-     subtree.
+     or `//src/starnix/containers/linux_resource.bzl`) update both
+     `cc_toolchain` and `feature_flag()` / `select()` evaluation across the
+     entire dependency subtree.
 2. **Single source of truth between toolchain and flags**: Both the Clang
    toolchain (`sanitizer.bzl`, `toolchain_utils.bzl`) and `build_flags()`
    `select()` predicates read from the same active feature set, guaranteeing

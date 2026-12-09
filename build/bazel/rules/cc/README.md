@@ -12,8 +12,9 @@ for general usage guidance. For Zircon libraries (`zx_library()` in GN), see
 ## Contents
 
 * [`fx_cc_binary.bzl`](./fx_cc_binary.bzl): Defines `fx_cc_binary()`, Fuchsia's
-  wrapper macro for `@rules_cc`'s `cc_binary()`. Also used in place of
-  `cc_test()`.
+  wrapper macro for `@rules_cc`'s `cc_binary()`.
+* [`fx_cc_test_binary.bzl`](./fx_cc_test_binary.bzl): Defines `fx_cc_test_binary()`,
+  Fuchsia's wrapper macro for standalone C++ test executables.
 * [`fx_cc_library.bzl`](./fx_cc_library.bzl): Defines `fx_cc_library()`,
   Fuchsia's wrapper macro for `@rules_cc`'s `cc_library()`.
 * [`fx_cc_library_headers.bzl`](./fx_cc_library_headers.bzl): Defines
@@ -35,9 +36,6 @@ for general usage guidance. For Zircon libraries (`zx_library()` in GN), see
 * [`fx_cc_static_library_zx.bzl`](./fx_cc_static_library_zx.bzl): Defines
   `fx_cc_static_library_zx()` for Zircon C++ static libraries (`zx_library()`
   in GN).
-* [`instrumentation.bzl`](./instrumentation.bzl): Shared helper functions for
-  applying sanitizer and coverage instrumentation features in `fx_cc_*()`
-  wrapper macros.
 * [`providers.bzl`](./providers.bzl): Defines C++ library providers (such as
   `PrebuiltLibraryInfo`).
 * [`shared_library.bzl`](./shared_library.bzl): Defines rules and macros for
@@ -66,6 +64,19 @@ for general usage guidance. For Zircon libraries (`zx_library()` in GN), see
   Defines `get_shared_library_name_and_soname()`, a helper for computing output
   `.so` filenames and `DT_SONAME` values.
 
+## Build Flags and Transitions
+
+The C++ macros support unified build flags and variant transitions:
+
+- `build_flags` and `disable_build_flags`: Applied to compiler and linker invocations
+  using `@fuchsia_rules_common//build_flags:cc.bzl`.
+- `transitive_features`: A list of feature strings to force-enable across the entire
+  dependency subtree using `cc_apply_transitive_features`.
+- `exclude_toolchain_tags`: A list of variant tag strings to disable across the dependency
+  subtree (e.g. `exclude_toolchain_tags = ["asan", "coverage"]`).
+- `disable_instrumentation`: Boolean shorthand equivalent to `exclude_toolchain_tags = ["instrumented"]`.
+- `TransitionedBinaryInfo`: Packaged output provider when a binary is wrapped in a
+  transition, consumed by `fx_package` and packaging rules to extract the transitioned ELF.
 ## Adding a New Wrapper Macro or Rule
 
 When adding a new Fuchsia wrapper macro or rule equivalent for an upstream

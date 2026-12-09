@@ -5,6 +5,12 @@
 """A macro for defining a Rust binary with optional unit tests."""
 
 load(
+    "@fuchsia_rules_common//:transition_utils.bzl",
+    "EXCLUDE_TOOLCHAIN_TAGS_ATTRS",
+    "TRANSITIVE_FEATURES_ATTRS",
+    "resolve_exclude_toolchain_tags",
+)
+load(
     "@fuchsia_rules_common//build_flags:rust.bzl",
     "BUILD_FLAGS_RUST_MACRO_ATTRS",
 )
@@ -18,6 +24,11 @@ load(
     "wrap_fuchsia_rust_executable_build_flags",
 )
 load("//build/bazel/rules/rust:generate_unit_tests.bzl", "generate_unit_tests")
+load(
+    "//build/bazel/rules/rust:transition.bzl",
+    "add_manual_tag",
+    "wrap_rust_target_with_transition",
+)
 
 def _rustc_binary_impl(
         name,
@@ -29,6 +40,9 @@ def _rustc_binary_impl(
         rustc_flags,
         build_flags,
         disable_build_flags,
+        disable_instrumentation,
+        exclude_toolchain_tags,
+        transitive_features,
         visibility,
         **kwargs):
     if lint_config == None:
@@ -42,26 +56,71 @@ def _rustc_binary_impl(
     kwargs["tags"] = with_fuchsia_rust_tags(kwargs.get("tags"), disable_clippy)
     kwargs["rustc_flags"] = with_fuchsia_rustc_flags(rustc_flags)
 
+    resolved_exclude_tags = resolve_exclude_toolchain_tags(
+        exclude_toolchain_tags = exclude_toolchain_tags,
+        disable_instrumentation = disable_instrumentation,
+    )
+    transitive_features = transitive_features or []
+    has_crate_build_flags = bool(build_flags or disable_build_flags)
+    is_transitioned = bool(transitive_features or resolved_exclude_tags)
+
+    if is_transitioned:
+        inner_name = name + ".actual"
+        outer_tags = kwargs.get("tags")
+        binary_raw_kwargs = dict(kwargs)
+        binary_raw_kwargs["crate_name"] = binary_raw_kwargs.get("crate_name") or name.replace("-", "_")
+        binary_raw_kwargs["tags"] = add_manual_tag(outer_tags)
+        outer_binary_name = binary_raw_kwargs.pop("binary_name", None)
+        rust_target_name = inner_name
+        rust_target_visibility = ["//visibility:private"]
+    else:
+        binary_raw_kwargs = kwargs
+        outer_tags = None
+        outer_binary_name = None
+        rust_target_name = name
+        rust_target_visibility = visibility
+
     binary_kwargs = wrap_fuchsia_rust_executable_build_flags(
-        kwargs = kwargs,
-        name = name,
+        kwargs = binary_raw_kwargs,
+        name = rust_target_name,
         rust_rule_name = "rust_binary",
         build_flags = build_flags,
         disable_build_flags = disable_build_flags,
     )
 
+    if is_transitioned:
+        # Preserve `CARGO_PKG_NAME` as the public target `name` rather than
+        # `<name>.actual`, while still allowing callers to override it.
+        existing_rustc_env = binary_kwargs.get("rustc_env")
+        binary_kwargs["rustc_env"] = (
+            {"CARGO_PKG_NAME": name} if existing_rustc_env == None else {"CARGO_PKG_NAME": name} | existing_rustc_env
+        )
+
     rust_binary(
-        name = name,
+        name = rust_target_name,
         lint_config = lint_config,
-        visibility = visibility,
+        visibility = rust_target_visibility,
         **(binary_kwargs | {
             "exec_properties": with_fuchsia_rust_link_exec_properties(binary_kwargs.get("exec_properties")),
             "link_deps": with_fuchsia_rust_stdlib_link_deps(binary_kwargs.get("link_deps")),
         })
     )
 
+    if is_transitioned:
+        wrap_rust_target_with_transition(
+            kind = "binary",
+            name = name,
+            actual = ":" + rust_target_name,
+            output_name = outer_binary_name,
+            feature_names = transitive_features,
+            exclude_toolchain_tags = resolved_exclude_tags,
+            kwargs = kwargs,
+            tags = outer_tags,
+            visibility = visibility,
+        )
+    test_crate = ":" + rust_target_name
+
     if with_host_unit_tests or with_unit_tests:
-        has_crate_build_flags = bool(build_flags or disable_build_flags)
         test_raw_kwargs = dict(kwargs)
 
         # The following values are set for rust_binary() but are not supported by rust_test()
@@ -78,18 +137,32 @@ def _rustc_binary_impl(
             rust_rule_name = "rust_test",
             build_flags = [],
             disable_build_flags = disable_build_flags,
-            wrapped_crate = ":" + name if has_crate_build_flags else None,
+            wrapped_crate = test_crate if has_crate_build_flags else None,
         )
 
-        generate_unit_tests(
-            name = name,
-            with_host_unit_tests = with_host_unit_tests,
-            with_unit_tests = with_unit_tests,
-            test_deps = test_deps,
-            lint_config = test_lint_config,
-            visibility = visibility,
-            **test_kwargs
-        )
+        if is_transitioned:
+            generate_unit_tests(
+                name = name,
+                with_host_unit_tests = with_host_unit_tests,
+                with_unit_tests = with_unit_tests,
+                test_deps = test_deps,
+                crate = test_crate,
+                lint_config = test_lint_config,
+                transitive_features = transitive_features,
+                exclude_toolchain_tags = resolved_exclude_tags,
+                visibility = visibility,
+                **test_kwargs
+            )
+        else:
+            generate_unit_tests(
+                name = name,
+                with_host_unit_tests = with_host_unit_tests,
+                with_unit_tests = with_unit_tests,
+                test_deps = test_deps,
+                lint_config = test_lint_config,
+                visibility = visibility,
+                **test_kwargs
+            )
 
 rustc_binary = macro(
     doc = """`rust_binary` wrapper with Fuchsia-specific features.
@@ -130,5 +203,10 @@ See details in https://fxbug.dev/407441714.
             default = False,
             configurable = False,
         ),
-    } | BUILD_FLAGS_RUST_MACRO_ATTRS,
+        "crate_name": attr.string(
+            doc = "Optional name of the crate.",
+            default = "",
+            configurable = False,
+        ),
+    } | BUILD_FLAGS_RUST_MACRO_ATTRS | EXCLUDE_TOOLCHAIN_TAGS_ATTRS | TRANSITIVE_FEATURES_ATTRS,
 )

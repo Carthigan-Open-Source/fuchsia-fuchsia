@@ -6,8 +6,10 @@
 
 load(
     "@fuchsia_rules_common//:transition_utils.bzl",
+    "EXCLUDE_TOOLCHAIN_TAGS_ATTRS",
     "TRANSITIVE_FEATURES_ATTRS",
     "cc_shared_library_apply_transitive_features",
+    "resolve_exclude_toolchain_tags",
 )
 load(
     "@fuchsia_rules_common//build_flags:cc.bzl",
@@ -19,10 +21,6 @@ load(
     _cc_shared_library_for_inherit_attrs = "cc_shared_library",
 )
 load("@rules_cc//cc:defs.bzl", "cc_library", "cc_shared_library")
-load(
-    "//build/bazel/rules/cc:instrumentation.bzl",
-    "CC_INSTRUMENTATION_ATTRS",
-)
 load(":shared_library_name.bzl", "get_shared_library_name_and_soname")
 
 # Do not add new packages to this list; use `fx_cc_shared_library()` or
@@ -44,6 +42,7 @@ def _fx_cc_shared_library_only_impl(
         build_flags,
         disable_build_flags,
         disable_instrumentation,
+        exclude_toolchain_tags,
         features,
         transitive_features,
         **kwargs):
@@ -52,11 +51,10 @@ def _fx_cc_shared_library_only_impl(
     if type(transitive_features) != "list":
         fail("In %s, transitive_features is not configurable and must be a list of strings, got %s" % (name, type(transitive_features)))
 
-    if disable_instrumentation:
-        # TODO(https://fxbug.dev/592686226): Support `disable_instrumentation = True`
-        # on `fx_cc_shared_library_only()` once inner runtime library propagation
-        # is wired for transitioned shared libraries.
-        fail("In %s, `disable_instrumentation = True` is not yet supported on `fx_cc_shared_library_only()`." % name)
+    resolved_exclude_tags = resolve_exclude_toolchain_tags(
+        exclude_toolchain_tags = exclude_toolchain_tags,
+        disable_instrumentation = disable_instrumentation,
+    )
 
     shared_lib_name, soname = get_shared_library_name_and_soname(
         target_name = name,
@@ -64,23 +62,32 @@ def _fx_cc_shared_library_only_impl(
         supports_shared_lib_name = True,
     )
 
-    if transitive_features:
+    outer_tags = kwargs.get("tags")
+    use_transition = bool(transitive_features or resolved_exclude_tags)
+    if use_transition:
         cc_shlib_name = name + ".actual"
         cc_shlib_visibility = ["//visibility:private"]
+        inner_tags = list(outer_tags or [])
+        if "manual" not in inner_tags:
+            inner_tags.append("manual")
+        kwargs["tags"] = inner_tags
         cc_shared_library_apply_transitive_features(
             name = name,
             actual = ":" + cc_shlib_name,
             feature_names = transitive_features,
-            tags = kwargs.get("tags"),
+            exclude_toolchain_tags = resolved_exclude_tags,
+            variant_packaging_info = Label("//build/bazel/rules/packages:current_variant_packaging_info"),
+            tags = outer_tags,
             target_compatible_with = kwargs.get("target_compatible_with"),
             testonly = kwargs.get("testonly"),
             visibility = visibility,
         )
+        kwargs["shared_lib_name"] = "{}.actual/{}".format(name, soname)
     else:
         cc_shlib_name = name
         cc_shlib_visibility = visibility
+        kwargs["shared_lib_name"] = shared_lib_name
 
-    kwargs["shared_lib_name"] = shared_lib_name
     kwargs["features"] = features
 
     # Always attach an empty private `cc_library` so omitted, empty, or
@@ -104,12 +111,6 @@ def _fx_cc_shared_library_only_impl(
         disable_build_flags = disable_build_flags,
         target_type = "cxx_shared_library",
     )
-
-    if transitive_features:
-        inner_tags = list(wrapped_kwargs.get("tags") or [])
-        if "manual" not in inner_tags:
-            inner_tags.append("manual")
-        wrapped_kwargs["tags"] = inner_tags
 
     # Prepend default -Wl,-soname=<soname> before the build_flags response file
     # and user_link_flags so that custom soname flags in build_flags(ldflags = ...)
@@ -165,5 +166,5 @@ fx_cc_shared_library_only = macro(
             default = "",
             configurable = False,
         ),
-    } | CC_INSTRUMENTATION_ATTRS | BUILD_FLAGS_CC_MACRO_ATTRS | TRANSITIVE_FEATURES_ATTRS,
+    } | EXCLUDE_TOOLCHAIN_TAGS_ATTRS | BUILD_FLAGS_CC_MACRO_ATTRS | TRANSITIVE_FEATURES_ATTRS,
 )

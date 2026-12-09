@@ -825,24 +825,28 @@ Most Bazel `tags` have no GN equivalent and are ignored, except:
     Comment annotations such as `# @bazel2gn:path_overwrite:` and
     `# @bazel2gn:raw_overwrite:` are forwarded onto the generated GN
     dependencies, allowing toolchain qualifiers (e.g. `($current_toolchain)`).
-*   `exclude_toolchain_tags=<tag>` on Rust binary, cdylib/dylib/DSO, and test
-    rules (and on library rules with `with_unit_tests`, where it only affects
-    the unit test) is ignored by Bazel, and converted to GN
-    `exclude_toolchain_tags`, so the GN target isn't built in toolchains
-    (variants) with `<tag>`, such as `heapdump`. This is the Rust counterpart of
-    `disable_instrumentation = True` on `fx_cc_binary()` / `fuchsia_cc_dso()`,
-    which becomes `exclude_toolchain_tags = [ "instrumented" ]`.
-    TODO(https://fxbug.dev/578022348): Add canonical Bazel support for excluding
-    Rust targets from toolchain variants (e.g. heapdump).
+*   `exclude_toolchain_tags = ["<tag>", ...]` on C++ and Rust rules
+    (`fx_cc_binary`, `fx_cc_shared_library`, `fx_cc_test_binary`, `fuchsia_cc_dso`,
+    `cc_binary_host_tool`, `icu_executable`, `rustc_binary`, `icu_rustc_binary`,
+    `rustc_test`, `host_rustc_test`, `rustc_cdylib`, `rust_driver`, `rustc_dylib`,
+    `fuchsia_rust_dso`, and on `rustc_library` with `with_unit_tests` or
+    `with_host_unit_tests`, where it affects the unit test) transitions the
+    target and its transitive dependencies out of the matching toolchain variant
+    (e.g. `asan`, `hwasan`, `heapdump`, or `instrumented`), and is converted to
+    GN `exclude_toolchain_tags`. `disable_instrumentation = True` on any of
+    these rules is syntactic sugar for
+    `exclude_toolchain_tags = [ "instrumented" ]`. Legacy
+    `tags = ["exclude_toolchain_tags=<tag>"]` remains supported for backward
+    compatibility during migration.
 
 ```bzl
 rustc_binary(
     name = "bin",
     srcs = ["src/main.rs"],
+    exclude_toolchain_tags = ["heapdump"],
     tags = [
         "assert_no_deps=//third_party/rust_crates/vendor:regex",
         "assert_no_deps=//third_party/rust_crates/vendor:serde_json5",  # @bazel2gn:path_overwrite://third_party/rust_crates:serde_json5($current_toolchain)
-        "exclude_toolchain_tags=heapdump",
     ],
 )
 ```

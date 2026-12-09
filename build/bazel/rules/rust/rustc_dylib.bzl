@@ -5,13 +5,23 @@
 """A macro for defining a Rust dylib with optional unit tests."""
 
 load(
+    "@fuchsia_rules_common//:transition_utils.bzl",
+    "EXCLUDE_TOOLCHAIN_TAGS_ATTRS",
+    "TRANSITIVE_FEATURES_ATTRS",
+    "resolve_exclude_toolchain_tags",
+)
+load(
     "@fuchsia_rules_common//build_flags:rust.bzl",
     "BUILD_FLAGS_RUST_MACRO_ATTRS",
     "wrap_rust_macro_args_with_build_flags",
 )
+load(
+    "@fuchsia_rules_common//packages:providers.bzl",
+    "TransitionedBinaryInfo",
+)
 load("@rules_cc//cc/common:cc_common.bzl", "cc_common")
 load("@rules_cc//cc/common:cc_info.bzl", "CcInfo")
-load("@rules_rust//rust:defs.bzl", "rust_clippy_aspect", "rust_dylib_library")
+load("@rules_rust//rust:defs.bzl", "rust_dylib_library")
 load("@rules_rust//rust:rust_common.bzl", "BuildInfo", "rust_common")
 load(
     "//build/bazel/rules/rust:common.bzl",
@@ -22,6 +32,11 @@ load(
     "wrap_fuchsia_rust_executable_build_flags",
 )
 load("//build/bazel/rules/rust:generate_unit_tests.bzl", "generate_unit_tests")
+load(
+    "//build/bazel/rules/rust:transition.bzl",
+    "add_manual_tag",
+    "wrap_rust_target_with_transition",
+)
 
 def _nonstatic_linker_inputs(linker_inputs):
     """Drops static libraries and user link flags, keeping shared libraries and dynamic-only additional inputs."""
@@ -88,6 +103,8 @@ def _rustc_dylib_link_boundary_impl(ctx):
     ]
     if OutputGroupInfo in dylib:
         providers.append(dylib[OutputGroupInfo])
+    if TransitionedBinaryInfo in dylib:
+        providers.append(dylib[TransitionedBinaryInfo])
     return providers
 
 _rustc_dylib_link_boundary = rule(
@@ -95,11 +112,8 @@ _rustc_dylib_link_boundary = rule(
     doc = "Forwards a rust_dylib_library to dependents without its bundled static native deps.",
     attrs = {
         # Named `crate` so that rules_rust aspects (clippy, rustfmt,
-        # rust-analyzer) traverse into the real dylib. rust_clippy_aspect is
-        # also attached directly, so the `clippy_checks` output group of the
-        # real dylib can be forwarded (see _rustc_dylib_link_boundary_impl()).
+        # rust-analyzer) traverse into the real dylib when requested.
         "crate": attr.label(
-            aspects = [rust_clippy_aspect],
             mandatory = True,
             providers = [rust_common.crate_info, rust_common.dep_info, CcInfo],
         ),
@@ -116,6 +130,9 @@ def _rustc_dylib_impl(
         rustc_flags,
         build_flags,
         disable_build_flags,
+        disable_instrumentation,
+        exclude_toolchain_tags,
+        transitive_features,
         output_name,  # buildifier: disable=unused-variable
         public_deps,
         visibility,
@@ -138,9 +155,33 @@ def _rustc_dylib_impl(
     kwargs["tags"] = with_fuchsia_rust_tags(kwargs.get("tags"), disable_clippy)
     kwargs["rustc_flags"] = with_fuchsia_rustc_flags(rustc_flags)
 
+    resolved_exclude_tags = resolve_exclude_toolchain_tags(
+        exclude_toolchain_tags = exclude_toolchain_tags,
+        disable_instrumentation = disable_instrumentation,
+    )
+    transitive_features = transitive_features or []
+
+    dylib_name = "{}.dylib".format(name)
+    actual_dylib_name = dylib_name + ".actual"
+    is_transitioned = bool(transitive_features or resolved_exclude_tags)
+    pkg_visibility = ["//{}:__pkg__".format(native.package_name())]
+
+    if is_transitioned:
+        outer_tags = kwargs.get("tags")
+        library_raw_kwargs = kwargs | {"tags": add_manual_tag(outer_tags)}
+        build_flags_owner = actual_dylib_name
+        rust_target_name = actual_dylib_name
+        rust_target_visibility = ["//visibility:private"]
+    else:
+        outer_tags = None
+        library_raw_kwargs = kwargs
+        build_flags_owner = name
+        rust_target_name = dylib_name
+        rust_target_visibility = pkg_visibility
+
     library_kwargs = wrap_rust_macro_args_with_build_flags(
-        kwargs = kwargs,
-        name = name,
+        kwargs = library_raw_kwargs,
+        name = build_flags_owner,
         rust_rule_name = "rust_dylib_library",
         build_flags = build_flags,
         disable_build_flags = disable_build_flags,
@@ -148,9 +189,6 @@ def _rustc_dylib_impl(
         fast_path_link_dep = Label("//build/bazel/rules/rust:default_rust_shared_library_link_deps"),
     )
 
-    # The real dylib is a private target. `name` is a link boundary in front of
-    # it, see _rustc_dylib_link_boundary_impl().
-    dylib_name = "{}.dylib".format(name)
     if not library_kwargs.get("crate_name"):
         library_kwargs["crate_name"] = name.replace("-", "_")
 
@@ -160,22 +198,33 @@ def _rustc_dylib_impl(
     library_kwargs["rustc_env"] = (
         {"CARGO_PKG_NAME": name} if existing_rustc_env == None else {"CARGO_PKG_NAME": name} | existing_rustc_env
     )
+
     rust_dylib_library(
-        name = dylib_name,
+        name = rust_target_name,
         lint_config = lint_config,
         # The Fuchsia Rust toolchain already passes -Cprefer-dynamic to every
         # crate, so libstd is dynamically linked. Setting this to True would
         # also add libstd-<hash>.so to the dylib's runfiles, which causes it
         # to be installed twice by fx_packaged_binary().
         link_std_dylib = False,
-        # Only the link boundary below (and tests in this package) should
-        # depend on the real dylib.
-        visibility = ["//{}:__pkg__".format(native.package_name())],
+        visibility = rust_target_visibility,
         **(library_kwargs | {
             "exec_properties": with_fuchsia_rust_link_exec_properties(library_kwargs.get("exec_properties")),
             "link_deps": with_fuchsia_rust_stdlib_link_deps(library_kwargs.get("link_deps")),
         })
     )
+
+    if is_transitioned:
+        wrap_rust_target_with_transition(
+            kind = "shared_library",
+            name = dylib_name,
+            actual = ":" + actual_dylib_name,
+            feature_names = transitive_features,
+            exclude_toolchain_tags = resolved_exclude_tags,
+            kwargs = kwargs,
+            tags = outer_tags,
+            visibility = pkg_visibility,
+        )
 
     _rustc_dylib_link_boundary(
         name = name,
@@ -194,7 +243,9 @@ def _rustc_dylib_impl(
             rust_rule_name = "rust_test",
             build_flags = [],
             disable_build_flags = disable_build_flags,
-            wrapped_crate = ":" + dylib_name if has_crate_build_flags else None,
+            wrapped_crate = (
+                ":" + (actual_dylib_name if (transitive_features or resolved_exclude_tags) else dylib_name) if has_crate_build_flags else None
+            ),
         )
 
         # Not supported by rust_test(), see rustc_library.bzl.
@@ -205,8 +256,10 @@ def _rustc_dylib_impl(
             with_host_unit_tests = False,
             with_unit_tests = with_unit_tests,
             test_deps = test_deps,
-            crate = ":" + dylib_name,
+            crate = ":" + (actual_dylib_name if (transitive_features or resolved_exclude_tags) else dylib_name),
             lint_config = test_lint_config,
+            transitive_features = transitive_features,
+            exclude_toolchain_tags = resolved_exclude_tags,
             visibility = visibility,
             **test_kwargs
         )
@@ -278,5 +331,5 @@ does not support renaming dylibs, which are always named
             default = "",
             configurable = False,
         ),
-    } | BUILD_FLAGS_RUST_MACRO_ATTRS,
+    } | BUILD_FLAGS_RUST_MACRO_ATTRS | EXCLUDE_TOOLCHAIN_TAGS_ATTRS | TRANSITIVE_FEATURES_ATTRS,
 )

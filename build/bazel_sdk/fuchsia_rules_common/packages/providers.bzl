@@ -51,11 +51,30 @@ FuchsiaStructuredConfigInfo = provider(
         "cvf_dest": "The location where the cvf is stored within a fuchsia package archive.",
     },
 )
-
 PackagedRuntimeInfo = provider(
     doc = "Common runtime resources and unstripped binaries attached to a packaged binary target for package and debug-symbol collection aspects without polluting `FuchsiaUnstrippedBinariesInfo`.",
     fields = {
         "resources": "List of resource structs (e.g. libc++ and sanitizer runtime resources).",
         "unstripped_binaries": "List of FuchsiaUnstrippedBinaryInfo structs (e.g. sysroot ld.so.1).",
+    },
+)
+
+CurrentVariantPackagingInfo = provider(
+    doc = "Carries post-transition runtime shared library destination, common runtime dependencies, and Clang/Rust debug symbols.",
+    fields = {
+        "shared_lib_dest": "String install path for runtime shared libraries relative to //pkg (e.g. 'lib' or 'lib/asan').",
+        "common_data": "List of Target values providing runtime shared libraries/resources (sysroot_library_dist, libcxx_resources, sanitizer_resources).",
+        "clang_debug_symbols": "Optional Target providing FuchsiaDebugSymbolInfo for prebuilt Clang libraries.",
+        "rust_libstd_dist": "List of File values for the prebuilt dynamic Rust standard library.",
+        "rust_libstd_debug_build_id": "Optional File directory containing prebuilt Rust runtime .build-id debug symbols.",
+        "rust_debug_symbols_source_search_root": "Optional File identifying the source search root for Rust runtime debug symbols.",
+    },
+)
+
+TransitionedBinaryInfo = provider(
+    doc = "Attached by *_apply_transitive_features rules to expose the inner post-transition binary target and post-transition packaging metadata.",
+    fields = {
+        "binary": "The inner Target built in the transitioned build configuration.",
+        "packaging_info": "Optional CurrentVariantPackagingInfo evaluated in the transitioned build configuration.",
     },
 )

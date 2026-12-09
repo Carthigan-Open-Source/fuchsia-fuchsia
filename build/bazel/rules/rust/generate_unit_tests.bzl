@@ -12,6 +12,11 @@ load(
     "with_fuchsia_rust_stdlib_link_deps",
     "with_fuchsia_rust_test_aspect_hints",
 )
+load(
+    "//build/bazel/rules/rust:transition.bzl",
+    "add_manual_tag",
+    "wrap_rust_target_with_transition",
+)
 
 #  ________  _________  ________  ________
 # |\   ____\|\___   ___\\   __  \|\   __  \
@@ -236,6 +241,8 @@ def generate_unit_tests(
         test_deps,
         visibility,
         crate = None,
+        transitive_features = [],
+        exclude_toolchain_tags = [],
         **kwargs):
     """Generate test targets for rustc_xxx() macros.
 
@@ -256,6 +263,8 @@ def generate_unit_tests(
             Bazel will complain if the same label appears in both deps and test_deps.
         visibility: Visibility of the test target.
         crate: Optional label of the crate under test. Defaults to ":<name>".
+        transitive_features: Optional list of transitive features to apply to the test target.
+        exclude_toolchain_tags: Optional list of toolchain tags to exclude from the test target.
         **kwargs: Additional arguments to pass to the test target rule.
           This is expected to contain the Fuchsia-specific changes performed
           by the rustc_xxx() caller.
@@ -290,19 +299,71 @@ def generate_unit_tests(
         # performs Fuchsia-specific changes that have already been performed by
         # the caller. Instead, use define_and_wrap_host_rust_test() with
         # "rust_test_rule = rust_test"
-        define_and_wrap_host_rust_test(
-            name = "{}_test".format(name),
-            rust_test_rule = rust_test,
-            crate = crate or ":{}".format(name),
-            visibility = visibility,
-            **kwargs
-        )
+        if transitive_features or exclude_toolchain_tags:
+            def _transitioned_rust_test(name, tags = [], visibility = None, **inner_kwargs):
+                inner_name = name + ".actual"
+
+                rust_test(
+                    name = inner_name,
+                    tags = add_manual_tag(tags),
+                    visibility = ["//visibility:private"],
+                    **inner_kwargs
+                )
+
+                wrap_rust_target_with_transition(
+                    kind = "test",
+                    name = name,
+                    actual = ":" + inner_name,
+                    feature_names = transitive_features,
+                    exclude_toolchain_tags = exclude_toolchain_tags,
+                    kwargs = inner_kwargs,
+                    tags = tags,
+                    visibility = visibility,
+                )
+
+            define_and_wrap_host_rust_test(
+                name = "{}_test".format(name),
+                rust_test_rule = _transitioned_rust_test,
+                crate = crate or ":{}".format(name),
+                visibility = visibility,
+                **kwargs
+            )
+        else:
+            define_and_wrap_host_rust_test(
+                name = "{}_test".format(name),
+                rust_test_rule = rust_test,
+                crate = crate or ":{}".format(name),
+                visibility = visibility,
+                **kwargs
+            )
 
     if with_unit_tests:
         kwargs["aspect_hints"] = with_fuchsia_rust_test_aspect_hints(kwargs.get("aspect_hints"))
-        rust_test(
-            name = "{}_test".format(name),
-            crate = crate or ":{}".format(name),
-            visibility = visibility,
-            **kwargs
-        )
+        if transitive_features or exclude_toolchain_tags:
+            inner_name = "{}_test.actual".format(name)
+            outer_tags = kwargs.get("tags")
+
+            rust_test(
+                name = inner_name,
+                crate = crate or ":{}".format(name),
+                visibility = ["//visibility:private"],
+                **(kwargs | {"tags": add_manual_tag(outer_tags)})
+            )
+
+            wrap_rust_target_with_transition(
+                kind = "test",
+                name = "{}_test".format(name),
+                actual = ":" + inner_name,
+                feature_names = transitive_features,
+                exclude_toolchain_tags = exclude_toolchain_tags,
+                kwargs = kwargs,
+                tags = outer_tags,
+                visibility = visibility,
+            )
+        else:
+            rust_test(
+                name = "{}_test".format(name),
+                crate = crate or ":{}".format(name),
+                visibility = visibility,
+                **kwargs
+            )

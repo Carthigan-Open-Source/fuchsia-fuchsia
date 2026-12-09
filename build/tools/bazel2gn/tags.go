@@ -28,14 +28,15 @@ const excludeToolchainTagsTagPrefix = "exclude_toolchain_tags="
 // `exclude_toolchain_tags` from `excludeToolchainTagsTagPrefix` tags. C++
 // binaries use `disable_instrumentation` instead.
 var excludeToolchainTagsGNTemplates = map[string]bool{
-	"fuchsia_rust_dso": true,
-	"icu_rustc_binary": true,
-	"rustc_binary":     true,
-	"rustc_cdylib":     true,
-	"rustc_dylib":      true,
-	"rustc_fuzzer":     true,
-	"rustc_library":    true,
-	"rustc_test":       true,
+	"fuchsia_rust_driver": true,
+	"fuchsia_rust_dso":    true,
+	"icu_rustc_binary":    true,
+	"rustc_binary":        true,
+	"rustc_cdylib":        true,
+	"rustc_dylib":         true,
+	"rustc_fuzzer":        true,
+	"rustc_library":       true,
+	"rustc_test":          true,
 }
 
 // tagsToGN converts Bazel tags attribute to GN assignments if known syncable tags are found.

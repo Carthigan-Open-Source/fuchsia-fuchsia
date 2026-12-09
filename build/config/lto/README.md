@@ -278,3 +278,9 @@ dependencies) avoid default LTO/ThinLTO for three reasons:
      `apply_rust_non_lto_optimize_swap()` (`//build/bazel_sdk/fuchsia_rules_common/build_flags/toolchain.bzl`)
      on `proc-macro` and `exec` targets *after* `disable_build_flags` has already pruned
      disabled defaults (see `//build/bazel_sdk/fuchsia_rules_common/build_flags/README.md`).
+3. **Variant-feature opt-out on `rustc_proc_macro`**:
+   `rustc_proc_macro()` (`//build/bazel/rules/rust/rustc_proc_macro.bzl`) also unconditionally
+   applies a Starlark transition with `exclude_toolchain_tags = ["lto"]` and
+   `disable_instrumentation = True`, stripping variant `--features` (`lto`, `thinlto`, and
+   sanitizers/coverage) across the proc-macro and its dependency subtree even when `select_variant`
+   enables them globally.
