@@ -38,7 +38,7 @@ use starnix_crypt::EncryptionKeyId;
 use starnix_logging::{CATEGORY_STARNIX_MM, impossible_error, log_warn, track_stub};
 use starnix_sync::{
     DynamicLockDepRwLock, FuchsiaRemoteMemoryLock, FuchsiaRemoteTargetLock, LockDepMutex,
-    LockDepReadGuard, LockDepRwLock, LockDepWriteGuard,
+    LockDepReadGuard, LockDepRwLock, LockDepWriteGuard, WriteProofToken,
 };
 use starnix_syscalls::{SyscallArg, SyscallResult};
 use starnix_types::vfs::default_statfs;
@@ -1603,6 +1603,7 @@ impl<I: SyncIo> FsNodeOps for RemoteNode<I> {
         _current_task: &CurrentTask,
         info: &FsNodeInfo,
         has: FsNodeAttrFlags,
+        _info_write_proof: WriteProofToken<'_, FsNodeInfo>,
     ) -> Result<(), Errno> {
         // Attributes of regular remote nodes (files, directory) are valid to update.
         // Their metadata is stored and managed by the underlying Fuchsia filesystem.
@@ -1851,6 +1852,7 @@ impl<I: SyncIo> FsNodeOps for RemoteSpecialNode<I> {
         _current_task: &CurrentTask,
         info: &FsNodeInfo,
         has: FsNodeAttrFlags,
+        _info_write_proof: WriteProofToken<'_, FsNodeInfo>,
     ) -> Result<(), Errno> {
         // Attributes of special remote nodes (sockets, devices, etc.) are valid to update.
         // Their metadata is stored and managed by the underlying Fuchsia filesystem.
@@ -4904,14 +4906,19 @@ mod test {
 
             // 5. Updates with no mutable remote attributes skip `UpdateAttributes` and keep cache
             // clean.
-            {
-                let info = root.entry.node.info();
+            root.entry.node.update_info(|info| {
                 root.entry
                     .node
                     .ops()
-                    .update_attributes(&root.entry.node, current_task, &info, FsNodeAttrFlags::SIZE)
+                    .update_attributes(
+                        &root.entry.node,
+                        current_task,
+                        info,
+                        FsNodeAttrFlags::SIZE,
+                        WriteProofToken::from(&*info),
+                    )
                     .expect("empty update_attributes failed");
-            }
+            });
             assert_eq!(update_attrs_count.load(Ordering::SeqCst), 1);
             {
                 let info =

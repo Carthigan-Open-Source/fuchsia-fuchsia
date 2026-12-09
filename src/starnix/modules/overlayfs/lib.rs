@@ -27,7 +27,7 @@ use starnix_core::vfs::{
 use starnix_logging::{log_error, log_warn, track_stub};
 use starnix_sync::{
     DynamicLockDepRwLock, LockDepMutex, LockDepReadGuard, LockDepRwLock, LockDepWriteGuard,
-    OverlayFsDirEntriesLock, OverlayFsNodeCacheLock, OverlayFsStateLock,
+    OverlayFsDirEntriesLock, OverlayFsNodeCacheLock, OverlayFsStateLock, WriteProofToken,
 };
 use starnix_uapi::arc_key::{PtrKey, WeakKey};
 use starnix_uapi::auth::{Credentials, FsCred};
@@ -927,6 +927,7 @@ impl FsNodeOps for OverlayNodeOps {
         current_task: &CurrentTask,
         new_info: &FsNodeInfo,
         has: FsNodeAttrFlags,
+        _info_write_proof: WriteProofToken<'_, FsNodeInfo>,
     ) -> Result<(), Errno> {
         // Outer `FsNode::update_attributes` already verified mounter access via
         // `OverlayNodeOps::check_setattr_access`; pass `FORCE` so we do not run the mounter's
@@ -1306,7 +1307,7 @@ impl FileOps for OverlayFile {
         //    the overlay node even if the upper `fallocate` returns an error.
         let copy_upper_attr = || {
             let real_info = upper_file.node().info().clone();
-            file.node().update_info(|info| *info = real_info);
+            file.node().update_info(|info| **info = real_info);
             if upper_file.node().has_no_privileges() {
                 file.node().set_has_no_privileges_if_not_suid_or_sgid();
             }

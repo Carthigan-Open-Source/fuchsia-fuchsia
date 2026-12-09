@@ -69,6 +69,43 @@ impl<S> WriteProof<S> for MappedMutexGuard<'_, S> {}
 impl<S> WriteProof<S> for RwLockWriteGuard<'_, S> {}
 impl<S, G: DerefMut<Target = S>> WriteProof<S> for RwSeqLockGuard<'_, G> {}
 
+/// A zero-sized token proving exclusive write access to the state `S` for lifetime `'a`.
+///
+/// Construct a token from a reference to any [`WriteProof<S>`] guard via [`WriteProofToken::from`]
+/// to pass write proof across dyn-compatible trait boundaries without dynamic dispatch or passing
+/// runtime data, or without exposing the underlying guarded state `S`.
+pub struct WriteProofToken<'a, S> {
+    _data: PhantomData<(&'a (), fn(&mut S))>,
+    // Keep `WriteProofToken` `!Send` and `!Sync`: because it is `Copy`, allowing it to cross
+    // thread boundaries (for example via scoped threads) would permit concurrent writes under a
+    // single write lock guard.
+    _not_send_or_sync: PhantomData<*const ()>,
+}
+
+impl<S> Copy for WriteProofToken<'_, S> {}
+
+impl<S> Clone for WriteProofToken<'_, S> {
+    #[inline(always)]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<S> std::fmt::Debug for WriteProofToken<'_, S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WriteProofToken").field("state", &std::any::type_name::<S>()).finish()
+    }
+}
+
+impl<S> WriteProof<S> for WriteProofToken<'_, S> {}
+
+impl<'a, S, G: WriteProof<S> + ?Sized> From<&'a G> for WriteProofToken<'a, S> {
+    #[inline(always)]
+    fn from(_guard: &'a G) -> Self {
+        Self { _data: PhantomData, _not_send_or_sync: PhantomData }
+    }
+}
+
 impl<T, S> LockGuarded<T, S> {
     /// Creates a new `LockGuarded` wrapping `inner`.
     pub const fn new(inner: T) -> Self {
@@ -389,5 +426,50 @@ mod tests {
         assert_eq!(owned.into_inner().into_inner(), 42);
 
         rcu_run_callbacks();
+    }
+
+    #[::fuchsia::test]
+    fn test_write_proof_token() {
+        struct NonCopyState {
+            generation: usize,
+        }
+
+        trait DynUpdater {
+            fn set_value(&self, value: usize, proof: WriteProofToken<'_, NonCopyState>);
+        }
+
+        struct Holder {
+            atomic_field: LockGuarded<AtomicUsize, NonCopyState>,
+        }
+
+        impl DynUpdater for Holder {
+            fn set_value(&self, value: usize, proof: WriteProofToken<'_, NonCopyState>) {
+                self.atomic_field.write(&proof).store(value, Ordering::Relaxed);
+            }
+        }
+
+        assert_eq!(std::mem::size_of::<WriteProofToken<'_, NonCopyState>>(), 0);
+
+        let state: LockDepRwLock<NonCopyState, LevelA> =
+            LockDepRwLock::new(NonCopyState { generation: 0 });
+        let holder = Holder { atomic_field: LockGuarded::new(AtomicUsize::new(0)) };
+        let dyn_updater: &dyn DynUpdater = &holder;
+
+        {
+            let mut write_guard = state.write();
+            write_guard.generation += 1;
+            let token = WriteProofToken::from(&write_guard);
+            let copied = token;
+            let cloned = token.clone();
+            assert!(!format!("{token:?}").is_empty());
+
+            holder.atomic_field.write(&copied).store(1, Ordering::Relaxed);
+            assert_eq!(holder.atomic_field.load(Ordering::Relaxed), 1);
+
+            dyn_updater.set_value(2, WriteProofToken::from(&cloned));
+            assert_eq!(holder.atomic_field.load(Ordering::Relaxed), 2);
+        }
+
+        assert_eq!(state.read().generation, 1);
     }
 }

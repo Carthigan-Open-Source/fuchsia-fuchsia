@@ -32,7 +32,8 @@ use starnix_sync::{
     BlockDeviceFsNodeAppendLevel, DynamicLockDepRwLock, FsNodeAppend, FsNodeAppendRecursive,
     FsNodeCanonicalDirEntryLock, FsNodeFlockInfoLock, FsNodeFsVerityLock, FsNodeInfoLevel,
     FsNodeInfoRecursiveLevel, FsNodeWriteGuardStateLock, FuseFsNodeAppendLevel,
-    FuseFsNodeInfoLevel, LockDepMutex, LockDepReadGuard, allow_subclass,
+    FuseFsNodeInfoLevel, LockDepMutex, LockDepReadGuard, LockDepWriteGuard, WriteProofToken,
+    allow_subclass,
 };
 use starnix_types::ownership::{Releasable, ReleaseGuard};
 use starnix_types::time::timespec_from_time;
@@ -901,7 +902,9 @@ pub trait FsNodeOps: Send + Sync + AsAny + 'static {
     /// Update node attributes persistently.
     ///
     /// Invoked by [`FsNode::update_attributes`] while holding `node.info.write()`, so
-    /// implementations must not lock `node.info`.
+    /// implementations must not lock `node.info`. `info` holds the proposed new attributes to
+    /// persist, and `info_write_proof` proves exclusive write access to the node's `FsNodeInfo`
+    /// lock (for updating [`starnix_sync::LockGuarded`] fields guarded by `FsNodeInfo`).
     ///
     /// Implementations must enforce prerequisites for attribute changes (for example,
     /// enabling casefold on a non-empty directory must return [`ENOTEMPTY`]).
@@ -911,6 +914,7 @@ pub trait FsNodeOps: Send + Sync + AsAny + 'static {
         _current_task: &CurrentTask,
         _info: &FsNodeInfo,
         _has: FsNodeAttrFlags,
+        _info_write_proof: WriteProofToken<'_, FsNodeInfo>,
     ) -> Result<(), Errno> {
         Ok(())
     }
@@ -2532,7 +2536,13 @@ impl FsNode {
 
         // Call `update_attributes(..)` if any persisted attributes changed or were requested.
         if !has.is_empty() {
-            self.ops().update_attributes(self, current_task, &new_info, has)?;
+            self.ops().update_attributes(
+                self,
+                current_task,
+                &new_info,
+                has,
+                WriteProofToken::from(&info),
+            )?;
         }
 
         *info = new_info;
@@ -3024,7 +3034,7 @@ impl FsNode {
 
     pub fn update_info<F, T>(&self, mutator: F) -> T
     where
-        F: FnOnce(&mut FsNodeInfo) -> T,
+        F: FnOnce(&mut LockDepWriteGuard<'_, FsNodeInfo>) -> T,
     {
         let mut info = self.info.write();
         let result = mutator(&mut info);

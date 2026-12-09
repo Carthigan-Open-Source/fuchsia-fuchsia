@@ -35,6 +35,7 @@ use starnix_logging::{log_error, log_trace, log_warn, track_stub};
 use starnix_sync::{
     AtomicMonotonicInstant, DynamicLockDepRwLock, FuseConnectionStateLock, FuseConnectionsLock,
     FuseNodeStateLock, LockDepGuard, LockDepMutex, LockDepReadGuard, LockDepWriteGuard,
+    LockGuarded, WriteProofToken,
 };
 use starnix_syscalls::{SyscallArg, SyscallResult};
 use starnix_types::time::{NANOS_PER_SECOND, timespec_from_time};
@@ -580,7 +581,7 @@ struct FuseNode {
     /// Set when the FUSE server reports inconsistent or invalid attributes for this node. Once
     /// set, non-lifecycle operations on this node fail with `EIO` (matching Linux's bad-inode
     /// behavior for FUSE).
-    is_bad: AtomicBool,
+    is_bad: LockGuarded<AtomicBool, FsNodeInfo>,
 
     state: LockDepMutex<FuseNodeMutableState, FuseNodeStateLock>,
 }
@@ -598,17 +599,14 @@ impl FuseNode {
             generation,
             file_type,
             attributes_valid_until: zx::MonotonicInstant::INFINITE_PAST.into(),
-            is_bad: AtomicBool::new(false),
+            is_bad: LockGuarded::new(AtomicBool::new(false)),
             state: Default::default(),
         }
     }
 
     /// Marks this inode as bad so subsequent non-lifecycle operations fail with `EIO`.
-    ///
-    /// Callers must hold the associated `FsNode::info` write lock to serialize with attribute
-    /// updates and revalidation.
-    fn make_bad(&self) {
-        self.is_bad.store(true, Ordering::Release);
+    fn make_bad(&self, info_write_proof: WriteProofToken<'_, FsNodeInfo>) {
+        self.is_bad.write(&info_write_proof).store(true, Ordering::Release);
     }
 
     fn is_bad(&self) -> bool {
@@ -723,7 +721,7 @@ impl FuseNode {
         };
         if !self.is_valid_attr(&attr) {
             if !self.is_bad() {
-                node.update_info(|_| self.make_bad());
+                node.update_info(|info| self.make_bad(WriteProofToken::from(&*info)));
             }
             return error!(EIO);
         }
@@ -742,14 +740,16 @@ impl FuseNode {
     }
 
     /// Validates `attributes` against this inode's expected type, marking the node bad on failure.
-    ///
-    /// Callers must hold the associated `FsNode::info` write lock.
-    fn validate_attr(&self, attributes: &uapi::fuse_attr) -> Result<(), Errno> {
+    fn validate_attr(
+        &self,
+        attributes: &uapi::fuse_attr,
+        info_write_proof: WriteProofToken<'_, FsNodeInfo>,
+    ) -> Result<(), Errno> {
         if self.is_bad() {
             return error!(EIO);
         }
         if !self.is_valid_attr(attributes) {
-            self.make_bad();
+            self.make_bad(info_write_proof);
             return error!(EIO);
         }
         Ok(())
@@ -802,11 +802,11 @@ impl FuseNode {
     /// Marks the node bad and returns `EIO` without modifying `info` on failure.
     fn update_node_info_from_attr(
         &self,
-        info: &mut FsNodeInfo,
+        info: &mut LockDepWriteGuard<'_, FsNodeInfo>,
         attributes: uapi::fuse_attr,
         attr_valid_duration: zx::MonotonicDuration,
     ) -> Result<(), Errno> {
-        self.validate_attr(&attributes)?;
+        self.validate_attr(&attributes, WriteProofToken::from(&*info))?;
         Self::apply_validated_attr(
             info,
             attributes,
@@ -911,7 +911,7 @@ impl FuseNode {
         for stale in stale_nodes.into_inner() {
             let stale_fuse = FuseNode::from_node(&stale);
             if !stale_fuse.is_bad() {
-                stale.update_info(|_| stale_fuse.make_bad());
+                stale.update_info(|info| stale_fuse.make_bad(WriteProofToken::from(&*info)));
             }
         }
         // . and .. do not get their lookup count increased, nor a `DirEntry` of their own.
@@ -1984,6 +1984,7 @@ impl FsNodeOps for FuseNode {
         current_task: &CurrentTask,
         info: &FsNodeInfo,
         has: FsNodeAttrFlags,
+        info_write_proof: WriteProofToken<'_, FsNodeInfo>,
     ) -> Result<(), Errno> {
         if self.is_bad() {
             return error!(EIO);
@@ -2031,7 +2032,7 @@ impl FsNodeOps for FuseNode {
         let FuseResponse::Attr(attr_out) = response else {
             return error!(EINVAL);
         };
-        self.validate_attr(&attr_out.attr)
+        self.validate_attr(&attr_out.attr, info_write_proof)
     }
 
     fn validate_update_attributes(&self) -> Result<(), Errno> {
