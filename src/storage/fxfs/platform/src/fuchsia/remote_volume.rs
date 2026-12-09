@@ -331,6 +331,12 @@ impl PagerBacked for RemoteVmo {
             }
         }
     }
+
+    fn on_page_in(&self, read_range: Range<u64>, fault_range: Range<u64>) {
+        if let Some(handle) = self.paged_handle() {
+            handle.record_page_fault_metric(&read_range, &fault_range);
+        }
+    }
 }
 
 enum CacheSlot {
@@ -1514,6 +1520,10 @@ impl PagerOwner for FxRemoteVolume {
 
     fn report_pager_clean(&self, byte_count: u64) {
         FxRemoteVolume::report_pager_clean(self, byte_count);
+    }
+
+    fn page_fault_counter(&self) -> &PageFaultCounter {
+        &self.page_fault_counter
     }
 }
 
@@ -3995,6 +4005,107 @@ mod tests {
 
         proxy.close().await.unwrap().unwrap();
         remote_vol.wait().await;
+        fs.close().await.expect("close failed");
+    }
+
+    #[fuchsia::test(threads = 10)]
+    async fn test_remote_volume_page_fault_and_refault_metrics() {
+        let page_size_bytes = storage_units::page_size().get();
+        let pages_per_chunk = READ_AHEAD_SIZE / page_size_bytes;
+        let file_size = READ_AHEAD_SIZE * 2;
+
+        let device = DeviceHolder::new(FakeDevice::new(16384, 512));
+        let fs = new_test_fs_builder().format(device).await.unwrap();
+        let root_vol = root_volume(fs.clone()).await.unwrap();
+        let store =
+            root_vol.new_volume("test_remote_refaults_vol", Default::default()).await.unwrap();
+
+        let mut transaction =
+            store.new_transaction(LockKeys::default(), Options::default()).await.unwrap();
+        let handle =
+            ObjectStore::create_object(&store, &mut transaction, HandleOptions::default(), None)
+                .await
+                .unwrap();
+        let object_id = handle.object_id();
+        transaction.commit().await.unwrap();
+
+        {
+            let mut buffer = handle.allocate_buffer(file_size as usize).await;
+            buffer.as_mut_ptr_slice().fill(0x5au8);
+            handle.write_or_append(Some(0), buffer.as_ref()).await.unwrap();
+        }
+        drop(handle);
+
+        let remote_volume = FxRemoteVolume::new(store.clone(), None).unwrap();
+        let (proxy, server_end) = create_proxy::<ffxfs::RemoteVolumeMarker>();
+        remote_volume.serve(server_end.into_stream());
+
+        let page_fault_counter = remote_volume.page_fault_counter().clone();
+        assert_eq!(page_fault_counter.read_faults(Ordering::SeqCst), 0);
+        assert_eq!(page_fault_counter.read_refaults(Ordering::SeqCst), 0);
+
+        // Initial page fault on chunk 0 via real kernel VMO read counts faults but 0 refaults.
+        let backing_vmo = proxy
+            .get_backing_memory(object_id, fio::VmoFlags::READ)
+            .await
+            .unwrap()
+            .map_err(zx::Status::err_from_raw)
+            .expect("get_backing_memory failed");
+        let backing_vmo_clone = backing_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
+        let first_page =
+            fasync::unblock(move || backing_vmo_clone.read_to_vec::<u8>(0, page_size_bytes))
+                .await
+                .expect("read failed");
+        assert_eq!(first_page, vec![0x5au8; page_size_bytes as usize]);
+        assert_eq!(page_fault_counter.read_faults(Ordering::SeqCst), pages_per_chunk);
+        assert_eq!(page_fault_counter.read_refaults(Ordering::SeqCst), 0);
+
+        // Simulate kernel eviction and resupply of chunk 0 via `PagerBacked::page_in`.
+        let cached_remote_vmo =
+            remote_volume.node_cache.get_if_cached(object_id).expect("expected cached RemoteVmo");
+        cached_remote_vmo.0.clone().page_in(PageInRange::new(
+            0..page_size_bytes,
+            cached_remote_vmo.dup(),
+            Epoch::global().guard(),
+        ));
+        Epoch::global().barrier().await;
+        assert_eq!(page_fault_counter.read_faults(Ordering::SeqCst), pages_per_chunk * 2);
+        assert_eq!(page_fault_counter.read_refaults(Ordering::SeqCst), pages_per_chunk);
+
+        // Truncating to 0 clears supplied state; regrowing and syncing resets refault tracking
+        // for the regrown range.
+        proxy
+            .truncate(object_id, 0)
+            .await
+            .unwrap()
+            .map_err(zx::Status::err_from_raw)
+            .expect("truncate shrink failed");
+        proxy
+            .truncate(object_id, READ_AHEAD_SIZE)
+            .await
+            .unwrap()
+            .map_err(zx::Status::err_from_raw)
+            .expect("truncate grow failed");
+        proxy
+            .sync(object_id)
+            .await
+            .unwrap()
+            .map_err(zx::Status::err_from_raw)
+            .expect("sync failed");
+
+        cached_remote_vmo.0.clone().page_in(PageInRange::new(
+            0..page_size_bytes,
+            cached_remote_vmo.dup(),
+            Epoch::global().guard(),
+        ));
+        Epoch::global().barrier().await;
+        assert_eq!(page_fault_counter.read_faults(Ordering::SeqCst), pages_per_chunk * 3);
+        assert_eq!(page_fault_counter.read_refaults(Ordering::SeqCst), pages_per_chunk);
+
+        drop(cached_remote_vmo);
+        drop(backing_vmo);
+        proxy.close().await.unwrap().unwrap();
+        remote_volume.wait().await;
         fs.close().await.expect("close failed");
     }
 }

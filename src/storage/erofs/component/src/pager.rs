@@ -4,8 +4,10 @@
 
 use crate::file::ErofsFile;
 use fuchsia_async as fasync;
+use refaults_vmo::{AtomicBitVec, PageFaultCounter};
 use std::collections::HashMap;
 use std::ops::Range;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, Weak};
 use zx::sys::zx_page_request_command_t::{ZX_PAGER_VMO_COMPLETE, ZX_PAGER_VMO_READ};
 
@@ -27,13 +29,19 @@ pub enum FileHolder {
 pub struct ErofsPager {
     pager: Arc<zx::Pager>,
     registrations: Mutex<HashMap<u64, fasync::ReceiverRegistration<ErofsPacketReceiver>>>,
+    page_fault_counter: Arc<PageFaultCounter>,
 }
 
 impl ErofsPager {
     /// Creates a new ErofsPager.
     pub fn new() -> Result<Self, zx::Status> {
         let pager = Arc::new(zx::Pager::create(zx::PagerOptions::empty())?);
-        Ok(Self { pager, registrations: Mutex::new(HashMap::new()) })
+        let page_fault_counter = Arc::new(PageFaultCounter::new()?);
+        Ok(Self { pager, registrations: Mutex::new(HashMap::new()), page_fault_counter })
+    }
+
+    pub fn page_fault_counter(&self) -> &PageFaultCounter {
+        &self.page_fault_counter
     }
 
     /// Creates a pager-backed VMO and registers its packet receiver, returning the VMO and its
@@ -47,6 +55,8 @@ impl ErofsPager {
         let receiver = ErofsPacketReceiver {
             file: Mutex::new(FileHolder::Weak(file)),
             pager: self.pager.clone(),
+            chunks_supplied: AtomicBitVec::new(initial_size.div_ceil(READAHEAD_ALIGNMENT)),
+            page_fault_counter: self.page_fault_counter.clone(),
         };
 
         let registration = fasync::EHandle::local().register_receiver(receiver);
@@ -101,6 +111,8 @@ impl ErofsPager {
 pub struct ErofsPacketReceiver {
     pub(crate) file: Mutex<FileHolder>,
     pager: Arc<zx::Pager>,
+    chunks_supplied: AtomicBitVec,
+    page_fault_counter: Arc<PageFaultCounter>,
 }
 
 impl ErofsPacketReceiver {
@@ -122,18 +134,16 @@ impl ErofsPacketReceiver {
             "len" => range.end - range.start
         );
 
-        // Align the read to 128 KiB slots (readahead).
-        let readahead_start = (range.start / READAHEAD_ALIGNMENT) * READAHEAD_ALIGNMENT;
-        let mut readahead_end =
-            ((range.end + READAHEAD_ALIGNMENT - 1) / READAHEAD_ALIGNMENT) * READAHEAD_ALIGNMENT;
-
         // Clamp to VMO size to avoid supplying pages out of bounds.
         let vmo_size = file.vmo().get_size()?;
-        readahead_end = std::cmp::min(readahead_end, vmo_size);
+        assert!(!range.is_empty() && range.end <= vmo_size);
 
-        if readahead_end <= readahead_start {
-            return Ok(());
-        }
+        // Align the read to 128 KiB slots (readahead) and clamp to VMO size.
+        let readahead_start = (range.start / READAHEAD_ALIGNMENT) * READAHEAD_ALIGNMENT;
+        let readahead_end = std::cmp::min(
+            ((range.end + READAHEAD_ALIGNMENT - 1) / READAHEAD_ALIGNMENT) * READAHEAD_ALIGNMENT,
+            vmo_size,
+        );
 
         let len = readahead_end - readahead_start;
 
@@ -153,8 +163,34 @@ impl ErofsPacketReceiver {
         let aux_vmo = zx::Vmo::create(len)?;
         aux_vmo.write(&buf, 0)?;
 
+        self.record_faults(readahead_start..readahead_end);
         self.pager.supply_pages(file.vmo(), readahead_start..readahead_end, &aux_vmo, 0)?;
         Ok(())
+    }
+
+    fn record_faults(&self, range: Range<u64>) {
+        let page_size = zx::system_get_page_size() as u64;
+        let total_pages = (range.end - range.start) / page_size;
+        if total_pages > 0 {
+            self.page_fault_counter.increment_faults(total_pages, Ordering::Relaxed);
+        }
+
+        let pages_per_chunk = READAHEAD_ALIGNMENT / page_size;
+        let first_chunk = range.start / READAHEAD_ALIGNMENT;
+        let full_end_chunk = range.end / READAHEAD_ALIGNMENT;
+
+        let mut resupplied_pages =
+            self.chunks_supplied.test_and_set_range(first_chunk, full_end_chunk) * pages_per_chunk;
+
+        let trailing_pages = (range.end % READAHEAD_ALIGNMENT) / page_size;
+        if trailing_pages > 0 {
+            resupplied_pages +=
+                self.chunks_supplied.test_and_set_range(full_end_chunk, full_end_chunk + 1)
+                    * trailing_pages;
+        }
+        if resupplied_pages > 0 {
+            self.page_fault_counter.increment_refaults(resupplied_pages, Ordering::Relaxed);
+        }
     }
 
     /// Handles the `VMO_ZERO_CHILDREN` signal from Zircon on the pager VMO.
@@ -231,5 +267,77 @@ impl fasync::PacketReceiver for ErofsPacketReceiver {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::volume::ErofsVolume;
+    use erofs_serializer::{SerializerNode, serialize};
+
+    #[fuchsia::test]
+    async fn test_erofs_page_refault_tracking() {
+        const FILE_SIZE: u64 = READAHEAD_ALIGNMENT * 4 - 4096;
+        let image = serialize(&[SerializerNode::File {
+            name: "multi_chunk".to_string(),
+            data: vec![0xabu8; FILE_SIZE as usize],
+        }]);
+        let backing_vmo = zx::Vmo::create(image.len() as u64).unwrap();
+        backing_vmo.write(&image, 0).unwrap();
+
+        let pager = Arc::new(ErofsPager::new().unwrap());
+        let ro_counter =
+            PageFaultCounter::from_vmo_readonly(pager.page_fault_counter().readonly_vmo().unwrap())
+                .unwrap();
+        let volume = Arc::new(ErofsVolume::new(backing_vmo, pager.clone()).unwrap());
+        let root_node = volume.fs().root_node();
+
+        let file_node = match volume.fs().lookup(&root_node, "multi_chunk").unwrap().unwrap() {
+            erofs::Node::File(node) => node,
+            _ => panic!("expected file node"),
+        };
+        let file = ErofsFile::new(volume, file_node).unwrap();
+        let pages_per_chunk = READAHEAD_ALIGNMENT / zx::system_get_page_size() as u64;
+
+        // Nothing has been read yet.
+        assert_eq!(ro_counter.read_refaults(Ordering::SeqCst), 0);
+        assert_eq!(ro_counter.read_faults(Ordering::SeqCst), 0);
+
+        // Initial page-in of chunk 0 via real kernel VMO page fault.
+        let vmo1 = file.vmo().duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
+        let data =
+            fuchsia_async::unblock(move || vmo1.read_to_vec::<u8>(4096, 4096).unwrap()).await;
+        assert_eq!(data, vec![0xabu8; 4096]);
+        assert_eq!(ro_counter.read_refaults(Ordering::SeqCst), 0);
+        assert_eq!(ro_counter.read_faults(Ordering::SeqCst), pages_per_chunk);
+
+        // Initial page-in spanning chunks 2 and 3 via real kernel VMO page fault.
+        let vmo2 = file.vmo().duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
+        let data = fuchsia_async::unblock(move || {
+            vmo2.read_to_vec::<u8>(READAHEAD_ALIGNMENT * 2 + 4096, READAHEAD_ALIGNMENT).unwrap()
+        })
+        .await;
+        assert_eq!(data, vec![0xabu8; READAHEAD_ALIGNMENT as usize]);
+        assert_eq!(ro_counter.read_refaults(Ordering::SeqCst), 0);
+        assert_eq!(ro_counter.read_faults(Ordering::SeqCst), 3 * pages_per_chunk - 1);
+
+        // Initial page-in of previously untouched chunk 1 via real kernel VMO page fault.
+        let vmo3 = file.vmo().duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
+        let data = fuchsia_async::unblock(move || {
+            vmo3.read_to_vec::<u8>(READAHEAD_ALIGNMENT, 4096).unwrap()
+        })
+        .await;
+        assert_eq!(data, vec![0xabu8; 4096]);
+        assert_eq!(ro_counter.read_refaults(Ordering::SeqCst), 0);
+        assert_eq!(ro_counter.read_faults(Ordering::SeqCst), 4 * pages_per_chunk - 1);
+
+        // Simulate kernel eviction followed by re-supply of chunks 2 and 3 (one full chunk and the
+        // last chunk which is one page short).
+        let registrations = pager.registrations.lock().unwrap();
+        let receiver = registrations.values().next().unwrap().receiver();
+        receiver.page_in(FILE_SIZE - READAHEAD_ALIGNMENT..FILE_SIZE).unwrap();
+        assert_eq!(ro_counter.read_refaults(Ordering::SeqCst), 2 * pages_per_chunk - 1);
+        assert_eq!(ro_counter.read_faults(Ordering::SeqCst), 6 * pages_per_chunk - 2);
     }
 }

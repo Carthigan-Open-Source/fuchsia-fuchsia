@@ -5,13 +5,18 @@
 use fidl::endpoints::{DiscoverableProtocolMarker as _, Proxy as _};
 use fidl_fuchsia_erofs::{ErofsMarker, ErofsProxy, ErofsServeRequest};
 use fidl_fuchsia_io as fio;
+use fidl_fuchsia_memory_attribution as fattribution;
+use fuchsia_component::server::ServiceFs;
 use fuchsia_component_test::{Capability, ChildOptions, RealmBuilder, Ref, Route};
 use fuchsia_fs::directory::{
     DirEntry, DirentKind, WatchEvent, Watcher, readdir, readdir_inclusive,
 };
-use futures::StreamExt as _;
+use futures::{StreamExt as _, TryStreamExt as _};
+use refaults_vmo::PageFaultCounter;
 use std::fs;
 use std::io::Read as _;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 use test_case::test_case;
 
 const LONG_SELINUX_CONTEXT: &[u8] = b"u:object_r:very_long_selinux_context_exceeding_the_inline_limit_of_two_hundred_and_fifty_six_bytes_and_requiring_the_use_of_extended_attributes_instead_of_returning_the_context_inline_in_the_node_attributes_table_representation_as_dictated_by_the_fuchsia_io_node_fidl_specification:s0";
@@ -600,4 +605,112 @@ async fn test_erofs_symlink() {
         mut_attrs.selinux_context,
         Some(fio::SelinuxContext::Data(b"u:object_r:symlink_t:s0".to_vec()))
     );
+}
+
+#[fuchsia::test]
+async fn test_erofs_pager_stats_sink_integration() {
+    let (vmo_tx, vmo_rx) = futures::channel::oneshot::channel::<zx::Vmo>();
+    let vmo_tx = Arc::new(Mutex::new(Some(vmo_tx)));
+
+    let builder = RealmBuilder::new().await.expect("Failed to create RealmBuilder");
+    let erofs = builder
+        .add_child("erofs", "#meta/erofs.cm", ChildOptions::new())
+        .await
+        .expect("Failed to add erofs child");
+
+    let mock_sink = builder
+        .add_local_child(
+            "mock_sink",
+            move |handles| {
+                let vmo_tx = vmo_tx.clone();
+                Box::pin(async move {
+                    let mut fs = ServiceFs::new();
+                    fs.dir("svc").add_fidl_service(
+                        move |mut stream: fattribution::PagerStatsSinkRequestStream| {
+                            let vmo_tx = vmo_tx.clone();
+                            async move {
+                                while let Some(request) = stream.try_next().await.unwrap() {
+                                    if let fattribution::PagerStatsSinkRequest::SendPagerStats {
+                                        pager_stats_vmo,
+                                        ..
+                                    } = request
+                                    {
+                                        if let Some(tx) = vmo_tx.lock().unwrap().take() {
+                                            let _ = tx.send(pager_stats_vmo);
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                    );
+                    fs.serve_connection(handles.outgoing_dir).unwrap();
+                    fs.for_each_concurrent(None, |fut| fut).await;
+                    Ok(())
+                })
+            },
+            ChildOptions::new(),
+        )
+        .await
+        .expect("Failed to add mock_sink child");
+
+    builder
+        .add_route(
+            Route::new()
+                .capability(Capability::protocol_by_name(
+                    fattribution::PagerStatsSinkMarker::PROTOCOL_NAME,
+                ))
+                .from(&mock_sink)
+                .to(&erofs),
+        )
+        .await
+        .expect("Failed to route PagerStatsSink");
+
+    builder
+        .add_route(
+            Route::new()
+                .capability(Capability::protocol_by_name(ErofsMarker::PROTOCOL_NAME))
+                .from(&erofs)
+                .to(Ref::parent()),
+        )
+        .await
+        .expect("Failed to route Erofs");
+
+    let realm = builder.build().await.expect("Failed to build realm");
+    let erofs_server: ErofsProxy =
+        realm.root.connect_to_protocol_at_exposed_dir().expect("Failed to connect to Erofs");
+
+    let erofs_image = fs::read("/pkg/data/simple.erofs").expect("Failed to read erofs image");
+    let vmo = zx::Vmo::create(erofs_image.len() as u64).expect("Failed to create VMO");
+    vmo.write(&erofs_image, 0).expect("Failed to write VMO");
+
+    let (root_client, root_server) = fidl::endpoints::create_proxy::<fio::DirectoryMarker>();
+    erofs_server
+        .serve(ErofsServeRequest {
+            backing_vmo: Some(vmo),
+            root: Some(root_server),
+            ..Default::default()
+        })
+        .await
+        .expect("Failed to call Serve")
+        .expect("Serve returned an error");
+
+    let stats_vmo = vmo_rx.await.expect("Did not receive pager stats VMO from erofs component");
+    let ro_counter =
+        PageFaultCounter::from_vmo_readonly(stats_vmo).expect("Invalid pager stats VMO");
+    assert_eq!(ro_counter.read_refaults(Ordering::SeqCst), 0);
+    assert_eq!(ro_counter.read_faults(Ordering::SeqCst), 0);
+
+    let file = fuchsia_fs::directory::open_file(&root_client, "photosynthesis", fio::PERM_READABLE)
+        .await
+        .expect("Failed to open photosynthesis");
+    let paged_vmo = file
+        .get_backing_memory(fio::VmoFlags::READ)
+        .await
+        .expect("get_backing_memory FIDL call failed")
+        .map_err(zx::Status::err_from_raw)
+        .expect("get_backing_memory returned error");
+    let mut buf = [0u8; 64];
+    paged_vmo.read(&mut buf, 0).expect("Failed to read VMO");
+    assert_eq!(ro_counter.read_refaults(Ordering::SeqCst), 0);
+    assert_eq!(ro_counter.read_faults(Ordering::SeqCst), 2);
 }

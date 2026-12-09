@@ -21,6 +21,7 @@ fidl_library(
         "//src/devices/bin/driver_manager_rust:__subpackages__",
         "//src/memory:__subpackages__",
         "//src/starnix:__subpackages__",
+        "//src/storage/erofs:__subpackages__",
         "//src/storage/fxfs:__subpackages__",
         "//src/sys/component_manager:__subpackages__",
         "//src/sys/lib/elf_runner:__subpackages__",

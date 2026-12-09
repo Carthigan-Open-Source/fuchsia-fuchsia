@@ -24,10 +24,12 @@ use fxfs::object_store::{
     Timestamp,
 };
 use fxfs::range::RangeExt;
+use refaults_vmo::{AtomicBitVec, Growable, PageFaultCounter};
 use scopeguard::defer;
 use std::future::Future;
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use storage_device::buffer::{Buffer, BufferFuture};
 use storage_units::{BlockSize, PageSize, page_size};
 use vfs::temp_clone::TempClonable;
@@ -39,6 +41,11 @@ pub const FLUSH_BATCH_SIZE: u64 = 524_288;
 /// batches and this value needs to ensure that at least one of the two dirty page states has enough
 /// for a full batch. Just using the minimum is a bit aggressive though, going higher.
 pub const BACKGROUND_FLUSH_THRESHOLD: u64 = FLUSH_BATCH_SIZE * 20;
+
+/// Refaults are only tracked in the first `MAX_TRACKED_PAGES` pages of a file, which caps the
+/// size of `pages_supplied` at 1 MiB (32 GiB of file data for 4 KiB pages) regardless of the
+/// (possibly sparse) logical size of the file.
+const MAX_TRACKED_PAGES: u64 = 1024 * 1024 * 8;
 
 /// An expanding write will: mark a page as dirty, write to the page, and then update the content
 /// size. If a flush is triggered during an expanding write then query_dirty_ranges may return pages
@@ -80,12 +87,14 @@ pub trait PagerOwner: LocalHandleOwner {
 
     fn pager(&self) -> &Pager;
     fn report_pager_clean(&self, byte_count: u64);
+    fn page_fault_counter(&self) -> &PageFaultCounter;
 }
 
 pub struct PagedObjectHandle<O: PagerOwner = FxVolume> {
     inner: Mutex<Inner>,
     vmo: TempClonable<zx::Vmo>,
     handle: DataObjectHandle<O>,
+    pages_supplied: AtomicBitVec<Growable>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -518,7 +527,96 @@ impl FlushState {
 impl<O: PagerOwner> PagedObjectHandle<O> {
     pub fn new(handle: DataObjectHandle<O>, vmo: zx::Vmo) -> Self {
         let verified_file = handle.is_verified_file();
-        Self { vmo: TempClonable::new(vmo), handle, inner: Inner::new(verified_file) }
+        let size = handle.get_size();
+        let pages_supplied =
+            AtomicBitVec::new(page_size().align_up_to_blocks(size).min(MAX_TRACKED_PAGES));
+        Self {
+            vmo: TempClonable::new(vmo),
+            handle,
+            inner: Inner::new(verified_file),
+            pages_supplied,
+        }
+    }
+
+    /// Records page fault and page refault metrics for a pager read covering `read_range`
+    /// triggered by a kernel fault on `fault_range`.
+    pub(super) fn record_page_fault_metric(
+        &self,
+        read_range: &Range<u64>,
+        fault_range: &Range<u64>,
+    ) {
+        let page_size = page_size();
+        let total_pages = (read_range.end - read_range.start) / page_size;
+        if total_pages > 0 {
+            self.owner().page_fault_counter().increment_faults(total_pages, Ordering::Relaxed);
+        }
+
+        // Clamp tracked pages to the VMO's current stream size as well as `MAX_TRACKED_PAGES`.
+        // When a file is shrunk without an immediate flush, `uncached_size()` stays at the old
+        // on-disk size so readahead may read across truncated tail blocks, whereas Zircon's VMO
+        // holds an untracked zero interval past the shrunk stream size and ignores `supply_pages`
+        // there.
+        let stream_size_pages = page_size.align_up_to_blocks(self.get_size());
+        let max_tracked_page = std::cmp::min(stream_size_pages, MAX_TRACKED_PAGES);
+        let chunk_first_page = read_range.start / page_size;
+        if chunk_first_page >= max_tracked_page {
+            return;
+        }
+        let chunk_end_page = std::cmp::min(read_range.end / page_size, max_tracked_page);
+        let fault_first_page =
+            (fault_range.start / page_size).clamp(chunk_first_page, chunk_end_page);
+        let fault_end_page = (fault_range.end / page_size).clamp(fault_first_page, chunk_end_page);
+
+        // Count pages previously supplied within the faulted range separately from the rest of the
+        // readahead chunk. If the faulted range contains pages that were previously supplied
+        // (indicating an eviction and refault), count all resupplied pages in the chunk. If the
+        // fault range itself was never supplied (for example, an initial fault whose readahead
+        // spans pages previously supplied by an expanding write), treat this as an initial fault
+        // and do not count readahead as refaults.
+        //
+        // Note: Because concurrent `page_in_chunk` tasks within the same readahead chunk are not
+        // deduplicated, two threads simultaneously faulting disjoint pages in an unsupplied chunk
+        // can race such that the first completion's readahead marks the second's `fault_range`
+        // supplied before the second runs, overcounting refaults for that chunk in exchange for
+        // keeping tracking lock-free.
+        let fault_resupplied =
+            self.pages_supplied.test_and_set_range(fault_first_page, fault_end_page);
+        let rest_resupplied =
+            self.pages_supplied.test_and_set_range(chunk_first_page, fault_first_page)
+                + self.pages_supplied.test_and_set_range(fault_end_page, chunk_end_page);
+
+        let supplied_pages =
+            if fault_resupplied > 0 { fault_resupplied + rest_resupplied } else { 0 };
+
+        if supplied_pages > 0 {
+            self.owner().page_fault_counter().increment_refaults(supplied_pages, Ordering::Relaxed);
+        }
+    }
+
+    /// Converts a byte range into the clamped page-index range within `MAX_TRACKED_PAGES`.
+    fn tracked_page_range(range: Range<u64>) -> Option<Range<u64>> {
+        if range.is_empty() {
+            return None;
+        }
+        let page_size = page_size();
+        let first_page = range.start / page_size;
+        if first_page >= MAX_TRACKED_PAGES {
+            return None;
+        }
+        let end_page = std::cmp::min(page_size.align_up_to_blocks(range.end), MAX_TRACKED_PAGES);
+        Some(first_page..end_page)
+    }
+
+    fn mark_pages_supplied(&self, range: Range<u64>) {
+        if let Some(pages) = Self::tracked_page_range(range) {
+            let _ = self.pages_supplied.test_and_set_range(pages.start, pages.end);
+        }
+    }
+
+    fn clear_pages_supplied(&self, range: Range<u64>) {
+        if let Some(pages) = Self::tracked_page_range(range) {
+            self.pages_supplied.clear_range(pages.start, pages.end);
+        }
     }
 
     pub fn owner(&self) -> &Arc<O> {
@@ -917,6 +1015,17 @@ impl<O: PagerOwner> PagedObjectHandle<O> {
         if flush_batches.len() > 0 {
             Pager::page_in_barrier().await;
             for batch in flush_batches {
+                if batch.mode == BatchMode::Zero {
+                    // `BatchMode::Zero` commits dirty VMO zero intervals as zeroed ranges on disk;
+                    // `writeback_end` removes the zero interval without leaving resident pages in
+                    // the VMO, so a subsequent read will fault from storage for the first time.
+                    // Clearing after `page_in_barrier` ensures any in-flight prefix readahead
+                    // that spanned this dirty zero interval cannot re-mark it as supplied before
+                    // `writeback_end` exposes the unpopulated pages.
+                    for range in &batch.ranges {
+                        self.clear_pages_supplied(range.clone());
+                    }
+                }
                 batch.writeback_end(self.vmo(), self.pager());
             }
         }
@@ -991,6 +1100,12 @@ impl<O: PagerOwner> PagedObjectHandle<O> {
                 .await
                 .context("batch add_to_transaction failed")?;
             transaction.commit().await.context("Failed to commit transaction")?;
+            if batch.mode != BatchMode::Zero {
+                for range in &batch.ranges {
+                    let end = std::cmp::min(range.end, content_size);
+                    self.mark_pages_supplied(range.start..end);
+                }
+            }
             flush_state.did_flush_pages(batch.dirty_pages(page_size));
 
             if first_batch {
@@ -1217,12 +1332,23 @@ impl<O: PagerOwner> PagedObjectHandle<O> {
         // previously allocated range they won't have reservations for them.
         self.handle.truncate_overwrite_ranges(new_size)?;
 
+        let previous_stream_size = self.vmo.get_stream_size()?;
         let vmo = self.vmo.temp_clone();
         // This unblock is to break an executor ordering deadlock situation. Vmo::set_stream_size()
         // may trigger a blocking call back into Fxfs on the same executor via the kernel. If all
         // executor threads are busy, the reentrant call will queue up behind the blocking
         // set_stream_size() call and never complete.
         unblock(move || vmo.set_stream_size(new_size)).await?;
+
+        if new_size < previous_stream_size {
+            // Drain any in-flight page-ins that may have observed `previous_stream_size` prior to
+            // `set_stream_size(new_size)` so they cannot mark truncated tail pages in
+            // `pages_supplied` after `clear_range` runs below.
+            Pager::page_in_barrier().await;
+        }
+
+        let first_removed_page = page_size().align_up_to_blocks(new_size);
+        self.pages_supplied.clear_range(first_removed_page, MAX_TRACKED_PAGES);
 
         let previous_content_size = self.handle.get_size();
         let mut inner = self.inner.lock();

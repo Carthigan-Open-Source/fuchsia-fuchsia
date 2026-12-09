@@ -6,7 +6,10 @@ import("//build/components.gni")
 
 group("tests") {
   testonly = true
-  deps = [ ":erofs_integration_tests" ]
+  deps = [
+    ":erofs-component-tests",
+    ":erofs_integration_tests",
+  ]
 }
 
 # Kept in GN while GN subpackages and assembly callers remain and `:bin` links
@@ -76,12 +79,50 @@ rustc_library("lib") {
     "//src/lib/fidl/rust/fidl",
     "//src/lib/fuchsia-async",
     "//src/lib/fuchsia-sync",
+    "//src/memory/attribution/refaults_vmo",
     "//src/storage/erofs",
     "//src/storage/lib/trace",
     "//src/storage/lib/vfs/rust:vfs",
     "//third_party/rust_crates:anyhow",
     "//third_party/rust_crates:log",
   ]
+}
+
+rustc_test("lib_test") {
+  sources = [
+    "src/directory.rs",
+    "src/file.rs",
+    "src/lib.rs",
+    "src/pager.rs",
+    "src/symlink.rs",
+    "src/volume.rs",
+  ]
+  edition = "2024"
+  deps = [
+           "//sdk/fidl/fuchsia.fs:fuchsia.fs_rust",
+           "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
+           "//sdk/rust/zx",
+           "//src/lib/fidl/rust/fidl",
+           "//src/lib/fuchsia-async",
+           "//src/lib/fuchsia-sync",
+           "//src/memory/attribution/refaults_vmo",
+           "//src/storage/erofs",
+           "//src/storage/lib/trace",
+           "//src/storage/lib/vfs/rust:vfs",
+           "//third_party/rust_crates:anyhow",
+           "//third_party/rust_crates:log",
+         ] +
+         [
+           "//src/lib/fuchsia",
+           "//src/storage/erofs/serializer",
+         ]
+  output_name = "erofs_component_lib_test"
+}
+
+fuchsia_unittest_package("erofs-component-tests") {
+  package_name = "erofs-component-tests-gn"
+  component_name = "erofs-component-tests"
+  deps = [ ":lib_test" ]
 }
 if (is_fuchsia) {
   rustc_binary("bin") {
@@ -92,9 +133,11 @@ if (is_fuchsia) {
       ":lib",
       "//sdk/fidl/fuchsia.erofs:fuchsia.erofs_rust",
       "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
+      "//sdk/fidl/fuchsia.memory.attribution:fuchsia.memory.attribution_rust",
       "//sdk/rust/zx",
       "//src/lib/fidl/rust/fidl",
       "//src/lib/fuchsia",
+      "//src/lib/fuchsia-component/client",
       "//src/lib/fuchsia-runtime",
       "//src/lib/trace/rust:trace-provider",
       "//src/storage/erofs",
@@ -124,12 +167,15 @@ if (is_fuchsia) {
     deps = [
       "//sdk/fidl/fuchsia.erofs:fuchsia.erofs_rust",
       "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
+      "//sdk/fidl/fuchsia.memory.attribution:fuchsia.memory.attribution_rust",
       "//sdk/rust/zx",
       "//src/lib/fdio/rust:fdio",
       "//src/lib/fidl/rust/fidl",
       "//src/lib/fuchsia",
+      "//src/lib/fuchsia-component",
       "//src/lib/fuchsia-component-test",
       "//src/lib/fuchsia-fs",
+      "//src/memory/attribution/refaults_vmo",
       "//third_party/rust_crates:futures",
       "//third_party/rust_crates:test-case",
     ]

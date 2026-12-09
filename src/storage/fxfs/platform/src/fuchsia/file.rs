@@ -961,13 +961,11 @@ impl PagerBacked for FxFile {
 
     #[trace("len" => (range.end - range.start))]
     async fn aligned_read(&self, range: Range<u64>) -> Result<buffer::Buffer<'_>, Error> {
-        // TODO(https://fxbug.dev/571622248): Consider tracking page faults and refaults for
-        // `FxFile` in `page_fault_counter()`. Unlike immutable `FxBlob`s, `FxFile` is mutable,
-        // making refault tracking non-trivial. Total faults are not tracked either so as to keep
-        // page_faults consistent with page_refaults (both 0) for `FxFile`.
-        // https://fxrev.dev/1884420 adds refault tracking so we can revisit once that lands.
-        let buffer = self.handle.read_uncached(range).await?;
-        Ok(buffer)
+        self.handle.read_uncached(range).await
+    }
+
+    fn on_page_in(&self, read_range: Range<u64>, fault_range: Range<u64>) {
+        self.handle.record_page_fault_metric(&read_range, &fault_range);
     }
 }
 
@@ -983,16 +981,19 @@ impl GetVmo for FxFile {
 mod tests {
     use super::FxFile;
     use crate::fuchsia::directory::FxDirectory;
-    use crate::fuchsia::node::FxNode;
+    use crate::fuchsia::node::{FxNode, OpenedNode};
     use crate::fuchsia::paged_object_handle::{BACKGROUND_FLUSH_THRESHOLD, FLUSH_BATCH_SIZE};
+    use crate::fuchsia::pager::{PageInRange, PagerBacked};
     use crate::fuchsia::symlink::FxSymlink;
     use crate::fuchsia::testing::{
         TestFixture, TestFixtureOptions, close_file_checked, open_dir_checked, open_file,
         open_file_checked,
     };
+    use crate::fuchsia::volume::READ_AHEAD_SIZE;
     use anyhow::format_err;
     use fidl_fuchsia_io as fio;
     use fsverity_merkle::{FsVerityHasher, FsVerityHasherOptions};
+    use fuchsia_async::epoch::Epoch;
     use fuchsia_async::{self as fasync, unblock};
     use fuchsia_fs::file;
     use futures::{FutureExt, join};
@@ -1009,7 +1010,7 @@ mod tests {
     use rand::{RngExt as _, rng};
     use std::pin::pin;
     use std::sync::Arc;
-    use std::sync::atomic::{self, AtomicBool, AtomicUsize};
+    use std::sync::atomic::{self, AtomicBool, AtomicUsize, Ordering};
     use std::time::Duration;
     use storage_device::DeviceHolder;
     use storage_device::fake_device::{FakeDevice, Op};
@@ -5621,6 +5622,712 @@ mod tests {
             drop(file_obj);
         }
 
+        fixture.close().await;
+    }
+
+    #[fuchsia::test(threads = 10)]
+    async fn test_refault_metric() {
+        const INITIAL_SIZE: u64 = READ_AHEAD_SIZE * 2;
+        const GROWN_SIZE: u64 = READ_AHEAD_SIZE * 4 - 4096;
+        let pages_per_chunk = READ_AHEAD_SIZE / page_size();
+
+        let reused_device = {
+            let fixture = TestFixture::new().await;
+            let root = fixture.root();
+            let file = open_file_checked(
+                &root,
+                "foo",
+                fio::Flags::FLAG_MAYBE_CREATE
+                    | fio::PERM_READABLE
+                    | fio::PERM_WRITABLE
+                    | fio::Flags::PROTOCOL_FILE,
+                &Default::default(),
+            )
+            .await;
+            file.resize(INITIAL_SIZE).await.unwrap().expect("resize failed");
+            close_file_checked(file).await;
+            fixture.close().await
+        };
+
+        let fixture = TestFixture::open(
+            reused_device,
+            TestFixtureOptions { format: false, ..Default::default() },
+        )
+        .await;
+        {
+            let volume = fixture.volume().volume().clone();
+            let root = fixture.root();
+            let file = open_file_checked(
+                &root,
+                "foo",
+                fio::PERM_READABLE | fio::PERM_WRITABLE | fio::Flags::PROTOCOL_FILE,
+                &Default::default(),
+            )
+            .await;
+            let (_, immutable_attrs) = file
+                .get_attributes(fio::NodeAttributesQuery::ID)
+                .await
+                .expect("FIDL call failed")
+                .expect("get_attributes failed");
+            let fx_file = volume
+                .cache()
+                .get(immutable_attrs.id.unwrap())
+                .unwrap()
+                .into_any()
+                .downcast::<FxFile>()
+                .unwrap();
+
+            // Nothing has been read yet.
+            assert_eq!(volume.page_fault_counter().read_refaults(Ordering::SeqCst), 0);
+            assert_eq!(volume.page_fault_counter().read_faults(Ordering::SeqCst), 0);
+
+            let vmo = file
+                .get_backing_memory(fio::VmoFlags::READ)
+                .await
+                .expect("FIDL call failed")
+                .map_err(Status::err_from_raw)
+                .expect("get_backing_memory failed");
+
+            // Initial page-in of chunk 0 via real VMO fault.
+            let vmo_clone = vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
+            unblock(move || {
+                vmo_clone.read_to_vec::<u8>(4096, 4096).unwrap();
+            })
+            .await;
+            let mut expected_faults = pages_per_chunk;
+            assert_eq!(volume.page_fault_counter().read_refaults(Ordering::SeqCst), 0);
+            assert_eq!(volume.page_fault_counter().read_faults(Ordering::SeqCst), expected_faults);
+
+            // Grow the file past its initial size and flush so uncached_size reflects GROWN_SIZE.
+            file.resize(GROWN_SIZE).await.unwrap().expect("resize failed");
+            file.sync().await.unwrap().expect("sync failed");
+
+            // Initial page-in spanning chunks 2 and 3, followed by initial page-in of untouched
+            // chunk 1: none of these first-time faults may count as refaults.
+            unblock(move || {
+                vmo.read_to_vec::<u8>(READ_AHEAD_SIZE * 2 + 4096, READ_AHEAD_SIZE).unwrap();
+                vmo.read_to_vec::<u8>(READ_AHEAD_SIZE, 4096).unwrap();
+            })
+            .await;
+            expected_faults += 3 * pages_per_chunk - 1;
+            assert_eq!(volume.page_fault_counter().read_refaults(Ordering::SeqCst), 0);
+            assert_eq!(volume.page_fault_counter().read_faults(Ordering::SeqCst), expected_faults);
+
+            // Re-supply the last two chunks (one full chunk and the last chunk which is one page
+            // short).
+            fx_file.clone().page_in(PageInRange::new(
+                GROWN_SIZE - READ_AHEAD_SIZE..GROWN_SIZE,
+                OpenedNode::new(fx_file.clone()),
+                Epoch::global().guard(),
+            ));
+            Epoch::global().barrier().await;
+
+            let mut expected_resupplied = 2 * pages_per_chunk - 1;
+            expected_faults += 2 * pages_per_chunk - 1;
+            assert_eq!(
+                volume.page_fault_counter().read_refaults(Ordering::SeqCst),
+                expected_resupplied
+            );
+            assert_eq!(volume.page_fault_counter().read_faults(Ordering::SeqCst), expected_faults);
+
+            // Truncating to one page past chunk 2's start clears supplied state strictly beyond the
+            // new page-aligned size while preserving that retained page (`READ_AHEAD_SIZE * 2`).
+            file.resize(READ_AHEAD_SIZE * 2 + 4096).await.unwrap().expect("resize failed");
+            file.sync().await.unwrap().expect("sync failed");
+            fx_file.clone().page_in(PageInRange::new(
+                READ_AHEAD_SIZE * 2..READ_AHEAD_SIZE * 2 + 4096,
+                OpenedNode::new(fx_file.clone()),
+                Epoch::global().guard(),
+            ));
+            Epoch::global().barrier().await;
+            expected_resupplied += 1;
+            expected_faults += 1;
+            assert_eq!(
+                volume.page_fault_counter().read_refaults(Ordering::SeqCst),
+                expected_resupplied
+            );
+            assert_eq!(volume.page_fault_counter().read_faults(Ordering::SeqCst), expected_faults);
+
+            // Truncating at the chunk boundary clears that retained page as well; growing the file
+            // again via sparse resize and paging in chunks 2 and 3 must count 0 new refaults.
+            file.resize(READ_AHEAD_SIZE * 2).await.unwrap().expect("resize failed");
+            file.sync().await.unwrap().expect("sync failed");
+            file.resize(GROWN_SIZE).await.unwrap().expect("resize failed");
+            file.sync().await.unwrap().expect("sync failed");
+            fx_file.clone().page_in(PageInRange::new(
+                READ_AHEAD_SIZE * 2..GROWN_SIZE,
+                OpenedNode::new(fx_file.clone()),
+                Epoch::global().guard(),
+            ));
+            Epoch::global().barrier().await;
+            expected_faults += 2 * pages_per_chunk - 1;
+            assert_eq!(
+                volume.page_fault_counter().read_refaults(Ordering::SeqCst),
+                expected_resupplied
+            );
+            assert_eq!(volume.page_fault_counter().read_faults(Ordering::SeqCst), expected_faults);
+
+            close_file_checked(file).await;
+
+            // Verify that an expanding write followed by a flush marks only the written pages as
+            // supplied so that a subsequent eviction and page-in is counted as a refault.
+            let written_file = open_file_checked(
+                &root,
+                "written_then_evicted",
+                fio::Flags::FLAG_MAYBE_CREATE
+                    | fio::PERM_READABLE
+                    | fio::PERM_WRITABLE
+                    | fio::Flags::PROTOCOL_FILE,
+                &Default::default(),
+            )
+            .await;
+            let (_, written_attrs) = written_file
+                .get_attributes(fio::NodeAttributesQuery::ID)
+                .await
+                .expect("FIDL call failed")
+                .expect("get_attributes failed");
+            let written_fx_file = volume
+                .cache()
+                .get(written_attrs.id.unwrap())
+                .unwrap()
+                .into_any()
+                .downcast::<FxFile>()
+                .unwrap();
+
+            const WRITE_SIZE: u64 = READ_AHEAD_SIZE + 4096;
+            let write_vmo = written_file
+                .get_backing_memory(fio::VmoFlags::READ | fio::VmoFlags::WRITE)
+                .await
+                .expect("FIDL call failed")
+                .map_err(Status::err_from_raw)
+                .expect("get_backing_memory failed");
+            unblock(move || {
+                write_vmo.set_stream_size(WRITE_SIZE).unwrap();
+                write_vmo.write(&vec![0x5au8; WRITE_SIZE as usize], 0).unwrap();
+            })
+            .await;
+
+            // Flushing commits the dirty pages to disk and marks those pages as supplied without
+            // incrementing page_fault_counter.
+            written_file.sync().await.unwrap().expect("sync failed");
+            assert_eq!(
+                volume.page_fault_counter().read_refaults(Ordering::SeqCst),
+                expected_resupplied
+            );
+            assert_eq!(volume.page_fault_counter().read_faults(Ordering::SeqCst), expected_faults);
+
+            // Simulate kernel eviction followed by a page-in of the written range: this must be
+            // counted as a refault (1 full chunk + 1 trailing page).
+            written_fx_file.clone().page_in(PageInRange::new(
+                0..WRITE_SIZE,
+                OpenedNode::new(written_fx_file.clone()),
+                Epoch::global().guard(),
+            ));
+            Epoch::global().barrier().await;
+            expected_resupplied += pages_per_chunk + 1;
+            expected_faults += pages_per_chunk + 1;
+            assert_eq!(
+                volume.page_fault_counter().read_refaults(Ordering::SeqCst),
+                expected_resupplied
+            );
+            assert_eq!(volume.page_fault_counter().read_faults(Ordering::SeqCst), expected_faults);
+
+            // Resize to MAX_FILE_SIZE (sparse): untouched pages immediately past WRITE_SIZE and
+            // pages beyond MAX_TRACKED_PAGES must not increment refaults, while still incrementing
+            // total page faults.
+            written_file
+                .resize(fxfs::filesystem::MAX_FILE_SIZE)
+                .await
+                .unwrap()
+                .expect("resize failed");
+            written_file.sync().await.unwrap().expect("sync failed");
+
+            written_fx_file.clone().page_in(PageInRange::new(
+                WRITE_SIZE..READ_AHEAD_SIZE * 2,
+                OpenedNode::new(written_fx_file.clone()),
+                Epoch::global().guard(),
+            ));
+            Epoch::global().barrier().await;
+            expected_faults += pages_per_chunk;
+            assert_eq!(
+                volume.page_fault_counter().read_refaults(Ordering::SeqCst),
+                expected_resupplied
+            );
+            assert_eq!(volume.page_fault_counter().read_faults(Ordering::SeqCst), expected_faults);
+
+            let tail_range =
+                fxfs::filesystem::MAX_FILE_SIZE - READ_AHEAD_SIZE..fxfs::filesystem::MAX_FILE_SIZE;
+            for _ in 0..2 {
+                written_fx_file.clone().page_in(PageInRange::new(
+                    tail_range.clone(),
+                    OpenedNode::new(written_fx_file.clone()),
+                    Epoch::global().guard(),
+                ));
+                Epoch::global().barrier().await;
+            }
+            expected_faults += 2 * (2 * pages_per_chunk - 1);
+            assert_eq!(
+                volume.page_fault_counter().read_refaults(Ordering::SeqCst),
+                expected_resupplied
+            );
+            assert_eq!(volume.page_fault_counter().read_faults(Ordering::SeqCst), expected_faults);
+
+            drop(written_fx_file);
+            close_file_checked(written_file).await;
+
+            // Reopen the MAX_FILE_SIZE sparse file to ensure PagedObjectHandle::new clamps the
+            // initial bitmap allocation to MAX_TRACKED_PAGES.
+            let reopened = open_file_checked(
+                &root,
+                "written_then_evicted",
+                fio::PERM_READABLE | fio::Flags::PROTOCOL_FILE,
+                &Default::default(),
+            )
+            .await;
+            close_file_checked(reopened).await;
+        }
+        fixture.close().await;
+    }
+
+    #[fuchsia::test(threads = 10)]
+    async fn test_refault_mid_chunk_expanding_write() {
+        const HALF_CHUNK: u64 = READ_AHEAD_SIZE / 2;
+        let page_size_bytes = page_size().get();
+        let pages_per_chunk = READ_AHEAD_SIZE / page_size_bytes;
+
+        let reused_device = {
+            let fixture = TestFixture::new().await;
+            let root = fixture.root();
+            for name in ["untouched_read_first", "evicted_write_first", "unflushed_interleaved"] {
+                let file = open_file_checked(
+                    &root,
+                    name,
+                    fio::Flags::FLAG_MAYBE_CREATE
+                        | fio::PERM_READABLE
+                        | fio::PERM_WRITABLE
+                        | fio::Flags::PROTOCOL_FILE,
+                    &Default::default(),
+                )
+                .await;
+                file.resize(HALF_CHUNK).await.unwrap().expect("resize failed");
+                close_file_checked(file).await;
+            }
+            fixture.close().await
+        };
+
+        let fixture = TestFixture::open(
+            reused_device,
+            TestFixtureOptions { format: false, ..Default::default() },
+        )
+        .await;
+        {
+            let volume = fixture.volume().volume().clone();
+            let root = fixture.root();
+
+            // 1. Mid-chunk page-aligned expanding write + flush, then first-time read of an
+            // untouched prefix page (0..page_size_bytes): must count 0 refaults even though
+            // default_page_in expands readahead over the already-flushed page at
+            // HALF_CHUNK..HALF_CHUNK + page_size_bytes.
+            let file1 = open_file_checked(
+                &root,
+                "untouched_read_first",
+                fio::PERM_READABLE | fio::PERM_WRITABLE | fio::Flags::PROTOCOL_FILE,
+                &Default::default(),
+            )
+            .await;
+            let vmo1 = file1
+                .get_backing_memory(fio::VmoFlags::READ | fio::VmoFlags::WRITE)
+                .await
+                .expect("FIDL call failed")
+                .map_err(Status::err_from_raw)
+                .expect("get_backing_memory failed");
+            let vmo1_write = vmo1.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
+            unblock(move || {
+                vmo1_write.set_stream_size(HALF_CHUNK + page_size_bytes).unwrap();
+                vmo1_write.write(&vec![0xaau8; page_size_bytes as usize], HALF_CHUNK).unwrap();
+            })
+            .await;
+            file1.sync().await.unwrap().expect("sync failed");
+            assert_eq!(volume.page_fault_counter().read_refaults(Ordering::SeqCst), 0);
+
+            let (prefix, written) = unblock(move || {
+                let prefix = vmo1.read_to_vec::<u8>(0, page_size_bytes).unwrap();
+                let written = vmo1.read_to_vec::<u8>(HALF_CHUNK, page_size_bytes).unwrap();
+                (prefix, written)
+            })
+            .await;
+            assert_eq!(prefix, vec![0u8; page_size_bytes as usize]);
+            assert_eq!(written, vec![0xaau8; page_size_bytes as usize]);
+            assert_eq!(volume.page_fault_counter().read_refaults(Ordering::SeqCst), 0);
+            close_file_checked(file1).await;
+
+            // 2. Mid-chunk page-aligned expanding write + flush, then eviction and page-in of the
+            // flushed page (HALF_CHUNK..HALF_CHUNK + page_size_bytes) before the prefix was ever
+            // paged in: must count only the 1 resupplied page (not all 17 supplied pages in the
+            // chunk).
+            let file2 = open_file_checked(
+                &root,
+                "evicted_write_first",
+                fio::PERM_READABLE | fio::PERM_WRITABLE | fio::Flags::PROTOCOL_FILE,
+                &Default::default(),
+            )
+            .await;
+            let (_, attrs2) = file2
+                .get_attributes(fio::NodeAttributesQuery::ID)
+                .await
+                .expect("FIDL call failed")
+                .expect("get_attributes failed");
+            let fx_file2 = volume
+                .cache()
+                .get(attrs2.id.unwrap())
+                .unwrap()
+                .into_any()
+                .downcast::<FxFile>()
+                .unwrap();
+            let vmo2 = file2
+                .get_backing_memory(fio::VmoFlags::READ | fio::VmoFlags::WRITE)
+                .await
+                .expect("FIDL call failed")
+                .map_err(Status::err_from_raw)
+                .expect("get_backing_memory failed");
+            unblock(move || {
+                vmo2.set_stream_size(HALF_CHUNK + page_size_bytes).unwrap();
+                vmo2.write(&vec![0xbbu8; page_size_bytes as usize], HALF_CHUNK).unwrap();
+            })
+            .await;
+            file2.sync().await.unwrap().expect("sync failed");
+            assert_eq!(volume.page_fault_counter().read_refaults(Ordering::SeqCst), 0);
+
+            fx_file2.clone().page_in(PageInRange::new(
+                HALF_CHUNK..HALF_CHUNK + page_size_bytes,
+                OpenedNode::new(fx_file2.clone()),
+                Epoch::global().guard(),
+            ));
+            Epoch::global().barrier().await;
+            let mut expected_resupplied = 1;
+            assert_eq!(
+                volume.page_fault_counter().read_refaults(Ordering::SeqCst),
+                expected_resupplied
+            );
+
+            // Now all HALF_CHUNK / page_size_bytes + 1 pages have been supplied once; evicting and
+            // paging in again must count all of them.
+            fx_file2.clone().page_in(PageInRange::new(
+                0..page_size_bytes,
+                OpenedNode::new(fx_file2.clone()),
+                Epoch::global().guard(),
+            ));
+            Epoch::global().barrier().await;
+            expected_resupplied += HALF_CHUNK / page_size_bytes + 1;
+            assert_eq!(
+                volume.page_fault_counter().read_refaults(Ordering::SeqCst),
+                expected_resupplied
+            );
+            drop(fx_file2);
+            close_file_checked(file2).await;
+
+            // 3. Unflushed mid-chunk write interleaved with prefix read prior to sync():
+            // reading 0..page_size_bytes before sync() supplies 0..HALF_CHUNK, and sync() marks
+            // HALF_CHUNK..READ_AHEAD_SIZE supplied with 0 false refaults.
+            let file3 = open_file_checked(
+                &root,
+                "unflushed_interleaved",
+                fio::PERM_READABLE | fio::PERM_WRITABLE | fio::Flags::PROTOCOL_FILE,
+                &Default::default(),
+            )
+            .await;
+            let (_, attrs3) = file3
+                .get_attributes(fio::NodeAttributesQuery::ID)
+                .await
+                .expect("FIDL call failed")
+                .expect("get_attributes failed");
+            let fx_file3 = volume
+                .cache()
+                .get(attrs3.id.unwrap())
+                .unwrap()
+                .into_any()
+                .downcast::<FxFile>()
+                .unwrap();
+            let vmo3 = file3
+                .get_backing_memory(fio::VmoFlags::READ | fio::VmoFlags::WRITE)
+                .await
+                .expect("FIDL call failed")
+                .map_err(Status::err_from_raw)
+                .expect("get_backing_memory failed");
+            unblock(move || {
+                vmo3.set_stream_size(READ_AHEAD_SIZE).unwrap();
+                vmo3.write(&vec![0xccu8; HALF_CHUNK as usize], HALF_CHUNK).unwrap();
+                let prefix = vmo3.read_to_vec::<u8>(0, page_size_bytes).unwrap();
+                assert_eq!(prefix, vec![0u8; page_size_bytes as usize]);
+            })
+            .await;
+            file3.sync().await.unwrap().expect("sync failed");
+            assert_eq!(
+                volume.page_fault_counter().read_refaults(Ordering::SeqCst),
+                expected_resupplied
+            );
+
+            fx_file3.clone().page_in(PageInRange::new(
+                0..page_size_bytes,
+                OpenedNode::new(fx_file3.clone()),
+                Epoch::global().guard(),
+            ));
+            Epoch::global().barrier().await;
+            expected_resupplied += pages_per_chunk;
+            assert_eq!(
+                volume.page_fault_counter().read_refaults(Ordering::SeqCst),
+                expected_resupplied
+            );
+            drop(fx_file3);
+            close_file_checked(file3).await;
+        }
+        fixture.close().await;
+    }
+
+    #[fuchsia::test(threads = 10)]
+    async fn test_refault_mid_chunk_grow_and_shrink_then_grow() {
+        const HALF_CHUNK: u64 = READ_AHEAD_SIZE / 2;
+        let page_size_bytes = page_size().get();
+
+        let reused_device = {
+            let fixture = TestFixture::new().await;
+            let root = fixture.root();
+            let file = open_file_checked(
+                &root,
+                "grow_shrink",
+                fio::Flags::FLAG_MAYBE_CREATE
+                    | fio::PERM_READABLE
+                    | fio::PERM_WRITABLE
+                    | fio::Flags::PROTOCOL_FILE,
+                &Default::default(),
+            )
+            .await;
+            fuchsia_fs::file::write(&file, &vec![0x11u8; HALF_CHUNK as usize])
+                .await
+                .expect("write failed");
+            close_file_checked(file).await;
+
+            let unflushed_shrink_file = open_file_checked(
+                &root,
+                "unflushed_shrink_prefix_fault",
+                fio::Flags::FLAG_MAYBE_CREATE
+                    | fio::PERM_READABLE
+                    | fio::PERM_WRITABLE
+                    | fio::Flags::PROTOCOL_FILE,
+                &Default::default(),
+            )
+            .await;
+            fuchsia_fs::file::write(
+                &unflushed_shrink_file,
+                &vec![0x44u8; READ_AHEAD_SIZE as usize],
+            )
+            .await
+            .expect("write failed");
+            close_file_checked(unflushed_shrink_file).await;
+            fixture.close().await
+        };
+
+        let fixture = TestFixture::open(
+            reused_device,
+            TestFixtureOptions { format: false, ..Default::default() },
+        )
+        .await;
+        {
+            let volume = fixture.volume().volume().clone();
+            let root = fixture.root();
+            let file = open_file_checked(
+                &root,
+                "grow_shrink",
+                fio::PERM_READABLE | fio::PERM_WRITABLE | fio::Flags::PROTOCOL_FILE,
+                &Default::default(),
+            )
+            .await;
+            let (_, attrs) = file
+                .get_attributes(fio::NodeAttributesQuery::ID)
+                .await
+                .expect("FIDL call failed")
+                .expect("get_attributes failed");
+            let fx_file = volume
+                .cache()
+                .get(attrs.id.unwrap())
+                .unwrap()
+                .into_any()
+                .downcast::<FxFile>()
+                .unwrap();
+            let vmo = file
+                .get_backing_memory(fio::VmoFlags::READ | fio::VmoFlags::WRITE)
+                .await
+                .expect("FIDL call failed")
+                .map_err(Status::err_from_raw)
+                .expect("get_backing_memory failed");
+
+            // Read initial HALF_CHUNK prefix.
+            let vmo_read = vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
+            let prefix =
+                unblock(move || vmo_read.read_to_vec::<u8>(0, page_size_bytes).unwrap()).await;
+            assert_eq!(prefix, vec![0x11u8; page_size_bytes as usize]);
+            assert_eq!(volume.page_fault_counter().read_refaults(Ordering::SeqCst), 0);
+
+            // 1. Mid-chunk sparse grow (HALF_CHUNK -> READ_AHEAD_SIZE) + sync + read of grown page.
+            file.resize(READ_AHEAD_SIZE).await.unwrap().expect("resize failed");
+            file.sync().await.unwrap().expect("sync failed");
+            let vmo_read = vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
+            let grown =
+                unblock(move || vmo_read.read_to_vec::<u8>(HALF_CHUNK, page_size_bytes).unwrap())
+                    .await;
+            assert_eq!(grown, vec![0u8; page_size_bytes as usize]);
+            assert_eq!(volume.page_fault_counter().read_refaults(Ordering::SeqCst), 0);
+
+            // 2. Mid-chunk page-aligned shrink WITHOUT intermediate sync, then grow + sync + read.
+            file.resize(HALF_CHUNK).await.unwrap().expect("resize failed");
+            file.resize(READ_AHEAD_SIZE).await.unwrap().expect("resize failed");
+            file.sync().await.unwrap().expect("sync failed");
+            let vmo_read = vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
+            let regrown =
+                unblock(move || vmo_read.read_to_vec::<u8>(HALF_CHUNK, page_size_bytes).unwrap())
+                    .await;
+            assert_eq!(regrown, vec![0u8; page_size_bytes as usize]);
+            assert_eq!(volume.page_fault_counter().read_refaults(Ordering::SeqCst), 0);
+
+            // 3. Mid-chunk page-aligned shrink WITH intermediate sync, then grow + sync + read.
+            file.resize(HALF_CHUNK).await.unwrap().expect("resize failed");
+            file.sync().await.unwrap().expect("sync failed");
+            file.resize(READ_AHEAD_SIZE).await.unwrap().expect("resize failed");
+            file.sync().await.unwrap().expect("sync failed");
+            let vmo_read = vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
+            let regrown =
+                unblock(move || vmo_read.read_to_vec::<u8>(HALF_CHUNK, page_size_bytes).unwrap())
+                    .await;
+            assert_eq!(regrown, vec![0u8; page_size_bytes as usize]);
+            assert_eq!(volume.page_fault_counter().read_refaults(Ordering::SeqCst), 0);
+
+            // 4. Sub-page unaligned shrink (HALF_CHUNK + 100) + sync, then grow + sync + read of
+            // the next full page (HALF_CHUNK + page_size_bytes).
+            let vmo_write = vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
+            unblock(move || {
+                vmo_write.write(&vec![0x22u8; page_size_bytes as usize], HALF_CHUNK).unwrap();
+            })
+            .await;
+            file.sync().await.unwrap().expect("sync failed");
+            file.resize(HALF_CHUNK + 100).await.unwrap().expect("resize failed");
+            file.sync().await.unwrap().expect("sync failed");
+            file.resize(READ_AHEAD_SIZE).await.unwrap().expect("resize failed");
+            file.sync().await.unwrap().expect("sync failed");
+            let vmo_read = vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
+            let (partial_tail, next_page) = unblock(move || {
+                let partial = vmo_read.read_to_vec::<u8>(HALF_CHUNK, 200).unwrap();
+                let next_page = vmo_read
+                    .read_to_vec::<u8>(HALF_CHUNK + page_size_bytes, page_size_bytes)
+                    .unwrap();
+                (partial, next_page)
+            })
+            .await;
+            let expected_partial: Vec<u8> =
+                std::iter::repeat_n(0x22u8, 100).chain(std::iter::repeat_n(0u8, 100)).collect();
+            assert_eq!(partial_tail, expected_partial);
+            assert_eq!(next_page, vec![0u8; page_size_bytes as usize]);
+            assert_eq!(volume.page_fault_counter().read_refaults(Ordering::SeqCst), 0);
+
+            // 5. Mid-chunk shrink followed by expanding write + sync, then eviction check.
+            file.resize(HALF_CHUNK).await.unwrap().expect("resize failed");
+            unblock(move || {
+                vmo.set_stream_size(HALF_CHUNK + page_size_bytes).unwrap();
+                vmo.write(&vec![0x33u8; page_size_bytes as usize], HALF_CHUNK).unwrap();
+            })
+            .await;
+            file.sync().await.unwrap().expect("sync failed");
+            assert_eq!(volume.page_fault_counter().read_refaults(Ordering::SeqCst), 0);
+
+            fx_file.clone().page_in(PageInRange::new(
+                0..HALF_CHUNK + page_size_bytes,
+                OpenedNode::new(fx_file.clone()),
+                Epoch::global().guard(),
+            ));
+            Epoch::global().barrier().await;
+            assert_eq!(
+                volume.page_fault_counter().read_refaults(Ordering::SeqCst),
+                HALF_CHUNK / page_size_bytes + 1
+            );
+
+            drop(fx_file);
+            close_file_checked(file).await;
+
+            // 6. Unflushed shrink followed by a prefix fault (whose readahead reads across the
+            // still-present on-disk tail past the shrunk stream size), then regrow + sync +
+            // first-time read of the regrown tail: must record 0 false refaults.
+            let refaults_before = volume.page_fault_counter().read_refaults(Ordering::SeqCst);
+            let unflushed_shrink_file = open_file_checked(
+                &root,
+                "unflushed_shrink_prefix_fault",
+                fio::PERM_READABLE | fio::PERM_WRITABLE | fio::Flags::PROTOCOL_FILE,
+                &Default::default(),
+            )
+            .await;
+            let (_, unflushed_shrink_attributes) = unflushed_shrink_file
+                .get_attributes(fio::NodeAttributesQuery::ID)
+                .await
+                .expect("FIDL call failed")
+                .expect("get_attributes failed");
+            let unflushed_shrink_fx_file = volume
+                .cache()
+                .get(unflushed_shrink_attributes.id.unwrap())
+                .unwrap()
+                .into_any()
+                .downcast::<FxFile>()
+                .unwrap();
+            let unflushed_shrink_vmo = unflushed_shrink_file
+                .get_backing_memory(fio::VmoFlags::READ | fio::VmoFlags::WRITE)
+                .await
+                .expect("FIDL call failed")
+                .map_err(Status::err_from_raw)
+                .expect("get_backing_memory failed");
+
+            // Shrink to HALF_CHUNK without syncing so `uncached_size()` stays at `READ_AHEAD_SIZE`.
+            unflushed_shrink_file.resize(HALF_CHUNK).await.unwrap().expect("resize failed");
+            let unflushed_shrink_vmo_read =
+                unflushed_shrink_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
+            let prefix_page = unblock(move || {
+                unflushed_shrink_vmo_read.read_to_vec::<u8>(0, page_size_bytes).unwrap()
+            })
+            .await;
+            assert_eq!(prefix_page, vec![0x44u8; page_size_bytes as usize]);
+            assert_eq!(
+                volume.page_fault_counter().read_refaults(Ordering::SeqCst),
+                refaults_before
+            );
+
+            // Regrow back to `READ_AHEAD_SIZE`, flush the zero interval via `sync()`, and read
+            // `HALF_CHUNK` for the first time: must observe zeros with 0 false refaults.
+            unflushed_shrink_file.resize(READ_AHEAD_SIZE).await.unwrap().expect("resize failed");
+            unflushed_shrink_file.sync().await.unwrap().expect("sync failed");
+            let unflushed_shrink_vmo_read =
+                unflushed_shrink_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
+            let regrown_page = unblock(move || {
+                unflushed_shrink_vmo_read.read_to_vec::<u8>(HALF_CHUNK, page_size_bytes).unwrap()
+            })
+            .await;
+            assert_eq!(regrown_page, vec![0u8; page_size_bytes as usize]);
+            assert_eq!(
+                volume.page_fault_counter().read_refaults(Ordering::SeqCst),
+                refaults_before
+            );
+
+            // Simulating kernel eviction and resupply over `0..READ_AHEAD_SIZE` must now count all
+            // pages in the chunk as genuine refaults.
+            unflushed_shrink_fx_file.clone().page_in(PageInRange::new(
+                0..READ_AHEAD_SIZE,
+                OpenedNode::new(unflushed_shrink_fx_file.clone()),
+                Epoch::global().guard(),
+            ));
+            Epoch::global().barrier().await;
+            assert_eq!(
+                volume.page_fault_counter().read_refaults(Ordering::SeqCst),
+                refaults_before + (READ_AHEAD_SIZE / page_size_bytes)
+            );
+
+            drop(unflushed_shrink_fx_file);
+            close_file_checked(unflushed_shrink_file).await;
+        }
         fixture.close().await;
     }
 }

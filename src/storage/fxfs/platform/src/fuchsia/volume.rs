@@ -977,6 +977,10 @@ impl PagerOwner for FxVolume {
     fn report_pager_clean(&self, byte_count: u64) {
         FxVolume::report_pager_clean(self, byte_count);
     }
+
+    fn page_fault_counter(&self) -> &PageFaultCounter {
+        &self.page_fault_counter
+    }
 }
 
 impl BackgroundFlushTarget for FxVolume {
