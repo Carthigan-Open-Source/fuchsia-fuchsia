@@ -325,15 +325,6 @@
   related_guides: [""]
   area: ["System", "Devices", "Drivers", "Driver SDK"]
 
-- term: "Compat driver"
-  short_description: "A Driver Framework v2 (DFv2)
-  <a href=\"/docs/glossary#driver\">driver</a> that wraps a Driver Framework v1 (DFv1) driver so
-  that the DFv1 driver can run in a DFv2 environment."
-  full_description: ""
-  see_also: [""]
-  related_guides: [""]
-  area: ["System", "Devices", "Drivers", "Driver SDK"]
-
 - term: "Component"
   short_description: "Components are the common abstraction that defines how all software
   is described, sandboxed, and executed on a Fuchsia system."
@@ -584,10 +575,10 @@
   interface for a class of drivers."
   full_description: "A
   <a href=\"/docs/glossary#driver\">driver</a> that implements the application-facing RPC
-  interface for a class of drivers (e.g. block drivers, ethernet drivers). It is
-  hardware-agnostic. It communicates with a
+  interface for a class of drivers (for example, block drivers or network drivers). It is
+  hardware-agnostic and communicates with a
   <a href=\"/docs/glossary#hardware-driver\">hardware driver</a> through
-  <a href=\"/docs/glossary#banjo\">banjo</a> to service its requests."
+  <a href=\"/docs/glossary#fidl\">FIDL</a> to service its requests."
   see_also: [""]
   related_guides: [""]
   area: ["Devices", "System", "Drivers"]
@@ -840,15 +831,15 @@
   area: ["System", "Zircon"]
 
 - term: "FDF"
-  short_description: "The Fuchsia driver framework is the documentation, APIs, and ABIs necessary to
-  build Zircon device drivers."
-  full_description: "The Fuchsia driver framework is the documentation, APIs, and ABIs necessary to
-  build Zircon device drivers. Device drivers are implemented as ELF shared libraries loaded by
-  Zircon's driver manager."
+  short_description: "The Fuchsia driver framework is the collection of libraries, tools, and
+  FIDL interfaces used to develop, test, and run Fuchsia drivers."
+  full_description: "The Fuchsia driver framework (FDF) provides the driver manager, driver host,
+  driver index, driver runtime, and FIDL interfaces for building and running Fuchsia drivers as
+  <a href=\"/docs/glossary#component\">components</a>."
   see_also: ["<a href=\"/docs/development/drivers/concepts/fdf.md\">Fuchsia driver framework</a>",
-             "<a href=\"https://fuchsia.googlesource.com/fuchsia/+/refs/heads/main/src/lib/ddk/include/ddk/\">FDF includes</a>"]
+             "<a href=\"/docs/concepts/drivers/driver_framework.md\">Driver framework (DFv2)</a>"]
   related_guides: [""]
-  area: ["System", "Zircon"]
+  area: ["System", "Devices", "Drivers", "Driver SDK"]
 
 - term: "fdio"
   short_description: "The core Fuchsia method for talking about files and other
@@ -915,16 +906,6 @@
   see_also: [""]
   related_guides: [""]
   area: ["FIDL", "UI"]
-
-- term: "Fragment"
-  short_description: "A fragment is a <a href=\"/docs/glossary#node\">node</a> that composes a
-  Driver Framework v1 <a href=\"/docs/glossary#composite-node\">composite node</a>. Each fragment
-  binds to a fragment <a href=\"/docs/glossary#driver\">driver</a> which provides protocols and
-  metadata to the composite node. Only used in Driver Framework v1."
-  full_description: ""
-  see_also: ["<a href=\"/docs/development/drivers/developer_guide/create-a-composite-node.md\">Composite nodes</a>"]
-  related_guides: [""]
-  area: ["System", "Devices", "Drivers", "Driver SDK"]
 
 - term: "FTP"
   short_description: "Deprecated, replaced by RFC. An FTP is the way developers can suggest changes
