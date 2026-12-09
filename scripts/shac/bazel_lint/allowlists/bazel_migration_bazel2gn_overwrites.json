@@ -1,13 +1,6 @@
 {
     "entries": [
         {
-            "path": "examples/diagnostics/inspect/codelab/cpp/testing/BUILD.bazel",
-            "bug": "https://fxbug.dev/584376026",
-            "targets": [
-                "inspect-cpp-codelab-testing"
-            ]
-        },
-        {
             "bug": "https://fxbug.dev/584376026",
             "path": "sdk/lib/driver/component/rust/BUILD.bazel",
             "targets": [
