@@ -239,7 +239,7 @@ group("usb_host_drivers") {
 }
 
 group("usb_rndis_function") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/connectivity/ethernet/drivers/rndis-function:package" ]
+  deps = []
 }
 
 group("usb_ums_function") {
