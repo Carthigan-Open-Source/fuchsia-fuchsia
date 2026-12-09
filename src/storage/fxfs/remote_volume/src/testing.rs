@@ -6,8 +6,11 @@
 //! thread, while tests call `SyncIo` methods from a thread with no executor.
 
 use crate::Volume;
+use block_server::serve_device_mapper;
+use fidl::endpoints::create_proxy;
 use fidl_fuchsia_fxfs as ffxfs;
 use fidl_fuchsia_io as fio;
+use fidl_fuchsia_storage_block as fblock;
 use fuchsia_async as fasync;
 use futures::channel::oneshot;
 use fxfs::filesystem::FxFilesystemBuilder;
@@ -23,9 +26,9 @@ use fxfs::object_store::{
     SetExtendedAttributeMode, StoreObjectHandle, StoreOptions,
 };
 use fxfs_crypto::Crypt;
-use fxfs_platform_testing::fuchsia::driver_pager::TestVmoDriverPager;
-use fxfs_platform_testing::fuchsia::volume::MemoryPressureConfig;
-use fxfs_platform_testing::fuchsia::volumes_directory::VolumesDirectory;
+use fxfs_platform::fuchsia::driver_pager::DriverPagerImpl;
+use fxfs_platform::fuchsia::volume::MemoryPressureConfig;
+use fxfs_platform::fuchsia::volumes_directory::VolumesDirectory;
 use refaults_vmo::PageFaultCounter;
 use std::future::Future;
 use std::sync::{Arc, Weak, mpsc};
@@ -552,9 +555,31 @@ impl MountedVolume {
             .name("remote-volume-test-executor".to_string())
             .spawn(move || {
                 fasync::LocalExecutor::default().run_singlethreaded(async move {
+                    let device = DeviceHolder::new(FakeDevice::new(16384, 512));
+
+                    // Run `serve_device_mapper` on a dedicated thread so synchronous page faults on
+                    // driver-paged layer or fsverity VMOs cannot deadlock this single-threaded
+                    // executor.
+                    let (mapper_proxy, mapper_server) = create_proxy::<fblock::MapperMarker>();
+                    let mapper_device = (*device).clone();
+                    let mapper_thread = std::thread::Builder::new()
+                        .name("remote-volume-device-mapper".to_string())
+                        .spawn(move || {
+                            fasync::LocalExecutor::default().run_singlethreaded(
+                                serve_device_mapper(mapper_device, mapper_server.into_stream()),
+                            );
+                        })
+                        .expect("Failed to spawn device mapper thread");
+                    let driver_pager = Arc::new(
+                        DriverPagerImpl::new(&mapper_proxy)
+                            .await
+                            .expect("DriverPagerImpl::new failed"),
+                    );
+                    drop(mapper_proxy);
+
                     let filesystem = FxFilesystemBuilder::new()
-                        .driver_pager(Some(TestVmoDriverPager::new()))
-                        .format(DeviceHolder::new(FakeDevice::new(16384, 512)))
+                        .driver_pager(Some(driver_pager))
+                        .format(device)
                         .await
                         .expect("format filesystem failed");
                     let root_volume =
@@ -604,6 +629,8 @@ impl MountedVolume {
                     volumes_directory.terminate().await;
                     drop(volumes_directory);
                     filesystem.close().await.expect("close filesystem failed");
+                    drop(filesystem);
+                    mapper_thread.join().expect("device mapper thread panicked");
                 })
             })
             .expect("Failed to spawn executor thread");
