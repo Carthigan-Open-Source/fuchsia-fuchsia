@@ -538,7 +538,7 @@ void EventRing::SchedulePortStatusChange(uint8_t port_id, bool preempt) {
 zx_status_t EventRing::Ring0Bringup() {
   hci_->WaitForBringup();
   if (!hci_->Running()) {
-    fdf::error("Cannot bring up ring 0: xHCI controller is not running");
+    fdf::info("Cannot bring up ring 0: xHCI controller is not running");
     return ZX_ERR_BAD_STATE;
   }
   fbl::DoublyLinkedList<std::unique_ptr<TRBContext>> stale_tasks;

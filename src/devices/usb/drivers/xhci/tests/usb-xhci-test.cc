@@ -20,6 +20,7 @@
 #include <lib/zx/clock.h>
 #include <lib/zx/vmar.h>
 #include <unistd.h>
+#include <zircon/syscalls/object.h>
 
 #include <atomic>
 #include <cstdio>
@@ -615,9 +616,11 @@ class XhciTestEnvironment : fdf_testing::Environment {
 
     fdf_fake::FakePDev::Config config;
     config.mmios[0] = fake_device_.mmio();
+    irqs_.clear();
     for (uint16_t i = 0; i < irq_count_; ++i) {
       config.irqs[i] = {};
       EXPECT_OK(zx::interrupt::create(zx::resource(), 0, ZX_INTERRUPT_VIRTUAL, &config.irqs[i]));
+      irqs_.push_back(config.irqs[i].borrow());
     }
     fake_device_.set_irq_signaller(config.irqs[0].borrow());
     config.use_fake_bti = true;
@@ -643,12 +646,14 @@ class XhciTestEnvironment : fdf_testing::Environment {
     ZX_ASSERT(count >= 1);
     irq_count_ = count;
   }
+  zx::unowned_interrupt irq(size_t index) const { return zx::unowned_interrupt(irqs_.at(index)); }
   FakeDevice& fake_device() { return fake_device_; }
   FakeUsbPhy& fake_phy() { return fake_phy_; }
 
  private:
   bool serve_phy_ = true;
   uint16_t irq_count_ = 1;
+  std::vector<zx::unowned_interrupt> irqs_;
   compat::DeviceServer device_server_;
   fdf_fake::FakePDev pdev_server_;
   FakeDevice fake_device_;
@@ -848,6 +853,21 @@ class XhciHarness : public ::testing::Test {
     return *driver_test_;
   }
 
+  void set_fail_interrupter_start_index(int index) {
+    fail_interrupter_start_index_.store(index, std::memory_order_release);
+  }
+  int fail_interrupter_start_index() const {
+    return fail_interrupter_start_index_.load(std::memory_order_acquire);
+  }
+  void RecordInterrupterStarted(uint16_t index) {
+    if (index < 32) {
+      started_interrupters_mask_.fetch_or(1u << index, std::memory_order_release);
+    }
+  }
+  uint32_t started_interrupters_mask() const {
+    return started_interrupters_mask_.load(std::memory_order_acquire);
+  }
+
  protected:
   template <typename T>
   class ScopedControl {
@@ -1003,6 +1023,8 @@ class XhciHarness : public ::testing::Test {
   uint8_t slot_id_ __TA_GUARDED(slot_lock_) = 0;
   std::list<std::unique_ptr<FakeTRB>> trbs_;
   fit::function<void(uint8_t, const std::optional<HubInfo>&)> enumerate_device_listener_;
+  std::atomic<int> fail_interrupter_start_index_{-1};
+  std::atomic<uint32_t> started_interrupters_mask_{0};
 };
 
 class XhciMmioHarness : public XhciHarness {
@@ -1818,6 +1840,14 @@ zx_status_t Interrupter::Init(uint16_t interrupter, size_t page_size, fdf::MmioB
 
 zx_status_t Interrupter::Start(const RuntimeRegisterOffset& offset,
                                fdf::MmioView interrupter_regs) {
+  if (hci_) {
+    if (auto* harness = hci_->GetTestHarness<XhciHarness>()) {
+      if (harness->fail_interrupter_start_index() == interrupter_) {
+        return ZX_ERR_INTERNAL;
+      }
+      harness->RecordInterrupterStarted(interrupter_);
+    }
+  }
   active_ = true;
   return ZX_OK;
 }
@@ -8495,6 +8525,50 @@ TEST_F(XhciDirectDestructorTest, SelfTerminatesWhenUnhalted) {
   // Parent process restores HCHalted == 1 and tears down the driver cleanly.
   death_ctrl->AllowHalt();
   ShutdownAndDestroyDestructorDriver();
+}
+
+TEST_F(XhciHarness, HciFinalizePartialInterrupterStartFailureReleasesIrqsAndFencesStop) {
+  set_fail_interrupter_start_index(1);
+
+  std::shared_ptr<libsync::Completion> phy_empty;
+  driver_test().RunInEnvironmentTypeContext([&](XhciTestEnvironment& env) {
+    env.fake_device().set_max_intrs(2);
+    env.set_irq_count(2);
+    phy_empty = env.fake_phy().bindings_empty();
+  });
+  ASSERT_TRUE(driver_test()
+                  .StartDriverWithCustomStartArgs([](fdf::DriverStartArgs& args) {
+                    xhci_config::Config fake_config;
+                    fake_config.enable_suspend() = false;
+                    args.config(fake_config.ToVmo());
+                  })
+                  .is_ok());
+
+  ASSERT_STATUS(driver_test().driver()->TestInit(this), ZX_ERR_INTERNAL);
+  EXPECT_EQ(started_interrupters_mask(), 0x1u);
+  EXPECT_FALSE(driver_test().driver()->Running());
+  EXPECT_FALSE(driver_test().driver()->HasDeviceState());
+  EXPECT_FALSE(driver_test().driver()->HasPhyClientForTesting());
+  EXPECT_TRUE(driver_test().driver()->IsDdkInteractionShuttingDownForTesting());
+  // bringup_ must already be signaled so any waiting interrupter exits immediately.
+  EXPECT_TRUE(driver_test().driver()->IsBringupSignaledForTesting());
+
+  phy_empty->Wait();
+  size_t cmd_sts_reads_after_fail = 0;
+  driver_test().RunInEnvironmentTypeContext([&](XhciTestEnvironment& env) {
+    for (size_t i = 0; i < 2; i++) {
+      zx_info_handle_count_t info{};
+      ASSERT_OK(env.irq(i)->get_info(ZX_INFO_HANDLE_COUNT, &info, sizeof(info), nullptr, nullptr));
+      EXPECT_EQ(info.handle_count, 1u) << "irq " << i << " leaked";
+    }
+    cmd_sts_reads_after_fail = env.fake_device().cmd_or_sts_reads();
+  });
+
+  // Subsequent StopDriver() must skip MMIO reads after phy_ was already closed.
+  ASSERT_TRUE(driver_test().StopDriver().is_ok());
+  driver_test().RunInEnvironmentTypeContext([&](XhciTestEnvironment& env) {
+    EXPECT_EQ(env.fake_device().cmd_or_sts_reads(), cmd_sts_reads_after_fail);
+  });
 }
 }  // namespace
 

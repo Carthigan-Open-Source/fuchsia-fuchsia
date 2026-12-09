@@ -517,12 +517,17 @@ class UsbXhci : public fdf::DriverBase2,
     deferred_halt_done_for_testing_ = std::move(callback);
   }
   void SignalBringupForTesting() { sync_completion_signal(&bringup_); }
+  bool IsBringupSignaledForTesting() const { return sync_completion_signaled(&bringup_); }
   zx_status_t FlushDdkCallbacksForTesting(zx::duration timeout = zx::duration::infinite()) {
     auto done = std::make_shared<libsync::Completion>();
     if (!PostCallback([signal = fit::defer([done] { done->Signal(); })] {})) {
       return ZX_OK;
     }
     return done->Wait(timeout);
+  }
+  bool IsDdkInteractionStartedForTesting() {
+    fbl::AutoLock _(&ddk_interaction_lock_);
+    return ddk_interaction_started_;
   }
   bool IsDdkInteractionShuttingDownForTesting() {
     fbl::AutoLock _(&ddk_interaction_lock_);
@@ -554,6 +559,16 @@ class UsbXhci : public fdf::DriverBase2,
 
   void RingDoorbell(uint8_t slot, uint8_t target);
 
+  // Masks IMAN(interrupter_index).IE while preserving RsvdP bits and clearing RW1C IMAN.IP to 0,
+  // skipping writes once running_ is false or stopped_cleanly_ is set, or on 0xFFFFFFFF reads.
+  void DisableInterrupterInterrupt(const RuntimeRegisterOffset& offset, uint16_t interrupter_index,
+                                   fdf::MmioBuffer* mmio) {
+    if (!running_ || stopped_cleanly_.load(std::memory_order_acquire)) {
+      return;
+    }
+    MaskInterrupterIman(offset, interrupter_index, mmio);
+  }
+
   fidl::ClientEnd<fuchsia_power_system::ActivityGovernor> ConnectActivityGovernor() const {
     if (config_.enable_suspend() && incoming_) {
       zx::result client = incoming_->Connect<fuchsia_power_system::ActivityGovernor>();
@@ -579,8 +594,18 @@ class UsbXhci : public fdf::DriverBase2,
   void FinishDeferredShutdownOnDispatcher();
   void CancelDeferredHaltPollOnDispatcher();
   void NotifyDeferredHaltDoneForTesting();
+  static void MaskInterrupterIman(const RuntimeRegisterOffset& offset, uint16_t interrupter_index,
+                                  fdf::MmioBuffer* mmio) {
+    // Per Intel xHCI 1.2 Section 5.5.2.1, IMAN.IP (bit 0) is RW1C; clear IP to 0 before writing
+    // so RsvdP bits are preserved without unintentionally clearing a pending interrupt bit.
+    IMAN iman = IMAN::Get(offset, interrupter_index).ReadFrom(mmio);
+    if (iman.reg_value() != UINT32_MAX) {
+      iman.set_IP(0).set_IE(0).WriteTo(mmio);
+    }
+  }
   void TeardownHardwareAndDispatchers(std::string_view caller, bool wait_for_halt,
                                       bool remask_after_stop);
+  void CleanupFailedInit();
   void ScheduleRemoveControllerOnError(zx_status_t status);
   void RemoveControllerOnError(zx_status_t status);
   bool DrainAllDeviceTransferRings() const;
@@ -665,14 +690,16 @@ class UsbXhci : public fdf::DriverBase2,
 
   // Declared before mmio_ and DMA members so non-clean teardown (~UsbXhci)
   // closes phy_ only after hardware/DMA resources are released. Accessed only
-  // on the default driver dispatcher (InitMmio(), ResetController(), Stop());
-  // halt-timeout Stop() self-terminates before closing phy_.
+  // on the default driver dispatcher (InitMmio(), ResetController(),
+  // CleanupFailedInit(), Stop()); halt-timeout CleanupFailedInit() and Stop()
+  // self-terminate before closing phy_.
   fidl::SyncClient<fuchsia_hardware_usb_phy::UsbPhy> phy_;
-  // Set on clean Stop() after child drivers have stopped (per DFv2 stop order)
-  // and all internal dispatchers (interrupters_, halt_poll_task_, and
-  // ddk_interaction_dispatcher_) have stopped, right before closing phy_.
-  // Guards subsequent post-Stop() calls (such as ~UsbXhci() or Shutdown()) so
-  // no further MMIO accesses occur once host teardown has been signaled.
+  // Set on clean CleanupFailedInit() or Stop() after child drivers have stopped
+  // (per DFv2 stop order) and all internal dispatchers (interrupters_,
+  // halt_poll_task_, and ddk_interaction_dispatcher_) have stopped, right
+  // before closing phy_. Guards subsequent post-Stop() / post-Init-failure
+  // calls (such as DisableInterrupterInterrupt(), ~UsbXhci(), or Shutdown())
+  // so no further MMIO accesses occur once host teardown has been signaled.
   std::atomic<bool> stopped_cleanly_{false};
 
   // MMIO buffer for communicating with the physical hardware

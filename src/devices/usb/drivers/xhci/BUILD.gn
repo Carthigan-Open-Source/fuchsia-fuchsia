@@ -59,9 +59,11 @@ source_set("common") {
   ]
 }
 
-fuchsia_cc_driver("xhci-driver") {
-  output_name = "xhci"
-
+source_set("xhci-sources") {
+  visibility = [
+    ":*",
+    "tests:*",
+  ]
   configs += [
     "//build/config:all_source",
     "//build/config/fuchsia:enable_zircon_asserts",
@@ -76,11 +78,18 @@ fuchsia_cc_driver("xhci-driver") {
     "xhci-transfer-ring.cc",
   ]
   deps = [
-    ":common",
     "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_banjo_c",
     "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_cpp",
-    "//src/devices/lib/driver:driver_runtime",
     "//zircon/system/public",
+  ]
+  public_deps = [ ":common" ]
+}
+
+fuchsia_cc_driver("xhci-driver") {
+  output_name = "xhci"
+  deps = [
+    ":xhci-sources",
+    "//src/devices/lib/driver:driver_runtime",
   ]
 }
 

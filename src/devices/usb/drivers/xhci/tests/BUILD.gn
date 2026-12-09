@@ -134,6 +134,27 @@ test("xhci-endpoint-unittest-bin") {
   ]
 }
 
+test("xhci-lifecycle-unittest-bin") {
+  if (is_fuchsia) {
+    configs += [ "//build/config:all_source" ]
+    fdio_config = [ "//build/config/fuchsia:fdio_config" ]
+    if (configs + fdio_config - fdio_config != configs) {
+      configs -= fdio_config
+    }
+  }
+  output_name = "xhci-lifecycle-unittest"
+  sources = [ "xhci-lifecycle-test.cc" ]
+  deps = [
+    ":test-libs",
+    "..:xhci-sources",
+    "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_cpp",
+    "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_cpp_testing",
+    "//sdk/lib/async:async-cpp",
+    "//zircon/system/public",
+    "//zircon/system/ulib/sync:sync-cpp",
+  ]
+}
+
 fuchsia_unittest_package("xhci-unittest") {
   deps = [ ":xhci-unittest-bin" ]
   test_specs = {
@@ -185,12 +206,24 @@ fuchsia_unittest_package("xhci-endpoint-unittest") {
   }
 }
 
+fuchsia_unittest_package("xhci-lifecycle-unittest") {
+  manifest = "meta/xhci-lifecycle-unittest.cml"
+  deps = [ ":xhci-lifecycle-unittest-bin" ]
+  test_specs = {
+    environments = basic_envs
+    log_settings = {
+      max_severity = "ERROR"
+    }
+  }
+}
+
 group("unittests") {
   testonly = true
   deps = [
     ":xhci-core-unittest",
     ":xhci-endpoint-unittest",
     ":xhci-event-ring-unittest",
+    ":xhci-lifecycle-unittest",
     ":xhci-transfer-ring-unittest",
     ":xhci-unittest",
   ]

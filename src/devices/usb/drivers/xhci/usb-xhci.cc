@@ -1034,12 +1034,7 @@ void UsbXhci::InitiateControllerHalt() {
   if (runtime_offset_.reg_value() != 0 &&
       runtime_offset_.reg_value() != std::numeric_limits<uint32_t>::max()) {
     for (size_t i = 0; i < interrupters_.size(); ++i) {
-      // Per Intel xHCI 1.2 Section 5.5.2.1, IMAN.IP (bit 0) is RW1C; clear IP to 0 before writing
-      // so RsvdP bits are preserved without unintentionally clearing a pending interrupt bit.
-      IMAN iman = IMAN::Get(runtime_offset_, static_cast<uint16_t>(i)).ReadFrom(&mmio_.value());
-      if (iman.reg_value() != std::numeric_limits<uint32_t>::max()) {
-        iman.set_IP(0).set_IE(0).WriteTo(&mmio_.value());
-      }
+      MaskInterrupterIman(runtime_offset_, static_cast<uint16_t>(i), &mmio_.value());
     }
   }
 }
@@ -1200,6 +1195,27 @@ void UsbXhci::TeardownHardwareAndDispatchers(std::string_view caller, bool wait_
   ShutdownDdkInteractionDispatcher();
   DrainUntilQuiescent();
   ResetAllDevices();
+}
+
+void UsbXhci::CleanupFailedInit() {
+  const bool has_hardware = HasDeviceState() && mmio_.has_value();
+  fdf::info(
+      "xhci: Init() failed, signaling bringup_ and stopping {} interrupters (has_hardware={})",
+      interrupters_.size(), has_hardware);
+  running_ = false;
+  sync_completion_signal(&bringup_);
+  CancelDeferredHaltPollOnDispatcher();
+  TeardownHardwareAndDispatchers("failed Init", /*wait_for_halt=*/has_hardware,
+                                 /*remask_after_stop=*/has_hardware);
+  compat_server_.reset();
+  bindings_.CloseAll(ZX_ERR_CANCELED);
+  if (outgoing()) {
+    (void)outgoing()->RemoveService<fuchsia_hardware_usb_hci::UsbHciService>();
+  }
+  stopped_cleanly_.store(true, std::memory_order_release);
+  (void)TakeAllDeviceStates();
+  interrupters_.reset();
+  phy_ = {};
 }
 
 void UsbXhci::Stop(fdf::StopCompleter completer) {
@@ -2425,6 +2441,7 @@ void UsbXhci::NotifyPhyConnectStatus() {
 }
 
 zx::result<> UsbXhci::Init(std::unique_ptr<dma_buffer::BufferFactory> buffer_factory) {
+  auto cleanup_init = fit::defer([this] { CleanupFailedInit(); });
   buffer_factory_ = std::move(buffer_factory);
 
   // Initialize either the PCI or MMIO structures first
@@ -2468,6 +2485,7 @@ zx::result<> UsbXhci::Init(std::unique_ptr<dma_buffer::BufferFactory> buffer_fac
     fdf::error("Failed to create node {}", zx_status_get_string(status));
     return zx::error(status);
   }
+  cleanup_init.cancel();
   return zx::ok();
 }
 
@@ -2755,24 +2773,6 @@ zx::result<> UsbXhci::Start(fdf::DriverContext context) {
   inspector_ = context.CreateInspector(this);
   config_ = context.take_config<xhci_config::Config>();
   incoming_ = context.take_incoming();
-  // Run PostCallback tasks on a dedicated synchronized dispatcher with kAllowSyncCalls because
-  // bus_.AddDevice() synchronously initializes the new UsbDevice and binds child interface drivers,
-  // which in turn make synchronous FIDL calls (e.g. UsbHci::ConnectToEndpoint) serviced on this
-  // driver's default dispatcher(). Running PostCallback on dispatcher() would deadlock when
-  // usb-bus and xhci are colocated.
-  auto ddk_dispatcher_result = fdf::SynchronizedDispatcher::Create(
-      fdf::SynchronizedDispatcher::Options::kAllowSyncCalls, "xhci-ddk-interaction",
-      [this](fdf_dispatcher_t*) { ddk_interaction_shutdown_.Signal(); });
-  if (ddk_dispatcher_result.is_error()) {
-    fdf::error("Failed to create xhci-ddk-interaction dispatcher: {}", ddk_dispatcher_result);
-    return ddk_dispatcher_result.take_error();
-  }
-  {
-    fbl::AutoLock _(&ddk_interaction_lock_);
-    ddk_interaction_started_ = true;
-    ddk_interaction_shutting_down_ = false;
-    ddk_interaction_dispatcher_ = std::move(*ddk_dispatcher_result);
-  }
 
   zx::result pdev_result =
       incoming_->Connect<fuchsia_hardware_platform_device::Service::Device>("pdev");
@@ -2792,6 +2792,25 @@ zx::result<> UsbXhci::Start(fdf::DriverContext context) {
 
   if (!(pci_.is_valid() || pdev_.is_valid())) {
     return zx::error(ZX_ERR_IO_INVALID);
+  }
+
+  // Run PostCallback tasks on a dedicated synchronized dispatcher with kAllowSyncCalls because
+  // bus_.AddDevice() synchronously initializes the new UsbDevice and binds child interface drivers,
+  // which in turn make synchronous FIDL calls (e.g. UsbHci::ConnectToEndpoint) serviced on this
+  // driver's default dispatcher(). Running PostCallback on dispatcher() would deadlock when
+  // usb-bus and xhci are colocated.
+  auto ddk_dispatcher_result = fdf::SynchronizedDispatcher::Create(
+      fdf::SynchronizedDispatcher::Options::kAllowSyncCalls, "xhci-ddk-interaction",
+      [this](fdf_dispatcher_t*) { ddk_interaction_shutdown_.Signal(); });
+  if (ddk_dispatcher_result.is_error()) {
+    fdf::error("Failed to create xhci-ddk-interaction dispatcher: {}", ddk_dispatcher_result);
+    return ddk_dispatcher_result.take_error();
+  }
+  {
+    fbl::AutoLock _(&ddk_interaction_lock_);
+    ddk_interaction_started_ = true;
+    ddk_interaction_shutting_down_ = false;
+    ddk_interaction_dispatcher_ = std::move(*ddk_dispatcher_result);
   }
 
 #ifndef TEST_SKIP_INIT
