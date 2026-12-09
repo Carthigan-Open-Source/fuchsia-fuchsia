@@ -1,0 +1,131 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+exports_files(
+    ["composite-test.cc"],
+    visibility = ["//src/media/audio/drivers/aml-g12-tdm:__pkg__"],
+)
+
+fx_cc_test_binary(
+    name = "aml-g12-tdm-test-bin",
+    srcs = ["stream-test.cc"],
+    build_flags = [
+        "//build/config:all_source",
+        # TODO(https://fxbug.dev/42176699): This target uses mutable tables which are deprecated,
+        # rather than builders.
+        "//build/cpp:fidl-wire-deprecated-mutable-tables",
+    ],
+    tags = ["manual"],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.audio:fuchsia.hardware.audio_cpp",
+        "//sdk/fidl/fuchsia.hardware.clock:fuchsia.hardware.clock_cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/async_patterns/testing/cpp",
+        "//sdk/lib/component/outgoing/cpp",
+        "//sdk/lib/driver/fake-clock/cpp",
+        "//sdk/lib/driver/fake-mmio-reg/cpp",
+        "//sdk/lib/driver/fake-platform-device/cpp",
+        "//sdk/lib/inspect/testing/cpp:zxtest",
+        "//src/devices/gpio/testing/fake-gpio",
+        "//src/devices/i2c/lib/i2c-channel-legacy",
+        "//src/devices/lib/amlogic",
+        "//src/devices/testing/mock-ddk",
+        "//src/devices/testing/mock-mmio-reg:mock-mmio-reg-zxtest",
+        "//src/media/audio/drivers/aml-g12-tdm:aml-g12-tdm-source",
+        "//src/media/audio/lib/simple-codec",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "aml-g12-tdm-dai-test-bin",
+    srcs = ["dai-test.cc"],
+    build_flags = [
+        "//build/config:all_source",
+        # TODO(https://fxbug.dev/42176699): This target uses mutable tables which are deprecated,
+        # rather than builders.
+        "//build/cpp:fidl-wire-deprecated-mutable-tables",
+    ],
+    tags = ["manual"],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.audio:fuchsia.hardware.audio_cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/async_patterns/testing/cpp",
+        "//sdk/lib/component/outgoing/cpp",
+        "//sdk/lib/driver/fake-mmio-reg/cpp",
+        "//sdk/lib/driver/fake-platform-device/cpp",
+        "//sdk/lib/driver/mmio/cpp",
+        "//src/devices/lib/amlogic",
+        "//src/devices/testing/mock-ddk",
+        "//src/media/audio/drivers/aml-g12-tdm:aml-g12-tdm-dai-source",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "aml-g12-tdm-test",
+    environments = ["//build/testing/environments:emu_env"],
+    max_log_severity = "ERROR",
+    parallel = 4,
+    unit_tests = [":aml-g12-tdm-test-bin"],
+)
+
+fx_packaged_binary(
+    name = "aml-g12-tdm-dai-test-packaged-bin",
+    testonly = True,
+    binary = ":aml-g12-tdm-dai-test-bin",
+    binary_name = "aml-g12-tdm-dai-test-bin",
+)
+
+# TODO(https://fxbug.dev/395154788): Fix compatibility with new zxtest runner.
+# Uses an explicit elf_test_runner manifest to match GN's
+# deprecated_legacy_test_execution = true.
+fx_component_manifest(
+    name = "aml-g12-tdm-dai-test-manifest",
+    testonly = True,
+    component_name = "aml-g12-tdm-dai-test",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/sys/testing:elf_test_runner.shard.cml",
+        "//sdk/lib/syslog:use.shard",
+    ],
+    manifest = "meta/aml-g12-tdm-dai-test.cml",
+)
+
+fx_test_component(
+    name = "aml-g12-tdm-dai-test-component",
+    compiled_manifest = ":aml-g12-tdm-dai-test-manifest",
+    deps = [":aml-g12-tdm-dai-test-packaged-bin"],
+)
+
+fx_package(
+    name = "aml-g12-tdm-dai-test-pkg",
+    package_name = "aml-g12-tdm-dai-test",
+    testonly = True,
+    test_components = [":aml-g12-tdm-dai-test-component"],
+)
+
+fx_test(
+    name = "aml-g12-tdm-dai-test",
+    environments = ["//build/testing/environments:emu_env"],
+    max_log_severity = "ERROR",
+    package = ":aml-g12-tdm-dai-test-pkg",
+)
