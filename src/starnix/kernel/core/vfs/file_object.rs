@@ -35,7 +35,7 @@ use linux_uapi::{
     __FSCRYPT_ADD_KEY_FLAG_HW_WRAPPED, FSCRYPT_KEY_SPEC_TYPE_DESCRIPTOR, FSCRYPT_MAX_KEY_SIZE,
     FSCRYPT_MODE_AES_256_CTS, FSCRYPT_MODE_AES_256_XTS,
 };
-use starnix_logging::{CATEGORY_STARNIX_MM, impossible_error, log_error, track_stub};
+use starnix_logging::{CATEGORY_STARNIX_MM, log_error, track_stub};
 use starnix_sync::{
     FileAsyncOwnerLock, FileEpollFilesLock, FileLeaseLock, FileObjectOffset, LockDepMutex,
 };
@@ -60,7 +60,7 @@ use starnix_uapi::{
     FS_IOC_MEASURE_VERITY, FS_IOC_READ_VERITY_METADATA, FS_IOC_REMOVE_ENCRYPTION_KEY,
     FS_IOC_SET_ENCRYPTION_POLICY, FS_VERITY_FL, FSCRYPT_KEY_SPEC_TYPE_IDENTIFIER,
     FSCRYPT_POLICY_V2, SEEK_CUR, SEEK_DATA, SEEK_END, SEEK_HOLE, SEEK_SET, errno, error,
-    fscrypt_add_key_arg, fscrypt_identifier, fsxattr, off_t, pid_t, uapi,
+    from_status_like_fdio, fscrypt_add_key_arg, fscrypt_identifier, fsxattr, off_t, pid_t, uapi,
 };
 use std::collections::HashMap;
 use std::fmt;
@@ -244,9 +244,13 @@ pub trait FileOps: Send + Sync + AsAny + 'static {
         self.sync(file, current_task)
     }
 
-    /// Returns a VMO representing this file. At least the requested protection flags must
-    /// be set on the VMO. Reading or writing the VMO must read or write the file. If this is not
-    /// possible given the requested protection, an error must be returned.
+    /// Returns a memory object representing this file. The returned handle must hold the rights
+    /// required by `prot` and should not grant `zx::Rights::READ` on non-readable files
+    /// (`!file.can_read()`), `zx::Rights::WRITE | zx::Rights::RESIZE`, or `zx::Rights::EXECUTE`
+    /// unless requested in `prot` (non-anonymous file mappings preserve `Access::EXEC` once their
+    /// handle carries `zx::Rights::EXECUTE`). Reading or writing the memory must read or write the
+    /// file.
+    /// If this is not possible given the requested protection, an error must be returned.
     /// The `length` is a hint for the desired size of the VMO. The returned VMO may be larger or
     /// smaller than the requested length.
     /// This method is typically called by [`Self::mmap`].
@@ -1366,6 +1370,39 @@ pub fn default_fcntl(cmd: u32) -> Result<SyscallResult, Errno> {
     error!(EINVAL)
 }
 
+fn enforce_and_strip_memory_rights(
+    memory: Arc<MemoryObject>,
+    required_prot: ProtectionFlags,
+    allowed_prot: ProtectionFlags,
+    map_status: fn(zx::Status) -> Errno,
+) -> Result<Arc<MemoryObject>, Errno> {
+    let current_rights = memory.get_rights();
+    let mut rights_to_remove = zx::Rights::empty();
+    for (flag, required_right, strip_rights) in [
+        (ProtectionFlags::READ, zx::Rights::READ, zx::Rights::READ),
+        (ProtectionFlags::WRITE, zx::Rights::WRITE, zx::Rights::WRITE | zx::Rights::RESIZE),
+        (ProtectionFlags::EXEC, zx::Rights::EXECUTE, zx::Rights::EXECUTE),
+    ] {
+        if required_prot.contains(flag) {
+            if !allowed_prot.contains(flag) || !current_rights.contains(required_right) {
+                return Err(if flag == ProtectionFlags::EXEC {
+                    errno!(EPERM)
+                } else {
+                    map_status(zx::Status::ACCESS_DENIED)
+                });
+            }
+        } else if !allowed_prot.contains(flag) {
+            rights_to_remove |= strip_rights;
+        }
+    }
+    if current_rights.intersects(rights_to_remove) {
+        return Ok(Arc::new(
+            memory.duplicate_handle(current_rights - rights_to_remove).map_err(map_status)?,
+        ));
+    }
+    Ok(memory)
+}
+
 pub fn default_mmap(
     file: &FileObject,
     current_task: &CurrentTask,
@@ -1401,52 +1438,91 @@ pub fn default_mmap(
         None
     };
 
+    let mut allowed_read_exec = ProtectionFlags::empty();
+    if file.can_read() {
+        allowed_read_exec |= ProtectionFlags::READ;
+    }
+    if prot_flags.contains(ProtectionFlags::EXEC) && file.can_map_executable() {
+        allowed_read_exec |= ProtectionFlags::EXEC;
+    }
+
     let memory = if options.contains(MappingOptions::SHARED) {
         fuchsia_trace::duration!(CATEGORY_STARNIX_MM, "GetSharedVmo");
-        let memory = if file_write_guard == Some(FileWriteGuardMode::WriteMapping)
+        // Shared file mappings always require `READ` (both so `PROT_WRITE` / `PROT_EXEC` VMAR
+        // flags and later `mprotect(PROT_READ)` upgrades work, and so wrappers honor backing
+        // `O_WRONLY` checks consistently with `MAP_PRIVATE`).
+        let required_prot = prot_flags | ProtectionFlags::READ;
+        if file_write_guard.is_some()
             && !prot_flags.contains(ProtectionFlags::WRITE)
-            && file.ops.supports_shared_mmap_write_upgrade()
+            && !file.supports_shared_mmap_write_upgrade()
         {
+            // When write upgrades are not supported for a read-only `MAP_SHARED` mapping, clear
+            // `file_write_guard` unconditionally so `WRITE | RESIZE` are stripped even if
+            // `get_memory()` returns a handle that still carries `zx::Rights::WRITE`.
+            file_write_guard = None;
+        }
+        let memory = if file_write_guard.is_some() && !prot_flags.contains(ProtectionFlags::WRITE) {
             match file.ops.get_memory(
                 file,
                 current_task,
                 Some(min_memory_size),
-                prot_flags | ProtectionFlags::WRITE,
+                required_prot | ProtectionFlags::WRITE,
             ) {
                 Ok(memory) => memory,
-                // Falling back to `prot_flags` without `WRITE` on `EACCES`, `EPERM`, or `EROFS`
+                // Falling back to `required_prot` without `WRITE` on `EACCES`, `EPERM`, or `EROFS`
                 // allows `O_RDWR` wrappers (such as overlayfs, loop, or FUSE passthrough) over
                 // `O_RDONLY` or `F_SEAL_FUTURE_WRITE` backing files to map read-only, with
                 // subsequent `mprotect(PROT_WRITE)` failing with `EACCES`. Direct `F_SEAL_WRITE`
-                // files are rejected above; wrapped `F_SEAL_WRITE` files also fall back to a
-                // non-upgradable read-only mapping here because `get_memory` does not distinguish
-                // `F_SEAL_WRITE` from `F_SEAL_FUTURE_WRITE`. Other errors propagate directly.
+                // files are rejected above (and re-checked below on `EPERM` against a concurrent
+                // `F_SEAL_WRITE`); wrapped `F_SEAL_WRITE` files also fall back to a non-upgradable
+                // read-only mapping here because `get_memory` does not distinguish `F_SEAL_WRITE`
+                // from `F_SEAL_FUTURE_WRITE`. Other errors propagate directly.
                 Err(e) if matches!(e.code, EACCES | EPERM | EROFS) => {
+                    if e.code == EPERM {
+                        file.node().write_guard_state.lock().check_no_seal(SealFlags::WRITE)?;
+                    }
                     file_write_guard = None;
-                    file.ops.get_memory(file, current_task, Some(min_memory_size), prot_flags)?
+                    file.ops.get_memory(file, current_task, Some(min_memory_size), required_prot)?
                 }
                 Err(e) => return Err(e),
             }
         } else {
-            file.ops.get_memory(file, current_task, Some(min_memory_size), prot_flags)?
+            file.ops.get_memory(file, current_task, Some(min_memory_size), required_prot)?
         };
-        let write_rights = zx::Rights::WRITE | zx::Rights::RESIZE;
-        if file_write_guard.is_none() && memory.get_rights().intersects(write_rights) {
-            // Ensure `WRITE` and `RESIZE` are removed when `F_SEAL_FUTURE_WRITE` or a read-only
-            // fallback disallows future `mprotect(PROT_WRITE)`.
-            Arc::new(
-                memory
-                    .duplicate_handle(memory.get_rights() - write_rights)
-                    .map_err(impossible_error)?,
-            )
-        } else {
-            memory
+        if file_write_guard.is_some()
+            && !prot_flags.contains(ProtectionFlags::WRITE)
+            && !memory.get_rights().contains(zx::Rights::WRITE)
+        {
+            // A read-only shared mapping whose handle lacks `zx::Rights::WRITE` cannot later
+            // upgrade via `mprotect(PROT_WRITE)`, so do not hold a `WriteMapping` guard.
+            file_write_guard = None;
         }
+        // Verify requested `READ`/`WRITE`/`EXECUTE` rights upfront (before acquiring
+        // `WriteMapping` or calling `mm.map_memory()`), strip `WRITE | RESIZE` when
+        // `F_SEAL_FUTURE_WRITE`, a non-upgradable file, or a read-only fallback disallows future
+        // `mprotect(PROT_WRITE)`, and strip `EXECUTE` unless `PROT_EXEC` was requested.
+        let allowed_prot = if file_write_guard.is_some() {
+            allowed_read_exec | ProtectionFlags::WRITE
+        } else {
+            allowed_read_exec
+        };
+        enforce_and_strip_memory_rights(
+            memory,
+            required_prot,
+            allowed_prot,
+            MemoryManager::get_errno_for_map_err,
+        )?
     } else {
         // TODO(tbodt): Use PRIVATE_CLONE to have the filesystem server do the clone for us.
         let base_prot_flags = (prot_flags | ProtectionFlags::READ) - ProtectionFlags::WRITE;
         let memory =
             file.ops.get_memory(file, current_task, Some(min_memory_size), base_prot_flags)?;
+        let memory = enforce_and_strip_memory_rights(
+            memory,
+            base_prot_flags,
+            allowed_read_exec,
+            MemoryManager::get_errno_for_map_err,
+        )?;
         // Writable private mappings of plain VMOs are mapped lazily too. Unmodified private file
         // mappings lack `WRITE` in the user VMAR (see `Mapping::vmar_flags()`), so the first write
         // faults and the memory manager creates the copy-on-write child then. Mappings that are
@@ -1458,18 +1534,12 @@ pub fn default_mmap(
             // Map the file VMO directly. The memory manager moves the mapping onto a copy-on-write
             // child when it is first written or made writable with mprotect(PROT_WRITE).
             options |= MappingOptions::LAZY_PRIVATE_FILE;
-            let write_rights = zx::Rights::WRITE | zx::Rights::RESIZE;
-            if memory.get_rights().intersects(write_rights) {
-                Arc::new(
-                    memory
-                        .duplicate_handle(memory.get_rights() - write_rights)
-                        .map_err(impossible_error)?,
-                )
-            } else {
-                memory
-            }
+            memory
         } else {
             fuchsia_trace::duration!(CATEGORY_STARNIX_MM, "GetPrivateWritableVmo");
+            // `enforce_and_strip_memory_rights()` already stripped `zx::Rights::EXECUTE` when
+            // `PROT_EXEC` was not requested, so `create_private_child()` only calls
+            // `replace_as_executable()` for executable mappings.
             Arc::new(memory.create_private_child().map_err(MemoryManager::get_errno_for_map_err)?)
         }
     };
@@ -1558,6 +1628,13 @@ impl FileOps for OPathOps {
     }
 }
 
+/// `FileOps` adapter that delegates all operations (including `get_memory()` and `mmap()`, which
+/// records `MappingName::File(self.0)`) directly to an underlying [`FileHandle`].
+///
+/// Callers creating a [`FileObject`] backed by `ProxyFileOps` must ensure the outer `FileObject`'s
+/// open flags and mount flags (such as `O_RDONLY` or `MS_NOEXEC`) are not more restrictive than
+/// those of the proxied `FileHandle`, because `ProxyFileOps` forwards operations directly to
+/// `self.0` without re-applying outer `FileObject` restrictions.
 pub struct ProxyFileOps(pub FileHandle);
 
 impl FileOps for ProxyFileOps {
@@ -1575,10 +1652,10 @@ impl FileOps for ProxyFileOps {
         self.0.ops().is_seekable()
     }
     fn can_map_executable(&self) -> bool {
-        self.0.ops().can_map_executable()
+        self.0.can_map_executable()
     }
     fn supports_shared_mmap_write_upgrade(&self) -> bool {
-        self.0.ops().supports_shared_mmap_write_upgrade()
+        self.0.supports_shared_mmap_write_upgrade()
     }
     fn flush(&self, _file: &FileObject, current_task: &CurrentTask) {
         self.0.ops().flush(&self.0, current_task);
@@ -1677,7 +1754,7 @@ impl FileOps for ProxyFileOps {
         length: Option<usize>,
         prot: ProtectionFlags,
     ) -> Result<Arc<MemoryObject>, Errno> {
-        self.0.ops.get_memory(&self.0, current_task, length, prot)
+        self.0.get_memory(current_task, length, prot)
     }
     fn mmap(
         &self,
@@ -1689,7 +1766,7 @@ impl FileOps for ProxyFileOps {
         prot_flags: ProtectionFlags,
         options: MappingOptions,
     ) -> Result<UserAddress, Errno> {
-        self.0.ops.mmap(&self.0, current_task, addr, memory_offset, length, prot_flags, options)
+        self.0.mmap(current_task, addr, memory_offset, length, prot_flags, options)
     }
     fn seek(
         &self,
@@ -2019,7 +2096,7 @@ impl FileObject {
 
     pub fn max_access_for_memory_mapping(&self) -> Access {
         let mut access = Access::EXIST;
-        if self.can_exec() && self.ops().can_map_executable() {
+        if self.can_map_executable() {
             access |= Access::EXEC;
         }
         let flags = self.flags.load(Ordering::Relaxed);
@@ -2030,6 +2107,18 @@ impl FileObject {
             access |= Access::WRITE;
         }
         access
+    }
+
+    /// Returns whether this file can be mapped executable.
+    pub fn can_map_executable(&self) -> bool {
+        self.can_exec() && self.ops().can_map_executable()
+    }
+
+    /// Returns whether a `MAP_SHARED` mapping of this file should speculatively request a writable
+    /// memory handle so `mprotect(PROT_WRITE)` can later upgrade it.
+    pub fn supports_shared_mmap_write_upgrade(&self) -> bool {
+        let flags = self.flags();
+        flags.can_read() && flags.can_write() && self.ops().supports_shared_mmap_write_upgrade()
     }
 
     pub fn ops(&self) -> &dyn FileOps {
@@ -2472,7 +2561,19 @@ impl FileObject {
         if prot.contains(ProtectionFlags::EXEC) && !self.can_exec() {
             return error!(EPERM);
         }
-        self.ops().get_memory(self, current_task, length, prot)
+        let memory = self.ops().get_memory(self, current_task, length, prot)?;
+        // Retain `READ` when the file is readable so callers like `file_server.rs` can create
+        // `PRIVATE_CLONE` children when `VmoFlags::READ` is omitted (and `O_RDWR` `WRITE` calls
+        // avoid unnecessary handle duplication), while still stripping `READ` on `O_WRONLY` files.
+        // Also disallow `EXEC` when `!self.can_map_executable()` (after `self.ops().get_memory()`
+        // so objects like `BpfHandle`/`Binder`/`IoUring` preserve their `EINVAL`/`ENODEV` errors).
+        let mut allowed_prot = if self.can_read() { prot | ProtectionFlags::READ } else { prot };
+        if prot.contains(ProtectionFlags::EXEC) && !self.can_map_executable() {
+            allowed_prot.remove(ProtectionFlags::EXEC);
+        }
+        enforce_and_strip_memory_rights(memory, prot, allowed_prot, |status| {
+            from_status_like_fdio!(status)
+        })
     }
 
     pub fn mmap(
@@ -2915,11 +3016,17 @@ where
 mod tests {
     use super::{
         AES256_KEY_SIZE, CloseFreeSafe, FSCRYPT_MAX_HW_WRAPPED_KEY_SIZE, FSCRYPT_MIN_KEY_SIZE,
-        FileObject, FileOps, ProxyFileOps, SeekTarget,
+        FileObject, FileOps, ProxyFileOps, SeekTarget, default_mmap,
+        enforce_and_strip_memory_rights,
     };
     use crate::device::mem::{DevNull, mem_device_init, new_null_file};
     use crate::fs::tmpfs::TmpFs;
-    use crate::mm::{MemoryAccessor, MemoryAccessorExt, PAGE_SIZE, ProtectionFlags};
+    use crate::mm::memory::MemoryObject;
+    use crate::mm::syscalls::do_mmap;
+    use crate::mm::{
+        DesiredAddress, MappingOptions, MemoryAccessor, MemoryAccessorExt, MemoryManager,
+        PAGE_SIZE, ProtectionFlags, VMEX_RESOURCE,
+    };
     use crate::task::CurrentTask;
     use crate::task::dynamic_thread_spawner::SpawnRequestBuilder;
     use crate::testing::*;
@@ -2929,8 +3036,9 @@ mod tests {
     use crate::vfs::pipe::{new_pipe, register_pipe_fs};
     use crate::vfs::pseudo::simple_file::SimpleFileNode;
     use crate::vfs::{
-        Anon, CacheMode, EpollFileObject, FdNumber, FileHandle, FileSystem, FileSystemOps,
-        FileSystemOptions, FsNodeInfo, FsStr, MountInfo, XattrOp,
+        Anon, CacheMode, EpollFileObject, FdFlags, FdNumber, FileHandle, FileSystem, FileSystemOps,
+        FileSystemOptions, FsNodeInfo, FsStr, Mount, MountInfo, NamespaceNode, WhatToMount,
+        XattrOp, new_memfd,
     };
     use fidl_fuchsia_hardware_inlineencryption::{
         DeviceMarker as InlineEncryptionDeviceMarker,
@@ -2953,11 +3061,17 @@ mod tests {
     use starnix_uapi::auth::{CAP_FSETID, CAP_NET_RAW};
     use starnix_uapi::device_id::DeviceId;
     use starnix_uapi::errors::Errno;
-    use starnix_uapi::file_mode::FileMode;
+    use starnix_uapi::file_mode::{FileMode, mode};
+    use starnix_uapi::mount_flags::MountpointFlags;
     use starnix_uapi::open_flags::OpenFlags;
+    use starnix_uapi::personality::PersonalityFlags;
+    use starnix_uapi::seal_flags::SealFlags;
     use starnix_uapi::user_address::UserAddress;
     use starnix_uapi::vfs::ResolveFlags;
-    use starnix_uapi::{errno, off_t, statfs};
+    use starnix_uapi::{
+        MAP_PRIVATE, MAP_SHARED, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE, errno, error,
+        from_status_like_fdio, off_t, statfs,
+    };
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use zerocopy::{FromBytes, IntoBytes, LE, U64};
@@ -4487,6 +4601,1261 @@ mod tests {
                     Ok(TEST_PAYLOAD.len())
                 );
             }
+        })
+        .await;
+    }
+
+    /// Test `FileOps` whose `get_memory()` returns a fixed `MemoryObject` regardless of `prot`,
+    /// exercising defensive rights and write-guard stripping in `default_mmap()`.
+    struct OverPermissiveGetMemoryOps {
+        memory: Arc<MemoryObject>,
+        supports_write_upgrade: bool,
+    }
+    impl CloseFreeSafe for OverPermissiveGetMemoryOps {}
+    impl FileOps for OverPermissiveGetMemoryOps {
+        crate::fileops_impl_dataless!();
+        crate::fileops_impl_nonseekable!();
+        fileops_impl_noop_sync!();
+
+        fn supports_shared_mmap_write_upgrade(&self) -> bool {
+            self.supports_write_upgrade
+        }
+
+        fn get_memory(
+            &self,
+            _file: &FileObject,
+            _current_task: &CurrentTask,
+            _length: Option<usize>,
+            _prot: ProtectionFlags,
+        ) -> Result<Arc<MemoryObject>, Errno> {
+            Ok(Arc::clone(&self.memory))
+        }
+    }
+
+    struct NonExecutableMemoryOps(Arc<MemoryObject>);
+    impl CloseFreeSafe for NonExecutableMemoryOps {}
+    impl FileOps for NonExecutableMemoryOps {
+        crate::fileops_impl_dataless!();
+        crate::fileops_impl_nonseekable!();
+        fileops_impl_noop_sync!();
+
+        fn can_map_executable(&self) -> bool {
+            false
+        }
+
+        fn get_memory(
+            &self,
+            _file: &FileObject,
+            _current_task: &CurrentTask,
+            _length: Option<usize>,
+            _prot: ProtectionFlags,
+        ) -> Result<Arc<MemoryObject>, Errno> {
+            Ok(Arc::clone(&self.0))
+        }
+    }
+
+    /// Test `FileOps` that grants `READ` / `WRITE` / `EXECUTE` rights only when requested in
+    /// `prot`, with optional error and concurrent-seal injection on `WRITE` requests.
+    struct StrictProtMemoryOps {
+        memory: Arc<MemoryObject>,
+        write_err: Option<Errno>,
+        seal_on_write: Option<SealFlags>,
+    }
+    impl CloseFreeSafe for StrictProtMemoryOps {}
+    impl FileOps for StrictProtMemoryOps {
+        crate::fileops_impl_dataless!();
+        crate::fileops_impl_nonseekable!();
+        fileops_impl_noop_sync!();
+
+        fn supports_shared_mmap_write_upgrade(&self) -> bool {
+            true
+        }
+
+        fn get_memory(
+            &self,
+            file: &FileObject,
+            _current_task: &CurrentTask,
+            _length: Option<usize>,
+            prot: ProtectionFlags,
+        ) -> Result<Arc<MemoryObject>, Errno> {
+            if prot.contains(ProtectionFlags::WRITE) {
+                if let Some(seal) = self.seal_on_write {
+                    file.node().write_guard_state.lock().try_add_seal(seal).expect("try_add_seal");
+                }
+                if let Some(err) = &self.write_err {
+                    return Err(err.clone());
+                }
+            }
+            let mut rights = self.memory.get_rights();
+            if !prot.contains(ProtectionFlags::READ) {
+                rights.remove(zx::Rights::READ);
+            }
+            if !prot.contains(ProtectionFlags::WRITE) {
+                rights.remove(zx::Rights::WRITE | zx::Rights::RESIZE);
+            }
+            if !prot.contains(ProtectionFlags::EXEC) {
+                rights.remove(zx::Rights::EXECUTE);
+            }
+            Ok(Arc::new(self.memory.duplicate_handle(rights).expect("duplicate handle")))
+        }
+    }
+
+    fn new_test_memfd(current_task: &CurrentTask, name: &str) -> FileHandle {
+        let memfd = new_memfd(current_task, name.into(), SealFlags::empty(), OpenFlags::RDWR)
+            .expect("new_memfd");
+        memfd.ftruncate(current_task, *PAGE_SIZE).expect("ftruncate");
+        memfd
+    }
+
+    fn new_noexec_tmpfs_node(current_task: &CurrentTask, name: &str) -> NamespaceNode {
+        let fs = TmpFs::new_fs(current_task.kernel());
+        let mount = {
+            let mounts = current_task.kernel().mounts_lock();
+            Mount::new(&mounts, WhatToMount::Fs(fs.clone()), MountpointFlags::NOEXEC)
+                .expect("mount noexec tmpfs")
+        };
+        NamespaceNode::new(mount, fs.root().clone())
+            .create_node(current_task, name.into(), mode!(IFREG, 0o600), DeviceId::NONE)
+            .expect("create noexec tmpfs node")
+    }
+
+    fn reopen_memfd(current_task: &CurrentTask, name: &str, reopen_flags: OpenFlags) -> FileHandle {
+        let reopened = {
+            let rw = new_test_memfd(current_task, name);
+            rw.name.open(current_task, reopen_flags).expect("reopen memfd")
+        };
+        current_task.trigger_delayed_releaser();
+        reopened
+    }
+
+    fn new_test_memory_without_rights(rights_to_drop: zx::Rights) -> Arc<MemoryObject> {
+        let mut vmo = zx::Vmo::create_with_opts(zx::VmoOptions::RESIZABLE, *PAGE_SIZE)
+            .expect("create resizable VMO");
+        if !rights_to_drop.contains(zx::Rights::EXECUTE) {
+            vmo = vmo.replace_as_executable(&VMEX_RESOURCE).expect("make executable");
+        }
+        if !rights_to_drop.is_empty() {
+            let rights = vmo.basic_info().expect("basic_info").rights - rights_to_drop;
+            vmo = vmo.replace_handle(rights).expect("replace VMO rights");
+        }
+        Arc::new(MemoryObject::from(vmo))
+    }
+
+    fn wrap_file_ops(
+        current_task: &CurrentTask,
+        ops: Box<dyn FileOps>,
+        flags: OpenFlags,
+        name: &'static str,
+    ) -> FileHandle {
+        MemoryRegularFile::new_private_file_with_ops(
+            current_task,
+            ops,
+            *PAGE_SIZE as usize,
+            flags,
+            name,
+        )
+    }
+
+    fn mmap_page(
+        current_task: &CurrentTask,
+        fd: FdNumber,
+        prot: u32,
+        flags: u32,
+    ) -> Result<UserAddress, Errno> {
+        do_mmap(current_task, UserAddress::default(), *PAGE_SIZE as usize, prot, flags, fd, 0)
+    }
+
+    fn protect_page(
+        current_task: &CurrentTask,
+        addr: UserAddress,
+        prot: ProtectionFlags,
+    ) -> Result<(), Errno> {
+        current_task.mm().unwrap().protect(current_task, addr, *PAGE_SIZE as usize, prot)
+    }
+
+    fn unmap_page(current_task: &CurrentTask, addr: UserAddress) {
+        current_task.mm().unwrap().unmap(addr, *PAGE_SIZE as usize).expect("unmap");
+    }
+
+    #[::fuchsia::test]
+    async fn test_default_mmap_and_get_memory_strip_unused_rights_and_write_guard() {
+        spawn_kernel_and_run(async |current_task| {
+            let page_size = *PAGE_SIZE as usize;
+            let mm = current_task.mm().unwrap();
+            let rwx_memory = new_test_memory_without_rights(zx::Rights::empty());
+            assert!(
+                rwx_memory
+                    .get_rights()
+                    .contains(zx::Rights::WRITE | zx::Rights::RESIZE | zx::Rights::EXECUTE)
+            );
+            let over_perm = FileObject::new(
+                current_task,
+                Box::new(OverPermissiveGetMemoryOps {
+                    memory: Arc::clone(&rwx_memory),
+                    supports_write_upgrade: false,
+                }),
+                new_noexec_tmpfs_node(current_task, "over_perm"),
+                OpenFlags::RDWR,
+            )
+            .expect("FileObject::new over_perm");
+            over_perm.node().write_guard_state.lock().enable_sealing(SealFlags::empty());
+            let over_perm_fd =
+                current_task.add_file(over_perm.clone(), FdFlags::empty()).expect("add_file");
+
+            // `MAP_SHARED | PROT_READ` on a non-upgradable `MS_NOEXEC` file clears `WriteMapping`
+            // and strips `WRITE | RESIZE | EXECUTE`.
+            let shared_addr = mmap_page(current_task, over_perm_fd, PROT_READ, MAP_SHARED)
+                .expect("PROT_READ MAP_SHARED");
+            let (shared_mem, _) =
+                mm.get_mapping_memory(shared_addr, ProtectionFlags::READ).expect("shared memory");
+            assert!(
+                !shared_mem
+                    .get_rights()
+                    .intersects(zx::Rights::WRITE | zx::Rights::RESIZE | zx::Rights::EXECUTE)
+            );
+            assert_eq!(
+                protect_page(
+                    current_task,
+                    shared_addr,
+                    ProtectionFlags::READ | ProtectionFlags::WRITE
+                ),
+                error!(EACCES)
+            );
+            assert_eq!(
+                protect_page(
+                    current_task,
+                    shared_addr,
+                    ProtectionFlags::READ | ProtectionFlags::EXEC
+                ),
+                error!(EACCES)
+            );
+            assert_eq!(
+                over_perm.node().write_guard_state.lock().try_add_seal(SealFlags::WRITE),
+                Ok(())
+            );
+            unmap_page(current_task, shared_addr);
+
+            // Lazy `MAP_PRIVATE | PROT_READ` strips `WRITE | RESIZE | EXECUTE`.
+            let lazy_priv_addr = mmap_page(current_task, over_perm_fd, PROT_READ, MAP_PRIVATE)
+                .expect("PROT_READ MAP_PRIVATE");
+            let (lazy_priv_mem, _) = mm
+                .get_mapping_memory(lazy_priv_addr, ProtectionFlags::READ)
+                .expect("lazy private memory");
+            assert!(
+                !lazy_priv_mem
+                    .get_rights()
+                    .intersects(zx::Rights::WRITE | zx::Rights::RESIZE | zx::Rights::EXECUTE)
+            );
+            assert_eq!(
+                protect_page(
+                    current_task,
+                    lazy_priv_addr,
+                    ProtectionFlags::READ | ProtectionFlags::EXEC,
+                ),
+                error!(EACCES)
+            );
+            unmap_page(current_task, lazy_priv_addr);
+
+            // An upgradable `FileOps` whose `get_memory()` returns a handle lacking
+            // `zx::Rights::WRITE` (even if it retains `RESIZE | EXECUTE`) clears `WriteMapping`
+            // and strips `RESIZE | EXECUTE`.
+            let ro_resize_exec_memory = new_test_memory_without_rights(zx::Rights::WRITE);
+            assert!(!ro_resize_exec_memory.get_rights().contains(zx::Rights::WRITE));
+            assert!(ro_resize_exec_memory.get_rights().contains(zx::Rights::RESIZE));
+            let ro_handle_upgradable = wrap_file_ops(
+                current_task,
+                Box::new(OverPermissiveGetMemoryOps {
+                    memory: ro_resize_exec_memory,
+                    supports_write_upgrade: true,
+                }),
+                OpenFlags::RDWR,
+                "ro_handle_upgradable",
+            );
+            ro_handle_upgradable.node().write_guard_state.lock().enable_sealing(SealFlags::empty());
+            let ro_handle_upgradable_fd = current_task
+                .add_file(ro_handle_upgradable.clone(), FdFlags::empty())
+                .expect("add_file");
+            let ro_upg_addr =
+                mmap_page(current_task, ro_handle_upgradable_fd, PROT_READ, MAP_SHARED)
+                    .expect("PROT_READ MAP_SHARED on RO-handle upgradable");
+            let (ro_upg_mem, _) = mm
+                .get_mapping_memory(ro_upg_addr, ProtectionFlags::READ)
+                .expect("RO-handle upgradable memory");
+            assert!(
+                !ro_upg_mem
+                    .get_rights()
+                    .intersects(zx::Rights::WRITE | zx::Rights::RESIZE | zx::Rights::EXECUTE)
+            );
+            assert_eq!(
+                protect_page(
+                    current_task,
+                    ro_upg_addr,
+                    ProtectionFlags::READ | ProtectionFlags::WRITE,
+                ),
+                error!(EACCES)
+            );
+            assert_eq!(
+                ro_handle_upgradable.node().write_guard_state.lock().try_add_seal(SealFlags::WRITE),
+                Ok(())
+            );
+            unmap_page(current_task, ro_upg_addr);
+
+            // `MAP_SHARED | PROT_READ` on an exec-capable upgradable file strips `EXECUTE` while
+            // keeping `WRITE | RESIZE` and holding `WriteMapping`.
+            let exec_upgradable = wrap_file_ops(
+                current_task,
+                Box::new(OverPermissiveGetMemoryOps {
+                    memory: Arc::clone(&rwx_memory),
+                    supports_write_upgrade: true,
+                }),
+                OpenFlags::RDWR,
+                "exec_upgradable",
+            );
+            exec_upgradable.node().write_guard_state.lock().enable_sealing(SealFlags::empty());
+            let exec_upgradable_fd =
+                current_task.add_file(exec_upgradable.clone(), FdFlags::empty()).expect("add_file");
+            let upg_addr = mmap_page(current_task, exec_upgradable_fd, PROT_READ, MAP_SHARED)
+                .expect("PROT_READ MAP_SHARED on exec-capable upgradable");
+            let (upg_mem, _) = mm
+                .get_mapping_memory(upg_addr, ProtectionFlags::READ)
+                .expect("exec-capable upgradable memory");
+            assert!(upg_mem.get_rights().contains(zx::Rights::WRITE | zx::Rights::RESIZE));
+            assert!(!upg_mem.get_rights().contains(zx::Rights::EXECUTE));
+            assert_eq!(
+                exec_upgradable.node().write_guard_state.lock().try_add_seal(SealFlags::WRITE),
+                error!(EBUSY)
+            );
+            unmap_page(current_task, upg_addr);
+            assert_eq!(
+                exec_upgradable.node().write_guard_state.lock().try_add_seal(SealFlags::WRITE),
+                Ok(())
+            );
+
+            // Eager `MAP_PRIVATE | PROT_READ | PROT_WRITE` omits `EXECUTE` without calling
+            // `replace_as_executable()` when `PROT_EXEC` is not requested, and preserves
+            // `EXECUTE` when `PROT_EXEC` is requested.
+            let exec_over_perm = wrap_file_ops(
+                current_task,
+                Box::new(OverPermissiveGetMemoryOps {
+                    memory: rwx_memory,
+                    supports_write_upgrade: false,
+                }),
+                OpenFlags::RDWR,
+                "exec_over_perm",
+            );
+            let eager_rw_addr = exec_over_perm
+                .mmap(
+                    current_task,
+                    DesiredAddress::Any,
+                    0,
+                    page_size,
+                    ProtectionFlags::READ | ProtectionFlags::WRITE,
+                    MappingOptions::ANONYMOUS,
+                )
+                .expect("eager MAP_PRIVATE RW");
+            let (eager_rw_mem, _) = mm
+                .get_mapping_memory(eager_rw_addr, ProtectionFlags::READ | ProtectionFlags::WRITE)
+                .expect("eager RW mapping memory");
+            assert!(!eager_rw_mem.get_rights().contains(zx::Rights::EXECUTE));
+            unmap_page(current_task, eager_rw_addr);
+
+            let eager_rwx_addr = exec_over_perm
+                .mmap(
+                    current_task,
+                    DesiredAddress::Any,
+                    0,
+                    page_size,
+                    ProtectionFlags::READ | ProtectionFlags::WRITE | ProtectionFlags::EXEC,
+                    MappingOptions::ANONYMOUS,
+                )
+                .expect("eager MAP_PRIVATE RWX");
+            let (eager_rwx_mem, _) = mm
+                .get_mapping_memory(
+                    eager_rwx_addr,
+                    ProtectionFlags::READ | ProtectionFlags::WRITE | ProtectionFlags::EXEC,
+                )
+                .expect("eager RWX mapping memory");
+            assert!(eager_rwx_mem.get_rights().contains(zx::Rights::EXECUTE));
+            unmap_page(current_task, eager_rwx_addr);
+
+            // `FileObject::get_memory()` strips unrequested `WRITE | RESIZE` and `EXECUTE` while
+            // preserving `READ` on readable files when `ProtectionFlags::READ` is omitted.
+            let get_empty_mem = exec_over_perm
+                .get_memory(current_task, None, ProtectionFlags::empty())
+                .expect("get_memory empty");
+            assert!(get_empty_mem.get_rights().contains(zx::Rights::READ));
+            assert!(
+                !get_empty_mem
+                    .get_rights()
+                    .intersects(zx::Rights::WRITE | zx::Rights::RESIZE | zx::Rights::EXECUTE)
+            );
+            let get_wo_mem = exec_over_perm
+                .get_memory(current_task, None, ProtectionFlags::WRITE)
+                .expect("get_memory WRITE");
+            assert!(
+                get_wo_mem
+                    .get_rights()
+                    .contains(zx::Rights::READ | zx::Rights::WRITE | zx::Rights::RESIZE)
+            );
+            assert!(!get_wo_mem.get_rights().contains(zx::Rights::EXECUTE));
+            let get_ro_mem = exec_over_perm
+                .get_memory(current_task, None, ProtectionFlags::READ)
+                .expect("get_memory READ");
+            assert!(
+                !get_ro_mem
+                    .get_rights()
+                    .intersects(zx::Rights::WRITE | zx::Rights::RESIZE | zx::Rights::EXECUTE)
+            );
+            let get_rw_mem = exec_over_perm
+                .get_memory(current_task, None, ProtectionFlags::READ | ProtectionFlags::WRITE)
+                .expect("get_memory READ|WRITE");
+            assert!(get_rw_mem.get_rights().contains(zx::Rights::WRITE | zx::Rights::RESIZE));
+            assert!(!get_rw_mem.get_rights().contains(zx::Rights::EXECUTE));
+            let get_rx_mem = exec_over_perm
+                .get_memory(current_task, None, ProtectionFlags::READ | ProtectionFlags::EXEC)
+                .expect("get_memory READ|EXEC");
+            assert!(get_rx_mem.get_rights().contains(zx::Rights::EXECUTE));
+            assert!(!get_rx_mem.get_rights().intersects(zx::Rights::WRITE | zx::Rights::RESIZE));
+            let get_rwx_mem = exec_over_perm
+                .get_memory(
+                    current_task,
+                    None,
+                    ProtectionFlags::READ | ProtectionFlags::WRITE | ProtectionFlags::EXEC,
+                )
+                .expect("get_memory READ|WRITE|EXEC");
+            assert!(
+                get_rwx_mem
+                    .get_rights()
+                    .contains(zx::Rights::WRITE | zx::Rights::RESIZE | zx::Rights::EXECUTE)
+            );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_default_mmap_and_get_memory_enforce_required_rights() {
+        spawn_kernel_and_run(async |current_task| {
+            let page_size = *PAGE_SIZE as usize;
+
+            // Missing `zx::Rights::EXECUTE` fails `FileObject::get_memory(EXEC)` and
+            // `default_mmap(PROT_EXEC)` upfront with `EPERM` across `MAP_SHARED` (without
+            // acquiring `WriteMapping`), lazy `MAP_PRIVATE`, and eager `MAP_PRIVATE | ANONYMOUS`.
+            let non_exec_file = wrap_file_ops(
+                current_task,
+                Box::new(OverPermissiveGetMemoryOps {
+                    memory: new_test_memory_without_rights(zx::Rights::EXECUTE),
+                    supports_write_upgrade: true,
+                }),
+                OpenFlags::RDWR,
+                "non_exec_file",
+            );
+            non_exec_file.node().write_guard_state.lock().enable_sealing(SealFlags::empty());
+            assert_eq!(
+                non_exec_file
+                    .get_memory(current_task, None, ProtectionFlags::READ | ProtectionFlags::EXEC)
+                    .unwrap_err(),
+                errno!(EPERM)
+            );
+            let non_exec_ro = non_exec_file
+                .get_memory(current_task, None, ProtectionFlags::READ)
+                .expect("get_memory READ on non-exec file");
+            assert!(
+                !non_exec_ro
+                    .get_rights()
+                    .intersects(zx::Rights::WRITE | zx::Rights::RESIZE | zx::Rights::EXECUTE)
+            );
+            let non_exec_fd =
+                current_task.add_file(non_exec_file.clone(), FdFlags::empty()).expect("add_file");
+            assert_eq!(
+                mmap_page(current_task, non_exec_fd, PROT_READ | PROT_EXEC, MAP_SHARED),
+                error!(EPERM)
+            );
+            assert_eq!(
+                mmap_page(current_task, non_exec_fd, PROT_READ | PROT_EXEC, MAP_PRIVATE),
+                error!(EPERM)
+            );
+            assert_eq!(
+                non_exec_file.mmap(
+                    current_task,
+                    DesiredAddress::Any,
+                    0,
+                    page_size,
+                    ProtectionFlags::READ | ProtectionFlags::WRITE | ProtectionFlags::EXEC,
+                    MappingOptions::ANONYMOUS,
+                ),
+                error!(EPERM)
+            );
+            let non_exec_ro_addr = mmap_page(current_task, non_exec_fd, PROT_READ, MAP_SHARED)
+                .expect("MAP_SHARED PROT_READ on non-exec handle");
+            assert_eq!(
+                protect_page(
+                    current_task,
+                    non_exec_ro_addr,
+                    ProtectionFlags::READ | ProtectionFlags::EXEC,
+                ),
+                error!(EACCES)
+            );
+            unmap_page(current_task, non_exec_ro_addr);
+            assert_eq!(
+                non_exec_file.node().write_guard_state.lock().try_add_seal(SealFlags::WRITE),
+                Ok(())
+            );
+
+            // Stripping unrequested rights on a handle lacking `zx::Rights::DUPLICATE` returns
+            // `EACCES` from `FileObject::get_memory()` (via `from_status_like_fdio!`) and `EPERM`
+            // from `default_mmap()` (via `MemoryManager::get_errno_for_map_err`) instead of
+            // panicking, while requests whose rights already match succeed without duplicating.
+            let no_dup_memory =
+                new_test_memory_without_rights(zx::Rights::EXECUTE | zx::Rights::DUPLICATE);
+            assert!(no_dup_memory.get_rights().contains(zx::Rights::WRITE));
+            assert!(!no_dup_memory.get_rights().contains(zx::Rights::DUPLICATE));
+            let no_dup_file = wrap_file_ops(
+                current_task,
+                Box::new(OverPermissiveGetMemoryOps {
+                    memory: no_dup_memory,
+                    supports_write_upgrade: false,
+                }),
+                OpenFlags::RDWR,
+                "no_dup_file",
+            );
+            no_dup_file
+                .get_memory(current_task, None, ProtectionFlags::READ | ProtectionFlags::WRITE)
+                .expect("get_memory READ|WRITE without needing duplicate_handle");
+            let no_dup_write = no_dup_file
+                .get_memory(current_task, None, ProtectionFlags::WRITE)
+                .expect("get_memory WRITE on readable file without needing duplicate_handle");
+            assert!(no_dup_write.get_rights().contains(zx::Rights::READ | zx::Rights::WRITE));
+            assert_eq!(
+                no_dup_file.get_memory(current_task, None, ProtectionFlags::READ).unwrap_err(),
+                errno!(EACCES)
+            );
+            let no_dup_fd = current_task.add_file(no_dup_file, FdFlags::empty()).expect("add_file");
+            assert_eq!(mmap_page(current_task, no_dup_fd, PROT_READ, MAP_SHARED), error!(EPERM));
+            assert_eq!(mmap_page(current_task, no_dup_fd, PROT_READ, MAP_PRIVATE), error!(EPERM));
+
+            // Handles lacking `zx::Rights::WRITE` fail `FileObject::get_memory(WRITE)` with
+            // `EACCES` and `default_mmap(MAP_SHARED | PROT_WRITE)` upfront with `EPERM` (without
+            // leaking a `WriteMapping` guard), while `MAP_PRIVATE | PROT_WRITE` still succeeds
+            // with `allowed_prot` omitting `ProtectionFlags::WRITE`.
+            let no_write_memory = new_test_memory_without_rights(zx::Rights::WRITE);
+            assert!(!no_write_memory.get_rights().contains(zx::Rights::WRITE));
+            let no_write_file = wrap_file_ops(
+                current_task,
+                Box::new(OverPermissiveGetMemoryOps {
+                    memory: no_write_memory,
+                    supports_write_upgrade: true,
+                }),
+                OpenFlags::RDWR,
+                "no_write_file",
+            );
+            no_write_file.node().write_guard_state.lock().enable_sealing(SealFlags::empty());
+            assert_eq!(
+                no_write_file
+                    .get_memory(current_task, None, ProtectionFlags::READ | ProtectionFlags::WRITE)
+                    .unwrap_err(),
+                errno!(EACCES)
+            );
+            assert_eq!(
+                no_write_file.get_memory(current_task, None, ProtectionFlags::WRITE).unwrap_err(),
+                errno!(EACCES)
+            );
+            let no_write_ro = no_write_file
+                .get_memory(current_task, None, ProtectionFlags::READ)
+                .expect("get_memory READ on no-write handle");
+            assert!(
+                !no_write_ro
+                    .get_rights()
+                    .intersects(zx::Rights::WRITE | zx::Rights::RESIZE | zx::Rights::EXECUTE)
+            );
+            let no_write_fd =
+                current_task.add_file(no_write_file.clone(), FdFlags::empty()).expect("add_file");
+            assert_eq!(
+                mmap_page(current_task, no_write_fd, PROT_READ | PROT_WRITE, MAP_SHARED),
+                error!(EPERM)
+            );
+            let priv_rw_addr =
+                mmap_page(current_task, no_write_fd, PROT_READ | PROT_WRITE, MAP_PRIVATE)
+                    .expect("lazy MAP_PRIVATE RW on no-write handle");
+            unmap_page(current_task, priv_rw_addr);
+            let eager_no_write_addr = no_write_file
+                .mmap(
+                    current_task,
+                    DesiredAddress::Any,
+                    0,
+                    page_size,
+                    ProtectionFlags::READ | ProtectionFlags::WRITE,
+                    MappingOptions::ANONYMOUS,
+                )
+                .expect("eager MAP_PRIVATE RW on no-write handle");
+            unmap_page(current_task, eager_no_write_addr);
+            assert_eq!(
+                no_write_file.node().write_guard_state.lock().try_add_seal(SealFlags::WRITE),
+                Ok(())
+            );
+
+            // An `O_RDWR` `MemoryRegularFile` backed by a read-only handle (missing `WRITE` and
+            // `DUPLICATE`) must return `EACCES` from `FileObject::get_memory(READ | WRITE)`,
+            // distinct from `F_SEAL_WRITE` / `F_SEAL_FUTURE_WRITE` returning `EPERM`.
+            let ro_vmo_memory = new_test_memory_without_rights(
+                zx::Rights::WRITE
+                    | zx::Rights::RESIZE
+                    | zx::Rights::EXECUTE
+                    | zx::Rights::DUPLICATE,
+            );
+            let ro_mem_file = MemoryRegularFile::new_private_file(
+                current_task,
+                ro_vmo_memory,
+                OpenFlags::RDWR,
+                "ro_mem",
+            );
+            ro_mem_file.node().write_guard_state.lock().enable_sealing(SealFlags::SHRINK);
+            assert_eq!(
+                ro_mem_file
+                    .get_memory(current_task, None, ProtectionFlags::READ | ProtectionFlags::WRITE)
+                    .unwrap_err(),
+                errno!(EACCES)
+            );
+            let ro_mem_ro = ro_mem_file
+                .get_memory(current_task, None, ProtectionFlags::READ)
+                .expect("get_memory READ on read-only MemoryRegularFile without DUPLICATE");
+            assert!(ro_mem_ro.get_rights().contains(zx::Rights::READ));
+            assert!(!ro_mem_ro.get_rights().intersects(zx::Rights::WRITE | zx::Rights::EXECUTE));
+            for seal in [SealFlags::WRITE, SealFlags::FUTURE_WRITE] {
+                let sealed_mem = new_test_memory_without_rights(zx::Rights::EXECUTE);
+                let sealed_file = MemoryRegularFile::new_private_file(
+                    current_task,
+                    sealed_mem,
+                    OpenFlags::RDWR,
+                    "sealed_mem",
+                );
+                sealed_file
+                    .node()
+                    .write_guard_state
+                    .lock()
+                    .enable_sealing(SealFlags::SHRINK | seal);
+                assert_eq!(
+                    sealed_file
+                        .get_memory(
+                            current_task,
+                            None,
+                            ProtectionFlags::READ | ProtectionFlags::WRITE,
+                        )
+                        .unwrap_err(),
+                    errno!(EPERM)
+                );
+            }
+
+            // Requesting `READ`, `WRITE`, or `EXEC` when omitted from `allowed_prot` (including
+            // direct `default_mmap()` calls on `O_RDONLY`, `O_WRONLY`, or `MS_NOEXEC` files) must
+            // fail upfront (`EPERM` under `get_errno_for_map_err`, `EACCES` for `READ`/`WRITE` and
+            // `EPERM` for `EXEC` under `from_status_like_fdio!`), and
+            // `FileObject::get_memory(WRITE)` on an `O_WRONLY` file must strip `zx::Rights::READ`
+            // even when `FileOps::get_memory()` returns a full handle.
+            let rwx_memory = new_test_memory_without_rights(zx::Rights::empty());
+            for (req, allowed) in [
+                (ProtectionFlags::WRITE, ProtectionFlags::READ),
+                (ProtectionFlags::READ | ProtectionFlags::WRITE, ProtectionFlags::READ),
+                (ProtectionFlags::READ, ProtectionFlags::WRITE),
+                (ProtectionFlags::EXEC, ProtectionFlags::READ),
+            ] {
+                assert_eq!(
+                    enforce_and_strip_memory_rights(
+                        Arc::clone(&rwx_memory),
+                        req,
+                        allowed,
+                        MemoryManager::get_errno_for_map_err,
+                    )
+                    .unwrap_err(),
+                    errno!(EPERM)
+                );
+            }
+            for (req, allowed, expected) in [
+                (ProtectionFlags::WRITE, ProtectionFlags::READ, errno!(EACCES)),
+                (
+                    ProtectionFlags::READ | ProtectionFlags::WRITE,
+                    ProtectionFlags::READ,
+                    errno!(EACCES),
+                ),
+                (ProtectionFlags::READ, ProtectionFlags::WRITE, errno!(EACCES)),
+                (ProtectionFlags::EXEC, ProtectionFlags::READ, errno!(EPERM)),
+            ] {
+                assert_eq!(
+                    enforce_and_strip_memory_rights(
+                        Arc::clone(&rwx_memory),
+                        req,
+                        allowed,
+                        |status| from_status_like_fdio!(status),
+                    )
+                    .unwrap_err(),
+                    expected
+                );
+            }
+            let ro_direct_file = wrap_file_ops(
+                current_task,
+                Box::new(OverPermissiveGetMemoryOps {
+                    memory: Arc::clone(&rwx_memory),
+                    supports_write_upgrade: true,
+                }),
+                OpenFlags::RDONLY,
+                "ro_direct_file",
+            );
+            assert_eq!(
+                default_mmap(
+                    &ro_direct_file,
+                    current_task,
+                    DesiredAddress::Any,
+                    0,
+                    page_size,
+                    ProtectionFlags::READ | ProtectionFlags::WRITE,
+                    MappingOptions::SHARED,
+                ),
+                error!(EPERM)
+            );
+
+            let wo_direct_file = wrap_file_ops(
+                current_task,
+                Box::new(OverPermissiveGetMemoryOps {
+                    memory: Arc::clone(&rwx_memory),
+                    supports_write_upgrade: false,
+                }),
+                OpenFlags::WRONLY,
+                "wo_direct_file",
+            );
+            let wo_mem = wo_direct_file
+                .get_memory(current_task, None, ProtectionFlags::WRITE)
+                .expect("O_WRONLY get_memory WRITE strips READ");
+            assert!(wo_mem.get_rights().contains(zx::Rights::WRITE));
+            assert!(!wo_mem.get_rights().intersects(zx::Rights::READ | zx::Rights::EXECUTE));
+            for options in [MappingOptions::SHARED, MappingOptions::empty()] {
+                assert_eq!(
+                    default_mmap(
+                        &wo_direct_file,
+                        current_task,
+                        DesiredAddress::Any,
+                        0,
+                        page_size,
+                        ProtectionFlags::READ,
+                        options,
+                    ),
+                    error!(EPERM)
+                );
+            }
+
+            let noexec_direct_file = FileObject::new(
+                current_task,
+                Box::new(OverPermissiveGetMemoryOps {
+                    memory: Arc::clone(&rwx_memory),
+                    supports_write_upgrade: false,
+                }),
+                new_noexec_tmpfs_node(current_task, "noexec_direct_file"),
+                OpenFlags::RDONLY,
+            )
+            .expect("FileObject::new noexec_direct_file");
+            for options in [MappingOptions::SHARED, MappingOptions::empty()] {
+                assert_eq!(
+                    default_mmap(
+                        &noexec_direct_file,
+                        current_task,
+                        DesiredAddress::Any,
+                        0,
+                        page_size,
+                        ProtectionFlags::READ | ProtectionFlags::EXEC,
+                        options,
+                    ),
+                    error!(EPERM)
+                );
+            }
+
+            // A `FileOps` with `can_map_executable() == false` on an exec-capable mount holding an
+            // executable VMO must reject `get_memory(EXEC)` and `mmap(PROT_EXEC)` (`MAP_SHARED`
+            // and `MAP_PRIVATE`) with `EPERM` (without leaking `WriteMapping`), while allowing
+            // `PROT_READ` with `EXECUTE` stripped and rejecting `mprotect(PROT_EXEC)` with
+            // `EACCES`.
+            let non_exec_ops_file = wrap_file_ops(
+                current_task,
+                Box::new(NonExecutableMemoryOps(rwx_memory)),
+                OpenFlags::RDWR,
+                "non_exec_ops_file",
+            );
+            non_exec_ops_file.node().write_guard_state.lock().enable_sealing(SealFlags::empty());
+            assert!(non_exec_ops_file.can_exec());
+            assert!(!non_exec_ops_file.can_map_executable());
+            assert_eq!(
+                non_exec_ops_file
+                    .get_memory(current_task, None, ProtectionFlags::READ | ProtectionFlags::EXEC)
+                    .unwrap_err(),
+                errno!(EPERM)
+            );
+            let non_exec_ops_ro = non_exec_ops_file
+                .get_memory(current_task, None, ProtectionFlags::READ)
+                .expect("get_memory READ on can_map_executable() == false");
+            assert!(!non_exec_ops_ro.get_rights().contains(zx::Rights::EXECUTE));
+            let non_exec_ops_fd = current_task
+                .add_file(non_exec_ops_file.clone(), FdFlags::empty())
+                .expect("add_file");
+            assert_eq!(
+                mmap_page(current_task, non_exec_ops_fd, PROT_READ | PROT_EXEC, MAP_SHARED),
+                error!(EPERM)
+            );
+            assert_eq!(
+                mmap_page(
+                    current_task,
+                    non_exec_ops_fd,
+                    PROT_READ | PROT_WRITE | PROT_EXEC,
+                    MAP_SHARED,
+                ),
+                error!(EPERM)
+            );
+            assert_eq!(
+                mmap_page(current_task, non_exec_ops_fd, PROT_READ | PROT_EXEC, MAP_PRIVATE),
+                error!(EPERM)
+            );
+            let non_exec_ops_addr = mmap_page(current_task, non_exec_ops_fd, PROT_READ, MAP_SHARED)
+                .expect("MAP_SHARED PROT_READ on can_map_executable() == false");
+            assert_eq!(
+                protect_page(
+                    current_task,
+                    non_exec_ops_addr,
+                    ProtectionFlags::READ | ProtectionFlags::EXEC,
+                ),
+                error!(EACCES)
+            );
+            unmap_page(current_task, non_exec_ops_addr);
+            assert_eq!(
+                non_exec_ops_file.node().write_guard_state.lock().try_add_seal(SealFlags::WRITE),
+                Ok(())
+            );
+
+            // Handles lacking `zx::Rights::READ` fail `FileObject::get_memory(READ)` with `EACCES`
+            // and `default_mmap()` (`MAP_SHARED` and `MAP_PRIVATE`, even when `PROT_READ` is
+            // omitted) upfront with `EPERM` (without leaking a `WriteMapping` guard), while
+            // write-only `get_memory(WRITE)` still succeeds.
+            let no_read_memory = new_test_memory_without_rights(zx::Rights::READ);
+            assert!(!no_read_memory.get_rights().contains(zx::Rights::READ));
+            assert!(no_read_memory.get_rights().contains(zx::Rights::WRITE | zx::Rights::RESIZE));
+            let no_read_file = wrap_file_ops(
+                current_task,
+                Box::new(OverPermissiveGetMemoryOps {
+                    memory: no_read_memory,
+                    supports_write_upgrade: true,
+                }),
+                OpenFlags::RDWR,
+                "no_read_file",
+            );
+            no_read_file.node().write_guard_state.lock().enable_sealing(SealFlags::empty());
+            assert_eq!(
+                no_read_file.get_memory(current_task, None, ProtectionFlags::READ).unwrap_err(),
+                errno!(EACCES)
+            );
+            assert_eq!(
+                no_read_file
+                    .get_memory(current_task, None, ProtectionFlags::READ | ProtectionFlags::WRITE)
+                    .unwrap_err(),
+                errno!(EACCES)
+            );
+            let no_read_wo = no_read_file
+                .get_memory(current_task, None, ProtectionFlags::WRITE)
+                .expect("get_memory WRITE without READ");
+            assert!(no_read_wo.get_rights().contains(zx::Rights::WRITE));
+            assert!(!no_read_wo.get_rights().intersects(zx::Rights::READ | zx::Rights::EXECUTE));
+            let no_read_fd =
+                current_task.add_file(no_read_file.clone(), FdFlags::empty()).expect("add_file");
+            for flags in [MAP_SHARED, MAP_PRIVATE] {
+                for prot in [PROT_NONE, PROT_READ, PROT_WRITE, PROT_READ | PROT_WRITE] {
+                    assert_eq!(
+                        mmap_page(current_task, no_read_fd, prot, flags),
+                        error!(EPERM),
+                        "expected flags={flags:#x} prot={prot:#x} to reject missing READ"
+                    );
+                }
+            }
+            assert_eq!(
+                no_read_file.mmap(
+                    current_task,
+                    DesiredAddress::Any,
+                    0,
+                    page_size,
+                    ProtectionFlags::READ | ProtectionFlags::WRITE,
+                    MappingOptions::ANONYMOUS,
+                ),
+                error!(EPERM)
+            );
+            assert_eq!(
+                no_read_file.node().write_guard_state.lock().try_add_seal(SealFlags::WRITE),
+                Ok(())
+            );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_default_mmap_shared_write_upgrade_and_fallback() {
+        spawn_kernel_and_run(async |current_task| {
+            // A `FileOps` that grants `zx::Rights::READ` only when `ProtectionFlags::READ` is
+            // requested (and `WRITE` / `EXECUTE` only when requested) must still succeed for
+            // `MAP_SHARED | PROT_WRITE` (holding `WriteMapping`), retain `WriteMapping` +
+            // `mprotect(PROT_WRITE)` upgradeability on `MAP_SHARED | PROT_NONE`, and succeed for
+            // `O_RDONLY` `MAP_SHARED | PROT_EXEC` and `MAP_SHARED | PROT_NONE` ->
+            // `mprotect(PROT_READ)`.
+            let strict_memory = new_test_memory_without_rights(zx::Rights::empty());
+            let strict_prot_file = wrap_file_ops(
+                current_task,
+                Box::new(StrictProtMemoryOps {
+                    memory: Arc::clone(&strict_memory),
+                    write_err: None,
+                    seal_on_write: None,
+                }),
+                OpenFlags::RDWR,
+                "strict_prot_file",
+            );
+            strict_prot_file.node().write_guard_state.lock().enable_sealing(SealFlags::empty());
+            let strict_prot_fd = current_task
+                .add_file(strict_prot_file.clone(), FdFlags::empty())
+                .expect("add_file");
+
+            let strict_wo_addr = mmap_page(current_task, strict_prot_fd, PROT_WRITE, MAP_SHARED)
+                .expect("MAP_SHARED PROT_WRITE on strict-prot FileOps");
+            assert_eq!(
+                strict_prot_file.node().write_guard_state.lock().try_add_seal(SealFlags::WRITE),
+                error!(EBUSY)
+            );
+            unmap_page(current_task, strict_wo_addr);
+
+            let strict_none_addr = mmap_page(current_task, strict_prot_fd, PROT_NONE, MAP_SHARED)
+                .expect("MAP_SHARED PROT_NONE on strict-prot FileOps");
+            assert_eq!(
+                strict_prot_file.node().write_guard_state.lock().try_add_seal(SealFlags::WRITE),
+                error!(EBUSY)
+            );
+            protect_page(current_task, strict_none_addr, ProtectionFlags::WRITE)
+                .expect("mprotect(PROT_WRITE) upgrade from MAP_SHARED PROT_NONE");
+            unmap_page(current_task, strict_none_addr);
+            assert_eq!(
+                strict_prot_file.node().write_guard_state.lock().try_add_seal(SealFlags::WRITE),
+                Ok(())
+            );
+
+            let strict_ro_file = wrap_file_ops(
+                current_task,
+                Box::new(StrictProtMemoryOps {
+                    memory: Arc::clone(&strict_memory),
+                    write_err: None,
+                    seal_on_write: None,
+                }),
+                OpenFlags::RDONLY,
+                "strict_ro_file",
+            );
+            let strict_ro_fd =
+                current_task.add_file(strict_ro_file, FdFlags::empty()).expect("add_file");
+            let strict_ro_exec_addr = mmap_page(current_task, strict_ro_fd, PROT_EXEC, MAP_SHARED)
+                .expect("O_RDONLY MAP_SHARED PROT_EXEC on strict-prot FileOps");
+            unmap_page(current_task, strict_ro_exec_addr);
+
+            let strict_ro_none_addr = mmap_page(current_task, strict_ro_fd, PROT_NONE, MAP_SHARED)
+                .expect("O_RDONLY MAP_SHARED PROT_NONE on strict-prot FileOps");
+            protect_page(current_task, strict_ro_none_addr, ProtectionFlags::READ)
+                .expect("O_RDONLY mprotect(PROT_READ) upgrade from MAP_SHARED PROT_NONE");
+            assert_eq!(
+                protect_page(
+                    current_task,
+                    strict_ro_none_addr,
+                    ProtectionFlags::READ | ProtectionFlags::WRITE,
+                ),
+                error!(EACCES)
+            );
+            unmap_page(current_task, strict_ro_none_addr);
+
+            // Speculative write-upgrade fallback on `EACCES`/`EPERM`/`EROFS` must retry with
+            // `required_prot` (including `ProtectionFlags::READ`) and clear `WriteMapping`.
+            for (name, write_err) in [
+                ("strict_write_eacces", errno!(EACCES)),
+                ("strict_write_eperm", errno!(EPERM)),
+                ("strict_write_erofs", errno!(EROFS)),
+            ] {
+                let fallback_file = wrap_file_ops(
+                    current_task,
+                    Box::new(StrictProtMemoryOps {
+                        memory: Arc::clone(&strict_memory),
+                        write_err: Some(write_err.clone()),
+                        seal_on_write: None,
+                    }),
+                    OpenFlags::RDWR,
+                    name,
+                );
+                fallback_file.node().write_guard_state.lock().enable_sealing(SealFlags::empty());
+                assert!(fallback_file.supports_shared_mmap_write_upgrade());
+                let fallback_fd = current_task
+                    .add_file(fallback_file.clone(), FdFlags::empty())
+                    .expect("add_file");
+
+                assert_eq!(
+                    mmap_page(current_task, fallback_fd, PROT_WRITE, MAP_SHARED),
+                    Err(write_err)
+                );
+
+                let addr = mmap_page(current_task, fallback_fd, PROT_NONE, MAP_SHARED)
+                    .expect("MAP_SHARED PROT_NONE should fall back to required_prot");
+                assert_eq!(
+                    fallback_file.node().write_guard_state.lock().try_add_seal(SealFlags::WRITE),
+                    Ok(())
+                );
+                protect_page(current_task, addr, ProtectionFlags::READ)
+                    .expect("mprotect(PROT_READ) should succeed after write-upgrade fallback");
+                let (mapped_mem, _) = current_task
+                    .mm()
+                    .unwrap()
+                    .get_mapping_memory(addr, ProtectionFlags::READ)
+                    .expect("mapped memory");
+                let mapping_rights = mapped_mem.get_rights();
+                assert!(mapping_rights.contains(zx::Rights::READ));
+                assert!(
+                    !mapping_rights
+                        .intersects(zx::Rights::WRITE | zx::Rights::RESIZE | zx::Rights::EXECUTE)
+                );
+                assert_eq!(
+                    protect_page(current_task, addr, ProtectionFlags::WRITE),
+                    error!(EACCES)
+                );
+                assert_eq!(
+                    protect_page(
+                        current_task,
+                        addr,
+                        ProtectionFlags::READ | ProtectionFlags::WRITE,
+                    ),
+                    error!(EACCES)
+                );
+                unmap_page(current_task, addr);
+            }
+
+            // A concurrent `F_SEAL_WRITE` applied before the speculative `get_memory(WRITE)`
+            // returns `EPERM` must fail the `EPERM` fallback re-check instead of retrying
+            // read-only, while a concurrent `F_SEAL_FUTURE_WRITE` still falls back read-only.
+            let race_write_seal_file = wrap_file_ops(
+                current_task,
+                Box::new(StrictProtMemoryOps {
+                    memory: Arc::clone(&strict_memory),
+                    write_err: Some(errno!(EPERM)),
+                    seal_on_write: Some(SealFlags::WRITE),
+                }),
+                OpenFlags::RDWR,
+                "strict_race_seal_write",
+            );
+            race_write_seal_file.node().write_guard_state.lock().enable_sealing(SealFlags::empty());
+            let race_write_seal_fd =
+                current_task.add_file(race_write_seal_file, FdFlags::empty()).expect("add_file");
+            assert_eq!(
+                mmap_page(current_task, race_write_seal_fd, PROT_NONE, MAP_SHARED),
+                error!(EPERM)
+            );
+
+            let race_future_write_file = wrap_file_ops(
+                current_task,
+                Box::new(StrictProtMemoryOps {
+                    memory: Arc::clone(&strict_memory),
+                    write_err: Some(errno!(EPERM)),
+                    seal_on_write: Some(SealFlags::FUTURE_WRITE),
+                }),
+                OpenFlags::RDWR,
+                "strict_race_seal_future_write",
+            );
+            race_future_write_file
+                .node()
+                .write_guard_state
+                .lock()
+                .enable_sealing(SealFlags::empty());
+            let race_future_write_fd = current_task
+                .add_file(race_future_write_file.clone(), FdFlags::empty())
+                .expect("add_file");
+            let race_fw_addr = mmap_page(current_task, race_future_write_fd, PROT_NONE, MAP_SHARED)
+                .expect("concurrent F_SEAL_FUTURE_WRITE should still fall back read-only");
+            assert_eq!(
+                race_future_write_file
+                    .node()
+                    .write_guard_state
+                    .lock()
+                    .try_add_seal(SealFlags::WRITE),
+                Ok(())
+            );
+            protect_page(current_task, race_fw_addr, ProtectionFlags::READ)
+                .expect("mprotect(PROT_READ) after concurrent F_SEAL_FUTURE_WRITE fallback");
+            assert_eq!(
+                protect_page(current_task, race_fw_addr, ProtectionFlags::WRITE),
+                error!(EACCES)
+            );
+            unmap_page(current_task, race_fw_addr);
+
+            // Non-fallback errors (such as `EIO`) from speculative write-upgrade must propagate
+            // directly without retrying with `required_prot` or leaking `WriteMapping`.
+            let non_fallback_file = wrap_file_ops(
+                current_task,
+                Box::new(StrictProtMemoryOps {
+                    memory: strict_memory,
+                    write_err: Some(errno!(EIO)),
+                    seal_on_write: None,
+                }),
+                OpenFlags::RDWR,
+                "strict_write_eio",
+            );
+            non_fallback_file.node().write_guard_state.lock().enable_sealing(SealFlags::empty());
+            assert!(non_fallback_file.supports_shared_mmap_write_upgrade());
+            non_fallback_file
+                .get_memory(current_task, None, ProtectionFlags::READ)
+                .expect("direct required_prot get_memory succeeds");
+            let non_fallback_fd = current_task
+                .add_file(non_fallback_file.clone(), FdFlags::empty())
+                .expect("add_file");
+            assert_eq!(
+                mmap_page(current_task, non_fallback_fd, PROT_NONE, MAP_SHARED),
+                error!(EIO)
+            );
+            assert_eq!(
+                mmap_page(current_task, non_fallback_fd, PROT_READ, MAP_SHARED),
+                error!(EIO)
+            );
+            assert_eq!(
+                non_fallback_file.node().write_guard_state.lock().try_add_seal(SealFlags::WRITE),
+                Ok(())
+            );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_proxy_file_ops_delegates_capabilities_get_memory_and_mmap() {
+        spawn_kernel_and_run(async |current_task| {
+            let ro_file = reopen_memfd(current_task, "proxy_ro", OpenFlags::RDONLY);
+            let wo_file = reopen_memfd(current_task, "proxy_wo", OpenFlags::WRONLY);
+            let noexec_file = new_noexec_tmpfs_node(current_task, "proxy_noexec")
+                .open(current_task, OpenFlags::RDWR)
+                .expect("open noexec file");
+            noexec_file.ftruncate(current_task, *PAGE_SIZE).expect("ftruncate");
+            let rw_file = new_test_memfd(current_task, "proxy_rw");
+
+            // Permissive `O_RDWR` `ProxyFileOps` over an `O_RDONLY` file honors read-only limits.
+            let proxy_ro = wrap_file_ops(
+                current_task,
+                Box::new(ProxyFileOps(ro_file)),
+                OpenFlags::RDWR,
+                "p_ro",
+            );
+            assert!(!proxy_ro.supports_shared_mmap_write_upgrade());
+            assert_eq!(
+                proxy_ro.get_memory(current_task, None, ProtectionFlags::WRITE).unwrap_err(),
+                errno!(EACCES)
+            );
+            let proxy_ro_fd = current_task.add_file(proxy_ro, FdFlags::empty()).expect("add_file");
+            assert_eq!(
+                mmap_page(current_task, proxy_ro_fd, PROT_READ | PROT_WRITE, MAP_SHARED),
+                error!(EACCES)
+            );
+            let ro_addr = mmap_page(current_task, proxy_ro_fd, PROT_READ, MAP_SHARED)
+                .expect("PROT_READ MAP_SHARED via ProxyFileOps");
+            assert_eq!(
+                protect_page(current_task, ro_addr, ProtectionFlags::READ | ProtectionFlags::WRITE),
+                error!(EACCES)
+            );
+            unmap_page(current_task, ro_addr);
+
+            // Permissive `O_RDWR` `ProxyFileOps` over an `O_WRONLY` file rejects reads/mmaps.
+            assert!(!wo_file.supports_shared_mmap_write_upgrade());
+            let proxy_wo = wrap_file_ops(
+                current_task,
+                Box::new(ProxyFileOps(wo_file)),
+                OpenFlags::RDWR,
+                "p_wo",
+            );
+            assert!(!proxy_wo.supports_shared_mmap_write_upgrade());
+            assert_eq!(
+                proxy_wo.get_memory(current_task, None, ProtectionFlags::READ).unwrap_err(),
+                errno!(EACCES)
+            );
+            let proxy_wo_fd = current_task.add_file(proxy_wo, FdFlags::empty()).expect("add_file");
+            assert_eq!(mmap_page(current_task, proxy_wo_fd, PROT_READ, MAP_SHARED), error!(EACCES));
+
+            // Permissive `O_RDWR` `ProxyFileOps` over an `MS_NOEXEC` file rejects `PROT_EXEC`,
+            // `mprotect(PROT_READ | PROT_EXEC)`, and `READ_IMPLIES_EXEC`.
+            let proxy_noexec = wrap_file_ops(
+                current_task,
+                Box::new(ProxyFileOps(noexec_file)),
+                OpenFlags::RDWR,
+                "p_noexec",
+            );
+            assert!(!proxy_noexec.can_map_executable());
+            assert_eq!(
+                proxy_noexec
+                    .get_memory(current_task, None, ProtectionFlags::READ | ProtectionFlags::EXEC)
+                    .unwrap_err(),
+                errno!(EPERM)
+            );
+            let proxy_noexec_fd =
+                current_task.add_file(proxy_noexec, FdFlags::empty()).expect("add_file");
+            assert_eq!(
+                mmap_page(current_task, proxy_noexec_fd, PROT_READ | PROT_EXEC, MAP_SHARED),
+                error!(EPERM)
+            );
+            let noexec_ro_addr = mmap_page(current_task, proxy_noexec_fd, PROT_READ, MAP_SHARED)
+                .expect("PROT_READ MAP_SHARED via noexec ProxyFileOps");
+            assert_eq!(
+                protect_page(
+                    current_task,
+                    noexec_ro_addr,
+                    ProtectionFlags::READ | ProtectionFlags::EXEC,
+                ),
+                error!(EACCES)
+            );
+            unmap_page(current_task, noexec_ro_addr);
+
+            current_task.write().personality.insert(PersonalityFlags::READ_IMPLIES_EXEC);
+            let noexec_rie_addr = mmap_page(current_task, proxy_noexec_fd, PROT_READ, MAP_SHARED)
+                .expect("READ_IMPLIES_EXEC PROT_READ MAP_SHARED via noexec ProxyFileOps");
+            current_task.write().personality.remove(PersonalityFlags::READ_IMPLIES_EXEC);
+            let mm = current_task.mm().unwrap();
+            assert!(
+                mm.get_mapping_memory(
+                    noexec_rie_addr,
+                    ProtectionFlags::READ | ProtectionFlags::EXEC,
+                )
+                .is_err()
+            );
+            let (noexec_rie_mem, _) = mm
+                .get_mapping_memory(noexec_rie_addr, ProtectionFlags::READ)
+                .expect("mapped memory");
+            assert!(!noexec_rie_mem.get_rights().contains(zx::Rights::EXECUTE));
+            assert_eq!(
+                protect_page(
+                    current_task,
+                    noexec_rie_addr,
+                    ProtectionFlags::READ | ProtectionFlags::EXEC,
+                ),
+                error!(EACCES)
+            );
+            unmap_page(current_task, noexec_rie_addr);
+
+            // `O_RDWR` `ProxyFileOps` over an `O_RDWR` executable file allows upgrades and exec.
+            let proxy_rw = wrap_file_ops(
+                current_task,
+                Box::new(ProxyFileOps(rw_file)),
+                OpenFlags::RDWR,
+                "p_rw",
+            );
+            assert!(proxy_rw.supports_shared_mmap_write_upgrade());
+            assert!(proxy_rw.can_map_executable());
+            proxy_rw
+                .get_memory(current_task, None, ProtectionFlags::READ | ProtectionFlags::WRITE)
+                .expect("RW get_memory via ProxyFileOps");
+            let proxy_rw_fd = current_task.add_file(proxy_rw, FdFlags::empty()).expect("add_file");
+            let rw_addr = mmap_page(current_task, proxy_rw_fd, PROT_READ | PROT_WRITE, MAP_SHARED)
+                .expect("RW MAP_SHARED via ProxyFileOps");
+            unmap_page(current_task, rw_addr);
+            let rw_upg_addr = mmap_page(current_task, proxy_rw_fd, PROT_READ, MAP_SHARED)
+                .expect("RO MAP_SHARED via RW ProxyFileOps");
+            protect_page(current_task, rw_upg_addr, ProtectionFlags::READ | ProtectionFlags::WRITE)
+                .expect("mprotect(PROT_READ | PROT_WRITE) upgrade via ProxyFileOps");
+            unmap_page(current_task, rw_upg_addr);
+            let rw_exec_addr =
+                mmap_page(current_task, proxy_rw_fd, PROT_READ | PROT_EXEC, MAP_SHARED)
+                    .expect("RX MAP_SHARED via ProxyFileOps");
+            unmap_page(current_task, rw_exec_addr);
         })
         .await;
     }
