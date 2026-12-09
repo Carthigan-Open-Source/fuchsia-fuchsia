@@ -142,7 +142,7 @@ calls and optimize them into using asynchronous calls.
 If there are unit tests based on the Banjo APIs for your driver, you'll
 need to create a mock FIDL client (or server depending on whether you're
 testing server or client) in the test class. For more information, see
-[Update the DFv1 driver's unit tests to use FIDL][update-unit-tests].
+[Update the driver's unit tests to use FIDL][update-unit-tests].
 
 <!-- Reference links -->
 
@@ -153,9 +153,9 @@ testing server or client) in the test class. For more information, see
 [synchronized-dispatchers]: /docs/concepts/drivers/driver-dispatcher-and-threads.md#synchronous-operations
 [wlansoftmac-dml]: https://cs.opensource.google/fuchsia/fuchsia/+/main:src/connectivity/wlan/drivers/wlansoftmac/meta/wlansoftmac.dml
 [driver-dispatcher]: /docs/concepts/drivers/driver-dispatcher-and-threads.md
-[update-banjo-to-fidl]: convert-banjo-protocols-to-fidl-protocols.md#update-the-dfv1-driver-from-banjo-to-fidl
-[update-driver-runtime]: convert-banjo-protocols-to-fidl-protocols.md#update-the-dfv1-driver-to-use-the-driver-runtime
-[update-non-default-dispatchers]: convert-banjo-protocols-to-fidl-protocols.md#update-the-dfv1-driver-to-use-non-default-dispatchers
-[update-two-way-communication]: convert-banjo-protocols-to-fidl-protocols.md#update-the-dfv1-driver-to-use-two-way-communication
-[update-unit-tests]: convert-banjo-protocols-to-fidl-protocols.md#update-the-dfv1-drivers-unit-tests-to-use-fidl
+[update-banjo-to-fidl]: convert-banjo-protocols-to-fidl-protocols.md#update-the-driver-from-banjo-to-fidl
+[update-driver-runtime]: convert-banjo-protocols-to-fidl-protocols.md#update-the-driver-to-use-the-driver-runtime
+[update-non-default-dispatchers]: convert-banjo-protocols-to-fidl-protocols.md#update-the-driver-to-use-non-default-dispatchers
+[update-two-way-communication]: convert-banjo-protocols-to-fidl-protocols.md#update-the-driver-to-use-two-way-communication
+[update-unit-tests]: convert-banjo-protocols-to-fidl-protocols.md#update-the-drivers-unit-tests-to-use-fidl
 [additional-resources]: convert-banjo-protocols-to-fidl-protocols.md#additional-resources
