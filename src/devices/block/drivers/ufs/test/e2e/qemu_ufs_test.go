@@ -7,7 +7,6 @@ package main
 import (
 	"context"
 	"os"
-	"path/filepath"
 	"regexp"
 	"testing"
 	"time"
@@ -19,17 +18,8 @@ import (
 
 var cmdline = []string{"kernel.halt-on-panic=true", "kernel.bypass-debuglog=true"}
 
-func execDir(t *testing.T) (string, error) {
-	ex, err := os.Executable()
-	return filepath.Dir(ex), err
-}
-
 func TestQemuWithUFSDisk(t *testing.T) {
-	exDir, err := execDir(t)
-	if err != nil {
-		t.Fatalf("execDir() err: %s", err)
-	}
-	distro := emulatortest.UnpackFrom(t, filepath.Join(exDir, "test_data"), emulator.DistributionParams{
+	distro := emulatortest.UnpackFrom(t, emulatortest.TestDataDir(t), emulator.DistributionParams{
 		Emulator: emulator.Qemu,
 	})
 	arch := distro.TargetCPU()
@@ -58,11 +48,7 @@ func TestQemuWithUFSDisk(t *testing.T) {
 }
 
 func TestQemuWithUFSDiskAndRunBlktest(t *testing.T) {
-	exDir, err := execDir(t)
-	if err != nil {
-		t.Fatalf("execDir() err: %s", err)
-	}
-	distro := emulatortest.UnpackFrom(t, filepath.Join(exDir, "test_data"), emulator.DistributionParams{
+	distro := emulatortest.UnpackFrom(t, emulatortest.TestDataDir(t), emulator.DistributionParams{
 		Emulator: emulator.Qemu,
 	})
 	arch := distro.TargetCPU()

@@ -8,7 +8,6 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -24,7 +23,7 @@ import (
 const defaultNodename = "fuchsia-5254-0012-3456"
 
 func toolPath(t *testing.T, name string) string {
-	return filepath.Join(execDir(t), "test_data", "limited_netsvc", name)
+	return filepath.Join(emulatortest.TestDataDir(t), "limited_netsvc", name)
 }
 
 func cmdWithTimeout(t *testing.T, ctx context.Context, shouldWork bool, name string, arg ...string) {
@@ -128,8 +127,7 @@ func attemptLoglistener(t *testing.T, ctx context.Context, shouldWork bool) {
 
 func setupQemu(t *testing.T, ctx context.Context, appendCmdline []string, modeString string) *emulatortest.Instance {
 
-	exDir := execDir(t)
-	distro := emulatortest.UnpackFrom(t, filepath.Join(exDir, "test_data"), emulator.DistributionParams{
+	distro := emulatortest.UnpackFrom(t, emulatortest.TestDataDir(t), emulator.DistributionParams{
 		Emulator: emulator.Qemu,
 	})
 
@@ -195,12 +193,4 @@ func TestNetsvcLimited(t *testing.T) {
 	attemptNetaddr(t, ctx, true)
 	attemptNetls(t, ctx, true)
 	attemptNetruncmd(t, ctx, i, false)
-}
-
-func execDir(t *testing.T) string {
-	ex, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	return filepath.Dir(ex)
 }

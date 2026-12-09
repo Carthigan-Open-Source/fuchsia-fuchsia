@@ -6,8 +6,6 @@ package main
 
 import (
 	"context"
-	"os"
-	"path/filepath"
 	"testing"
 
 	"go.fuchsia.dev/fuchsia/tools/emulator"
@@ -15,8 +13,7 @@ import (
 )
 
 func TestDlog(t *testing.T) {
-	exDir := execDir(t)
-	distro := emulatortest.UnpackFrom(t, filepath.Join(exDir, "test_data"), emulator.DistributionParams{
+	distro := emulatortest.UnpackFrom(t, emulatortest.TestDataDir(t), emulator.DistributionParams{
 		Emulator: emulator.Qemu,
 	})
 	arch := distro.TargetCPU()
@@ -35,12 +32,4 @@ func TestDlog(t *testing.T) {
 	i.RunCommand("dlog")
 	// Look for the same log message again.
 	i.WaitForLogMessage("initializing platform")
-}
-
-func execDir(t *testing.T) string {
-	ex, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	return filepath.Dir(ex)
 }

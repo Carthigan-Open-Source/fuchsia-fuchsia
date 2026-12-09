@@ -8,8 +8,6 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"os"
-	"path/filepath"
 	"testing"
 
 	"go.fuchsia.dev/fuchsia/tools/emulator"
@@ -17,8 +15,7 @@ import (
 )
 
 func TestShellEnabled(t *testing.T) {
-	exPath := execDir(t)
-	distro := emulatortest.UnpackFrom(t, filepath.Join(exPath, "test_data"), emulator.DistributionParams{Emulator: emulator.Qemu})
+	distro := emulatortest.UnpackFrom(t, emulatortest.TestDataDir(t), emulator.DistributionParams{Emulator: emulator.Qemu})
 	arch := distro.TargetCPU()
 	device := emulator.DefaultVirtualDevice(string(arch))
 	device.KernelArgs = append(device.KernelArgs, "console.shell=true")
@@ -33,8 +30,7 @@ func TestShellEnabled(t *testing.T) {
 }
 
 func TestAutorunEnabled(t *testing.T) {
-	exPath := execDir(t)
-	distro := emulatortest.UnpackFrom(t, filepath.Join(exPath, "test_data"), emulator.DistributionParams{Emulator: emulator.Qemu})
+	distro := emulatortest.UnpackFrom(t, emulatortest.TestDataDir(t), emulator.DistributionParams{Emulator: emulator.Qemu})
 	arch := distro.TargetCPU()
 	tokenFromSerial := randomTokenAsString(t)
 	device := emulator.DefaultVirtualDevice(string(arch))
@@ -49,14 +45,6 @@ func TestAutorunEnabled(t *testing.T) {
 	// Wait for console-launcher to come up before waiting for the autorun output.
 	i.WaitForLogMessage("console.shell: enabled")
 	i.WaitForLogMessage(tokenFromSerial)
-}
-
-func execDir(t *testing.T) string {
-	ex, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	return filepath.Dir(ex)
 }
 
 func randomTokenAsString(t *testing.T) string {

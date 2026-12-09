@@ -6,8 +6,6 @@ package main
 
 import (
 	"context"
-	"os"
-	"path/filepath"
 	"testing"
 
 	"go.fuchsia.dev/fuchsia/tools/emulator"
@@ -15,8 +13,7 @@ import (
 )
 
 func TestComponentShow(t *testing.T) {
-	exPath := execDir(t)
-	distro := emulatortest.UnpackFrom(t, filepath.Join(exPath, "test_data"), emulator.DistributionParams{Emulator: emulator.Qemu})
+	distro := emulatortest.UnpackFrom(t, emulatortest.TestDataDir(t), emulator.DistributionParams{Emulator: emulator.Qemu})
 	arch := distro.TargetCPU()
 	device := emulator.DefaultVirtualDevice(string(arch))
 	device.KernelArgs = append(device.KernelArgs, "console.shell=true")
@@ -30,8 +27,7 @@ func TestComponentShow(t *testing.T) {
 }
 
 func TestComponentList(t *testing.T) {
-	exPath := execDir(t)
-	distro := emulatortest.UnpackFrom(t, filepath.Join(exPath, "test_data"), emulator.DistributionParams{Emulator: emulator.Qemu})
+	distro := emulatortest.UnpackFrom(t, emulatortest.TestDataDir(t), emulator.DistributionParams{Emulator: emulator.Qemu})
 	arch := distro.TargetCPU()
 	device := emulator.DefaultVirtualDevice(string(arch))
 	device.KernelArgs = append(device.KernelArgs, "console.shell=true")
@@ -42,12 +38,4 @@ func TestComponentList(t *testing.T) {
 	i.WaitForLogMessage("console.shell: enabled")
 	i.RunCommand("component list")
 	i.WaitForLogMessage("bootstrap/archivist")
-}
-
-func execDir(t *testing.T) string {
-	ex, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	return filepath.Dir(ex)
 }

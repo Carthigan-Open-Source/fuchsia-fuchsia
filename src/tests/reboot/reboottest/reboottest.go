@@ -9,8 +9,6 @@ package reboottest
 import (
 	"context"
 	"fmt"
-	"os"
-	"path/filepath"
 	"testing"
 
 	"go.fuchsia.dev/fuchsia/tools/emulator"
@@ -57,8 +55,7 @@ const (
 // eAction - The expected halt action taken.
 // eReason - The expected halt reason.
 func RebootWithCommand(t *testing.T, cmd string, eKind ExpectedRebootType, eAction HaltAction, eReason CrashReason) {
-	e := execDir(t)
-	distro := emulatortest.UnpackFrom(t, filepath.Join(e, "test_data"), emulator.DistributionParams{
+	distro := emulatortest.UnpackFrom(t, emulatortest.TestDataDir(t), emulator.DistributionParams{
 		Emulator: emulator.Qemu,
 	})
 	arch := distro.TargetCPU()
@@ -89,12 +86,4 @@ func RebootWithCommand(t *testing.T, cmd string, eKind ExpectedRebootType, eActi
 
 	// See that the target comes back up.
 	i.WaitForLogMessage("welcome to Zircon")
-}
-
-func execDir(t *testing.T) string {
-	ex, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	return filepath.Dir(ex)
 }
