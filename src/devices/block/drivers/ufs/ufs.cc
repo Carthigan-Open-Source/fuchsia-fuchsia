@@ -134,9 +134,14 @@ zx::result<uint16_t> Ufs::TranslateUfsLunToScsiLun(uint8_t ufs_lun) {
 }
 
 zx::result<uint8_t> Ufs::TranslateScsiLunToUfsLun(uint16_t scsi_lun) {
-  // Well known logical unit
+  const uint8_t lun = static_cast<uint8_t>(scsi_lun & 0xff);
+  // Well known logical unit (UFS 4.0 section 10.8.4-10.8.6, Table 10.65).
   if ((scsi_lun & kScsiWellKnownLunIdMask) == kScsiWellKnownLunId) {
-    return zx::ok(static_cast<uint8_t>((scsi_lun & kMaxLunId) | kUfsWellKnownlunId));
+    if (lun >= kUfsWellKnownlunId) {
+      fdf::error("Invalid well-known scsi lun: 0x{:x}", scsi_lun);
+      return zx::error(ZX_ERR_INVALID_ARGS);
+    }
+    return zx::ok(static_cast<uint8_t>(lun | kUfsWellKnownlunId));
   }
 
   // Logical unit
@@ -144,10 +149,10 @@ zx::result<uint8_t> Ufs::TranslateScsiLunToUfsLun(uint16_t scsi_lun) {
     fdf::error("Invalid scsi lun: 0x{:x}", scsi_lun);
     return zx::error(ZX_ERR_INVALID_ARGS);
   }
-  if ((scsi_lun & kMaxLunId) > kMaxLunIndex) {
+  if (lun > kMaxLunIndex) {
     return zx::error(ZX_ERR_OUT_OF_RANGE);
   }
-  return zx::ok(static_cast<uint8_t>(scsi_lun & kMaxLunId));
+  return zx::ok(lun);
 }
 
 void Ufs::ProcessIoSubmissions() {

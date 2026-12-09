@@ -233,7 +233,7 @@ impl<M: Mmio> UfsServer<M> {
     ///
     /// Returns `OUT_OF_RANGE` if `buffer_offset` or `length` exceeds 24 bits, `length` exceeds
     /// the PRDT or the size of `data`, or `lun` is a regular LUN above 31; `INVALID_ARGS` if
-    /// `length` is not a multiple of 4 (PRDT byte counts are dword granular) or `lun` is
+    /// `length` is zero or not a multiple of 4 (PRDT byte counts are dword granular) or `lun` is
     /// malformed; otherwise the VMO error or the error from the SCSI transfer.
     async fn transfer_buffer(
         &self,
@@ -254,8 +254,8 @@ impl<M: Mmio> UfsServer<M> {
             warn!(lun, buffer_offset, length; "transfer_buffer out of range");
             return Err(zx::Status::OUT_OF_RANGE);
         }
-        if u64::from(length) & DWORD_ALIGN_MASK != 0 {
-            warn!(lun, length; "transfer_buffer length not dword-aligned");
+        if length == 0 || u64::from(length) & DWORD_ALIGN_MASK != 0 {
+            warn!(lun, length; "transfer_buffer length zero or not dword-aligned");
             return Err(zx::Status::INVALID_ARGS);
         }
         let lun = scsi::ufs_lun_from_scsi_lun(lun)?;
@@ -488,6 +488,7 @@ mod tests {
         let read_buffer =
             |lun, offset, length| client.read_buffer(lun, data, 0, offset, length, vmo());
         let out_of_range = Err(zx::Status::OUT_OF_RANGE.into_raw());
+        assert_eq!(read_buffer(0, 0, 0).await.unwrap(), Err(zx::Status::INVALID_ARGS.into_raw()));
         assert_eq!(read_buffer(0, 0, 6).await.unwrap(), Err(zx::Status::INVALID_ARGS.into_raw()));
         assert_eq!(read_buffer(0, 0, 8192).await.unwrap(), out_of_range);
         assert_eq!(read_buffer(0, 1 << 24, 4).await.unwrap(), out_of_range);

@@ -598,7 +598,8 @@ impl<'a, M: Mmio, H: PowerHooks> PowerGuard<'a, M, H> {
         // The driver owns `fWBBufferFlushEn`, as it owns `fBackgroundOpsEn`: runtime sleep updates
         // it on demand and resume does not restore it, so a client's change holds only until the
         // driver next manages the flag.
-        // TODO(https://fxbug.dev/588007694): Decide whether clients may write this flag.
+        // TODO(https://fxbug.dev/579366582): Reject raw client writes once mediated WriteBooster
+        // lands.
         if self.flags.wb_flush_enabled() {
             let lun = self.write_booster_buffer_lun;
             if let Err(e) =

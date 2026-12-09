@@ -11,14 +11,18 @@ namespace ufs {
 
 class QueryReadRequestUpiu : public QueryRequestUpiu {
  public:
-  explicit QueryReadRequestUpiu(QueryOpcode query_opcode, uint8_t type, uint8_t index = 0)
-      : QueryRequestUpiu(QueryFunction::kStandardReadRequest, query_opcode, type, index) {}
+  explicit QueryReadRequestUpiu(QueryOpcode query_opcode, uint8_t type, uint8_t index = 0,
+                                uint8_t selector = 0)
+      : QueryRequestUpiu(QueryFunction::kStandardReadRequest, query_opcode, type, index, selector) {
+  }
 };
 
 class QueryWriteRequestUpiu : public QueryRequestUpiu {
  public:
-  explicit QueryWriteRequestUpiu(QueryOpcode query_opcode, uint8_t type, uint8_t index = 0)
-      : QueryRequestUpiu(QueryFunction::kStandardWriteRequest, query_opcode, type, index) {}
+  explicit QueryWriteRequestUpiu(QueryOpcode query_opcode, uint8_t type, uint8_t index = 0,
+                                 uint8_t selector = 0)
+      : QueryRequestUpiu(QueryFunction::kStandardWriteRequest, query_opcode, type, index,
+                         selector) {}
 };
 
 }  // namespace ufs

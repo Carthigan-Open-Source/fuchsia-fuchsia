@@ -7,6 +7,8 @@
 
 #include <endian.h>
 
+#include <utility>
+
 #include "query_request.h"
 #include "safemath/safe_conversions.h"
 
@@ -333,16 +335,20 @@ inline size_t GetDescriptorSize(DescriptorType type) {
 
 class ReadDescriptorUpiu : public QueryReadRequestUpiu {
  public:
-  explicit ReadDescriptorUpiu(DescriptorType type, uint8_t index = 0, uint16_t length = 0)
-      : QueryReadRequestUpiu(QueryOpcode::kReadDescriptor, static_cast<uint8_t>(type), index) {
+  explicit ReadDescriptorUpiu(DescriptorType type, uint8_t index = 0, uint16_t length = 0,
+                              uint8_t selector = 0)
+      : QueryReadRequestUpiu(QueryOpcode::kReadDescriptor, std::to_underlying(type), index,
+                             selector) {
     GetData<QueryRequestUpiuData>()->length = htobe16(length ? length : GetDescriptorSize(type));
   }
 };
 
 class WriteDescriptorUpiu : public QueryWriteRequestUpiu {
  public:
-  explicit WriteDescriptorUpiu(DescriptorType type, void* descriptor_data, uint8_t index = 0)
-      : QueryWriteRequestUpiu(QueryOpcode::kWriteDescriptor, static_cast<uint8_t>(type), index) {
+  explicit WriteDescriptorUpiu(DescriptorType type, void* descriptor_data, uint8_t index = 0,
+                               uint8_t selector = 0)
+      : QueryWriteRequestUpiu(QueryOpcode::kWriteDescriptor, std::to_underlying(type), index,
+                              selector) {
     uint16_t length = safemath::checked_cast<uint16_t>(GetDescriptorSize(type));
     GetData<QueryRequestUpiuData>()->length = htobe16(length);
 

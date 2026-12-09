@@ -72,7 +72,6 @@ constexpr zx::duration kResumeRetryMaxDelay = zx::sec(30);
 constexpr uint32_t kBlockSize = 4096;
 constexpr uint32_t kSectorSize = 512;
 
-constexpr uint32_t kMaxLunId = 0x7f;
 constexpr uint16_t kUfsWellKnownlunId = 1 << 7;
 constexpr uint16_t kScsiWellKnownLunId = 0xc100;
 constexpr uint16_t kScsiWellKnownLunIdMask = 0xff00;
@@ -315,6 +314,7 @@ class Ufs : public fdf::DriverBase2, public fdf_power::Suspendable<Ufs>, public 
   static zx::result<uint8_t> TranslateScsiLunToUfsLun(uint16_t scsi_lun);
 
   fdf::Dispatcher &exception_event_dispatcher() { return exception_event_dispatcher_; }
+  uint32_t max_transfer_bytes() const { return max_transfer_bytes_; }
 
   fdf::UnownedDispatcher io_worker_dispatcher() const { return io_worker_dispatcher_.borrow(); }
   fdf::UnownedDispatcher admin_worker_dispatcher() const {

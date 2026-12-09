@@ -7,6 +7,8 @@
 
 #include <endian.h>
 
+#include <utility>
+
 #include "query_request.h"
 
 namespace ufs {
@@ -47,20 +49,6 @@ enum class Attributes : uint8_t {
   bRefreshMethod = 0x2f,
   kAttributeCount = 0x30,
 };
-
-inline constexpr Attributes kWriteOnceAttributes[] = {
-    Attributes::bConfigDescrLock,  // write-once
-    Attributes::bPSAState,         // can advance to LOCKED (write-once)
-};
-
-constexpr bool IsWriteOnce(Attributes attr) {
-  for (Attributes write_once_attr : kWriteOnceAttributes) {
-    if (attr == write_once_attr) {
-      return true;
-    }
-  }
-  return false;
-}
 
 // UFS Specification Version 3.1, section 14.3 "Attributes".
 enum BackgroundOpStatus {
@@ -106,14 +94,17 @@ enum AttributeReferenceClock {
 
 class ReadAttributeUpiu : public QueryReadRequestUpiu {
  public:
-  explicit ReadAttributeUpiu(Attributes type, uint8_t index = 0)
-      : QueryReadRequestUpiu(QueryOpcode::kReadAttribute, static_cast<uint8_t>(type), index) {}
+  explicit ReadAttributeUpiu(Attributes type, uint8_t index = 0, uint8_t selector = 0)
+      : QueryReadRequestUpiu(QueryOpcode::kReadAttribute, std::to_underlying(type), index,
+                             selector) {}
 };
 
 class WriteAttributeUpiu : public QueryWriteRequestUpiu {
  public:
-  explicit WriteAttributeUpiu(Attributes type, uint32_t value, uint8_t index = 0)
-      : QueryWriteRequestUpiu(QueryOpcode::kWriteAttribute, static_cast<uint8_t>(type), index) {
+  explicit WriteAttributeUpiu(Attributes type, uint32_t value, uint8_t index = 0,
+                              uint8_t selector = 0)
+      : QueryWriteRequestUpiu(QueryOpcode::kWriteAttribute, std::to_underlying(type), index,
+                              selector) {
     if (value) {
       GetData<QueryRequestUpiuData>()->value = htobe32(value);
     }
