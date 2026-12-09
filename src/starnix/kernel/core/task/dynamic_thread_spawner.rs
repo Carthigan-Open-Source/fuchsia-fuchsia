@@ -14,6 +14,7 @@ use crate::task::{
 };
 use futures::TryFutureExt;
 use futures::channel::oneshot;
+use smallvec::SmallVec;
 use starnix_logging::{CATEGORY_STARNIX, log_debug, log_error};
 use starnix_sync::{DynamicThreadSpawnerLock, LockDepMutex};
 use starnix_task_command::TaskCommand;
@@ -267,6 +268,8 @@ struct DynamicThreadSpawnerState {
     threads: Vec<RunningThread>,
     idle_threads: u8,
     max_idle_threads: u8,
+    // Exited threads still in `threads` waiting to be joined and removed on a later dispatch.
+    unreaped_threads: usize,
 }
 
 impl DynamicThreadSpawner {
@@ -279,8 +282,13 @@ impl DynamicThreadSpawner {
             RunningThread::new_persistent(system_task.clone(), debug_name.into());
         Self {
             state: Arc::new(
-                DynamicThreadSpawnerState { max_idle_threads, idle_threads: 0, threads: vec![] }
-                    .into(),
+                DynamicThreadSpawnerState {
+                    max_idle_threads,
+                    idle_threads: 0,
+                    unreaped_threads: 0,
+                    threads: vec![],
+                }
+                .into(),
             ),
             system_task,
             persistent_thread,
@@ -295,17 +303,25 @@ impl DynamicThreadSpawner {
     /// start a new thread. When this method returns, it is guaranteed that a thread is
     /// responsible to start running the closure.
     pub fn spawn_from_request(&self, spawn_request: SpawnRequest) {
-        // Check whether a thread already exists to handle the request.
+        // Check whether a thread already exists to handle the request, and reap any exited threads.
         let mut function: BoxedClosure = spawn_request.closure;
+        // Reaped threads are joined when `reaped` is dropped. It is declared before `state` so that
+        // it is dropped after `state`, and never joins a thread while the spawner lock is held.
+        let mut reaped: SmallVec<[RunningThread; 4]> = SmallVec::new();
         let mut state = self.state.lock();
+        for i in (0..state.threads.len()).rev() {
+            if state.unreaped_threads == 0 {
+                break;
+            }
+            if state.threads[i].is_finished() {
+                state.unreaped_threads -= 1;
+                reaped.push(state.threads.swap_remove(i));
+            }
+        }
         if state.idle_threads > 0 {
             let mut i = 0;
             while i < state.threads.len() {
-                // Increases `i` immediately, so that it can be decreased it the thread must be
-                // dropped.
-                let thread_index = i;
-                i += 1;
-                match state.threads[thread_index].try_dispatch(function) {
+                match state.threads[i].try_dispatch(function) {
                     Ok(_) => {
                         // The dispatch succeeded.
                         state.idle_threads -= 1;
@@ -314,12 +330,13 @@ impl DynamicThreadSpawner {
                     Err(TrySendError::Full(f)) => {
                         // The thread is busy.
                         function = f;
+                        i += 1;
                     }
                     Err(TrySendError::Disconnected(f)) => {
-                        // The receiver is disconnected, it means the thread has terminated, drop it.
-                        state.idle_threads -= 1;
-                        state.threads.remove(thread_index);
-                        i -= 1;
+                        // The receiver is disconnected, meaning the thread has terminated.
+                        // Collect it in `reaped` so it is dropped/joined after releasing `state`.
+                        state.unreaped_threads -= 1;
+                        reaped.push(state.threads.swap_remove(i));
                         function = f;
                     }
                 }
@@ -397,14 +414,14 @@ impl RunningThread {
                                 // Apply any delayed releasers.
                                 current_task.trigger_delayed_releaser();
                                 let mut state = state.lock();
-                                state.idle_threads += 1;
-                                if state.idle_threads > state.max_idle_threads {
-                                    // If the number of idle thread is greater than the max, the
-                                    // thread terminates.  This disconnects the receiver, which will
-                                    // ensure that the thread will be joined and remove from the list
-                                    // of available threads the next time the pool tries to use it.
+                                if state.idle_threads >= state.max_idle_threads {
+                                    // Enough threads are already idle, so terminate this one.
+                                    // Dropping `receiver` disconnects it and lets a future
+                                    // dispatch join and remove it from `threads`.
+                                    state.unreaped_threads += 1;
                                     return;
                                 }
+                                state.idle_threads += 1;
                             }
                         });
                     if let Err(e) = result {
@@ -464,6 +481,10 @@ impl RunningThread {
                 .expect("able to create threads"),
         );
         Self { thread, sender: Some(sender) }
+    }
+
+    fn is_finished(&self) -> bool {
+        self.thread.as_ref().is_some_and(JoinHandle::is_finished)
     }
 
     fn try_dispatch(&self, f: BoxedClosure) -> Result<(), TrySendError<BoxedClosure>> {
@@ -544,6 +565,93 @@ mod tests {
                 let closure = move |_: &CurrentTask| {};
                 let opts = SpawnRequestBuilder::new().with_sync_closure(closure).build();
                 spawner.spawn_from_request(opts);
+            }
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn many_threads_finishing_together_do_not_overflow_idle_count() {
+        spawn_kernel_and_run(async |current_task| {
+            const MAX_IDLE: u8 = 2;
+            const TASKS: usize = (u8::MAX as usize) + 5;
+            const EXPECTED_UNREAPED: usize = TASKS - MAX_IDLE as usize;
+            let spawner = DynamicThreadSpawner::new(MAX_IDLE, current_task.weak_task(), "kthreadd");
+            let blocked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let all_blocked = Arc::new(fuchsia_sync::Completion::new());
+            let release = Arc::new(fuchsia_sync::Completion::new());
+            // Keep TASKS threads busy at once, then let them all finish.
+            for _ in 0..TASKS {
+                let blocked2 = Arc::clone(&blocked);
+                let all_blocked2 = Arc::clone(&all_blocked);
+                let release2 = Arc::clone(&release);
+                let closure = move |_: &CurrentTask| {
+                    if blocked2.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1 == TASKS {
+                        all_blocked2.signal();
+                    }
+                    release2.wait();
+                };
+                spawner.spawn_from_request(
+                    SpawnRequestBuilder::new().with_sync_closure(closure).build(),
+                );
+            }
+            assert!(
+                all_blocked.wait_for(std::time::Duration::from_secs(30)),
+                "timed out waiting for {TASKS} threads to block (blocked={})",
+                blocked.load(std::sync::atomic::Ordering::Acquire)
+            );
+            release.signal();
+            // Up to `MAX_IDLE` threads remain idle; the rest exit as `unreaped_threads` without
+            // overflowing `idle_threads: u8`.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            loop {
+                let (idle, unreaped) = {
+                    let state = spawner.state.lock();
+                    (state.idle_threads, state.unreaped_threads)
+                };
+                assert!(
+                    idle <= MAX_IDLE,
+                    "idle_threads ({idle}) exceeded max_idle_threads ({MAX_IDLE})"
+                );
+                if idle == MAX_IDLE && unreaped == EXPECTED_UNREAPED {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for idle={MAX_IDLE}, unreaped={EXPECTED_UNREAPED} \
+                     (idle={idle}, unreaped={unreaped})"
+                );
+                fuchsia_async::Timer::new(std::time::Duration::from_millis(10)).await;
+            }
+            // Poll until all exited workers finish teardown and are reaped, dispatching a reap
+            // trigger only when MAX_IDLE workers are idle and unreaped_threads > 0 so prior dispatches
+            // return to idle first and any transient extra worker exits and gets reaped.
+            let reap_deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            loop {
+                let (threads_len, idle_threads, unreaped_threads) = {
+                    let state = spawner.state.lock();
+                    (state.threads.len(), state.idle_threads, state.unreaped_threads)
+                };
+                if threads_len == usize::from(MAX_IDLE)
+                    && unreaped_threads == 0
+                    && idle_threads == MAX_IDLE
+                {
+                    break;
+                }
+                if idle_threads == MAX_IDLE && unreaped_threads > 0 {
+                    let (result, req) = SpawnRequestBuilder::new()
+                        .with_sync_closure(|_| 7)
+                        .build_with_sync_result();
+                    spawner.spawn_from_request(req);
+                    assert_eq!(result(), Ok(7));
+                }
+                assert!(
+                    std::time::Instant::now() < reap_deadline,
+                    "timed out reaping exited threads \
+                     (threads_len={threads_len}, idle_threads={idle_threads}, \
+                     unreaped_threads={unreaped_threads})"
+                );
+                fuchsia_async::Timer::new(std::time::Duration::from_millis(10)).await;
             }
         })
         .await;
