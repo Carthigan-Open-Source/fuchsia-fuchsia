@@ -435,7 +435,7 @@ pub fn sys_bpf(
 
                 // Create a stub only if it's allowed for the `program_type`
                 // and bpf_v2 is not enabled.
-                (Err(e), ProgramType::SockOps | ProgramType::SchedCls | ProgramType::Kprobe)
+                (Err(e), ProgramType::SockOps | ProgramType::Kprobe)
                     if !current_task.kernel().features.bpf_v2 =>
                 {
                     log_warn!(
@@ -788,5 +788,173 @@ pub fn sys_bpf(
             track_stub!(TODO("https://fxbug.dev/322874055"), "bpf", cmd);
             error!(EINVAL)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::task::KernelFeatures;
+    use crate::testing::{map_memory_anywhere, spawn_kernel_with_features_and_run};
+    use ebpf::{
+        BPF_ALU64, BPF_CALL, BPF_DW, BPF_EXIT, BPF_JMP, BPF_K, BPF_LDX, BPF_MEM, BPF_MOV, BPF_W,
+    };
+    use starnix_uapi::{
+        __sk_buff, bpf_prog_type_BPF_PROG_TYPE_KPROBE, bpf_prog_type_BPF_PROG_TYPE_SCHED_CLS,
+        bpf_prog_type_BPF_PROG_TYPE_SOCK_OPS, bpf_sock,
+    };
+    use std::mem::offset_of;
+    use zerocopy::Immutable;
+
+    #[repr(C)]
+    #[derive(IntoBytes, Immutable)]
+    struct ProgLoadAttrPrefix {
+        prog_type: u32,
+        insn_cnt: u32,
+        insns: u64,
+        license: u64,
+    }
+
+    fn load_program_via_syscall(
+        current_task: &CurrentTask,
+        prog_type: u32,
+        code: &[EbpfInstruction],
+    ) -> Result<FdNumber, Errno> {
+        const {
+            assert!(
+                offset_of!(bpf_attr__bindgen_ty_4, prog_type)
+                    == offset_of!(ProgLoadAttrPrefix, prog_type)
+            );
+            assert!(
+                offset_of!(bpf_attr__bindgen_ty_4, insn_cnt)
+                    == offset_of!(ProgLoadAttrPrefix, insn_cnt)
+            );
+            assert!(
+                offset_of!(bpf_attr__bindgen_ty_4, insns) == offset_of!(ProgLoadAttrPrefix, insns)
+            );
+            assert!(
+                offset_of!(bpf_attr__bindgen_ty_4, license)
+                    == offset_of!(ProgLoadAttrPrefix, license)
+            );
+            assert!(size_of::<ProgLoadAttrPrefix>().is_multiple_of(align_of::<u64>()));
+        }
+
+        let raw_insns: Vec<u64> = code.iter().copied().map(u64::from).collect();
+        let insns_size = raw_insns.len() * size_of::<u64>();
+        let license = b"GPL\0";
+        let total_size = size_of::<ProgLoadAttrPrefix>() + insns_size + license.len();
+        assert!(total_size <= *PAGE_SIZE as usize);
+
+        let attr_addr = map_memory_anywhere(current_task, *PAGE_SIZE);
+        let insns_addr = attr_addr.checked_add(size_of::<ProgLoadAttrPrefix>()).unwrap();
+        let license_addr = insns_addr.checked_add(insns_size).unwrap();
+
+        let attr = ProgLoadAttrPrefix {
+            prog_type,
+            insn_cnt: u32::try_from(code.len()).unwrap(),
+            insns: insns_addr.ptr() as u64,
+            license: license_addr.ptr() as u64,
+        };
+        current_task.write_object(UserRef::new(attr_addr), &attr)?;
+        current_task.write_objects(UserRef::new(insns_addr), &raw_insns)?;
+        current_task.write_memory(license_addr, license)?;
+
+        let result = sys_bpf(
+            current_task,
+            bpf_cmd_BPF_PROG_LOAD,
+            attr_addr,
+            u32::try_from(size_of::<ProgLoadAttrPrefix>()).unwrap(),
+        )?;
+        Ok(FdNumber::from_raw(result.value() as i32))
+    }
+
+    #[::fuchsia::test]
+    async fn test_sched_cls_verifier_errors_do_not_stub_without_bpf_v2() {
+        spawn_kernel_with_features_and_run(
+            async |current_task| {
+                // Unchecked dereference of nullable `__sk_buff.sk` must fail verification with
+                // EACCES rather than falling back to `BpfHandle::ProgramStub`.
+                let unchecked_sk_prog = [
+                    EbpfInstruction::new(
+                        BPF_LDX | BPF_MEM | BPF_DW,
+                        1,
+                        1,
+                        offset_of!(__sk_buff, __bindgen_anon_2.sk) as i16,
+                        0,
+                    ),
+                    EbpfInstruction::new(
+                        BPF_LDX | BPF_MEM | BPF_W,
+                        0,
+                        1,
+                        offset_of!(bpf_sock, family) as i16,
+                        0,
+                    ),
+                    EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 0),
+                    EbpfInstruction::new(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+                ];
+                assert_eq!(
+                    load_program_via_syscall(
+                        current_task,
+                        bpf_prog_type_BPF_PROG_TYPE_SCHED_CLS,
+                        &unchecked_sk_prog,
+                    ),
+                    Err(errno!(EACCES))
+                );
+
+                // Structural verifier failure (unknown helper) must propagate EINVAL rather than
+                // returning a stub FD.
+                let unknown_helper_prog = [
+                    EbpfInstruction::new(BPF_JMP | BPF_CALL, 0, 0, 0, 99999),
+                    EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 0),
+                    EbpfInstruction::new(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+                ];
+                assert_eq!(
+                    load_program_via_syscall(
+                        current_task,
+                        bpf_prog_type_BPF_PROG_TYPE_SCHED_CLS,
+                        &unknown_helper_prog,
+                    ),
+                    Err(errno!(EINVAL))
+                );
+
+                // A valid `BPF_PROG_TYPE_SCHED_CLS` program still loads as a real
+                // `BpfHandle::Program`.
+                let valid_prog = [
+                    EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 0),
+                    EbpfInstruction::new(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+                ];
+                let valid_fd = load_program_via_syscall(
+                    current_task,
+                    bpf_prog_type_BPF_PROG_TYPE_SCHED_CLS,
+                    &valid_prog,
+                )
+                .expect("valid SCHED_CLS program should load");
+                assert!(matches!(
+                    get_bpf_object(current_task, valid_fd).expect("valid SCHED_CLS object"),
+                    BpfHandle::Program(_)
+                ));
+                let _ = current_task.files().close(valid_fd);
+
+                // `SockOps` and `Kprobe` still fall back to `BpfHandle::ProgramStub` when
+                // `!bpf_v2`.
+                for prog_type in
+                    [bpf_prog_type_BPF_PROG_TYPE_SOCK_OPS, bpf_prog_type_BPF_PROG_TYPE_KPROBE]
+                {
+                    let stub_fd =
+                        load_program_via_syscall(current_task, prog_type, &unknown_helper_prog)
+                            .expect("stubbed program type should fall back to ProgramStub");
+                    assert!(matches!(
+                        get_bpf_object(current_task, stub_fd).expect("stubbed object"),
+                        BpfHandle::ProgramStub(t) if t == prog_type
+                    ));
+                    let _ = current_task.files().close(stub_fd);
+                }
+
+                current_task.trigger_delayed_releaser();
+                fuchsia_rcu::rcu_run_callbacks();
+            },
+            KernelFeatures { bpf_v2: false, ..Default::default() },
+        )
+        .await;
     }
 }
