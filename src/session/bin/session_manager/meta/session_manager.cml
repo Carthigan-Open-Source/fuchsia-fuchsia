@@ -111,7 +111,6 @@
             // These protocols are not available on all products.
             protocol: [
                 "fuchsia.bluetooth.bredr.Profile",
-                "fuchsia.bluetooth.gatt.Server",
                 "fuchsia.bluetooth.gatt2.Server",
                 "fuchsia.bluetooth.le.Central",
                 "fuchsia.bluetooth.le.Peripheral",
