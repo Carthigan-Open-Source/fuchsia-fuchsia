@@ -801,6 +801,69 @@ TEST_F(UnbrandedHarness, SuperSpeedFailedDeviceAddedDoesNotClearPortEnable) {
 
 constexpr usb_speed_t kDisconnectedSpeed = ~usb_speed_t{0};
 
+// Disconnecting a port clears link_active so reconnecting that port and
+// tearing down the hub before HandleResetComplete() runs does not emit a
+// second DeviceRemoved().
+TEST_F(SmaysHarness, ReconnectedPortTeardownBeforeEnumerationDoesNotRemoveAgain) {
+  sync_completion_t port1_removed;
+  std::atomic<zx_status_t> shutdown_status = ZX_ERR_INTERNAL;
+  std::atomic<uint32_t> port1_added_count = 0;
+  std::atomic<uint32_t> port2_added_count = 0;
+  std::atomic<uint32_t> port2_removed_count = 0;
+  std::atomic<uint32_t> unexpected_port_calls = 0;
+
+  SetConnectCallback([&](uint32_t port, usb_speed_t speed) {
+    if (port == 1) {
+      if (speed == kDisconnectedSpeed) {
+        sync_completion_signal(&port1_removed);
+      } else {
+        port1_added_count++;
+        // Shut down while port 2 is still in pending_enumeration_list_.
+        shutdown_status = device()->Shutdown();
+      }
+      return ZX_OK;
+    }
+    if (port == 2) {
+      if (speed == kDisconnectedSpeed) {
+        port2_removed_count++;
+      } else {
+        port2_added_count++;
+      }
+      return ZX_OK;
+    }
+    unexpected_port_calls++;
+    return ZX_ERR_INVALID_ARGS;
+  });
+  auto stop_dispatching = StartDispatching();
+  auto unbind = fit::defer([&] { UnbindDevice(); });
+
+  // Enumerate and disconnect port 2 once so PortStatus::Reset() runs.
+  uint32_t parked = fake_device()->WaitForInterruptParked();
+  ConnectDevice(1, USB_SPEED_HIGH);
+  parked = InterruptAndWaitUntilParked(parked);
+  ASSERT_EQ(port2_added_count.load(), 1u);
+
+  DisconnectDevice(1);
+  InterruptAndWaitUntilParked(parked);
+  ASSERT_EQ(port2_removed_count.load(), 1u);
+
+  // Reconnect port 2 behind port 1; DeviceAdded(1) triggers Shutdown() before
+  // port 2 reaches HandleResetComplete().
+  ConnectDevice(0, USB_SPEED_HIGH);
+  ConnectDevice(1, USB_SPEED_HIGH);
+  Interrupt();
+  sync_completion_wait(&port1_removed, ZX_TIME_INFINITE);
+
+  // Join InterruptCallback() so port 2's teardown has finished before checking
+  // the counters.
+  UnbindDevice();
+  EXPECT_OK(shutdown_status.load());
+  EXPECT_EQ(port1_added_count.load(), 1u);
+  EXPECT_EQ(port2_added_count.load(), 1u);
+  EXPECT_EQ(port2_removed_count.load(), 1u);
+  EXPECT_EQ(unexpected_port_calls.load(), 0u);
+}
+
 // Tracks port 4, the last port InterruptCallback() tears down, and owns the
 // state-change dispatcher so the hub is unbound while DispatchThread is still
 // alive and DispatchThread is joined before any captured state is destroyed.

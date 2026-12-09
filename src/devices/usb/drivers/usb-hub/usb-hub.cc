@@ -46,7 +46,7 @@ usb_speed_t PortStatus::GetSpeed(usb_speed_t hub_speed) const {
 void PortStatus::Reset() {
   connected = false;
   reset_pending = false;
-  link_active = true;
+  link_active = false;
 }
 
 zx_status_t UsbHubDevice::Init() {
