@@ -11,9 +11,12 @@ load(
 load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
 load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
 load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 
 package(default_applicable_licenses = ["//:license"])
 
+# Unit tests in //src/devices/usb/drivers/xhci/tests compile individual driver
+# translation units directly alongside test-xhci.cc / test-endpoint.cc stubs.
 exports_files(
     [
         "usb-xhci.cc",
@@ -168,4 +171,15 @@ driver_component(
 fuchsia_structured_config_cpp_elf_lib(
     name = "xhci-config",
     cm_label = ":xhci-dml_manifest",
+)
+
+fx_package(
+    name = "package",
+    package_name = "xhci",
+    components = [
+        ":xhci",
+        ":xhci-pci",
+    ],
+    package_repository_name = "fuchsia.com",
+    visibility = ["//bundles/assembly:__subpackages__"],
 )

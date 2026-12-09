@@ -342,8 +342,7 @@ group("realtek_8211f_driver") {
 }
 
 group("xhci_driver") {
-  deps =
-      [ "//bundles/assembly/bazel_inputs/src/devices/usb/drivers/xhci:package" ]
+  deps = []
 }
 
 group("usb_bus_driver") {
