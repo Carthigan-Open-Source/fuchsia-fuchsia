@@ -529,6 +529,36 @@ template("test_executable") {
     suffices += [ ".in-process" ]
   }
   foreach(suffix, suffices) {
+    # TODO(https://fxbug.dev/590155776): Remove this when the Rust toolchain
+    # no longer shares temporary link objects between rustc invocations.
+    # Since https://github.com/rust-lang/rust/pull/165971, rustc writes a
+    # temporary `rustc_link_symbols.rcgu.o` next to its output and removes it
+    # when the link is done.  Its name is derived from the output name with
+    # the dotted suffixes dropped: `foo.debug` and `foo.in-process.debug` both
+    # give `foo.rustc_link_symbols.rcgu.o`.  The plain and in-process variants
+    # are linked into the same directory, so whichever rustc finishes first
+    # deletes the file the other one's linker is about to read.  Make the
+    # in-process link wait for the plain one.  The dependency goes through a
+    # group with metadata barriers so that it only affects build order and
+    # the plain executable is not pulled into the in-process test data.
+    link_after = []
+    if (suffix == ".in-process" && defined(invoker.crate_root)) {
+      link_after_target = "$target_name$suffix.link-after"
+      base_link_target = "$target_name.executable"
+
+      group(link_after_target) {
+        visibility = [ ":*" ]
+        testonly = true
+        deps = [ ":$base_link_target" ]
+        metadata = {
+          distribution_entries_barrier = []
+          link_output_barrier = []
+          test_elf_load_set_barrier = []
+        }
+      }
+      link_after = [ ":$link_after_target" ]
+    }
+
     _test_link(target_name + suffix) {
       if (suffix == ".module") {
         target_type = "loadable_module"
@@ -548,7 +578,7 @@ template("test_executable") {
                                "output_file",
                                "target_type",
                              ])
-      deps += [ ":test-executable$suffix" ]
+      deps += [ ":test-executable$suffix" ] + link_after
       exclude_toolchain_tags += test_exclude_tags
     }
   }
