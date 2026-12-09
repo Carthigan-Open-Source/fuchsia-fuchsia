@@ -5020,8 +5020,11 @@ class CasfsVirtualizationTests(unittest.TestCase):
         exec_root = Path("/home/project")
         working_dir = exec_root / "build-out"
         p = remote_action._MAIN_ARG_PARSER
+        # Omit --disable-xattr (matching build.ninja generated on an ext4
+        # pre-warm producer with disable_xattr_for_rbe = false) and verify
+        # casfs virtualization auto-disables use_xattr without raising.
         main_args, other = p.parse_known_args(
-            ["--disable-xattr", "--", "clang++", "-c", "foo.cc", "-o", "foo.o"]
+            ["--", "clang++", "-c", "foo.cc", "-o", "foo.o"]
         )
         with mock.patch.object(
             casfs, "load", return_value=casfs.CasfsConfig(virtualize=True)
@@ -5035,7 +5038,22 @@ class CasfsVirtualizationTests(unittest.TestCase):
                 output_files=[Path("foo.o")],
             )
         self.assertTrue(action.casfs_virtualize)
+        self.assertFalse(action.use_xattr)
         self.assertFalse(action.download_outputs)
+
+        with mock.patch.object(
+            casfs, "load", return_value=casfs.CasfsConfig(virtualize=False)
+        ):
+            ext4_action = remote_action.remote_action_from_args(
+                main_args,
+                env={},
+                remote_options=other,
+                exec_root=exec_root,
+                working_dir=working_dir,
+                output_files=[Path("foo.o")],
+            )
+        self.assertFalse(ext4_action.casfs_virtualize)
+        self.assertEqual(ext4_action.use_xattr, remote_action._CAN_HAVE_XATTR)
 
     def test_output_dirs_virtualizes_files_and_downloads_produced_dirs(
         self,
@@ -5138,21 +5156,34 @@ class CasfsVirtualizationTests(unittest.TestCase):
         self.assertNotEqual(casfs_stub1, ext4_stub)
         self.assertNotEqual(ext4_stub, casfs_stub1)
 
-    def test_rejects_use_xattr_true(self) -> None:
+    def test_auto_disables_use_xattr(self) -> None:
         exec_root = Path("/home/project")
         working_dir = exec_root / "build-out"
-        with self.assertRaises(ValueError):
-            remote_action.RemoteAction(
-                rewrapper=Path("/path/to/rewrapper"),
-                command=["clang++", "-c", "foo.cc", "-o", "foo.o"],
-                env={},
-                rbe_profile=_FAKE_PROFILE,
-                exec_root=exec_root,
-                working_dir=working_dir,
-                output_files=[Path("foo.o")],
-                use_xattr=True,
-                casfs_virtualize=True,
-            )
+        output = Path("foo.o")
+        action = remote_action.RemoteAction(
+            rewrapper=Path("/path/to/rewrapper"),
+            command=["clang++", "-c", "foo.cc", "-o", str(output)],
+            env={},
+            rbe_profile=_FAKE_PROFILE,
+            exec_root=exec_root,
+            working_dir=working_dir,
+            output_files=[output],
+            use_xattr=True,
+            casfs_virtualize=True,
+        )
+        self.assertTrue(action.casfs_virtualize)
+        self.assertFalse(action.use_xattr)
+        with (
+            mock.patch.object(
+                remote_action.RemoteAction, "_process_download_stubs"
+            ) as mock_process_stubs,
+            mock.patch.object(
+                remote_action.RemoteAction, "_write_output_file_hash_xattrs"
+            ) as mock_write_xattrs,
+        ):
+            self.assertEqual(action._on_success(), 0)
+        mock_process_stubs.assert_called_once_with()
+        mock_write_xattrs.assert_not_called()
 
     def test_warns_and_ignores_download_regex(self) -> None:
         exec_root = Path("/home/project")
