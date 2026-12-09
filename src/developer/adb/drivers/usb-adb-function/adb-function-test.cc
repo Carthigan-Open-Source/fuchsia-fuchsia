@@ -3727,6 +3727,85 @@ TEST_F(UsbAdbTest, UsbFunctionPeerCloseDuringDisableEndpointDoesNotCrash) {
   ASSERT_NO_FATAL_FAILURE(SafeStopDriver());
 }
 
+TEST_F(UsbAdbTest, BulkOutIoRefusedRequeuesWithoutFailingReceive) {
+  auto usb_impl_sync = NormalStartAdb();
+  EventHandler handler;
+  handler.expected_statuses_.emplace(fadb::StatusFlags::kOnline);
+  ExpectHandleOneEventSafe(usb_impl_sync, handler);
+
+  // 1. Complete all kBulkRxCount pre-posted Bulk OUT requests with ZX_ERR_IO_REFUSED while no
+  //    adbd Receive() is pending. All requests must be re-queued immediately without filling
+  //    pending_replies_ or starving bulk_out_ep_.
+  driver_test_.RunInEnvironmentTypeContext([](UsbAdbEnvironment& env) {
+    ASSERT_EQ(env.fake_dev_->fake_endpoint(kBulkOutEp).pending_request_count(), kBulkRxCount);
+    for (size_t i = 0; i < kBulkRxCount; ++i) {
+      env.fake_dev_->fake_endpoint(kBulkOutEp).RequestComplete(ZX_ERR_IO_REFUSED, 0);
+    }
+  });
+
+  driver_test_.runtime().RunUntil([&]() {
+    size_t pending = 0;
+    driver_test_.RunInEnvironmentTypeContext([&](UsbAdbEnvironment& env) {
+      pending = env.fake_dev_->fake_endpoint(kBulkOutEp).pending_request_count();
+    });
+    return pending == kBulkRxCount;
+  });
+
+  driver_test_.RunInDriverContext(
+      [](UsbAdbDevice& dev) { EXPECT_EQ(UsbAdbTestHelper::PendingRepliesCount(dev), 0u); });
+
+  // 2. With a Receive() call actively parked, ZX_ERR_IO_REFUSED must NOT fail Receive(); the
+  //    request is re-queued and the same Receive() succeeds when the next ZX_OK packet arrives.
+  auto async_usb_impl = fidl::WireClient<fadb::UsbAdbImpl>(
+      usb_impl_sync.TakeClientEnd(), fdf::Dispatcher::GetCurrent()->async_dispatcher());
+
+  std::atomic<bool> rx_done = false;
+  std::vector<uint8_t> received;
+  async_usb_impl->Receive().ThenExactlyOnce([&](auto& response) {
+    EXPECT_TRUE(response.ok()) << response.FormatDescription();
+    if (response.ok()) {
+      EXPECT_TRUE(response->is_ok()) << zx_status_get_string(response->error_value());
+      if (response->is_ok()) {
+        received.assign(response->value()->data.begin(), response->value()->data.end());
+      }
+    }
+    rx_done = true;
+  });
+
+  driver_test_.runtime().RunUntil([&]() {
+    size_t count = 0;
+    driver_test_.RunInDriverContext(
+        [&](UsbAdbDevice& dev) { count = UsbAdbTestHelper::RxRequestsCount(dev); });
+    return count == 1u;
+  });
+
+  driver_test_.RunInEnvironmentTypeContext([](UsbAdbEnvironment& env) {
+    env.fake_dev_->fake_endpoint(kBulkOutEp).RequestComplete(ZX_ERR_IO_REFUSED, 0);
+  });
+
+  // Wait for the re-queued request to bring pending_request_count back to kBulkRxCount and verify
+  // the parked Receive() did not fail.
+  driver_test_.runtime().RunUntil([&]() {
+    size_t pending = 0;
+    driver_test_.RunInEnvironmentTypeContext([&](UsbAdbEnvironment& env) {
+      pending = env.fake_dev_->fake_endpoint(kBulkOutEp).pending_request_count();
+    });
+    return pending == kBulkRxCount;
+  });
+  EXPECT_FALSE(rx_done.load());
+
+  const std::vector<uint8_t> kPayload = {0x41, 0x42, 0x43, 0x44};
+  driver_test_.RunInEnvironmentTypeContext([&](UsbAdbEnvironment& env) {
+    env.fake_dev_->fake_endpoint(kBulkOutEp).RequestComplete(ZX_OK, kPayload);
+  });
+
+  driver_test_.runtime().RunUntil([&]() { return rx_done.load(); });
+  EXPECT_EQ(received, kPayload);
+
+  async_usb_impl = {};
+  ASSERT_NO_FATAL_FAILURE(SafeStopDriver());
+}
+
 }  // namespace
 
 }  // namespace usb_adb_function

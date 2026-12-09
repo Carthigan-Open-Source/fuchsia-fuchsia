@@ -687,5 +687,57 @@ TEST_F(UsbFastbootFunctionTest, SendAfterShorterSendIsNotTruncated) {
   }
   ASSERT_TRUE(driver_test_.StopDriver().is_ok());
 }
+
+TEST_F(UsbFastbootFunctionTest, ReceiveRequeuesOnIoRefusedBeforeData) {
+  const std::string_view test_data = "getvar:all";
+  EnableUsb();
+
+  std::thread t([&]() {
+    auto res = client()->Receive(0);
+    ASSERT_TRUE(res.ok()) << res.FormatDescription();
+    ASSERT_TRUE(res->is_ok()) << zx_status_get_string(res->error_value());
+    ValidateVmo(res.value()->data, test_data);
+  });
+
+  // Complete the initial parked RX request with ZX_ERR_IO_REFUSED (e.g.
+  // ClearFeature(ENDPOINT_HALT)) before any payload bytes have been received; driver must
+  // transparently re-queue it.
+  driver_test_.RunInEnvironmentTypeContext([&](UsbFastbootEnvironment& env) {
+    env.fake_dev_.fake_endpoint(kBulkOutEp).RequestComplete(ZX_ERR_IO_REFUSED, 0);
+  });
+
+  // The re-queued RX request completes with valid command data.
+  driver_test_.RunInEnvironmentTypeContext([&](UsbFastbootEnvironment& env) {
+    env.fake_dev_.fake_endpoint(kBulkOutEp).RequestComplete(ZX_OK, test_data.size());
+  });
+
+  t.join();
+  ASSERT_TRUE(driver_test_.StopDriver().is_ok());
+}
+
+TEST_F(UsbFastbootFunctionTest, ReceiveFailsOnIoRefusedMidDownload) {
+  EnableUsb();
+
+  constexpr size_t kChunkSize = 4096;
+  constexpr size_t kTotalSize = kChunkSize * 2;
+  std::atomic<zx_status_t> rx_status = ZX_OK;
+  std::thread t([&]() {
+    auto res = client()->Receive(kTotalSize);
+    ASSERT_TRUE(res.ok()) << res.FormatDescription();
+    ASSERT_TRUE(res->is_error());
+    rx_status = res->error_value();
+  });
+
+  // First chunk succeeds (received_size_ > 0), then second chunk aborts with ZX_ERR_IO_REFUSED.
+  driver_test_.RunInEnvironmentTypeContext([&](UsbFastbootEnvironment& env) {
+    env.fake_dev_.fake_endpoint(kBulkOutEp).RequestComplete(ZX_OK, kChunkSize);
+    env.fake_dev_.fake_endpoint(kBulkOutEp).RequestComplete(ZX_ERR_IO_REFUSED, 0);
+  });
+
+  t.join();
+  EXPECT_EQ(rx_status.load(), ZX_ERR_IO_REFUSED);
+  ASSERT_TRUE(driver_test_.StopDriver().is_ok());
+}
+
 }  // namespace
 }  // namespace usb_fastboot_function

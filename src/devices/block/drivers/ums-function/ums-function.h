@@ -65,6 +65,7 @@ class UmsFunction : public fdf::DriverBase2,
   friend struct std::formatter<DataState>;
 
   void RequestQueue(usb::FidlRequest* req);
+  void ResetTransferState();
   void InEpCallback(std::vector<fuchsia_hardware_usb_endpoint::Completion> completion);
   void OutEpCallback(std::vector<fuchsia_hardware_usb_endpoint::Completion> completion);
 
@@ -111,6 +112,7 @@ class UmsFunction : public fdf::DriverBase2,
   bool configured_ = false;
 
   std::optional<usb::FidlRequest> cbw_req_;
+  bool cbw_in_flight_ = false;
   uint64_t cbw_vmo_id_;
 
   std::optional<usb::FidlRequest> data_in_req_;

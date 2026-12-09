@@ -626,6 +626,7 @@ void UsbAdbDevice::Receive(ReceiveCompleter::Sync& completer) {
 }
 
 void UsbAdbDevice::RxComplete(std::vector<fendpoint::Completion> completions) {
+  std::vector<usb::FidlRequest> requeue_requests;
   for (auto& completion : completions) {
     // This should always be true because when we registered VMOs, we only registered one per
     // request.
@@ -639,7 +640,30 @@ void UsbAdbDevice::RxComplete(std::vector<fendpoint::Completion> completions) {
         bulk_out_ep_.PutRequest(usb::FidlRequest(std::move(completion.request().value())));
         CheckUsbStopComplete();
         break;
-      case State::kOnline:
+      case State::kOnline: {
+        const zx_status_t status = completion.status().value_or(ZX_ERR_INTERNAL);
+        if (status == ZX_ERR_IO_REFUSED) {
+          usb::FidlRequest req(std::move(completion.request().value()));
+          bulk_out_inspect_.AddFailedRxBytes(req.length());
+          req.reset_buffers(bulk_out_ep_.GetMapped());
+          requeue_requests.emplace_back(std::move(req));
+          UpdateQueueStats();
+          break;
+        }
+        if (IsTeardownStatus(status)) {
+          if (status == ZX_ERR_IO_NOT_PRESENT && !usb_disconnect_observed_) {
+            usb_disconnect_observed_ = true;
+            RecordEvent("usb_disconnect_observed: RxComplete");
+          }
+          zxlogf(INFO, "RxComplete called with teardown status: %s.", zx_status_get_string(status));
+          bulk_out_ep_.PutRequest(usb::FidlRequest(std::move(completion.request().value())));
+          if (!rx_requests_.empty()) {
+            rx_requests_.front().Reply(fit::error(ZX_ERR_CANCELED));
+            rx_requests_.pop();
+          }
+          UpdateQueueStats();
+          break;
+        }
         if ((host_session_started_ || rx_remaining_payload_bytes_ > 0) &&
             IsAdbConnect(completion)) {
           // The host started a new adb session without a USB disconnect, e.g. because its adb
@@ -692,20 +716,31 @@ void UsbAdbDevice::RxComplete(std::vector<fendpoint::Completion> completions) {
           }
         }
 
-        if (completion.status().value_or(ZX_ERR_INTERNAL) == ZX_OK) {
+        if (status == ZX_OK) {
           host_data_received_ = true;
-        }
-        if (completion.status().value_or(ZX_ERR_INTERNAL) == ZX_ERR_IO_NOT_PRESENT) {
-          if (!usb_disconnect_observed_) {
-            usb_disconnect_observed_ = true;
-            RecordEvent("usb_disconnect_observed: RxComplete");
-          }
         }
         pending_replies_.push(std::move(completion));
         UpdateQueueStats();
         ReceiveQueued();
         break;
+      }
     }
+  }
+
+  if (!requeue_requests.empty()) {
+    if (state_ == State::kOnline) {
+      fidl::OneWayStatus result = bulk_out_ep_.QueueRequests(std::move(requeue_requests));
+      if (!result.ok()) {
+        zxlogf(ERROR, "Failed to re-queue RX requests after IO_REFUSED: %s",
+               result.FormatDescription().c_str());
+      }
+    } else {
+      for (auto& req : requeue_requests) {
+        bulk_out_ep_.PutRequest(std::move(req));
+      }
+      CheckUsbStopComplete();
+    }
+    UpdateQueueStats();
   }
 }
 

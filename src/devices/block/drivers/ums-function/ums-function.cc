@@ -65,7 +65,7 @@ void UmsFunction::Control(ControlRequest& req, ControlCompleter::Sync& completer
       fdf::error("Error canceling existing out-type requests: {}", result);
     }
 
-    csw_in_flight_ = false;
+    ResetTransferState();
     completer.Reply(zx::ok(std::vector<uint8_t>{}));
     return;
   }
@@ -133,8 +133,7 @@ void UmsFunction::SetConfigured(SetConfiguredRequest& req,
                                                             : ZX_ERR_INTERNAL);
     }
 
-    // Reset state flags on disconnect.
-    csw_in_flight_ = false;
+    ResetTransferState();
   }
 
   if (result.is_error()) {
@@ -143,7 +142,7 @@ void UmsFunction::SetConfigured(SetConfiguredRequest& req,
     return;
   }
 
-  if (req.configured()) {
+  if (req.configured() && configured_ && active_ && !cbw_in_flight_) {
     RequestQueue(&cbw_req_.value());
   }
 
@@ -154,11 +153,21 @@ void UmsFunction::SetInterface(SetInterfaceRequest& req, SetInterfaceCompleter::
   completer.Reply(zx::error(ZX_ERR_NOT_SUPPORTED));
 }
 
+void UmsFunction::ResetTransferState() {
+  csw_q_ = {};
+  data_state_ = DATA_STATE_NONE;
+  data_remaining_ = 0;
+}
+
 void UmsFunction::RequestQueue(usb::FidlRequest* req) {
   usb::EndpointClient<UmsFunction>* ep = nullptr;
   int* pending_count = nullptr;
 
-  if (req == &cbw_req_.value() || req == &data_out_req_.value()) {
+  if (req == &cbw_req_.value()) {
+    ep = &out_ep_;
+    pending_count = &out_ep_pending_;
+    cbw_in_flight_ = true;
+  } else if (req == &data_out_req_.value()) {
     ep = &out_ep_;
     pending_count = &out_ep_pending_;
   } else if (req == &csw_req_.value()) {
@@ -175,49 +184,57 @@ void UmsFunction::RequestQueue(usb::FidlRequest* req) {
   ZX_ASSERT(ep->QueueRequest(std::move(*req)).ok());
 }
 
-void UmsFunction::InEpCallback(std::vector<fendpoint::Completion> completion) {
+void UmsFunction::InEpCallback(std::vector<fendpoint::Completion> completions) {
   // CSW and in-data.
-  ZX_ASSERT(completion.size() == 1);
-  ZX_ASSERT(completion[0].transfer_size().has_value());
-  ZX_ASSERT(completion[0].request().has_value());
+  for (auto& completion : completions) {
+    ZX_ASSERT(completion.transfer_size().has_value());
+    ZX_ASSERT(completion.request().has_value());
 
-  ZX_ASSERT(in_ep_pending_ > 0);
-  in_ep_pending_--;
+    ZX_ASSERT(in_ep_pending_ > 0);
+    in_ep_pending_--;
 
-  // Identify if this is a CSW or Data IN completion by comparing the VMO ID.
-  if (completion[0].request()->data()->at(0).vmo_id().value() == csw_vmo_id_) {
-    csw_req_.emplace(std::move(*completion[0].request()));
-    csw_in_flight_ = false;
+    // Identify if this is a CSW or Data IN completion by comparing the VMO ID.
+    if (completion.request()->data()->at(0).vmo_id().value() == csw_vmo_id_) {
+      csw_req_.emplace(std::move(*completion.request()));
+      csw_in_flight_ = false;
 
-    if (active_ && !csw_q_.empty()) {
-      QueueCsw(csw_q_.front(), false);
-      csw_q_.pop();
+      const zx_status_t status = completion.status().value_or(ZX_ERR_INTERNAL);
+      const bool teardown = status == ZX_ERR_IO_NOT_PRESENT || status == ZX_ERR_CANCELED ||
+                            status == ZX_ERR_BAD_STATE;
+      if (!configured_ || !active_ || teardown) {
+        csw_q_ = {};
+      } else if (!csw_q_.empty()) {
+        QueueCsw(csw_q_.front(), false);
+        csw_q_.pop();
+      }
+      CswComplete(std::move(completion));
+    } else {
+      data_in_req_.emplace(std::move(*completion.request()));
+      DataComplete(std::move(completion));
     }
-    CswComplete(std::move(completion[0]));
-  } else {
-    data_in_req_.emplace(std::move(*completion[0].request()));
-    DataComplete(std::move(completion[0]));
   }
 
   CheckStopComplete();
 }
 
-void UmsFunction::OutEpCallback(std::vector<fendpoint::Completion> completion) {
+void UmsFunction::OutEpCallback(std::vector<fendpoint::Completion> completions) {
   // CBW and out-data.
-  ZX_ASSERT(completion.size() == 1);
-  ZX_ASSERT(completion[0].transfer_size().has_value());
-  ZX_ASSERT(completion[0].request().has_value());
+  for (auto& completion : completions) {
+    ZX_ASSERT(completion.transfer_size().has_value());
+    ZX_ASSERT(completion.request().has_value());
 
-  ZX_ASSERT(out_ep_pending_ > 0);
-  out_ep_pending_--;
+    ZX_ASSERT(out_ep_pending_ > 0);
+    out_ep_pending_--;
 
-  // Identify if this is a CBW or Data OUT completion by comparing the VMO ID.
-  if (completion[0].request()->data()->at(0).vmo_id().value() == cbw_vmo_id_) {
-    cbw_req_.emplace(std::move(*completion[0].request()));
-    CbwComplete(std::move(completion[0]));
-  } else {
-    data_out_req_.emplace(std::move(*completion[0].request()));
-    DataComplete(std::move(completion[0]));
+    // Identify if this is a CBW or Data OUT completion by comparing the VMO ID.
+    if (completion.request()->data()->at(0).vmo_id().value() == cbw_vmo_id_) {
+      cbw_req_.emplace(std::move(*completion.request()));
+      cbw_in_flight_ = false;
+      CbwComplete(std::move(completion));
+    } else {
+      data_out_req_.emplace(std::move(*completion.request()));
+      DataComplete(std::move(completion));
+    }
   }
 
   CheckStopComplete();
@@ -229,7 +246,7 @@ void UmsFunction::QueueData(usb::FidlRequest* req) {
 }
 
 void UmsFunction::QueueCsw(uint8_t status, bool also_cbw) {
-  if (also_cbw) {
+  if (also_cbw && !cbw_in_flight_) {
     // first queue next cbw so it is ready to go
     RequestQueue(&cbw_req_.value());
   }
@@ -637,8 +654,15 @@ void UmsFunction::CbwComplete(fendpoint::Completion completion) {
     return;
   }
 
-  if (*completion.status() != ZX_OK) {
-    fdf::error("UmsFunction: CBW receive failed: {}", zx_status_get_string(*completion.status()));
+  const zx_status_t status = completion.status().value_or(ZX_ERR_INTERNAL);
+  if (status == ZX_ERR_IO_REFUSED) {
+    fdf::warn("UmsFunction: CBW aborted by endpoint halt/reset (ZX_ERR_IO_REFUSED); re-queuing");
+    cbw_req_->reset_buffers(out_ep_.GetMapped());
+    RequestQueue(&cbw_req_.value());
+    return;
+  }
+  if (status != ZX_OK) {
+    fdf::error("UmsFunction: CBW receive failed: {}", zx_status_get_string(status));
     return;
   }
 
@@ -669,9 +693,17 @@ void UmsFunction::DataComplete(fendpoint::Completion completion) {
 
   size_t actual = *completion.transfer_size();
 
-  if (*completion.status() != ZX_OK) {
-    fdf::error("UmsFunction: Data transfer failed: {}", zx_status_get_string(*completion.status()));
+  const zx_status_t status = completion.status().value_or(ZX_ERR_INTERNAL);
+  if (status != ZX_OK) {
     data_state_ = DATA_STATE_NONE;
+    data_remaining_ = 0;
+    if (status == ZX_ERR_IO_NOT_PRESENT || status == ZX_ERR_CANCELED ||
+        status == ZX_ERR_BAD_STATE) {
+      fdf::debug("UmsFunction: Data transfer ended with teardown status: {}",
+                 zx_status_get_string(status));
+      return;
+    }
+    fdf::error("UmsFunction: Data transfer failed: {}", zx_status_get_string(status));
     QueueCsw(CSW_FAILED);
     return;
   }
@@ -746,8 +778,10 @@ void UmsFunction::DataComplete(fendpoint::Completion completion) {
 }
 
 void UmsFunction::CswComplete(fendpoint::Completion completion) {
-  zx_status_t status = *completion.status();
-  if (status != ZX_OK) {
+  const zx_status_t status = completion.status().value_or(ZX_ERR_INTERNAL);
+  if (status == ZX_ERR_IO_REFUSED) {
+    fdf::warn("UmsFunction: CSW aborted by endpoint halt/reset (ZX_ERR_IO_REFUSED)");
+  } else if (status != ZX_OK) {
     fdf::error("UmsFunction: CSW send failed: {}", zx_status_get_string(status));
   }
 }

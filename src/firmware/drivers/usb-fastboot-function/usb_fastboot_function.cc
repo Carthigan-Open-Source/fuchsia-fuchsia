@@ -102,7 +102,8 @@ void UsbFastbootFunction::TxBatchComplete(
   for (auto& completion : completions) {
     TxComplete(std::move(completion));
   }
-  if (send_completer_.has_value() && queued_tx_size_ < total_to_send_) {
+  if (configured_ && !stopping_ && send_completer_.has_value() &&
+      queued_tx_size_ < total_to_send_) {
     QueueTx();
   }
   CheckTeardownComplete();
@@ -236,7 +237,8 @@ void UsbFastbootFunction::RxBatchComplete(
   for (auto& completion : completions) {
     RxComplete(std::move(completion));
   }
-  if (receive_completer_.has_value() && queued_rx_size_ < requested_size_) {
+  if (configured_ && !stopping_ && receive_completer_.has_value() &&
+      queued_rx_size_ < requested_size_) {
     QueueRx();
   }
   CheckTeardownComplete();
@@ -250,6 +252,15 @@ void UsbFastbootFunction::RxComplete(fuchsia_hardware_usb_endpoint::Completion c
   }
 
   zx_status_t status = *completion.status();
+
+  if (status == ZX_ERR_IO_REFUSED && configured_ && !stopping_ && received_size_ == 0) {
+    zxlogf(DEBUG, "rx_completion transient IO_REFUSED before data received; re-queuing");
+    bulk_out_inspect_.AddFailedRxBytes(req.length());
+    queued_rx_size_ -= std::min(queued_rx_size_, req.length());
+    bulk_out_ep_.PutRequest(std::move(req));
+    bulk_out_inspect_.UpdateRxQueue(bulk_out_ep_.GetInFlightCount());
+    return;
+  }
 
   if (status != ZX_OK) {
     zxlogf(ERROR, "rx_completion error: %s", zx_status_get_string(status));
