@@ -64,8 +64,12 @@ group("components") {
   visibility = [ ":*" ]
   deps = libc_components
   if (!use_llvm_libc_string_functions) {
-    # These come from llvm-libc even when the rest of <strings.h> doesn't.
-    deps += [ "strings:ffs" ]
+    # These come from llvm-libc even when the rest of <string.h> and
+    # <strings.h> don't.
+    deps += [
+      "string:strverscmp",
+      "strings:ffs",
+    ]
   }
 }
 

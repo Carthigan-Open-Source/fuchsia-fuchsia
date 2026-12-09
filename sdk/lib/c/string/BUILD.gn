@@ -11,6 +11,7 @@ llvm_libc_group("string") {
     ":impure",
     ":pure-compiler",
     ":pure-no-compiler",
+    ":strverscmp",
   ]
 
   # TODO(https://fxbug.dev/42141211): not yet using the llvm-libc versions of
@@ -18,11 +19,16 @@ llvm_libc_group("string") {
   non_test_deps = [
     "//zircon/third_party/ulib/musl/src/string:strerror_r",
     "//zircon/third_party/ulib/musl/src/string:strsignal",
-    "//zircon/third_party/ulib/musl/src/string:strverscmp",
   ]
 
   # TODO(https://fxbug.dev/42141211): but run their tests in preparation
   testonly_deps = [ ":strsignalerror" ]
+}
+
+# This is used in libc even when the rest of this directory is not.
+# See ../BUILD.gn.
+llvm_libc_source_set("strverscmp") {
+  functions = [ "strverscmp" ]
 }
 
 # These are the pure functions (no ambient state references) that are called
@@ -375,6 +381,7 @@ static_library("hermetic") {
   deps = [
     ":pure-compiler",
     ":pure-no-compiler",
+    ":strverscmp",
   ]
 }
 
