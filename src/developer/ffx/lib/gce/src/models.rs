@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// Represents a GCE custom image object.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -90,6 +91,10 @@ pub struct Instance {
     pub network_interfaces: Vec<NetworkInterface>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metadata: Option<Metadata>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub labels: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scheduling: Option<Scheduling>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -98,6 +103,23 @@ pub struct Instance {
     pub creation_timestamp: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub self_link: Option<String>,
+}
+
+/// GCE instance scheduling configuration (e.g. `maxRunDuration` and `instanceTerminationAction`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct Scheduling {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_run_duration: Option<DurationSpec>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instance_termination_action: Option<String>,
+}
+
+/// GCE REST API duration object whose `seconds` field is encoded as a decimal int64 JSON string.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DurationSpec {
+    pub seconds: String,
 }
 
 impl Instance {
@@ -142,6 +164,8 @@ pub struct AttachedDiskInitializeParams {
 pub struct NetworkInterface {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub network: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subnetwork: Option<String>,
     #[serde(rename = "networkIP", alias = "networkIp", skip_serializing_if = "Option::is_none")]
     pub network_ip: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -469,5 +493,81 @@ mod tests {
         let op: Operation = serde_json::from_str(json).expect("deserialize operation with error");
         assert!(op.error.is_some());
         assert_eq!(op.error.unwrap().errors[0].code.as_deref(), Some("RESOURCE_ALREADY_EXISTS"));
+    }
+
+    #[fuchsia::test]
+    fn test_instance_optional_labels_scheduling_subnetwork_omitted() {
+        let instance = Instance {
+            name: Some("plain-vm".to_string()),
+            network_interfaces: vec![NetworkInterface {
+                network: Some("global/networks/default".to_string()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&instance).expect("serialize plain instance");
+        assert!(!json.contains("\"labels\""), "{json}");
+        assert!(!json.contains("\"scheduling\""), "{json}");
+        assert!(!json.contains("\"subnetwork\""), "{json}");
+    }
+
+    #[fuchsia::test]
+    fn test_instance_labels_scheduling_subnetwork_roundtrip() {
+        let mut labels = BTreeMap::new();
+        labels.insert("managed-by".to_string(), "ffx".to_string());
+        labels.insert("ttl-hours".to_string(), "2".to_string());
+
+        let instance = Instance {
+            name: Some("ephemeral-vm".to_string()),
+            network_interfaces: vec![NetworkInterface {
+                network: Some("global/networks/custom-vpc".to_string()),
+                subnetwork: Some("regions/us-central1/subnetworks/custom-subnet".to_string()),
+                nic_type: Some("GVNIC".to_string()),
+                ..Default::default()
+            }],
+            labels,
+            scheduling: Some(Scheduling {
+                max_run_duration: Some(DurationSpec { seconds: "7200".to_string() }),
+                instance_termination_action: Some("DELETE".to_string()),
+            }),
+            ..Default::default()
+        };
+
+        let json = serde_json::to_string(&instance).expect("serialize instance");
+        assert!(json.contains("\"labels\":{\"managed-by\":\"ffx\",\"ttl-hours\":\"2\"}"), "{json}");
+        assert!(
+            json.contains(
+                "\"scheduling\":{\"maxRunDuration\":{\"seconds\":\"7200\"},\"instanceTerminationAction\":\"DELETE\"}"
+            ),
+            "{json}"
+        );
+        assert!(
+            json.contains("\"subnetwork\":\"regions/us-central1/subnetworks/custom-subnet\""),
+            "{json}"
+        );
+
+        let parsed: Instance = serde_json::from_str(&json).expect("deserialize instance");
+        assert_eq!(parsed, instance);
+
+        // Verify GCE responses containing extra scheduling fields deserialize cleanly.
+        let gce_response = r#"{
+            "name": "ephemeral-vm",
+            "labels": {"env": "ci"},
+            "scheduling": {
+                "onHostMaintenance": "MIGRATE",
+                "automaticRestart": false,
+                "maxRunDuration": {"seconds": "3600", "nanos": 0},
+                "instanceTerminationAction": "DELETE"
+            }
+        }"#;
+        let from_gce: Instance = serde_json::from_str(gce_response).expect("deserialize GCE JSON");
+        assert_eq!(from_gce.labels.get("env").map(String::as_str), Some("ci"));
+        assert_eq!(
+            from_gce.scheduling,
+            Some(Scheduling {
+                max_run_duration: Some(DurationSpec { seconds: "3600".to_string() }),
+                instance_termination_action: Some("DELETE".to_string()),
+            })
+        );
     }
 }

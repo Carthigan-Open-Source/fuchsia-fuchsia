@@ -9,8 +9,21 @@ pub mod image;
 pub mod models;
 pub mod tunnel;
 
-pub use client::{Api, GceClient};
-pub use context::{GceContext, get_serial_endpoint, resolve_config_string};
+pub use client::{
+    Api, DEFAULT_NETWORK, DEFAULT_SSH_INGRESS_SOURCE_RANGE, GceClient,
+    IAP_SSH_INGRESS_SOURCE_RANGE, normalize_network, normalize_subnetwork, region_from_zone,
+};
+pub use context::{
+    AuthMode, GCE_AUTH_MODE_KEY, GCE_BUCKET_KEY, GCE_INSTANCE_LABELS_KEY,
+    GCE_LEGACY_DEFAULT_MACHINE_TYPE_KEY, GCE_MACHINE_TYPE_KEY, GCE_MAX_RUN_DURATION_SECONDS_KEY,
+    GCE_NETWORK_KEY, GCE_PROJECT_KEY, GCE_SKIP_FIREWALL_CHECK_KEY,
+    GCE_SSH_INGRESS_SOURCE_RANGE_KEY, GCE_SUBNETWORK_KEY, GCE_VBMETA_KEY_CONFIG,
+    GCE_VBMETA_METADATA_CONFIG, GCE_ZONE_KEY, GceContext, INSTANCE_TERMINATION_ACTION_DELETE,
+    get_serial_endpoint, parse_label_entry, resolve_auth_mode, resolve_config_string,
+    resolve_instance_labels, resolve_instance_scheduling, resolve_machine_type, resolve_network,
+    resolve_skip_firewall_check, resolve_ssh_ingress_source_ranges, resolve_subnetwork,
+    validate_gce_label,
+};
 pub use discovery::gce_watcher::{GceInstance, GceInstanceData, GceWatcher};
 pub use error::{BoxedError, GceError, Result};
 pub use image::{
@@ -19,8 +32,12 @@ pub use image::{
     prepare_gce_disk_archive, product_bundle_architecture,
 };
 pub use models::{
-    AccessConfig, AttachedDisk, AttachedDiskInitializeParams, FirewallAllowed, FirewallRule,
-    GuestOsFeature, Image, Instance, InstanceList, Metadata, MetadataItem, NetworkInterface,
-    Operation, RawDisk, SerialPortOutput, StartResult, StopResult,
+    AccessConfig, AttachedDisk, AttachedDiskInitializeParams, DurationSpec, FirewallAllowed,
+    FirewallRule, GuestOsFeature, Image, Instance, InstanceList, Metadata, MetadataItem,
+    NetworkInterface, Operation, RawDisk, Scheduling, SerialPortOutput, StartResult, StopResult,
 };
-pub use tunnel::{GceTunnel, GceTunnelConfig, read_gce_ssh_pubkey, read_gce_ssh_pubkeys};
+pub use tunnel::{
+    DEFAULT_IAP_GCLOUD_BINARY, GCE_IAP_GCLOUD_BINARY_KEY, GCE_SSH_TUNNEL_MODE_KEY, GceTunnel,
+    GceTunnelConfig, SshTunnelMode, read_gce_ssh_pubkey, read_gce_ssh_pubkeys,
+    resolve_iap_gcloud_binary, resolve_ssh_tunnel_mode,
+};

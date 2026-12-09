@@ -166,6 +166,26 @@ fn ssh_failure_remediation(log_content: &str) -> Option<&'static str> {
              with `ffx gce stop <name>` followed by `ffx gce start`.",
         );
     }
+    if log_content.contains("gcloud: not found")
+        || log_content.contains("gcloud: No such file or directory")
+        || (log_content.contains("start-iap-tunnel")
+            && log_content.contains("No such file or directory"))
+    {
+        return Some(
+            "The `gcloud` binary required for Cloud IAP SSH tunneling could not be executed. \
+             Ensure `gcloud` is on PATH or configure `ffx config set gce.iap_gcloud_binary <path>`.",
+        );
+    }
+    if log_content.contains("ERROR: (gcloud.compute.start-iap-tunnel)")
+        && (log_content.contains("Permission denied")
+            || log_content.contains("not authorized")
+            || log_content.contains("403"))
+    {
+        return Some(
+            "Cloud IAP denied access to the GCE instance. Ensure the active account has \
+             `roles/iap.tunnelResourceAccessor` and the IAP API (`iap.googleapis.com`) is enabled.",
+        );
+    }
     None
 }
 
@@ -184,14 +204,13 @@ const MAX_TUNNEL_ATTEMPTS: usize = 8;
 /// Delay between successive SSH connection attempts.
 const RETRY_DELAY: Duration = Duration::from_secs(3);
 
-/// Maximum number of polls checking whether the local tunnel port is accepting connections.
-///
-/// This must outlast the supervisor's own reconnection attempts so that a failing `ssh` can write
-/// its error to the log before the process group is killed.
-const MAX_PORT_CHECK_POLLS: usize = 300;
-
 /// Interval between local port connection checks.
 const PORT_CHECK_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Extra headroom (in seconds) added to the supervisor failure cycle when computing the local
+/// port-check poll budget so a failing `ssh` can flush its error log before the process group is
+/// killed.
+const PORT_CHECK_HEADROOM_SECS: u32 = 11;
 
 /// Timeout waiting for [`GceWatcher`] to report the newly added instance target handle.
 const WATCHER_TIMEOUT: Duration = Duration::from_secs(5);
@@ -206,11 +225,27 @@ const TUNNEL_SETTLE_DELAY: Duration = Duration::from_millis(500);
 /// Default TCP port used by the Fuchsia package repository server (`8083`).
 const DEFAULT_REPO_PORT: u16 = 8083;
 
-/// How long `ssh` waits for the VM to accept a TCP connection before failing an attempt.
+/// Config key selecting the SSH tunnel transport mode (`"direct"` or `"iap"`).
+pub const GCE_SSH_TUNNEL_MODE_KEY: &str = "gce.ssh_tunnel_mode";
+
+/// Config key overriding the `gcloud` executable used for Cloud IAP SSH tunnels.
+pub const GCE_IAP_GCLOUD_BINARY_KEY: &str = "gce.iap_gcloud_binary";
+
+/// Default `gcloud` executable name used when `gce.iap_gcloud_binary` is unset or empty.
+pub const DEFAULT_IAP_GCLOUD_BINARY: &str = "gcloud";
+
+/// How long `ssh` waits for the VM to accept a TCP connection before failing an attempt in direct
+/// mode.
 ///
 /// A freshly created VM drops connections for tens of seconds while Zircon boots. Without a
 /// bound, `ssh` blocks in `connect()` and is killed before it can report anything.
 const SSH_CONNECT_TIMEOUT_SECS: u32 = 5;
+
+/// How long `ssh` waits for connection establishment in Cloud IAP mode.
+///
+/// Cloud IAP launches `gcloud compute start-iap-tunnel` via `ProxyCommand`, which needs extra
+/// headroom for CLI startup and WebSocket handshake.
+const IAP_SSH_CONNECT_TIMEOUT_SECS: u32 = 20;
 
 /// Minimum duration of an `ssh` session for the supervisor to treat it as an established tunnel
 /// that ended (for example, because the guest rebooted) rather than as a failed connection.
@@ -219,12 +254,85 @@ const SUPERVISOR_ESTABLISHED_SECS: u32 = 30;
 /// Number of consecutive short-lived `ssh` sessions after which the supervisor gives up.
 const SUPERVISOR_MAX_FAILURES: u32 = 3;
 
+/// Delay (in seconds) the supervisor sleeps between consecutive `ssh` reconnect attempts.
+const SUPERVISOR_RETRY_SLEEP_SECS: u32 = 2;
+
 /// How long an interactive SSH serial session (when `follow == false`) waits for new output
 /// after receiving the initial buffered serial console data before closing the connection.
 const SSH_SERIAL_IDLE_TIMEOUT: Duration = Duration::from_millis(1500);
 
 /// Maximum time to wait for initial output from the SSH serial console when `follow == false`.
 const SSH_SERIAL_INITIAL_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Transport mode used to establish the local background SSH tunnel to a GCE VM.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SshTunnelMode {
+    /// Connect to the VM's `*.internal.gcpnode.com` hostname using the user's SSH configuration.
+    #[default]
+    Direct,
+    /// Tunnel SSH over Google Cloud Identity-Aware Proxy (IAP) via `gcloud compute
+    /// start-iap-tunnel` as an OpenSSH `ProxyCommand`.
+    Iap,
+}
+
+impl SshTunnelMode {
+    /// Parses a `gce.ssh_tunnel_mode` setting value.
+    pub fn parse(value: &str) -> Result<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "" | "direct" => Ok(Self::Direct),
+            "iap" => Ok(Self::Iap),
+            _ => Err(GceError::InvalidConfig {
+                key: GCE_SSH_TUNNEL_MODE_KEY,
+                value: value.to_string(),
+                expected: "\"direct\" or \"iap\"",
+            }),
+        }
+    }
+
+    /// Returns the OpenSSH `ConnectTimeout` in seconds for this tunnel mode.
+    const fn connect_timeout_secs(self) -> u32 {
+        match self {
+            Self::Direct => SSH_CONNECT_TIMEOUT_SECS,
+            Self::Iap => IAP_SSH_CONNECT_TIMEOUT_SECS,
+        }
+    }
+
+    /// Returns the worst-case duration (in seconds) of one supervisor failure cycle
+    /// (`SUPERVISOR_MAX_FAILURES` timed-out attempts separated by `SUPERVISOR_RETRY_SLEEP_SECS`).
+    const fn supervisor_retry_cycle_secs(self) -> u32 {
+        self.connect_timeout_secs() * SUPERVISOR_MAX_FAILURES
+            + SUPERVISOR_RETRY_SLEEP_SECS * (SUPERVISOR_MAX_FAILURES - 1)
+    }
+
+    /// Returns the maximum number of [`PORT_CHECK_INTERVAL`] polls checking whether the local
+    /// tunnel port is accepting connections.
+    ///
+    /// Scales with [`Self::connect_timeout_secs`] so the poll budget always outlasts the
+    /// supervisor's own reconnection attempts (30s / 300 polls in direct mode; 75s / 750 polls in
+    /// IAP mode), letting a failing `ssh` write its error to the log before the process group is
+    /// killed.
+    const fn max_port_check_polls(self) -> usize {
+        let budget_ms =
+            (self.supervisor_retry_cycle_secs() + PORT_CHECK_HEADROOM_SECS) as u128 * 1000;
+        (budget_ms / PORT_CHECK_INTERVAL.as_millis()) as usize
+    }
+}
+
+/// Resolves the configured [`SshTunnelMode`] from `gce.ssh_tunnel_mode`, defaulting to
+/// [`SshTunnelMode::Direct`].
+pub fn resolve_ssh_tunnel_mode(context: &EnvironmentContext) -> Result<SshTunnelMode> {
+    match crate::context::resolve_config_string(context, None, GCE_SSH_TUNNEL_MODE_KEY) {
+        Some(value) => SshTunnelMode::parse(&value),
+        None => Ok(SshTunnelMode::Direct),
+    }
+}
+
+/// Resolves the `gcloud` executable path from `gce.iap_gcloud_binary`, defaulting to `"gcloud"`.
+pub fn resolve_iap_gcloud_binary(context: &EnvironmentContext) -> PathBuf {
+    crate::context::resolve_config_string(context, None, GCE_IAP_GCLOUD_BINARY_KEY)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_IAP_GCLOUD_BINARY))
+}
 
 /// Configuration options for establishing a local background SSH tunnel to a GCE instance.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -236,11 +344,13 @@ pub struct GceTunnelConfig {
     pub reverse_ports: Vec<u16>,
     pub serial_number: Option<String>,
     pub ssh_binary: PathBuf,
+    pub tunnel_mode: SshTunnelMode,
+    pub iap_gcloud_binary: PathBuf,
 }
 
 impl GceTunnelConfig {
     /// Creates a new tunnel configuration with reverse forwarding for the package repository server
-    /// configured in `ctx` (or defaulting to port `8083`).
+    /// configured in `ctx` (or defaulting to port `8083`) and SSH transport settings from `ctx`.
     pub fn new(
         ctx: &EnvironmentContext,
         project: impl Into<String>,
@@ -253,6 +363,8 @@ impl GceTunnelConfig {
             })?
             .map(|addr| vec![addr.port()])
             .unwrap_or_else(|| vec![DEFAULT_REPO_PORT]);
+        let tunnel_mode = resolve_ssh_tunnel_mode(ctx)?;
+        let iap_gcloud_binary = resolve_iap_gcloud_binary(ctx);
         Ok(Self {
             project: project.into(),
             zone: zone.into(),
@@ -261,6 +373,8 @@ impl GceTunnelConfig {
             reverse_ports,
             serial_number: None,
             ssh_binary: PathBuf::from("ssh"),
+            tunnel_mode,
+            iap_gcloud_binary,
         })
     }
 
@@ -285,6 +399,19 @@ impl GceTunnelConfig {
     /// Overrides the SSH executable path (defaults to `"ssh"`).
     pub fn with_ssh_binary(mut self, ssh_binary: impl Into<PathBuf>) -> Self {
         self.ssh_binary = ssh_binary.into();
+        self
+    }
+
+    /// Overrides the SSH tunnel transport mode (defaults to `gce.ssh_tunnel_mode`, or `Direct`).
+    pub fn with_tunnel_mode(mut self, tunnel_mode: SshTunnelMode) -> Self {
+        self.tunnel_mode = tunnel_mode;
+        self
+    }
+
+    /// Overrides the `gcloud` executable path used for Cloud IAP tunnels (defaults to
+    /// `gce.iap_gcloud_binary`, or `"gcloud"`).
+    pub fn with_iap_gcloud_binary(mut self, iap_gcloud_binary: impl Into<PathBuf>) -> Self {
+        self.iap_gcloud_binary = iap_gcloud_binary.into();
         self
     }
 }
@@ -371,11 +498,6 @@ impl GceTunnel {
         )
         .map_err(|e| GceError::dependency("Failed to open the GCE tunnel log", e))?;
 
-        let gcpnode_host = format!(
-            "nic0.{}.{}.c.{}.internal.gcpnode.com",
-            instance.name, instance.zone, instance.project
-        );
-
         let mut last_err = String::new();
 
         for attempt in 0..MAX_TUNNEL_ATTEMPTS {
@@ -397,6 +519,8 @@ impl GceTunnel {
                 .try_clone()
                 .io_context(|| "Failed to clone log file handle".to_string())?;
 
+            let ssh_args = build_ssh_args(&config, &instance, port, &private_key);
+
             // Wrap `ssh` in a small shell reconnect loop so that the background tunnel survives
             // guest VM reboots (such as during `fx ota` or `ffx target reboot`). When the Fuchsia
             // guest reboots, its `sshd` closes the connection and `ssh` exits with code 255.
@@ -413,33 +537,11 @@ impl GceTunnel {
                      if [ $(($(date +%s) - start)) -ge {SUPERVISOR_ESTABLISHED_SECS} ]; then \
                      failures=0; else failures=$((failures + 1)); \
                      if [ $failures -ge {SUPERVISOR_MAX_FAILURES} ]; then exit $rc; fi; fi; \
-                     sleep 2; done"
+                     sleep {SUPERVISOR_RETRY_SLEEP_SECS}; done"
                 ))
                 .arg("gce-tunnel-supervisor")
                 .arg(&config.ssh_binary)
-                .arg("-N")
-                .arg("-L")
-                .arg(format!("{port}:localhost:22"));
-
-            for &rport in &config.reverse_ports {
-                cmd.arg("-R").arg(format!("{rport}:localhost:{rport}"));
-            }
-
-            cmd.arg("-i")
-                .arg(&private_key)
-                .arg("-o")
-                .arg("StrictHostKeyChecking=no")
-                .arg("-o")
-                .arg("UserKnownHostsFile=/dev/null")
-                .arg("-o")
-                .arg("ExitOnForwardFailure=yes")
-                .arg("-o")
-                .arg(format!("ConnectTimeout={SSH_CONNECT_TIMEOUT_SECS}"))
-                .arg("-o")
-                .arg("ServerAliveInterval=5")
-                .arg("-o")
-                .arg("ServerAliveCountMax=3")
-                .arg(&gcpnode_host)
+                .args(&ssh_args)
                 .stdin(Stdio::null())
                 .stdout(Stdio::from(stdout_log))
                 .stderr(Stdio::from(stderr_log))
@@ -461,7 +563,8 @@ impl GceTunnel {
             };
 
             let mut port_open = false;
-            for _ in 0..MAX_PORT_CHECK_POLLS {
+            let max_polls = config.tunnel_mode.max_port_check_polls();
+            for _ in 0..max_polls {
                 if child.has_exited() {
                     break;
                 }
@@ -713,6 +816,86 @@ impl GceTunnel {
         }
 
         Ok(())
+    }
+}
+
+/// Builds the `ssh` CLI arguments for a background tunnel according to [`GceTunnelConfig::tunnel_mode`].
+fn build_ssh_args(
+    config: &GceTunnelConfig,
+    instance: &gce_watcher::Instance,
+    local_port: u16,
+    private_key: &std::path::Path,
+) -> Vec<String> {
+    let mut args = vec!["-N".to_string(), "-L".to_string(), format!("{local_port}:localhost:22")];
+    for &rport in &config.reverse_ports {
+        args.push("-R".to_string());
+        args.push(format!("{rport}:localhost:{rport}"));
+    }
+
+    let connect_timeout = config.tunnel_mode.connect_timeout_secs();
+
+    args.extend([
+        "-i".to_string(),
+        private_key.to_string_lossy().into_owned(),
+        "-o".to_string(),
+        "StrictHostKeyChecking=no".to_string(),
+        "-o".to_string(),
+        "UserKnownHostsFile=/dev/null".to_string(),
+        "-o".to_string(),
+        "ExitOnForwardFailure=yes".to_string(),
+        "-o".to_string(),
+        format!("ConnectTimeout={connect_timeout}"),
+        "-o".to_string(),
+        "ServerAliveInterval=5".to_string(),
+        "-o".to_string(),
+        "ServerAliveCountMax=3".to_string(),
+    ]);
+
+    match config.tunnel_mode {
+        SshTunnelMode::Direct => {
+            args.push(format!(
+                "nic0.{}.{}.c.{}.internal.gcpnode.com",
+                instance.name, instance.zone, instance.project
+            ));
+        }
+        SshTunnelMode::Iap => {
+            let proxy_cmd = build_iap_proxy_command(&config.iap_gcloud_binary, instance);
+            args.push("-o".to_string());
+            args.push(format!("ProxyCommand={proxy_cmd}"));
+            args.push(format!("fuchsia@{}", instance.name));
+        }
+    }
+
+    args
+}
+
+/// Builds the OpenSSH `ProxyCommand` string that tunnels SSH over Cloud IAP via `gcloud`.
+fn build_iap_proxy_command(
+    gcloud_binary: &std::path::Path,
+    instance: &gce_watcher::Instance,
+) -> String {
+    let raw_bin = gcloud_binary.to_string_lossy();
+    let trimmed = raw_bin.trim();
+    let bin = if trimmed.is_empty() { DEFAULT_IAP_GCLOUD_BINARY } else { trimmed };
+    let quoted_bin = shell_quote_if_needed(bin);
+    format!(
+        "{quoted_bin} compute start-iap-tunnel {} %p --project={} --zone={} \
+         --listen-on-stdin --quiet",
+        instance.name, instance.project, instance.zone
+    )
+}
+
+/// Wraps `value` in POSIX single quotes if it contains characters that could be interpreted by
+/// `/bin/sh` when OpenSSH executes `ProxyCommand`.
+fn shell_quote_if_needed(value: &str) -> String {
+    if !value.is_empty()
+        && value.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b'+' | b':' | b'@')
+        })
+    {
+        value.to_string()
+    } else {
+        format!("'{}'", value.replace('\'', "'\\''"))
     }
 }
 
@@ -1163,5 +1346,203 @@ time.sleep(60)
         .expect("stream ssh serial should succeed");
 
         assert_eq!(String::from_utf8(buf).unwrap(), "[00000.000] Welcome to Zircon!\n");
+    }
+
+    #[fuchsia::test]
+    fn test_ssh_tunnel_mode_parsing_and_config() {
+        assert_eq!(SshTunnelMode::parse("").unwrap(), SshTunnelMode::Direct);
+        assert_eq!(SshTunnelMode::parse("direct").unwrap(), SshTunnelMode::Direct);
+        assert_eq!(SshTunnelMode::parse("IAP").unwrap(), SshTunnelMode::Iap);
+        assert!(matches!(
+            SshTunnelMode::parse("bogus").unwrap_err(),
+            GceError::InvalidConfig { key: GCE_SSH_TUNNEL_MODE_KEY, .. }
+        ));
+
+        let default_env = ffx_config::test_init().expect("default env");
+        let default_cfg =
+            GceTunnelConfig::new(&default_env.context, "my-proj", "us-central1-a", "my-vm")
+                .unwrap();
+        assert_eq!(default_cfg.tunnel_mode, SshTunnelMode::Direct);
+        assert_eq!(default_cfg.iap_gcloud_binary, PathBuf::from("gcloud"));
+
+        let iap_env = ffx_config::test_env()
+            .user_config(GCE_SSH_TUNNEL_MODE_KEY, "iap")
+            .user_config(GCE_IAP_GCLOUD_BINARY_KEY, "/opt/google-cloud-sdk/bin/gcloud")
+            .build()
+            .expect("iap env");
+        let iap_cfg =
+            GceTunnelConfig::new(&iap_env.context, "my-proj", "us-central1-a", "my-vm").unwrap();
+        assert_eq!(iap_cfg.tunnel_mode, SshTunnelMode::Iap);
+        assert_eq!(iap_cfg.iap_gcloud_binary, PathBuf::from("/opt/google-cloud-sdk/bin/gcloud"));
+    }
+
+    #[fuchsia::test]
+    fn test_build_ssh_args_direct_and_iap() {
+        let env = ffx_config::test_init().expect("test env");
+        let instance =
+            gce_watcher::Instance::new("my-proj", "us-central1-a", "my-vm").expect("instance");
+        let key = std::path::Path::new("/tmp/id_ed25519");
+
+        let direct_cfg = GceTunnelConfig::new(&env.context, "my-proj", "us-central1-a", "my-vm")
+            .unwrap()
+            .with_reverse_ports(vec![8083]);
+        let direct_args = build_ssh_args(&direct_cfg, &instance, 22222, key);
+        assert!(direct_args.contains(&"22222:localhost:22".to_string()));
+        assert!(direct_args.contains(&"8083:localhost:8083".to_string()));
+        assert!(direct_args.contains(&"ConnectTimeout=5".to_string()));
+        assert!(!direct_args.iter().any(|a| a.starts_with("ProxyCommand=")));
+        assert_eq!(
+            direct_args.last().map(String::as_str),
+            Some("nic0.my-vm.us-central1-a.c.my-proj.internal.gcpnode.com")
+        );
+
+        let iap_cfg = direct_cfg
+            .clone()
+            .with_tunnel_mode(SshTunnelMode::Iap)
+            .with_iap_gcloud_binary("/opt/google-cloud-sdk/bin/gcloud");
+        let iap_args = build_ssh_args(&iap_cfg, &instance, 22223, key);
+        assert!(iap_args.contains(&"22223:localhost:22".to_string()));
+        assert!(iap_args.contains(&"ConnectTimeout=20".to_string()));
+        assert!(
+            iap_args.contains(
+                &"ProxyCommand=/opt/google-cloud-sdk/bin/gcloud compute start-iap-tunnel my-vm %p \
+              --project=my-proj --zone=us-central1-a --listen-on-stdin --quiet"
+                    .to_string()
+            )
+        );
+        assert_eq!(iap_args.last().map(String::as_str), Some("fuchsia@my-vm"));
+
+        // Paths containing spaces are shell-quoted in ProxyCommand.
+        let spaced_cfg = direct_cfg
+            .with_tunnel_mode(SshTunnelMode::Iap)
+            .with_iap_gcloud_binary("/opt/my cloud sdk/bin/gcloud");
+        let spaced_args = build_ssh_args(&spaced_cfg, &instance, 22224, key);
+        assert!(
+            spaced_args.contains(
+                &"ProxyCommand='/opt/my cloud sdk/bin/gcloud' compute start-iap-tunnel my-vm %p \
+              --project=my-proj --zone=us-central1-a --listen-on-stdin --quiet"
+                    .to_string()
+            )
+        );
+    }
+
+    #[fuchsia::test]
+    async fn test_start_tunnel_spawns_iap_mode_and_discovers_via_gce_watcher() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let log_dir = temp.path().join("logs");
+        std::fs::create_dir_all(&log_dir).expect("create log dir");
+        let auth_keys_path = temp.path().join("authorized_keys");
+        let priv_key_path = temp.path().join("private_key");
+        let args_record_path = temp.path().join("recorded_ssh_args.txt");
+
+        let mock_ssh_path = temp.path().join("mock_ssh_iap.py");
+        let script = format!(
+            r#"#!/usr/bin/python3
+import socket
+import sys
+import time
+
+args = sys.argv[1:]
+with open("{}", "w") as f:
+    f.write("\n".join(args))
+
+port = None
+for i, arg in enumerate(args):
+    if arg == "-L" and i + 1 < len(args):
+        port = int(args[i + 1].split(":")[0])
+        break
+
+if port is not None:
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind(("127.0.0.1", port))
+    s.listen(5)
+    while True:
+        time.sleep(1)
+"#,
+            args_record_path.display()
+        );
+        std::fs::write(&mock_ssh_path, script).expect("write mock ssh script");
+        std::fs::set_permissions(&mock_ssh_path, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod mock ssh script");
+
+        let env = ffx_config::test_env()
+            .runtime_config(ffx_config::keys::GCE_INSTANCE_ROOT_DIR, temp.path().to_str().unwrap())
+            .runtime_config("log.dir", log_dir.to_str().unwrap())
+            .runtime_config(ffx_config::keys::SSH_PUB_KEY, auth_keys_path.to_str().unwrap())
+            .runtime_config(ffx_config::keys::SSH_PRIVATE_KEY, priv_key_path.to_str().unwrap())
+            .user_config(GCE_SSH_TUNNEL_MODE_KEY, "iap")
+            .user_config(GCE_IAP_GCLOUD_BINARY_KEY, "/opt/google-cloud-sdk/bin/gcloud")
+            .build()
+            .expect("test env");
+
+        let config = GceTunnelConfig::new(&env.context, "my-project", "us-central1-a", "iap-vm")
+            .expect("tunnel config")
+            .with_ssh_binary(&mock_ssh_path);
+
+        let started = GceTunnel::start_tunnel_with_config(&env.context, config)
+            .await
+            .expect("start IAP tunnel");
+        assert_eq!(started.instance_name, "iap-vm");
+        assert!(started.is_running());
+
+        let recorded = std::fs::read_to_string(&args_record_path).expect("read recorded args");
+        assert!(
+            recorded.contains(
+                "ProxyCommand=/opt/google-cloud-sdk/bin/gcloud compute start-iap-tunnel iap-vm %p \
+                 --project=my-project --zone=us-central1-a --listen-on-stdin --quiet"
+            ),
+            "recorded ssh args:\n{recorded}"
+        );
+        assert!(recorded.lines().last() == Some("fuchsia@iap-vm"), "recorded:\n{recorded}");
+
+        GceTunnel::stop_tunnel(&env.context, "my-project", "us-central1-a", "iap-vm")
+            .expect("stop IAP tunnel");
+    }
+
+    #[fuchsia::test]
+    fn test_ssh_failure_remediation_iap() {
+        assert!(
+            ssh_failure_remediation("/bin/sh: 1: gcloud: not found\n")
+                .unwrap()
+                .contains("gce.iap_gcloud_binary")
+        );
+        assert!(
+            ssh_failure_remediation(
+                "ERROR: (gcloud.compute.start-iap-tunnel) Error while connecting [4033: 'not authorized'].\n"
+            )
+            .unwrap()
+            .contains("roles/iap.tunnelResourceAccessor")
+        );
+        // Transient IAP boot failures (e.g., port 22 not listening yet) remain retryable.
+        assert_eq!(
+            ssh_failure_remediation(
+                "ERROR: (gcloud.compute.start-iap-tunnel) While checking if a connection can be made: Error while connecting [4003: 'failed to connect to backend'].\n"
+            ),
+            None
+        );
+    }
+
+    #[fuchsia::test]
+    fn test_port_check_poll_budget_scales_with_tunnel_mode() {
+        // Direct mode preserves the original 30s (300 polls at 100ms) budget.
+        assert_eq!(SshTunnelMode::Direct.connect_timeout_secs(), 5);
+        assert_eq!(SshTunnelMode::Direct.supervisor_retry_cycle_secs(), 19);
+        assert_eq!(SshTunnelMode::Direct.max_port_check_polls(), 300);
+
+        // IAP mode scales above its 64s (3 * 20s + 2 * 2s) retry cycle so a slow IAP handshake
+        // is not killed mid-retry.
+        assert_eq!(SshTunnelMode::Iap.connect_timeout_secs(), 20);
+        assert_eq!(SshTunnelMode::Iap.supervisor_retry_cycle_secs(), 64);
+        assert_eq!(SshTunnelMode::Iap.max_port_check_polls(), 750);
+
+        for mode in [SshTunnelMode::Direct, SshTunnelMode::Iap] {
+            let poll_budget = PORT_CHECK_INTERVAL * mode.max_port_check_polls() as u32;
+            let retry_cycle = Duration::from_secs(u64::from(mode.supervisor_retry_cycle_secs()));
+            assert!(
+                poll_budget > retry_cycle,
+                "mode {mode:?}: poll budget {poll_budget:?} must exceed retry cycle {retry_cycle:?}"
+            );
+        }
     }
 }
