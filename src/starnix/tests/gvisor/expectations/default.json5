@@ -1185,9 +1185,6 @@
                 // socket_unix_unbound_stream_test
                 "AllUnixDomainSockets/UnixStreamSocketPairTest.SinglePeek/*",
 
-                // TODO(https://fxbug.dev/594650411): Discard SCM_RIGHTS FDs on zero-length AF_UNIX stream sends.
-                "AllUnixDomainSockets/UnixStreamSocketPairTest.ZeroLengthMessageFDDiscarded/*",
-
                 // stat_test
                 "StatTest.StatxMntId",
 

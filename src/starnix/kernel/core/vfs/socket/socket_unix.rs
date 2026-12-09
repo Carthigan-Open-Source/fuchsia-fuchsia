@@ -1630,27 +1630,26 @@ impl UnixSocketInner {
                 Some(message)
             }
         };
-        if socket.socket_type == SocketType::Stream {
-            let bytes_written = self.messages.write_stream_with_filter(
+        let messages_before = self.messages.peek_queue().len();
+        let bytes_written = if socket.socket_type == SocketType::Stream {
+            self.messages.write_stream_with_filter(
                 data,
                 address,
                 default_credentials,
                 ancillary_data,
                 filter,
-            )?;
-            Ok(UnixWriteResult { bytes_written, notify_pollin: bytes_written > 0 })
+            )?
         } else {
-            let messages_before = self.messages.peek_queue().len();
-            let bytes_written = self.messages.write_datagram_with_filter(
+            self.messages.write_datagram_with_filter(
                 data,
                 address,
                 default_credentials,
                 ancillary_data,
                 filter,
-            )?;
-            let notify_pollin = self.messages.peek_queue().len() > messages_before;
-            Ok(UnixWriteResult { bytes_written, notify_pollin })
-        }
+            )?
+        };
+        let notify_pollin = self.messages.peek_queue().len() > messages_before;
+        Ok(UnixWriteResult { bytes_written, notify_pollin })
     }
 }
 
