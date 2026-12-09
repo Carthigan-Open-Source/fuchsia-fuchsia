@@ -4,6 +4,7 @@
 
 use crate::mm::PAGE_SIZE;
 use crate::mm::memory::MemoryObject;
+use crate::mm::private_anonymous_memory_manager::PrivateAnonymousMemoryManager;
 use crate::vfs::buffers::{InputBuffer, MessageData, OutputBuffer};
 use crate::vfs::with_iovec_segments;
 
@@ -129,6 +130,33 @@ impl VmsplicePayload {
         }
         payload
     }
+
+    fn read_bytes(
+        &self,
+        inflight: Option<&InflightVmsplicedPayloads>,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, Errno> {
+        // Hold `InflightVmsplicedPayloadsLock` while reading unsnapshotted segments so a
+        // concurrent `handle_remapping` cannot move pages out from under the read.
+        let _payloads = inflight.map(|inflight| inflight.payloads.lock());
+        let segments = self.segments.lock();
+        let total_len: usize = segments.iter().map(|s| s.length).sum();
+        let mut remaining = std::cmp::min(total_len, max_bytes);
+        let mut v = Vec::with_capacity(remaining);
+        for segment in segments.iter() {
+            if remaining == 0 {
+                break;
+            }
+            let to_read = std::cmp::min(segment.length, remaining);
+            segment
+                .read_uninit(&mut v.spare_capacity_mut()[..to_read])
+                .map_err(|_| errno!(EFAULT))?;
+            // SAFETY: The read above succeeded and initialized `to_read` bytes.
+            unsafe { v.set_len(v.len() + to_read) }
+            remaining -= to_read;
+        }
+        Ok(v)
+    }
 }
 
 impl MessageData for Arc<VmsplicePayload> {
@@ -142,18 +170,10 @@ impl MessageData for Arc<VmsplicePayload> {
 
     fn with_bytes<O, F: FnMut(&[u8]) -> Result<O, Errno>>(&self, mut f: F) -> Result<O, Errno> {
         let v = {
-            let segments = self.segments.lock();
-            let mut v = Vec::with_capacity(segments.iter().map(|s| s.length).sum());
-            for segment in segments.iter() {
-                segment
-                    .read_uninit(&mut v.spare_capacity_mut()[..segment.length])
-                    .map_err(|_| errno!(EFAULT))?;
-                // SAFETY: The read above succeeded.
-                unsafe { v.set_len(v.len() + segment.length) }
-            }
-            v
+            let inflight = self.inflight_payloads.upgrade();
+            self.read_bytes(inflight.as_deref(), usize::MAX)?
         };
-        // Don't hold the lock because the callback may perform work which
+        // Don't hold any locks because the callback may perform work which
         // requires taking memory manager or mapping locks. Note that
         // VmsplicePayload is modified while such locks are held (e.g. unmap).
         f(&v)
@@ -256,6 +276,14 @@ impl MessageData for Arc<VmsplicePayload> {
     }
 
     fn copy_to_user(&self, data: &mut dyn OutputBuffer) -> Result<usize, Errno> {
+        // Stage unsnapshotted payloads under `InflightVmsplicedPayloadsLock` and release
+        // both locks before writing to user memory so a pager fault on `data` cannot stall
+        // concurrent `munmap`/`mremap`/`vmsplice` in the sender address space.
+        if let Some(inflight) = self.inflight_payloads.upgrade() {
+            let bytes = self.read_bytes(Some(&inflight), data.available())?;
+            std::mem::drop(inflight);
+            return data.write(&bytes);
+        }
         let result = with_iovec_segments(data, |iovecs: &mut [syncio::zxio::zx_iovec]| {
             let segments = self.segments.lock();
             let length: usize = segments.iter().map(|s| s.length).sum();
@@ -326,13 +354,15 @@ pub struct InflightVmsplicedPayloads {
 }
 
 impl InflightVmsplicedPayloads {
-    pub fn handle_unmapping(
-        &self,
-        unmapped_memory: &Arc<MemoryObject>,
-        unmapped_range: &Range<UserAddress>,
+    /// Iterates over live payloads in `payloads` (pruning dropped or fully-snapshotted entries),
+    /// splits any unsnapshotted segment overlapping `range` in `target_memory` at `range`'s
+    /// boundaries, and applies `update_segment` to each overlapping middle segment.
+    fn update_segments_in_range(
+        payloads: &mut Vec<Weak<VmsplicePayload>>,
+        target_memory: &Arc<MemoryObject>,
+        range: &Range<UserAddress>,
+        mut update_segment: impl FnMut(&mut VmsplicePayloadSegment) -> Result<(), Errno>,
     ) -> Result<(), Errno> {
-        // Iterate over payloads while removing any deleted or fully-snapshotted payload.
-        let mut payloads = self.payloads.lock();
         let mut index = 0;
         while index < payloads.len() {
             let Some(payload) = payloads[index].upgrade() else {
@@ -350,59 +380,34 @@ impl InflightVmsplicedPayloads {
 
             for segment in segments.iter() {
                 let mut segment = segment.clone();
-                if !segment.should_snapshot_on_unmap {
+                if !segment.should_snapshot_on_unmap || &segment.memory != target_memory {
                     new_segments.push(segment);
                     continue;
                 }
-                let segment_end = (segment.addr_offset + segment.length)?;
+                let segment_end = (segment.addr_offset + segment.length)
+                    .expect("vmsplice segment range must stay within UserAddress bounds");
                 let segment_range = segment.addr_offset..segment_end;
-                let segment_unmapped_range = unmapped_range.intersect(&segment_range);
+                let overlap = range.intersect(&segment_range);
 
-                if &segment.memory != unmapped_memory || segment_unmapped_range.is_empty() {
-                    // This can happen when say a partial unmapping was performed
-                    // on a `VmsplicePayloadSegment` which split it into a mapped
-                    // and unmapped set of payloads.
+                if overlap.is_empty() {
+                    // This can happen when a partial unmapping or remapping split a
+                    // `VmsplicePayloadSegment` into distinct segments.
                     new_segments.push(segment);
                     continue;
                 }
 
-                // Keep the mapped head.
-                if segment_unmapped_range.start != segment_range.start {
-                    if let Some(tail) =
-                        segment.split_off(segment_unmapped_range.start - segment_range.start)
-                    {
+                // Keep the head before `range`.
+                if overlap.start != segment_range.start {
+                    if let Some(tail) = segment.split_off(overlap.start - segment_range.start) {
                         new_segments.push(segment);
                         segment = tail;
                     }
                 }
 
-                // Keep the mapped tail.
-                let tail = segment
-                    .split_off(segment.length - (segment_range.end - segment_unmapped_range.end));
+                // Keep the tail after `range`.
+                let tail = segment.split_off(segment.length - (segment_range.end - overlap.end));
 
-                // Snapshot the middle, actually unmapped, region. Non-snapshotted segments (such
-                // as file-backed mappings, which keep referencing the shared VMO so subsequent
-                // writes remain visible) were already skipped above.
-                //
-                // NB: we can't use `zx_vmo_transfer_data` because
-                // there may be multiple vmsplice payloads mapped
-                // to the same VMO region.
-                let page_offset = segment.memory_offset % *PAGE_SIZE;
-                let snapshot_offset = segment.memory_offset - page_offset;
-                let snapshot_size =
-                    page_offset.checked_add(segment.length as u64).ok_or_else(|| errno!(EFAULT))?;
-                let memory = segment
-                    .memory
-                    .create_child(
-                        zx::VmoChildOptions::SNAPSHOT_MODIFIED | zx::VmoChildOptions::NO_WRITE,
-                        snapshot_offset,
-                        snapshot_size,
-                    )
-                    .map_err(|_| errno!(EFAULT))?;
-
-                segment.memory = Arc::new(memory);
-                segment.memory_offset = page_offset;
-                segment.should_snapshot_on_unmap = false;
+                update_segment(&mut segment)?;
                 new_segments.push(segment);
 
                 if let Some(tail) = tail {
@@ -421,6 +426,77 @@ impl InflightVmsplicedPayloads {
             }
         }
 
+        Ok(())
+    }
+
+    pub fn handle_unmapping(
+        &self,
+        unmapped_memory: &Arc<MemoryObject>,
+        unmapped_range: &Range<UserAddress>,
+    ) -> Result<(), Errno> {
+        let mut payloads = self.payloads.lock();
+        Self::update_segments_in_range(&mut payloads, unmapped_memory, unmapped_range, |segment| {
+            // Snapshot the middle, actually unmapped, region. Non-snapshotted segments (such
+            // as file-backed mappings, which keep referencing the shared VMO so subsequent
+            // writes remain visible) were already skipped above.
+            //
+            // NB: we can't use `zx_vmo_transfer_data` because
+            // there may be multiple vmsplice payloads mapped
+            // to the same VMO region.
+            let page_offset = segment.memory_offset % *PAGE_SIZE;
+            let snapshot_offset = segment.memory_offset - page_offset;
+            let snapshot_size =
+                page_offset.checked_add(segment.length as u64).ok_or_else(|| errno!(EFAULT))?;
+            let memory = segment
+                .memory
+                .create_child(
+                    zx::VmoChildOptions::SNAPSHOT_MODIFIED | zx::VmoChildOptions::NO_WRITE,
+                    snapshot_offset,
+                    snapshot_size,
+                )
+                .map_err(|_| errno!(EFAULT))?;
+
+            segment.memory = Arc::new(memory);
+            segment.memory_offset = page_offset;
+            segment.should_snapshot_on_unmap = false;
+            Ok(())
+        })
+    }
+
+    /// Moves `source_range` to `dest_addr` in `private_anonymous` and retargets any in-flight
+    /// `vmsplice` segments overlapping `source_range` to the corresponding destination offsets.
+    ///
+    /// Holds `InflightVmsplicedPayloadsLock` across page movement and segment retargeting so
+    /// concurrent pipe readers never observe zeroed pages mid-move.
+    pub(super) fn handle_remapping(
+        &self,
+        private_anonymous: &PrivateAnonymousMemoryManager,
+        source_range: &Range<UserAddress>,
+        dest_addr: UserAddress,
+    ) -> Result<(), Errno> {
+        let source_len = source_range.end - source_range.start;
+        // Validate the full destination range up front so segment retargeting after
+        // `move_pages()` is infallible and cannot abort mid-update with moved pages still
+        // referencing source offsets.
+        let _ = (dest_addr + source_len)?;
+        let mut payloads = self.payloads.lock();
+        private_anonymous.move_pages(source_range, dest_addr)?;
+        Self::update_segments_in_range(
+            &mut payloads,
+            &private_anonymous.backing,
+            source_range,
+            |segment| {
+                let offset_in_source = segment.addr_offset - source_range.start;
+                debug_assert!(offset_in_source + segment.length <= source_len);
+                let new_addr = (dest_addr + offset_in_source)
+                    .expect("destination range validated before move_pages");
+                debug_assert_eq!(segment.memory_offset, segment.addr_offset.ptr() as u64);
+                segment.addr_offset = new_addr;
+                segment.memory_offset = new_addr.ptr() as u64;
+                Ok(())
+            },
+        )
+        .expect("retargeting segments after move_pages is infallible");
         Ok(())
     }
 }
@@ -657,6 +733,52 @@ mod tests {
             assert!(split_after_snapshot.inflight_payloads.upgrade().is_none());
             assert!(clone_after_snapshot.inflight_payloads.upgrade().is_none());
             assert!(mm.inflight_vmspliced_payloads.payloads.lock().is_empty());
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn handle_remapping_rejects_overflowing_dest_before_move_pages() {
+        spawn_kernel_and_run(async |current_task| {
+            let page_size = *PAGE_SIZE;
+            let page_len = page_size as usize;
+            let mm = current_task.mm().unwrap();
+            let private_anon = PrivateAnonymousMemoryManager::new(2 * page_size);
+            let page_a = vec![b'A'; page_len];
+            private_anon.write_memory(UserAddress::NULL, &page_a).unwrap();
+
+            let payload = VmsplicePayload::new(
+                &mm.inflight_vmspliced_payloads,
+                VmsplicePayloadSegment {
+                    addr_offset: UserAddress::NULL,
+                    length: page_len,
+                    memory: Arc::clone(&private_anon.backing),
+                    memory_offset: 0,
+                    should_snapshot_on_unmap: true,
+                },
+            );
+
+            let overflowing_dest = UserAddress::from(u64::MAX - page_size + 2);
+            let err = mm
+                .inflight_vmspliced_payloads
+                .handle_remapping(
+                    &private_anon,
+                    &(UserAddress::NULL..page_size.into()),
+                    overflowing_dest,
+                )
+                .unwrap_err();
+            assert_eq!(err, errno!(EFAULT));
+
+            {
+                let segments = payload.segments.lock();
+                assert_eq!(segments.len(), 1);
+                assert_eq!(segments[0].addr_offset, UserAddress::NULL);
+                assert_eq!(segments[0].memory_offset, 0);
+            }
+
+            let mut got = VecOutputBuffer::new(page_len);
+            payload.copy_to_user(&mut got).unwrap();
+            assert_eq!(got.data(), &page_a);
         })
         .await;
     }

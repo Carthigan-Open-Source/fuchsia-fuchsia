@@ -1843,24 +1843,6 @@ impl MemoryManagerState {
 
                 if dst_addr != src_addr {
                     debug_assert_ne!(length_to_move, 0);
-                    // Snapshot any in-flight `vmsplice` payloads referencing `range_to_move` before
-                    // moving the pages in the private anonymous backing VMO (which zeroes the
-                    // source offset). `self` already holds the `MemoryManagerState` write lock,
-                    // excluding concurrent `get_mappings_for_vmsplice` calls.
-                    //
-                    // Failing with `ENOMEM` here is deliberate so a snapshot failure does not
-                    // proceed into `move_pages()` and silently zero unread pipe data.
-                    //
-                    // Note: On Linux, `mremap(2)` keeps the pipe referencing the moved physical
-                    // pages so subsequent writes through `dst_addr` remain visible to the pipe
-                    // reader. Snapshotting matches Starnix's existing unmap behavior; retargeting
-                    // in-flight segments to `dst_addr` is handled in a follow-up.
-                    mm.inflight_vmspliced_payloads
-                        .handle_unmapping(
-                            &mm.mapping_context.private_anonymous.backing,
-                            &range_to_move,
-                        )
-                        .map_err(|_| errno!(ENOMEM))?;
                     if keep_source
                         && src_mapping.flags().contains(MappingFlags::UFFD)
                         && src_mapping.mapping_mode() == MappingMode::Eager
@@ -1874,8 +1856,15 @@ impl MemoryManagerState {
                             ProtectionFlags::empty(),
                         )?;
                     }
-                    // Move the previously mapped pages into their new location.
-                    mm.mapping_context.private_anonymous.move_pages(&range_to_move, dst_addr)?;
+                    // Move the previously mapped pages into their new location while retargeting
+                    // any in-flight `vmsplice` payloads referencing `range_to_move` to `dst_addr`.
+                    // `self` already holds the `MemoryManagerState` write lock, excluding
+                    // concurrent `get_mappings_for_vmsplice` calls.
+                    mm.inflight_vmspliced_payloads.handle_remapping(
+                        &mm.mapping_context.private_anonymous,
+                        &range_to_move,
+                        dst_addr,
+                    )?;
                 }
 
                 // The destination mapping does not inherit `userfaultfd` registration; for remap
