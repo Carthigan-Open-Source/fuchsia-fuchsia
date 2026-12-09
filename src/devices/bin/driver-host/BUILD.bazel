@@ -83,10 +83,7 @@ rustc_binary(
     build_flags = ["//build/config/rust:bootfs"],
     edition = "2024",
     link_deps = _BIN_COMMON_LINK_DEPS + [
-        # In GN, //sdk/lib/driver/component/rust and runtime/rust/env transitively
-        # provide //src/devices/bin/driver_runtime; in Bazel they link the ABI stub
-        # //src/devices/lib/driver:driver_runtime, so package the real shared lib.
-        "//src/devices/bin/driver_runtime",  # @bazel2gn:skip
+        "//src/devices/bin/driver_runtime",
     ],
     lint_config = "//build/config/rust/lints:clippy_warn_all",
     deps = _BIN_COMMON_DEPS,
@@ -100,10 +97,7 @@ rustc_binary(
     edition = "2024",
     link_deps = _BIN_COMMON_LINK_DEPS + [
         "//src/memory/heapdump/instrumentation:autobind",
-        # In GN, //sdk/lib/driver/component/rust and runtime/rust/env transitively
-        # provide //src/devices/bin/driver_runtime; in Bazel they link the ABI stub
-        # //src/devices/lib/driver:driver_runtime, so package the real shared lib.
-        "//src/devices/bin/driver_runtime",  # @bazel2gn:skip
+        "//src/devices/bin/driver_runtime",
     ],
     lint_config = "//build/config/rust/lints:clippy_warn_all",
     deps = _BIN_COMMON_DEPS,

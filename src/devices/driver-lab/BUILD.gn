@@ -106,7 +106,10 @@ rustc_library("driver_lab_rust") {
            "//src/lib/fidl/rust_next/fidl_next",
            "//src/lib/fuchsia-component",
          ]
-  test_deps = [ "//src/lib/fuchsia" ]
+  test_deps = [
+    "//src/devices/bin/driver_runtime",
+    "//src/lib/fuchsia",
+  ]
 }
 
 # driver_lab_rust built without the `fdf_driver` feature, for the C ABI shim.

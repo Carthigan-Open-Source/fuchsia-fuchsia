@@ -15,7 +15,7 @@ rustc_library(
     crate_name = "fdf_fidl",
     edition = "2024",
     link_deps = [
-        "//src/devices/lib/driver:driver_runtime",  # @bazel2gn:path_overwrite://src/devices/bin/driver_runtime
+        "//src/devices/lib/driver:driver_runtime",
     ],
     lint_config = "//build/config/rust/lints:clippy_warn_all",
     version = "0.1.0",

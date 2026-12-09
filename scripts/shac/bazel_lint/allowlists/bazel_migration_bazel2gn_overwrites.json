@@ -2,20 +2,6 @@
     "entries": [
         {
             "bug": "https://fxbug.dev/584376026",
-            "path": "sdk/lib/driver/component/rust/BUILD.bazel",
-            "targets": [
-                "rust"
-            ]
-        },
-        {
-            "bug": "https://fxbug.dev/584376026",
-            "path": "sdk/lib/driver/runtime/rust/env/BUILD.bazel",
-            "targets": [
-                "env"
-            ]
-        },
-        {
-            "bug": "https://fxbug.dev/584376026",
             "path": "sdk/lib/driver/runtime/rust/fidl/BUILD.bazel",
             "targets": [
                 "fidl"

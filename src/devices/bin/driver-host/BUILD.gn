@@ -131,7 +131,7 @@ rustc_binary("bin") {
   output_name = "driver-host"
   configs += [ "//build/config/rust:bootfs" ]
   edition = "2024"
-  link_deps = _BIN_COMMON_LINK_DEPS + []
+  link_deps = _BIN_COMMON_LINK_DEPS + [ "//src/devices/bin/driver_runtime" ]
   lint_config = "//build/config/rust/lints:clippy_warn_all"
   deps = _BIN_COMMON_DEPS
 }
@@ -141,8 +141,10 @@ rustc_binary("bin_with_heapdump") {
   output_name = "driver-host-with-heapdump"
   configs += [ "//build/config/rust:bootfs" ]
   edition = "2024"
-  link_deps = _BIN_COMMON_LINK_DEPS +
-              [ "//src/memory/heapdump/instrumentation:autobind" ]
+  link_deps = _BIN_COMMON_LINK_DEPS + [
+                "//src/devices/bin/driver_runtime",
+                "//src/memory/heapdump/instrumentation:autobind",
+              ]
   lint_config = "//build/config/rust/lints:clippy_warn_all"
   deps = _BIN_COMMON_DEPS
 }
@@ -201,7 +203,7 @@ if (is_fuchsia) {
   rustc_test("bin_test") {
     sources = _BIN_COMMON_SRCS
     edition = "2024"
-    link_deps = _BIN_COMMON_LINK_DEPS + []
+    link_deps = _BIN_COMMON_LINK_DEPS + [ "//src/devices/bin/driver_runtime" ]
     deps = _BIN_COMMON_DEPS + [ "//sdk/lib/async/rust" ]
     source_root = "src/main.rs"
     configs += [ "//build/config/rust:bootfs" ]

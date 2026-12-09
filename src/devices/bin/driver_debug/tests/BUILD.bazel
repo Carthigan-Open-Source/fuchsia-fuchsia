@@ -18,10 +18,6 @@ rustc_test(
     ],
     crate_root = "driver_debug_test.rs",
     edition = "2024",
-    # In GN, //sdk/lib/driver/component/rust transitively provides
-    # //src/devices/bin/driver_runtime via link_deps; in Bazel it uses the
-    # system-provided stub //src/devices/lib/driver:driver_runtime.
-    # @bazel2gn:skip
     link_deps = ["//src/devices/bin/driver_runtime"],
     target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
