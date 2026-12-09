@@ -314,6 +314,9 @@ impl<B: SplitByteSlice> UdpPacket<B> {
     }
 }
 
+// NOTE: Any setters exposed on `UdpPacket` must keep the checksum up to date
+// (when present) so that, combined with checksum validation in
+// `UdpPacket::parse`, a `UdpPacket` maintains a valid checksum.
 impl<B: SplitByteSliceMut> UdpPacket<B> {
     /// Set the source port of the UDP packet.
     pub fn set_src_port(&mut self, new: u16) {
@@ -559,12 +562,6 @@ impl<B: SplitByteSliceMut> UdpPacketRaw<B> {
         }
     }
 }
-
-// NOTE(joshlf): In order to ensure that the checksum is always valid, we don't
-// expose any setters for the fields of the UDP packet; the only way to set them
-// is via UdpPacketBuilder::serialize. This, combined with checksum validation
-// performed in UdpPacket::parse, provides the invariant that a UdpPacket always
-// has a valid checksum.
 
 /// UDP packet context relevant to serialization.
 pub struct UdpEnvelope;

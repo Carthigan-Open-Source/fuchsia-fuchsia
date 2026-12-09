@@ -672,6 +672,9 @@ impl<B: SplitByteSlice> TcpSegment<B> {
     }
 }
 
+// NOTE: Any setters exposed on `TcpSegment` must keep the checksum up to date
+// so that, combined with checksum validation in `TcpSegment::parse`, a
+// `TcpSegment` maintains a valid checksum.
 impl<B: SplitByteSliceMut> TcpSegment<B> {
     /// Set the source port of the TCP packet.
     pub fn set_src_port(&mut self, new: NonZeroU16) {
@@ -1082,12 +1085,6 @@ impl<A: IpAddress, O: InnerPacketBuilder, C: TcpSerializationContext> PartialPac
         self.options.serialize(options)
     }
 }
-
-// NOTE(joshlf): In order to ensure that the checksum is always valid, we don't
-// expose any setters for the fields of the TCP segment; the only way to set
-// them is via TcpSegmentBuilder. This, combined with checksum validation
-// performed in TcpSegment::parse, provides the invariant that a TcpSegment
-// always has a valid checksum.
 
 /// A builder for TCP segments.
 #[derive(Copy, Clone, Debug, PartialEq)]
