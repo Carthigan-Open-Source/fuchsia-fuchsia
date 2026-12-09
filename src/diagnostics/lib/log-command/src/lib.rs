@@ -31,8 +31,8 @@ mod log_formatter;
 mod log_socket_stream;
 pub use filter::{FuzzyMatchWarning, LogFilterCriteria, disambiguate_queried_monikers};
 pub use log_formatter::{
-    BootTimeAccessor, DefaultLogFormatter, FormatterError, LogData, LogEntry, NoOpSymbolizer,
-    Symbolize, TIMESTAMP_FORMAT, Timestamp, WriterContainer, dump_logs_from_socket,
+    BootTimeAccessor, DefaultLogFormatter, FormatterError, LogData, LogEntry, LogFormatter,
+    NoOpSymbolizer, Symbolize, TIMESTAMP_FORMAT, Timestamp, WriterContainer, dump_logs_from_socket,
 };
 pub use log_socket_stream::{JsonDeserializeError, LogsDataStream};
 

@@ -12,7 +12,9 @@ use fidl_fuchsia_diagnostics::{ArchiveAccessorMarker, LogSettingsMarker, StreamP
 use fidl_fuchsia_sys2::RealmQueryMarker;
 use fuchsia_component::client::{connect_to_protocol, connect_to_protocol_at_path};
 use log_command as log_utils;
-use log_command::{DefaultLogFormatter, LogEntry, Symbolize, Timestamp, WriterContainer};
+use log_command::{
+    DefaultLogFormatter, LogEntry, LogFormatter, Symbolize, Timestamp, WriterContainer,
+};
 use log_utils::{BootTimeAccessor, LogCommand, LogSubCommand};
 use std::future::pending;
 use std::io::Write;
@@ -34,10 +36,95 @@ impl Symbolize for Symbolizer {
     }
 }
 
-#[fuchsia::main]
-async fn main() -> Result<(), Error> {
+async fn open_log_socket(
+    stream_mode: fidl_fuchsia_diagnostics::StreamMode,
+    encoding: log_utils::LogEncoding,
+) -> Result<zx::Socket, Error> {
     let (sender, receiver) = zx::Socket::create_stream();
     let proxy = connect_to_protocol::<ArchiveAccessorMarker>().unwrap();
+    let format = match encoding {
+        log_utils::LogEncoding::Json => fidl_fuchsia_diagnostics::Format::Json,
+        log_utils::LogEncoding::Fxt => fidl_fuchsia_diagnostics::Format::Fxt,
+    };
+    proxy
+        .stream_diagnostics_to_socket(
+            &StreamParameters {
+                data_type: Some(fidl_fuchsia_diagnostics::DataType::Logs),
+                stream_mode: Some(stream_mode),
+                format: Some(format),
+                client_selector_configuration: Some(
+                    fidl_fuchsia_diagnostics::ClientSelectorConfiguration::SelectAll(true),
+                ),
+                ..Default::default()
+            },
+            sender,
+        )
+        .await?;
+    Ok(receiver)
+}
+
+async fn stream_logs<F>(
+    receiver: zx::Socket,
+    encoding: log_utils::LogEncoding,
+    formatter: &mut F,
+    program_name: &str,
+) -> Result<(), Error>
+where
+    F: LogFormatter + BootTimeAccessor,
+{
+    let boot_ts = Timestamp::from_nanos(
+        fuchsia_runtime::utc_time().into_nanos() - zx::BootInstant::get().into_nanos(),
+    );
+    formatter.set_boot_timestamp(boot_ts);
+    let symbolizer = Symbolizer::new();
+    match encoding {
+        log_utils::LogEncoding::Json => {
+            match log_utils::dump_logs_from_socket(
+                flex_client::socket_to_async(receiver),
+                formatter,
+                &symbolizer,
+                true,
+            )
+            .await
+            {
+                Err(e) if !e.is_broken_pipe() => {
+                    eprintln!("Error in {program_name} reading logs from socket, exiting: {e:?}");
+                    return Err(e.into());
+                }
+                _ => {}
+            }
+        }
+        log_utils::LogEncoding::Fxt => {
+            match log_utils::dump_fxt_logs_from_socket(
+                flex_client::socket_to_async(receiver),
+                formatter,
+                &symbolizer,
+                true,
+            )
+            .await
+            {
+                Err(e) if !e.is_broken_pipe() => {
+                    eprintln!("Error in {program_name} reading logs from socket, exiting: {e:?}");
+                    return Err(e.into());
+                }
+                _ => {}
+            }
+        }
+    }
+
+    match std::io::stdout().flush() {
+        Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => {
+            eprintln!("Error in {program_name} flushing stdout: {e:?}");
+            return Err(e.into());
+        }
+        _ => {}
+    }
+
+    Ok(())
+}
+
+#[fuchsia::main]
+async fn main() -> Result<(), Error> {
     let realm_proxy =
         connect_to_protocol_at_path::<RealmQueryMarker>("/svc/fuchsia.sys2.RealmQuery.root")
             .unwrap();
@@ -56,27 +143,7 @@ async fn main() -> Result<(), Error> {
             })
             .unwrap_or(fidl_fuchsia_diagnostics::StreamMode::SnapshotThenSubscribe)
     };
-    let format = match cmd.encoding() {
-        log_utils::LogEncoding::Json => fidl_fuchsia_diagnostics::Format::Json,
-        log_utils::LogEncoding::Fxt => fidl_fuchsia_diagnostics::Format::Fxt,
-    };
-    proxy
-        .stream_diagnostics_to_socket(
-            &StreamParameters {
-                data_type: Some(fidl_fuchsia_diagnostics::DataType::Logs),
-                stream_mode: Some(stream_mode),
-                format: Some(format),
-                client_selector_configuration: Some(
-                    fidl_fuchsia_diagnostics::ClientSelectorConfiguration::SelectAll(true),
-                ),
-                ..Default::default()
-            },
-            sender,
-        )
-        .await?;
-    let boot_ts = Timestamp::from_nanos(
-        fuchsia_runtime::utc_time().into_nanos() - zx::BootInstant::get().into_nanos(),
-    );
+    let receiver = open_log_socket(stream_mode, cmd.encoding()).await?;
     let mut formatter = DefaultLogFormatter::<JsonWriter<LogEntry>>::new_from_args(
         &cmd,
         JsonWriter::new(if cmd.json() { Some(Format::Json) } else { None }),
@@ -95,49 +162,5 @@ async fn main() -> Result<(), Error> {
             return Ok(());
         }
     }
-    formatter.set_boot_timestamp(boot_ts);
-    match cmd.encoding() {
-        log_utils::LogEncoding::Json => {
-            match log_utils::dump_logs_from_socket(
-                flex_client::socket_to_async(receiver),
-                &mut formatter,
-                &Symbolizer::new(),
-                true,
-            )
-            .await
-            {
-                Err(e) if !e.is_broken_pipe() => {
-                    eprintln!("Error in log_listener reading logs from socket, exiting: {e:?}");
-                    return Err(e.into());
-                }
-                _ => {}
-            }
-        }
-        log_utils::LogEncoding::Fxt => {
-            match log_utils::dump_fxt_logs_from_socket(
-                flex_client::socket_to_async(receiver),
-                &mut formatter,
-                &Symbolizer::new(),
-                true,
-            )
-            .await
-            {
-                Err(e) if !e.is_broken_pipe() => {
-                    eprintln!("Error in log_listener reading logs from socket, exiting: {e:?}");
-                    return Err(e.into());
-                }
-                _ => {}
-            }
-        }
-    }
-
-    match std::io::stdout().flush() {
-        Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => {
-            eprintln!("Error in log_listener flushing stdout: {e:?}");
-            return Err(e.into());
-        }
-        _ => {}
-    }
-
-    Ok(())
+    stream_logs(receiver, cmd.encoding(), &mut formatter, "log_listener").await
 }
