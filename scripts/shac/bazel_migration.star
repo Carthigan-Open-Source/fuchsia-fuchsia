@@ -12,6 +12,7 @@ load(
     "cipd_platform_name",
     "compiled_tool_path",
     "get_fuchsia_dir",
+    "get_subrepo_prefix",
     "os_exec",
 )
 
@@ -32,30 +33,7 @@ _BAZEL2GN_INPUTS_GLOB = [
     "/scripts/shac/bazel_migration.star",
 ]
 
-def _normalize_path(path):
-    parts = []
-    for part in path.split("/"):
-        if not part or part == ".":
-            continue
-        if part == "..":
-            if parts:
-                parts.pop()
-        else:
-            parts.append(part)
-    return "/" + "/".join(parts)
-
-def _subrepo_prefix(ctx):
-    """Returns ctx.scm.root relative to fuchsia_dir, or '' at the Fuchsia root."""
-    if not ctx.vars.get("fuchsia_dir"):
-        return ""
-    scm_root = _normalize_path(ctx.scm.root)
-    fuchsia_dir = _normalize_path(get_fuchsia_dir(ctx))
-    if scm_root == fuchsia_dir:
-        return ""
-    prefix = "/" if fuchsia_dir == "/" else fuchsia_dir + "/"
-    if scm_root.startswith(prefix):
-        return scm_root[len(prefix):]
-    fail("Repository root %s is not inside fuchsia_dir %s" % (scm_root, fuchsia_dir))
+_subrepo_prefix = get_subrepo_prefix
 
 def _to_fuchsia_rel(subrepo_prefix, rel_dir):
     if not subrepo_prefix:

@@ -1421,6 +1421,443 @@ filegroup(name = "target_two", deps = [_shared])
                 self.assertEqual(ret, main.EXIT_ERROR)
                 self.assertIn("File not found", mock_stderr.getvalue())
 
+    def test_normalize_subrepo_prefix(self) -> None:
+        self.assertEqual(framework.normalize_subrepo_prefix(None), "")
+        self.assertEqual(framework.normalize_subrepo_prefix(""), "")
+        self.assertEqual(framework.normalize_subrepo_prefix("."), "")
+        self.assertEqual(framework.normalize_subrepo_prefix("./"), "")
+        self.assertEqual(framework.normalize_subrepo_prefix("/"), "")
+        self.assertEqual(
+            framework.normalize_subrepo_prefix("vendor/google"), "vendor/google"
+        )
+        self.assertEqual(
+            framework.normalize_subrepo_prefix("/vendor/google/"),
+            "vendor/google",
+        )
+        self.assertEqual(
+            framework.normalize_subrepo_prefix("./vendor/google/"),
+            "vendor/google",
+        )
+        for bad_prefix in ("../vendor", "vendor/../google", ".."):
+            with self.subTest(bad_prefix=bad_prefix):
+                with self.assertRaisesRegex(
+                    ValueError, "must not contain '\\.\\.'"
+                ):
+                    framework.normalize_subrepo_prefix(bad_prefix)
+
+    def test_subrepo_context_policy_exempt_and_allowlist(self) -> None:
+        recorded: list[tuple[str, str, Path, Path, str]] = []
+
+        class SubrepoAwareCheck(framework.BazelCheck):
+            name = "subrepo_aware_check"
+            file_kinds = frozenset({framework.FileKind.BUILD})
+            policy_exempt_globs = ("vendor/**", "build/bazel/rules/**")
+            supports_allowlist = True
+
+            def check_module(self, fc: framework.FileContext) -> None:
+                recorded.append(
+                    (
+                        fc.path,
+                        fc.workspace_path,
+                        fc.root,
+                        fc.fuchsia_dir,
+                        fc.subrepo_prefix,
+                    )
+                )
+                fc.report("Flagged target.", level="error", url=None)
+
+        check = SubrepoAwareCheck()
+        subrepo_root = Path("/fake/fuchsia/vendor/google")
+        fuchsia_root = Path("/fake/fuchsia")
+
+        # policy_exempt_globs matches workspace-root-relative path (`vendor/**`).
+        self.assertSequenceEqual(
+            framework.run_check_on_contents(
+                check,
+                'filegroup(name = "a")\n',
+                "drivers/foo/BUILD.bazel",
+                root=subrepo_root,
+                fuchsia_dir=fuchsia_root,
+                subrepo_prefix="vendor/google",
+            ),
+            [],
+        )
+        self.assertSequenceEqual(
+            framework.run_check_on_contents(
+                check,
+                'filegroup(name = "root")\n',
+                "BUILD.bazel",
+                root=subrepo_root,
+                fuchsia_dir=fuchsia_root,
+                subrepo_prefix="vendor/google",
+            ),
+            [],
+        )
+        self.assertSequenceEqual(recorded, [])
+
+        # In a non-vendor subrepo, `build/bazel/rules/BUILD.bazel` has
+        # workspace_path `other/repo/build/bazel/rules/BUILD.bazel` and does NOT
+        # match fuchsia.git's `build/bazel/rules/**` exemption.
+        other_root = Path("/fake/fuchsia/other/repo")
+        findings = framework.run_check_on_contents(
+            check,
+            'filegroup(name = "b")\n',
+            "build/bazel/rules/BUILD.bazel",
+            root=other_root,
+            fuchsia_dir=fuchsia_root,
+            subrepo_prefix="other/repo/",
+        )
+        self.assertEqual(len(findings), 1)
+        # Finding filepath remains relative to `--root`.
+        self.assertEqual(
+            findings[0]["filepath"], "build/bazel/rules/BUILD.bazel"
+        )
+        self.assertSequenceEqual(
+            recorded,
+            [
+                (
+                    "build/bazel/rules/BUILD.bazel",
+                    "other/repo/build/bazel/rules/BUILD.bazel",
+                    other_root,
+                    fuchsia_root,
+                    "other/repo",
+                )
+            ],
+        )
+
+        # Allowlists continue to match against repo-relative `rel_path`, not
+        # `workspace_path`.
+        repo_rel_al = allowlist_mod.Allowlist(
+            [
+                allowlist_mod.AllowlistEntry(
+                    bug="https://fxbug.dev/590557050",
+                    path="build/bazel/rules/BUILD.bazel",
+                )
+            ]
+        )
+        self.assertSequenceEqual(
+            framework.run_check_on_contents(
+                check,
+                'filegroup(name = "b")\n',
+                "build/bazel/rules/BUILD.bazel",
+                allowlist=repo_rel_al,
+                root=other_root,
+                fuchsia_dir=fuchsia_root,
+                subrepo_prefix="other/repo",
+            ),
+            [],
+        )
+        workspace_rel_al = allowlist_mod.Allowlist(
+            [
+                allowlist_mod.AllowlistEntry(
+                    bug="https://fxbug.dev/590557050",
+                    path="other/repo/build/bazel/rules/BUILD.bazel",
+                )
+            ]
+        )
+        self.assertEqual(
+            len(
+                framework.run_check_on_contents(
+                    check,
+                    'filegroup(name = "b")\n',
+                    "build/bazel/rules/BUILD.bazel",
+                    allowlist=workspace_rel_al,
+                    root=other_root,
+                    fuchsia_dir=fuchsia_root,
+                    subrepo_prefix="other/repo",
+                )
+            ),
+            1,
+        )
+
+    def test_cli_subrepo_flags_and_resolution(self) -> None:
+        recorded: list[tuple[str, str, Path, Path, str]] = []
+
+        class RecordingCheck(framework.BazelCheck):
+            name = "recording_check"
+            file_kinds = frozenset({framework.FileKind.BUILD})
+
+            def check_module(self, fc: framework.FileContext) -> None:
+                recorded.append(
+                    (
+                        fc.path,
+                        fc.workspace_path,
+                        fc.root,
+                        fc.fuchsia_dir,
+                        fc.subrepo_prefix,
+                    )
+                )
+
+        with mock.patch.object(
+            main, "importlib", autospec=True, spec_set=True
+        ), mock.patch.dict(
+            framework.REGISTRY,
+            {"recording_check": RecordingCheck()},
+            clear=True,
+        ), tempfile.TemporaryDirectory() as tmpdir:
+            ws_root = Path(tmpdir).resolve()
+            subrepo_root = ws_root / "vendor" / "acme"
+            build_file = subrepo_root / "pkg" / "BUILD.bazel"
+            build_file.parent.mkdir(parents=True)
+            build_file.write_text('filegroup(name = "x")\n')
+
+            # 1. --root + --fuchsia-dir auto-derives subrepo_prefix.
+            recorded.clear()
+            with io.StringIO() as mock_stdout, mock.patch.object(
+                sys, "stdout", mock_stdout
+            ):
+                ret = main.main(
+                    [
+                        "--check",
+                        "recording_check",
+                        "--root",
+                        str(subrepo_root),
+                        "--fuchsia-dir",
+                        str(ws_root),
+                        "--json",
+                        "pkg/BUILD.bazel",
+                    ]
+                )
+            self.assertEqual(ret, main.EXIT_OK)
+            self.assertSequenceEqual(
+                recorded,
+                [
+                    (
+                        "pkg/BUILD.bazel",
+                        "vendor/acme/pkg/BUILD.bazel",
+                        subrepo_root,
+                        ws_root,
+                        "vendor/acme",
+                    )
+                ],
+            )
+
+            # 2. --root + --subrepo-prefix derives fuchsia_dir when root ends
+            #    with the subrepo prefix segments.
+            recorded.clear()
+            with io.StringIO() as mock_stdout, mock.patch.object(
+                sys, "stdout", mock_stdout
+            ):
+                ret = main.main(
+                    [
+                        "--check",
+                        "recording_check",
+                        "--root",
+                        str(subrepo_root),
+                        "--subrepo-prefix",
+                        "vendor/acme",
+                        "--json",
+                        "pkg/BUILD.bazel",
+                    ]
+                )
+            self.assertEqual(ret, main.EXIT_OK)
+            self.assertSequenceEqual(
+                recorded,
+                [
+                    (
+                        "pkg/BUILD.bazel",
+                        "vendor/acme/pkg/BUILD.bazel",
+                        subrepo_root,
+                        ws_root,
+                        "vendor/acme",
+                    )
+                ],
+            )
+
+            # 3. --root + --subrepo-prefix falls back to root as fuchsia_dir
+            #    when root does not end with the subrepo prefix segments.
+            standalone_root = ws_root / "standalone"
+            standalone_build = standalone_root / "pkg" / "BUILD.bazel"
+            standalone_build.parent.mkdir(parents=True)
+            standalone_build.write_text('filegroup(name = "y")\n')
+            recorded.clear()
+            with io.StringIO() as mock_stdout, mock.patch.object(
+                sys, "stdout", mock_stdout
+            ):
+                ret = main.main(
+                    [
+                        "--check",
+                        "recording_check",
+                        "--root",
+                        str(standalone_root),
+                        "--subrepo-prefix",
+                        "vendor/acme",
+                        "--json",
+                        "pkg/BUILD.bazel",
+                    ]
+                )
+            self.assertEqual(ret, main.EXIT_OK)
+            self.assertSequenceEqual(
+                recorded,
+                [
+                    (
+                        "pkg/BUILD.bazel",
+                        "vendor/acme/pkg/BUILD.bazel",
+                        standalone_root,
+                        standalone_root,
+                        "vendor/acme",
+                    )
+                ],
+            )
+
+            # 4. --root outside --fuchsia-dir without --subrepo-prefix fails
+            #    cleanly with EXIT_ERROR.
+            other_fuchsia_dir = ws_root / "other_fuchsia"
+            other_fuchsia_dir.mkdir()
+            with io.StringIO() as mock_stderr, mock.patch.object(
+                sys, "stderr", mock_stderr
+            ):
+                ret = main.main(
+                    [
+                        "--check",
+                        "recording_check",
+                        "--root",
+                        str(standalone_root),
+                        "--fuchsia-dir",
+                        str(other_fuchsia_dir),
+                        "--json",
+                        "pkg/BUILD.bazel",
+                    ]
+                )
+                self.assertEqual(ret, main.EXIT_ERROR)
+                self.assertIn(
+                    "is not inside --fuchsia-dir", mock_stderr.getvalue()
+                )
+
+            # 5. Explicit --subrepo-prefix succeeds even when --root is not a
+            #    filesystem subdirectory of --fuchsia-dir.
+            recorded.clear()
+            with io.StringIO() as mock_stdout, mock.patch.object(
+                sys, "stdout", mock_stdout
+            ):
+                ret = main.main(
+                    [
+                        "--check",
+                        "recording_check",
+                        "--root",
+                        str(standalone_root),
+                        "--fuchsia-dir",
+                        str(other_fuchsia_dir),
+                        "--subrepo-prefix",
+                        "vendor/acme",
+                        "--json",
+                        "pkg/BUILD.bazel",
+                    ]
+                )
+            self.assertEqual(ret, main.EXIT_OK)
+            self.assertSequenceEqual(
+                recorded,
+                [
+                    (
+                        "pkg/BUILD.bazel",
+                        "vendor/acme/pkg/BUILD.bazel",
+                        standalone_root,
+                        other_fuchsia_dir,
+                        "vendor/acme",
+                    )
+                ],
+            )
+
+    def test_cli_subrepo_allowlist_resolution(self) -> None:
+        class AllowlistableCheck(framework.BazelCheck):
+            name = "allowlistable_subrepo_check"
+            file_kinds = frozenset({framework.FileKind.BUILD})
+            supports_allowlist = True
+
+            def check_module(self, fc: framework.FileContext) -> None:
+                fc.report("Flagged target.", level="error", url=None)
+
+        with mock.patch.object(
+            main, "importlib", autospec=True, spec_set=True
+        ), mock.patch.dict(
+            framework.REGISTRY,
+            {"allowlistable_subrepo_check": AllowlistableCheck()},
+            clear=True,
+        ), tempfile.TemporaryDirectory() as tmpdir:
+            ws_root = Path(tmpdir).resolve()
+            subrepo_root = ws_root / "vendor" / "google"
+            build_file = subrepo_root / "pkg" / "BUILD.bazel"
+            build_file.parent.mkdir(parents=True)
+            build_file.write_text('filegroup(name = "x")\n')
+
+            # Default allowlist inside subrepo_root (simulating symlinked
+            # scripts/shac) is skipped when --allowlists-dir is omitted.
+            default_allowlists = (
+                subrepo_root / "scripts" / "shac" / "bazel_lint" / "allowlists"
+            )
+            default_allowlists.mkdir(parents=True)
+            (
+                default_allowlists / "allowlistable_subrepo_check.json"
+            ).write_text(
+                json.dumps(
+                    {
+                        "entries": [
+                            {
+                                "bug": "https://fxbug.dev/590557050",
+                                "path": "pkg/BUILD.bazel",
+                            }
+                        ]
+                    }
+                )
+            )
+
+            with io.StringIO() as mock_stdout, mock.patch.object(
+                sys, "stdout", mock_stdout
+            ):
+                ret = main.main(
+                    [
+                        "--check",
+                        "allowlistable_subrepo_check",
+                        "--root",
+                        str(subrepo_root),
+                        "--fuchsia-dir",
+                        str(ws_root),
+                        "--json",
+                        "pkg/BUILD.bazel",
+                    ]
+                )
+                self.assertEqual(ret, main.EXIT_FINDINGS)
+                data = json.loads(mock_stdout.getvalue())
+                self.assertEqual(len(data), 1)
+                self.assertEqual(data[0]["filepath"], "pkg/BUILD.bazel")
+
+            # Explicit --allowlists-dir still loads allowlists in a subrepo.
+            explicit_allowlists = subrepo_root / "custom_allowlists"
+            explicit_allowlists.mkdir(parents=True)
+            (
+                explicit_allowlists / "allowlistable_subrepo_check.json"
+            ).write_text(
+                json.dumps(
+                    {
+                        "entries": [
+                            {
+                                "bug": "https://fxbug.dev/590557050",
+                                "path": "pkg/BUILD.bazel",
+                            }
+                        ]
+                    }
+                )
+            )
+            with io.StringIO() as mock_stdout, mock.patch.object(
+                sys, "stdout", mock_stdout
+            ):
+                ret = main.main(
+                    [
+                        "--check",
+                        "allowlistable_subrepo_check",
+                        "--root",
+                        str(subrepo_root),
+                        "--fuchsia-dir",
+                        str(ws_root),
+                        "--allowlists-dir",
+                        str(explicit_allowlists),
+                        "--json",
+                        "pkg/BUILD.bazel",
+                    ]
+                )
+                self.assertEqual(ret, main.EXIT_OK)
+                self.assertEqual(json.loads(mock_stdout.getvalue()), [])
+
 
 if __name__ == "__main__":
     unittest.main()

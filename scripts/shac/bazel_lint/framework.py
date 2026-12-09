@@ -105,6 +105,29 @@ def normalize_repo_prefix(value: str) -> str:
     return value
 
 
+def normalize_subrepo_prefix(subrepo_prefix: str | None) -> str:
+    """Normalizes a sub-repository prefix relative to the Fuchsia workspace root.
+
+    Strips leading/trailing slashes and `.` segments, returning `""` for the
+    workspace root itself. Raises `ValueError` if the prefix contains `..`.
+    """
+    if not subrepo_prefix:
+        return ""
+    parts = tuple(p for p in subrepo_prefix.split("/") if p and p != ".")
+    if ".." in parts:
+        raise ValueError(
+            f"subrepo_prefix must not contain '..': {subrepo_prefix!r}"
+        )
+    return "/".join(parts)
+
+
+def _workspace_rel_path(rel_path: str, subrepo_prefix: str) -> str:
+    """Returns `rel_path` prefixed with `subrepo_prefix` when non-empty."""
+    if not subrepo_prefix:
+        return rel_path
+    return f"{subrepo_prefix}/{rel_path}"
+
+
 # LINT.IfChange(load_info)
 @dataclasses.dataclass(frozen=True)
 class LoadInfo:
@@ -284,12 +307,21 @@ class FileContext:
     """Per-file AST context and finding emitter passed to `BazelCheck` hooks.
 
     Attributes:
-        path (str): Repository-relative path of the file being linted.
+        path (str): Repository-relative path of the file being linted (relative
+            to `root`). Findings and allowlist entries use this path.
+        workspace_path (str): Fuchsia workspace-root-relative path of the file
+            being linted (equal to `f"{subrepo_prefix}/{path}"` when
+            `subrepo_prefix` is non-empty, otherwise `path`).
         kind (FileKind): The classified `FileKind` of the file (e.g. `FileKind.BUILD`).
         tree (ast.Module): Parsed Python/Starlark AST root.
         lines (list[str]): File content split into lines as strings without trailing
             newlines (1-indexed line numbers correspond to `lines[lineno - 1]`).
-        root (pathlib.Path): The workspace root directory (defaults to Path.cwd()).
+        root (pathlib.Path): The repository root directory (defaults to Path.cwd()).
+        fuchsia_dir (pathlib.Path): The Fuchsia workspace root directory
+            (defaults to `root`).
+        subrepo_prefix (str): Normalized POSIX path prefix of `root` relative to
+            `fuchsia_dir` (e.g. `"vendor/google"`), or `""` when running at the
+            Fuchsia workspace root.
         loaded_symbols (dict[str, tuple[str, str]]): Map of local symbol name to
             `(module_label, exported_symbol_name)` for all symbols imported via
             `load()`, where `module_label` is normalized via
@@ -311,12 +343,21 @@ class FileContext:
         *,
         supports_targets_allowlist: bool = False,
         root: Path | str | None = None,
+        fuchsia_dir: Path | str | None = None,
+        subrepo_prefix: str = "",
     ) -> None:
         self.path = path
         self.kind = kind
         self.tree = tree
         self.lines = lines
         self.root = Path(root) if root is not None else Path.cwd()
+        self.fuchsia_dir = (
+            Path(fuchsia_dir) if fuchsia_dir is not None else self.root
+        )
+        self.subrepo_prefix = normalize_subrepo_prefix(subrepo_prefix)
+        self.workspace_path = _workspace_rel_path(
+            self.path, self.subrepo_prefix
+        )
         self._supports_targets_allowlist = supports_targets_allowlist
         self._raw_findings: list[_RawFinding] = []
 
@@ -709,11 +750,13 @@ class BazelCheck:
     # registering the check in `//scripts/shac/bazel.star`. If a glob is omitted
     # in `bazel.star`, shac will never pass those files to the linter.
     file_kinds: frozenset[FileKind] = frozenset()
-    # Optional repository-relative glob patterns in Bazel `glob()` syntax (for
-    # example, `"build/bazel_sdk/bazel_rules_fuchsia/**"`) for paths that are
-    # permanently exempt by policy (no tracking bug required). Use
-    # `allowlists/<name>.json` instead for temporary exceptions that require a
-    # tracking bug.
+    # Optional Fuchsia workspace-root-relative glob patterns in Bazel `glob()`
+    # syntax (for example, `"build/bazel_sdk/bazel_rules_fuchsia/**"` or
+    # `"vendor/**"`) for paths that are permanently exempt by policy (no
+    # tracking bug required). Matched against `workspace_path`
+    # (`f"{subrepo_prefix}/{rel_path}"` when running inside a sub-repository).
+    # Use `allowlists/<name>.json` instead for temporary exceptions that require
+    # a tracking bug.
     policy_exempt_globs: tuple[str, ...] = ()
     # Controls whether temporary bug-tracked exemptions in
     # `allowlists/<name>.json` are permitted for this check. Defaults to `False`.
@@ -725,15 +768,15 @@ class BazelCheck:
     supports_allowlist: bool = False
     supports_targets_allowlist: bool = False
 
-    def is_path_exempt_by_policy(self, rel_path: str) -> bool:
-        """Returns True if `rel_path` matches any glob in `policy_exempt_globs`.
+    def is_path_exempt_by_policy(self, workspace_path: str) -> bool:
+        """Returns True if `workspace_path` matches any glob in `policy_exempt_globs`.
 
         Patterns use Bazel `glob()` syntax (evaluated via
         `PurePosixPath.full_match`), where `*` matches within a single path
         segment and `**` matches zero or more path segments (for example,
         `"build/bazel_sdk/*rules*/**"` or `"build/bazel/rules/**"`).
         """
-        path = PurePosixPath(rel_path)
+        path = PurePosixPath(workspace_path)
         return any(
             path.full_match(pattern) for pattern in self.policy_exempt_globs
         )
@@ -817,15 +860,22 @@ def run_check_on_contents(
     *,
     allowlist: Allowlist | None = None,
     root: Path | str | None = None,
+    fuchsia_dir: Path | str | None = None,
+    subrepo_prefix: str = "",
 ) -> list[Finding]:
     """Runs `check` on in-memory `content` for `rel_path`.
 
     Args:
         check: The check to run.
         content: The file content as a string.
-        rel_path: Repository-relative path to the file.
-        allowlist: Optional allowlist to filter findings.
-        root: Optional workspace root directory (defaults to Path.cwd()).
+        rel_path: Repository-relative path to the file (relative to `root`).
+        allowlist: Optional allowlist to filter findings (matched against
+            `rel_path`).
+        root: Optional repository root directory (defaults to Path.cwd()).
+        fuchsia_dir: Optional Fuchsia workspace root directory (defaults to
+            `root`).
+        subrepo_prefix: Optional POSIX path prefix of `root` relative to
+            `fuchsia_dir` (e.g. `"vendor/google"`), or `""` at workspace root.
 
     Returns:
         List of findings for un-allowlisted violations.
@@ -839,7 +889,9 @@ def run_check_on_contents(
         raise ValueError(
             f"Check '{check.name}' does not accept {kind} ({rel_path})"
         )
-    if check.is_path_exempt_by_policy(rel_path):
+    normalized_prefix = normalize_subrepo_prefix(subrepo_prefix)
+    workspace_path = _workspace_rel_path(rel_path, normalized_prefix)
+    if check.is_path_exempt_by_policy(workspace_path):
         return []
     if allowlist is not None and allowlist.is_file_allowlisted(rel_path):
         return []
@@ -881,6 +933,8 @@ def run_check_on_contents(
         lines=content.splitlines(),
         supports_targets_allowlist=check.supports_targets_allowlist,
         root=root,
+        fuchsia_dir=fuchsia_dir,
+        subrepo_prefix=normalized_prefix,
     )
     check.check_module(fc)
     for load in fc.loads:

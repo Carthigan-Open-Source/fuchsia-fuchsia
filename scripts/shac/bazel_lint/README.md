@@ -70,7 +70,9 @@ When modifying the framework (`framework.py`, `allowlist.py`, `main.py`, or `BUI
   ```sh
   fx test --host //scripts/shac/tests:bazel_lint_test
   ```
-  (Can also be run directly with `python3 scripts/shac/tests/bazel_lint_test.py` for fast iteration).
+  (Can also be run directly for fast iteration using Fuchsia's vendored Python
+  (`fuchsia-vendored-python`, Python >= 3.13):
+  `./scripts/fuchsia-vendored-python scripts/shac/tests/bazel_lint_test.py`.)
 
 * **Hermetic Bazel tests**:
   ```sh

@@ -154,10 +154,10 @@ Each check is implemented as a small module in this directory that subclasses
   `_make_bazel_lint_check(..., applies_to_globs=...)` when registering the check
   in `bazel.star`. If a glob is omitted in `bazel.star`, `shac` will never pass
   those files to the linter, even if the check includes the `FileKind`.
-* `policy_exempt_globs: tuple[str, ...]` - Optional repository-relative glob
-  patterns using Bazel `glob()` syntax (evaluated via
-  `PurePosixPath.full_match`, where `*` matches within a single path segment and
-  `**` matches zero or more path segments, e.g.
+* `policy_exempt_globs: tuple[str, ...]` - Optional Fuchsia workspace-root-relative
+  glob patterns using Bazel `glob()` syntax (evaluated against `fc.workspace_path`
+  via `PurePosixPath.full_match`, where `*` matches within a single path segment
+  and `**` matches zero or more path segments, e.g.
   `"build/bazel_sdk/bazel_rules_fuchsia/**"` or
   `"build/bazel_sdk/fuchsia_rules_common/**"`; patterns must not end with `"/"`)
   for paths that are permanently exempt by policy (no tracking bug required).
@@ -388,14 +388,23 @@ traversal helpers:
 
 ### Attributes
 
-* `fc.path: str` - Repository-relative path of the file being linted.
+* `fc.path: str` - Repository-relative path of the file being linted (relative
+  to `fc.root`). Findings and allowlist entries use this path.
+* `fc.workspace_path: str` - Fuchsia workspace-root-relative path of the file
+  being linted (`f"{fc.subrepo_prefix}/{fc.path}"` when `fc.subrepo_prefix` is
+  non-empty, otherwise `fc.path`).
 * `fc.kind: FileKind` - Classified `FileKind` (`BUILD`, `BZL`, `MODULE`,
   `WORKSPACE`, `REPO`, or `PYTHON`).
 * `fc.tree: ast.Module` - Parsed Python/Starlark root AST node.
 * `fc.lines: list[str]` - File contents split into lines without trailing
   newlines (1-indexed line numbers correspond to `fc.lines[lineno - 1]`).
-* `fc.root: pathlib.Path` - The workspace root directory (defaults to
+* `fc.root: pathlib.Path` - The repository root directory (defaults to
   `Path.cwd()`).
+* `fc.fuchsia_dir: pathlib.Path` - The Fuchsia workspace root directory
+  (defaults to `fc.root`).
+* `fc.subrepo_prefix: str` - Normalized POSIX path prefix of `fc.root` relative
+  to `fc.fuchsia_dir` (e.g. `"vendor/google"`), or `""` when running at the
+  Fuchsia workspace root.
 * `fc.loaded_symbols: dict[str, tuple[str, str]]` - Mapping from local symbol
   name to `(module_label, exported_symbol_name)` for all symbols imported via
   `load()`, where `module_label` is normalized via `normalize_repo_prefix()`

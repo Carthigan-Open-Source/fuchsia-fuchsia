@@ -12,6 +12,7 @@ load(
     "_bazel_no_recursive_glob",
     "_bazel_no_repo_rules_canonical_names",
     "_make_bazel_lint_check",
+    "_run_bazel_lint_check",
     "_zircon_public_headers_sync",
 )
 
@@ -689,3 +690,93 @@ def test_zircon_public_headers_sync_skips_unrelated():
         "src/other/foo.cc": "// unrelated\n",
     })
     asserts.eq(res.findings, ())
+
+def _subrepo_lint_check(check_name, applies_to_globs):
+    def _impl(ctx):
+        _run_bazel_lint_check(ctx, check_name, applies_to_globs = applies_to_globs)
+
+    return shac.check(_impl, name = check_name, formatter = False)
+
+def test_bazel_lint_framework_subrepo_guard_active():
+    # Registered checks still skip non-fuchsia.git repositories until the
+    # temporary `ctx.scm.root != get_fuchsia_dir(ctx)` guard is removed.
+    res = testing.run(
+        _FRAMEWORK_TEST_CHECK,
+        subdir = "vendor/google",
+        vars = {"fuchsia_dir": "../.."},
+        files = {
+            "pkg/BUILD.bazel": _FRAMEWORK_TEST_VIOLATION,
+        },
+    )
+    asserts.eq(res.findings, ())
+
+def test_bazel_lint_framework_subrepo_cli_flags():
+    # Verify _run_bazel_lint_check passes --fuchsia-dir and --subrepo-prefix
+    # when running inside a sub-repository.
+    res = testing.run(
+        _subrepo_lint_check(_FRAMEWORK_TEST_CHECK_NAME, _ALL_BAZEL_FILES),
+        subdir = "vendor/google",
+        vars = {"fuchsia_dir": "../.."},
+        files = {
+            "pkg/BUILD.bazel": _FRAMEWORK_TEST_VIOLATION,
+        },
+        exec_mocks = [
+            testing.exec_mock(
+                cmd = [
+                    testing.any_args,
+                    "--check",
+                    _FRAMEWORK_TEST_CHECK_NAME,
+                    "--root",
+                    testing.root,
+                    "--fuchsia-dir",
+                    testing.root + "/../..",
+                    "--subrepo-prefix",
+                    "vendor/google",
+                    "--json",
+                    "pkg/BUILD.bazel",
+                ],
+                retcode = 0,
+                stdout = "[]",
+            ),
+        ],
+    )
+    asserts.eq(res.findings, ())
+
+def test_bazel_lint_subrepo_skips_default_allowlist_and_workspace_exemptions():
+    """Tests that subrepos skip default allowlists and fuchsia.git exemptions.
+
+    In a subrepo without `--allowlists-dir`, `main.py` must skip loading
+    `<root>/scripts/shac/bazel_lint/allowlists/<check>.json` because
+    `scripts/shac` in subrepos like `//vendor/google` is a symlink to
+    `fuchsia.git`, and workspace-root `policy_exempt_globs` like
+    `build/config/**` in `bazel_target_visibility` must not match
+    subrepo-relative directories.
+    """
+    allowlist = testing.file(
+        content = json.encode({
+            "entries": [
+                {
+                    "bug": "https://fxbug.dev/590557050",
+                    "path": "allowlisted/BUILD.bazel",
+                },
+            ],
+        }),
+        affected = False,
+    )
+    res = testing.run(
+        _subrepo_lint_check("bazel_target_visibility", _ALL_BAZEL_FILES),
+        subdir = "vendor/google",
+        vars = {"fuchsia_dir": "../.."},
+        files = {
+            "scripts/shac/bazel_lint/allowlists/bazel_target_visibility.json": allowlist,
+            "allowlisted/BUILD.bazel": 'filegroup(name = "would_be_allowlisted", visibility = ["//visibility:public"])\n',
+            "build/config/BUILD.bazel": 'filegroup(name = "not_exempt", visibility = ["//visibility:public"])\n',
+        },
+    )
+    asserts.eq(
+        [(f.filepath, f.level, f.line) for f in res.findings],
+        [
+            ("allowlisted/BUILD.bazel", "error", 1),
+            ("build/config/BUILD.bazel", "error", 1),
+        ],
+    )
