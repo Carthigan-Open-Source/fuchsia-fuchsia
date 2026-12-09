@@ -75,10 +75,10 @@ foreach(src, src_storage_types) {
       testonly = true
       sources = [ "copy-tests.cc" ]
       deps = [
+        "//src/firmware/lib/efi/testing",
         "//src/lib/zbitl",
         "//src/zircon/lib/zircon",
         "//third_party/googletest:gtest",
-        "//zircon/kernel/lib/efi/testing",
       ]
       defines = [
         "SRC_STORAGE_TYPE=${src}",
@@ -103,6 +103,7 @@ test("zbitl-unittests") {
     "tests.cc",
   ]
   deps = [
+    "//src/firmware/lib/efi/testing",
     "//src/lib/files",
     "//src/lib/fxl",
     "//src/lib/fxl/test:gtest_main",
@@ -110,7 +111,6 @@ test("zbitl-unittests") {
     "//third_party/googletest:gmock",
     "//third_party/googletest:gtest",
     "//third_party/rapidjson",
-    "//zircon/kernel/lib/efi/testing",
   ]
   deps += copy_test_deps
 

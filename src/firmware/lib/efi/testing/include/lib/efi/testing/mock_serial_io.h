@@ -2,8 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#ifndef ZIRCON_KERNEL_LIB_EFI_TESTING_INCLUDE_LIB_EFI_TESTING_MOCK_SERIAL_IO_H_
-#define ZIRCON_KERNEL_LIB_EFI_TESTING_INCLUDE_LIB_EFI_TESTING_MOCK_SERIAL_IO_H_
+#ifndef SRC_FIRMWARE_LIB_EFI_TESTING_INCLUDE_LIB_EFI_TESTING_MOCK_SERIAL_IO_H_
+#define SRC_FIRMWARE_LIB_EFI_TESTING_INCLUDE_LIB_EFI_TESTING_MOCK_SERIAL_IO_H_
 
 #include <string>
 #include <type_traits>
@@ -32,9 +32,9 @@ class MockSerialIoProtocol : public MockProtocolBase<MockSerialIoProtocol, efi_s
               (uint64_t BaudRate, uint32_t ReceiveFifoDepth, uint32_t Timeout,
                efi_parity_type Parity, uint8_t DataBits, efi_stop_bits_type StopBits));
   MOCK_METHOD(efi_status, SetControl, (uint32_t Control));
-  MOCK_METHOD(efi_status, GetControl, (uint32_t * Control));
-  MOCK_METHOD(efi_status, Write, (size_t * BufferSize, void* Buffer));
-  MOCK_METHOD(efi_status, Read, (size_t * BufferSize, void* Buffer));
+  MOCK_METHOD(efi_status, GetControl, (uint32_t* Control));
+  MOCK_METHOD(efi_status, Write, (size_t* BufferSize, void* Buffer));
+  MOCK_METHOD(efi_status, Read, (size_t* BufferSize, void* Buffer));
 
   // Sets up expectations for Read() to return the given chars.
   // |input| gets saved internally so does not need to be kept alive.
@@ -53,4 +53,4 @@ class MockSerialIoProtocol : public MockProtocolBase<MockSerialIoProtocol, efi_s
 
 }  // namespace efi
 
-#endif  // ZIRCON_KERNEL_LIB_EFI_TESTING_INCLUDE_LIB_EFI_TESTING_MOCK_SERIAL_IO_H_
+#endif  // SRC_FIRMWARE_LIB_EFI_TESTING_INCLUDE_LIB_EFI_TESTING_MOCK_SERIAL_IO_H_

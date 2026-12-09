@@ -22,9 +22,9 @@ test("gigaboot_tcp_tests") {
   ]
   deps = [
     "//src/firmware/gigaboot/lib:shared",
+    "//src/firmware/lib/efi/testing",
     "//src/lib/fxl/test:gtest_main",
     "//zircon/kernel/lib/efi",
-    "//zircon/kernel/lib/efi/testing",
   ]
 }
 

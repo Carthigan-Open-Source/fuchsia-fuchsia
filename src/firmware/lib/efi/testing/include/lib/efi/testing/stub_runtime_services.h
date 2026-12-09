@@ -2,8 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#ifndef ZIRCON_KERNEL_LIB_EFI_TESTING_INCLUDE_LIB_EFI_TESTING_STUB_RUNTIME_SERVICES_H_
-#define ZIRCON_KERNEL_LIB_EFI_TESTING_INCLUDE_LIB_EFI_TESTING_STUB_RUNTIME_SERVICES_H_
+#ifndef SRC_FIRMWARE_LIB_EFI_TESTING_INCLUDE_LIB_EFI_TESTING_STUB_RUNTIME_SERVICES_H_
+#define SRC_FIRMWARE_LIB_EFI_TESTING_INCLUDE_LIB_EFI_TESTING_STUB_RUNTIME_SERVICES_H_
 
 #include <list>
 #include <map>
@@ -133,14 +133,14 @@ class MockRuntimeServices : public StubRuntimeServices {
               (override));
 
   MOCK_METHOD(efi_status, GetNextVariableName,
-              (size_t * var_name_size, char16_t* var_name, efi_guid* vendor_guid), (override));
+              (size_t* var_name_size, char16_t* var_name, efi_guid* vendor_guid), (override));
 
   MOCK_METHOD(efi_status, SetVariable,
               (char16_t* var_name, efi_guid* vendor_guid, uint32_t attributes, size_t data_size,
                const void* data),
               (override));
 
-  MOCK_METHOD(efi_status, GetNextHighMonotonicCount, (uint32_t * high_count), (override));
+  MOCK_METHOD(efi_status, GetNextHighMonotonicCount, (uint32_t* high_count), (override));
 
   MOCK_METHOD(efi_status, ResetSystem,
               (efi_reset_type reset_type, efi_status reset_status, size_t data_size,
@@ -165,4 +165,4 @@ class MockRuntimeServices : public StubRuntimeServices {
 
 }  // namespace efi
 
-#endif  // ZIRCON_KERNEL_LIB_EFI_TESTING_INCLUDE_LIB_EFI_TESTING_STUB_RUNTIME_SERVICES_H_
+#endif  // SRC_FIRMWARE_LIB_EFI_TESTING_INCLUDE_LIB_EFI_TESTING_STUB_RUNTIME_SERVICES_H_

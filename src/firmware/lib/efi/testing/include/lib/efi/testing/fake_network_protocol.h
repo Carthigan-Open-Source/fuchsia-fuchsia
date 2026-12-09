@@ -2,11 +2,11 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#ifndef ZIRCON_KERNEL_LIB_EFI_TESTING_INCLUDE_LIB_EFI_TESTING_FAKE_NETWORK_PROTOCOL_H_
-#define ZIRCON_KERNEL_LIB_EFI_TESTING_INCLUDE_LIB_EFI_TESTING_FAKE_NETWORK_PROTOCOL_H_
+#ifndef SRC_FIRMWARE_LIB_EFI_TESTING_INCLUDE_LIB_EFI_TESTING_FAKE_NETWORK_PROTOCOL_H_
+#define SRC_FIRMWARE_LIB_EFI_TESTING_INCLUDE_LIB_EFI_TESTING_FAKE_NETWORK_PROTOCOL_H_
 
-#include <vector>
 #include <type_traits>
+#include <vector>
 
 #include <efi/protocol/managed-network.h>
 
@@ -68,4 +68,4 @@ static_assert(std::is_standard_layout_v<FakeManagedNetworkProtocol>,
 
 }  // namespace efi
 
-#endif  // ZIRCON_KERNEL_LIB_EFI_TESTING_INCLUDE_LIB_EFI_TESTING_FAKE_NETWORK_PROTOCOL_H_
+#endif  // SRC_FIRMWARE_LIB_EFI_TESTING_INCLUDE_LIB_EFI_TESTING_FAKE_NETWORK_PROTOCOL_H_

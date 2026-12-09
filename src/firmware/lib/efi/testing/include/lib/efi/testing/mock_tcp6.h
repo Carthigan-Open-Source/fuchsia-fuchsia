@@ -2,8 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#ifndef ZIRCON_KERNEL_LIB_EFI_TESTING_INCLUDE_LIB_EFI_TESTING_MOCK_TCP6_H_
-#define ZIRCON_KERNEL_LIB_EFI_TESTING_INCLUDE_LIB_EFI_TESTING_MOCK_TCP6_H_
+#ifndef SRC_FIRMWARE_LIB_EFI_TESTING_INCLUDE_LIB_EFI_TESTING_MOCK_TCP6_H_
+#define SRC_FIRMWARE_LIB_EFI_TESTING_INCLUDE_LIB_EFI_TESTING_MOCK_TCP6_H_
 
 #include <efi/protocol/tcp6.h>
 #include <gmock/gmock.h>
@@ -42,4 +42,4 @@ class MockTcp6Protocol : public MockProtocolBase<MockTcp6Protocol, efi_tcp6_prot
 
 }  // namespace efi
 
-#endif  // ZIRCON_KERNEL_LIB_EFI_TESTING_INCLUDE_LIB_EFI_TESTING_MOCK_TCP6_H_
+#endif  // SRC_FIRMWARE_LIB_EFI_TESTING_INCLUDE_LIB_EFI_TESTING_MOCK_TCP6_H_

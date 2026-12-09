@@ -45,3 +45,8 @@ test("efi_testing_test") {
     "//src/lib/fxl/test:gtest_main",
   ]
 }
+
+group("tests") {
+  testonly = true
+  deps = [ ":efi_testing_test($host_toolchain)" ]
+}
