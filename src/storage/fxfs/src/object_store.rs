@@ -1654,38 +1654,41 @@ impl ObjectStore {
                 .await?
             {
                 TrimResult::Incomplete => next_attribute = Some(attribute_id),
-                TrimResult::Done(None) => {
-                    if for_tombstone {
-                        self.remove_from_graveyard(&mut transaction, object_id);
-                    } else {
-                        self.remove_trim_from_graveyard_if_done(
-                            &mut transaction,
-                            object_id,
-                            attribute_id,
-                        )
-                        .await?;
+                TrimResult::Done(next) => {
+                    if next.is_none() {
+                        if for_tombstone {
+                            self.remove_from_graveyard(&mut transaction, object_id);
+                        } else {
+                            self.remove_trim_from_graveyard_if_done(
+                                &mut transaction,
+                                object_id,
+                                attribute_id,
+                            )
+                            .await?;
+                        }
                     }
-                    // The last attribute was not the default attribute, it may have been added to
-                    // the graveyard alongside the object.
-                    if for_tombstone && attribute_id != AttributeId::DATA {
+                    // If this attribute was not the default attribute, it may have been added to
+                    // the graveyard alongside the object. Only remove its graveyard entry if one
+                    // actually exists so we do not emit a spurious tombstone or underflow
+                    // `graveyard_entries`.
+                    if for_tombstone
+                        && attribute_id != AttributeId::DATA
+                        && self
+                            .tree
+                            .exists(&ObjectKey::graveyard_attribute_entry(
+                                self.graveyard_directory_object_id(),
+                                object_id,
+                                attribute_id,
+                            ))
+                            .await?
+                    {
                         self.remove_attribute_from_graveyard(
                             &mut transaction,
                             object_id,
                             attribute_id,
                         );
                     }
-                }
-                TrimResult::Done(id) => {
-                    // Moved to the next attribute. This one is finished and it may have been
-                    // added to the graveyard alongside the object.
-                    if for_tombstone && attribute_id != AttributeId::DATA {
-                        self.remove_attribute_from_graveyard(
-                            &mut transaction,
-                            object_id,
-                            attribute_id,
-                        );
-                    }
-                    next_attribute = id;
+                    next_attribute = next;
                 }
             }
 
