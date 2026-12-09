@@ -15,6 +15,7 @@ from honeydew.affordances.connectivity.wlan.utils.types import (
     KNOWN_COUNTRY_CODES,
 )
 from legacy_access_point.access_point import setup_ap
+from legacy_access_point.ap_lib import hostapd_constants
 from legacy_access_point.ap_lib.hostapd_security import (
     Security as DeprecatedSecurity,
 )
@@ -26,6 +27,7 @@ from openwrt_access_point.lib.access_point_config import (
     BssSettings,
     RadioConfig,
     Security,
+    SecurityWep,
     SecurityWpa2,
     SecurityWpa3,
 )
@@ -89,6 +91,11 @@ class MiscScenarioTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
         elif self.access_point:
             hostapd_band = ConfigMapper.to_hostapd_band(channel.band)
             hostapd_security = ConfigMapper.to_hostapd_security(security)
+            additional_ap_parameters = (
+                hostapd_constants.WEP_AUTH[security.auth_mode]
+                if isinstance(security, SecurityWep)
+                else None
+            )
             setup_ap(
                 access_point=self.access_point,
                 profile_name="whirlwind",
@@ -98,6 +105,7 @@ class MiscScenarioTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
                     security_mode=hostapd_security,
                     password=password,
                 ),
+                additional_ap_parameters=additional_ap_parameters,
             )
 
     async def test_connect_to_wpa2_after_wpa3_rejection(self) -> None:
@@ -152,6 +160,57 @@ class MiscScenarioTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
         await self.dut.wlan_policy.connect(
             wpa2_ssid,
             f_wlan_policy.SecurityType.WPA2,
+        )
+
+    async def test_connect_to_wep_after_wpa2_wrong_password(self) -> None:
+        """Test association to a WEP network after a failed WPA2 wrong-password
+        attempt.
+        """
+        # Setup a WPA2 network and fail the 4-way handshake with a wrong password.
+        wpa2_ssid = AccessPointConfig.random_string(8)
+        wpa2_password = AccessPointConfig.random_string(20)
+        self.setup_ap(
+            channel=DEFAULT_5G_CHANNEL,
+            ssid=wpa2_ssid,
+            security=SecurityWpa2(),
+            password=wpa2_password,
+        )
+
+        self.log.info("Attempting to associate WPA2 with wrong password.")
+        await self.dut.wlan_policy.save_network(
+            wpa2_ssid,
+            f_wlan_policy.SecurityType.WPA2,
+            target_pwd=f"wrong_{wpa2_password}",
+        )
+        with asserts.assert_raises(HoneydewWlanError):
+            await self.dut.wlan_policy.connect(
+                wpa2_ssid,
+                f_wlan_policy.SecurityType.WPA2,
+            )
+
+        await self.dut.wlan_policy.ensure_clean_state()
+        if self.access_point:
+            self.access_point.stop_all_aps()
+
+        # Setup a WEP network and verify association succeeds.
+        wep_ssid = AccessPointConfig.random_string(8)
+        wep_password = AccessPointConfig.random_string(13)
+        self.setup_ap(
+            channel=DEFAULT_5G_CHANNEL,
+            ssid=wep_ssid,
+            security=SecurityWep(auth_mode="shared"),
+            password=wep_password,
+        )
+
+        self.log.info("Attempting to associate with WEP network.")
+        await self.dut.wlan_policy.save_network(
+            wep_ssid,
+            f_wlan_policy.SecurityType.WEP,
+            target_pwd=wep_password,
+        )
+        await self.dut.wlan_policy.connect(
+            wep_ssid,
+            f_wlan_policy.SecurityType.WEP,
         )
 
 
