@@ -44,6 +44,15 @@ versioned_type! {
     1.. => FooV1,
 }
 
+#[derive(Debug, Eq, PartialEq, Serialize, Deserialize, TypeFingerprint, Versioned)]
+struct SingleV2 {
+    x: u32,
+}
+
+versioned_type! {
+    2.. => SingleV2,
+}
+
 #[test]
 fn test_deserialize_from_version() {
     let f1 = FooV1 { a: 1 };
@@ -76,9 +85,46 @@ fn test_deserialize_from_version() {
         f3
     );
 
-    // Unsupported version.
-    assert!(
+    // Future version (> LATEST_VERSION) and too-old version (< earliest arm).
+    let future_err =
         FooV3::deserialize_from_version(&mut Cursor::new(&v), Version { major: 5, minor: 0 })
-            .is_err()
+            .expect_err("future version should fail");
+    assert!(future_err.to_string().contains("Invalid future version"), "unexpected: {future_err}");
+    let old_err =
+        FooV3::deserialize_from_version(&mut Cursor::new(&v), Version { major: 0, minor: 0 })
+            .expect_err("unsupported old version should fail");
+    assert!(old_err.to_string().contains("Unsupported version"), "unexpected: {old_err}");
+
+    // Single-version type: latest range succeeds, out-of-range versions fail.
+    let single = SingleV2 { x: 42 };
+    let mut single_bytes = Vec::new();
+    single.serialize_into(&mut single_bytes).expect("SingleV2");
+    for major in [2, LATEST_VERSION.major] {
+        assert_eq!(
+            SingleV2::deserialize_from_version(
+                &mut Cursor::new(&single_bytes),
+                Version { major, minor: 0 },
+            )
+            .expect("Deserialize SingleV2"),
+            single
+        );
+    }
+    let single_old_err = SingleV2::deserialize_from_version(
+        &mut Cursor::new(&single_bytes),
+        Version { major: 1, minor: 0 },
+    )
+    .expect_err("single-version old major should fail");
+    assert!(
+        single_old_err.to_string().contains("Unsupported version"),
+        "unexpected: {single_old_err}"
+    );
+    let single_future_err = SingleV2::deserialize_from_version(
+        &mut Cursor::new(&single_bytes),
+        Version { major: 5, minor: 0 },
+    )
+    .expect_err("single-version future major should fail");
+    assert!(
+        single_future_err.to_string().contains("Invalid future version"),
+        "unexpected: {single_future_err}"
     );
 }

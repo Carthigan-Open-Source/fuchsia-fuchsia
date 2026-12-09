@@ -67,11 +67,8 @@ impl Parse for Input {
     }
 }
 
-/// Implements traits for versioned structures.
-/// Namely:
-///   * [Versioned] for all versions.
-///   * [VersionedLatest] for the most recent version.
-///   * Transitive [From] for any version to a newer version.
+/// Implements [VersionedLatest] for the most recent version of a versioned structure,
+/// stepping through adjacent [From] implementations inside `deserialize_from_version`.
 #[proc_macro]
 pub fn versioned_type(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as Input);
@@ -81,63 +78,90 @@ pub fn versioned_type(input: TokenStream) -> TokenStream {
         arms.iter().map(|x| (x.pat.lo_value(), x.ident.clone())).collect();
     assert_eq!(arms.len(), versions.len(), "Duplicate version range found.");
 
-    let mut out = quote! {};
-
     // The latest version should implement VersionedLatest.
-    if let Some((major, ident)) = versions.iter().last() {
-        // Generate some static assertions up front to check the versions are sensible.
-        let assertions = arms.iter().map(|x| x.pat.lo_value()).map(|v| {
+    let Some((major, ident)) = versions.iter().last() else {
+        return TokenStream::new();
+    };
+
+    // Generate some static assertions up front to check the versions are sensible.
+    let assertions = arms.iter().map(|x| x.pat.lo_value()).map(|v| {
+        quote! {
+            static_assertions::const_assert!(#v <= LATEST_VERSION.major);
+        }
+    });
+    // Move legacy migration chains and error paths into a separate `#[cold] #[inline(never)]`
+    // helper so the latest-version fast path stays small enough to inline in LSM scan loops.
+    // Stepping through adjacent `From` impls here also avoids orphan-rule conflicts when
+    // versioned types are defined in external crates.
+    let legacy_arms: Vec<_> = arms
+        .iter()
+        .map(|x| (x.pat.lo_value(), x.ident.clone()))
+        .filter(|(v, _)| v != major)
+        .map(|(v, i)| {
+            let mut chain: Vec<_> = versions.range(v..).map(|(_, id)| id).collect();
+            chain.dedup();
+            let steps = chain[1..].iter().map(|next| {
+                quote! { let item: #next = item.into(); }
+            });
             quote! {
-                static_assertions::const_assert!(#v <= LATEST_VERSION.major);
-            }
-        });
-        // We order versions in their original match order.
-        let match_iter = arms.iter().map(|x| (x.pat.lo_value(), x.ident.clone())).map(|(v, i)| {
-            quote! { #v.. => Ok(#i::deserialize_from(reader, version)?.into()), }
-        });
-        out = quote! {
-            #out
-            impl VersionedLatest for #ident {
-                fn deserialize_from_version<R>(
-                    reader: &mut R, version: Version) -> anyhow::Result<Self>
-                where R: std::io::Read, Self: Sized {
-                    #(#assertions)*
-                    assert!(#major <= LATEST_VERSION.major,
-                        "Found version > LATEST_VERSION for {}.", stringify!(#ident));
-                    const FUTURE_VER : u32 = LATEST_VERSION.major + 1;
-                    match version.major {
-                        FUTURE_VER.. => anyhow::bail!(
-                                "Invalid future version {} > {} deserializing {}.",
-                                version, LATEST_VERSION, stringify!(#ident)),
-                        #(#match_iter)*
-                        x => anyhow::bail!(
-                                "Unsupported version {} for {}.", x, stringify!(#ident)),
-                    }
+                #v.. => {
+                    let item = #i::deserialize_from(reader, version)?;
+                    #(#steps)*
+                    Ok(item)
                 }
             }
-        };
-    }
-
-    // The [From] ladder is a little tricky because users are free to repeat types
-    // in their version mapping. We use our sequence of versions.
-    let mut idents: Vec<&syn::Ident> = versions.values().collect();
-    idents.dedup();
-    let last_ident = idents.pop().unwrap();
-
-    for i in 0..idents.len().saturating_sub(1) {
-        let ident = &idents[i];
-        let next_ident = &idents[i + 1];
-        out = quote! {
-            #out
-            impl From<#ident> for #last_ident {
-                fn from(item: #ident) -> Self {
-                    let tmp: #next_ident = item.into();
-                    tmp.into()
+        })
+        .collect();
+    let fallback = if legacy_arms.is_empty() {
+        quote! {
+            #[cold]
+            #[inline(never)]
+            fn unsupported_version(version: Version) -> anyhow::Result<#ident> {
+                if version.major > LATEST_VERSION.major {
+                    anyhow::bail!(
+                        "Invalid future version {} > {} deserializing {}.",
+                        version, LATEST_VERSION, stringify!(#ident));
                 }
+                anyhow::bail!("Unsupported version {} for {}.", version.major, stringify!(#ident));
+            }
+            unsupported_version(version)
+        }
+    } else {
+        quote! {
+            #[cold]
+            #[inline(never)]
+            fn deserialize_legacy_or_error<R: std::io::Read>(
+                reader: &mut R,
+                version: Version,
+            ) -> anyhow::Result<#ident> {
+                if version.major > LATEST_VERSION.major {
+                    anyhow::bail!(
+                        "Invalid future version {} > {} deserializing {}.",
+                        version, LATEST_VERSION, stringify!(#ident));
+                }
+                match version.major {
+                    #(#legacy_arms)*
+                    x => anyhow::bail!(
+                        "Unsupported version {} for {}.", x, stringify!(#ident)),
+                }
+            }
+            deserialize_legacy_or_error(reader, version)
+        }
+    };
+    TokenStream::from(quote! {
+        impl VersionedLatest for #ident {
+            #[inline]
+            fn deserialize_from_version<R>(
+                reader: &mut R, version: Version) -> anyhow::Result<Self>
+            where R: std::io::Read, Self: Sized {
+                #(#assertions)*
+                if (#major..=LATEST_VERSION.major).contains(&version.major) {
+                    return #ident::deserialize_from(reader, version);
+                }
+                #fallback
             }
         }
-    }
-    TokenStream::from(out)
+    })
 }
 
 /// This is just a shorthand for `impl Versioned for Foo {}` which is required for all top-level
