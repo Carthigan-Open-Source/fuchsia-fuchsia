@@ -46,6 +46,11 @@ template("generate_ninja_implicit_inputs_manifest") {
     generated_file(_submanifest_target) {
       outputs = [ _submanifest_path ]
 
+      # Ninja executes validation targets when building a root target, so
+      # implicit inputs (such as checked-in golden files and C++ headers) of
+      # validation targets must be tracked for incremental correctness.
+      collect_validations_metadata = true
+
       # For now use different metadata keys for different types of
       # implicit inputs, even if they all produce the same types of
       # entries. This is for debugging the GN graph and should not
