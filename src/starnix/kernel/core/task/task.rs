@@ -167,9 +167,6 @@ pub struct TaskMutableState {
     /// ensure this property.
     no_new_privs: bool,
 
-    /// Userspace hint about how to adjust the OOM score for this process.
-    pub oom_score_adj: i32,
-
     /// Personality flags set with `sys_personality()`.
     pub personality: PersonalityFlags,
 
@@ -1243,7 +1240,6 @@ impl Task {
                     core_dump_signal: None,
                     uts_ns,
                     no_new_privs: false,
-                    oom_score_adj: Default::default(),
                     personality,
                     seccomp_filters: SeccompFilterContainer::default(),
                     robust_list_head,

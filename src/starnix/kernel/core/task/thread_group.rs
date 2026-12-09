@@ -205,6 +205,15 @@ pub struct ThreadGroupMutableState {
 
     /// Notifier for name changes.
     pub notifier: Option<std::sync::mpsc::Sender<MemoryAttributionLifecycleEvent>>,
+
+    /// Process-wide OOM score adjustment (`-1000..=1000`), exposed via
+    /// `/proc/<pid>/{oom_score_adj,oom_adj}` and inherited across `fork`/`clone`.
+    pub oom_score_adj: i16,
+
+    /// Minimum OOM score adjustment floor last set by a `CAP_SYS_RESOURCE`-capable writer
+    /// (`-1000..=1000`), inherited across `fork`/`clone`. Unprivileged writers to
+    /// `/proc/<pid>/oom_score_adj` may adjust down to this floor.
+    pub oom_score_adj_min: i16,
 }
 
 /// Wrapper around a [`ThreadGroup`]'s process group [`PidEntry`] that allows lock-free RCU
@@ -709,6 +718,10 @@ impl ThreadGroup {
                     allowed_ptracers: PtraceAllowedPtracers::None,
                     exit_notifier: None,
                     notifier: None,
+                    oom_score_adj: parent.map(|(_, state)| state.oom_score_adj).unwrap_or(0),
+                    oom_score_adj_min: parent
+                        .map(|(_, state)| state.oom_score_adj_min)
+                        .unwrap_or(0),
                 }
                 .into(),
                 log_syscalls_as_info: LockGuarded::new(AtomicBool::new(false)),
@@ -2873,8 +2886,8 @@ mod test {
     use starnix_syscalls::SUCCESS;
     use starnix_uapi::user_address::{UserAddress, UserRef};
     use starnix_uapi::{
-        CLONE_SIGHAND, CLONE_THREAD, CLONE_VM, PTRACE_CONT, PTRACE_KILL, PTRACE_O_EXITKILL,
-        SI_TKILL,
+        CLONE_PARENT, CLONE_SIGHAND, CLONE_THREAD, CLONE_VM, PTRACE_CONT, PTRACE_KILL,
+        PTRACE_O_EXITKILL, SI_TKILL,
     };
 
     #[::fuchsia::test]
@@ -4227,6 +4240,47 @@ mod test {
 
             assert_eq!(child.thread_group().read().get_ppid(), current_task.tid.id);
             assert_eq!(waiter.wait_until(&current_task, zx::MonotonicInstant::ZERO), Ok(()));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_oom_score_adj_inheritance_on_fork_and_clone() {
+        spawn_kernel_and_run(async |current_task| {
+            // Root init thread group starts with oom_score_adj == 0 and oom_score_adj_min == 0.
+            assert_eq!(current_task.thread_group().read().oom_score_adj, 0);
+            assert_eq!(current_task.thread_group().read().oom_score_adj_min, 0);
+
+            // Set init's oom_score_adj = -1000 (as Android init does for /proc/1/oom_score_adj)
+            // and verify child processes inherit both oom_score_adj and oom_score_adj_min.
+            {
+                let mut state = current_task.thread_group().write();
+                state.oom_score_adj = -1000;
+                state.oom_score_adj_min = -1000;
+            }
+
+            let daemon = current_task.clone_task_for_test(0, Some(SIGCHLD));
+            assert_eq!(daemon.thread_group().read().oom_score_adj, -1000);
+            assert_eq!(daemon.thread_group().read().oom_score_adj_min, -1000);
+
+            // Update child's oom_score_adj/min and verify CLONE_PARENT inherits from the
+            // calling process (700/200), not from the grandparent (-1000/-1000).
+            {
+                let mut state = daemon.thread_group().write();
+                state.oom_score_adj = 700;
+                state.oom_score_adj_min = 200;
+            }
+
+            let sibling = daemon.clone_task_for_test(CLONE_PARENT as u64, Some(SIGCHLD));
+            {
+                let sibling_state = sibling.thread_group().read();
+                assert_eq!(sibling_state.oom_score_adj, 700);
+                assert_eq!(sibling_state.oom_score_adj_min, 200);
+                assert_eq!(
+                    sibling_state.parent().map(|parent| parent.leader.id),
+                    Some(current_task.get_pid())
+                );
+            }
         })
         .await;
     }

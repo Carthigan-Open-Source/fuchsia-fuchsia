@@ -7,6 +7,7 @@
 #include <fcntl.h>
 #include <grp.h>
 #include <lib/fit/defer.h>
+#include <lib/fit/result.h>
 #include <sched.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
@@ -4271,6 +4272,212 @@ TEST_F(ProcfsTest, ReadOnlyDirWriteAccessReturnsEacces) {
       SCOPED_TRACE(path);
       EXPECT_THAT(access(path.c_str(), W_OK), SyscallFailsWithErrno(EACCES));
     }
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+}
+
+fit::result<int> WriteProcFile(const std::string& path, std::string_view value) {
+  fbl::unique_fd fd(open(path.c_str(), O_WRONLY));
+  if (!fd.is_valid()) {
+    return fit::error(errno);
+  }
+  ssize_t written = HANDLE_EINTR(write(fd.get(), value.data(), value.size()));
+  if (written < 0) {
+    return fit::error(errno);
+  }
+  if (written != static_cast<ssize_t>(value.size())) {
+    return fit::error(EIO);
+  }
+  return fit::ok();
+}
+
+TEST_F(ProcTaskDirTest, OomScoreAdjSharedAcrossThreadsAndInheritedOnFork) {
+  const std::string proc_root = proc_path();
+  const std::string self_score_path = proc_root + "/self/oom_score_adj";
+  const std::string self_adj_path = proc_root + "/self/oom_adj";
+
+  std::string initial_contents;
+  ASSERT_TRUE(files::ReadFileToString(self_score_path, &initial_contents));
+  int initial_score = std::atoi(initial_contents.c_str());
+  if (initial_score >= 998 && !test_helper::IsStarnix()) {
+    GTEST_SKIP() << "Initial oom_score_adj too high to pick distinct raised scores <= 1000: "
+                 << initial_score;
+  }
+  ASSERT_LT(initial_score, 998) << "Unexpected initial oom_score_adj: " << initial_score;
+  int raised_score = initial_score < 850 ? std::max(initial_score, 0) + 100 : initial_score + 1;
+  int worker_score = initial_score < 850 ? raised_score + 50 : initial_score + 2;
+
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([proc_root, self_score_path, self_adj_path, raised_score,
+                             worker_score] {
+    ASSERT_THAT(WriteProcFile(self_score_path, std::to_string(raised_score)), SyscallResultIsOk());
+
+    std::thread worker([&] {
+      const pid_t worker_tid = static_cast<pid_t>(syscall(SYS_gettid));
+      const std::string worker_task_score_path =
+          fxl::StringPrintf("%s/self/task/%d/oom_score_adj", proc_root.c_str(), worker_tid);
+
+      std::string seen;
+      ASSERT_TRUE(files::ReadFileToString(self_score_path, &seen));
+      EXPECT_EQ(seen, std::to_string(raised_score) + "\n");
+
+      std::string seen_task;
+      ASSERT_TRUE(files::ReadFileToString(worker_task_score_path, &seen_task));
+      EXPECT_EQ(seen_task, std::to_string(raised_score) + "\n");
+
+      ASSERT_THAT(WriteProcFile(worker_task_score_path, std::to_string(worker_score)),
+                  SyscallResultIsOk());
+    });
+    worker.join();
+
+    std::string after_worker;
+    ASSERT_TRUE(files::ReadFileToString(self_score_path, &after_worker));
+    EXPECT_EQ(after_worker, std::to_string(worker_score) + "\n");
+
+    std::string after_worker_adj;
+    ASSERT_TRUE(files::ReadFileToString(self_adj_path, &after_worker_adj));
+    const int expected_adj = std::min((worker_score * 17) / 1000, 15);
+    EXPECT_EQ(after_worker_adj, std::to_string(expected_adj) + "\n");
+
+    test_helper::ForkHelper child_helper;
+    child_helper.RunInForkedProcess([&] {
+      std::string inherited;
+      ASSERT_TRUE(files::ReadFileToString(self_score_path, &inherited));
+      EXPECT_EQ(inherited, std::to_string(worker_score) + "\n");
+    });
+    ASSERT_TRUE(child_helper.WaitForChildren());
+
+    EXPECT_THAT(WriteProcFile(self_score_path, "-1001"), SyscallResultIsErrno(EINVAL));
+    EXPECT_THAT(WriteProcFile(self_score_path, "1001"), SyscallResultIsErrno(EINVAL));
+    EXPECT_THAT(WriteProcFile(self_adj_path, "-18"), SyscallResultIsErrno(EINVAL));
+    EXPECT_THAT(WriteProcFile(self_adj_path, "16"), SyscallResultIsErrno(EINVAL));
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+}
+
+TEST_F(ProcTaskDirTest, OomScoreAdjUnprivilegedLoweringAndLegacyOomAdj) {
+  const std::string self_score_path = proc_path() + "/self/oom_score_adj";
+  const std::string self_adj_path = proc_path() + "/self/oom_adj";
+
+  std::string initial_contents;
+  ASSERT_TRUE(files::ReadFileToString(self_score_path, &initial_contents));
+  int initial_score = std::atoi(initial_contents.c_str());
+  if (initial_score > 470 && !test_helper::IsStarnix()) {
+    GTEST_SKIP() << "Initial oom_score_adj too high for unprivileged raise/lower test: "
+                 << initial_score;
+  }
+  ASSERT_LE(initial_score, 470) << "Unexpected initial oom_score_adj: " << initial_score;
+
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([self_score_path, self_adj_path, initial_score] {
+    if (test_helper::HasCapability(CAP_SYS_RESOURCE)) {
+      test_helper::DropAllCapabilities();
+    }
+
+    // Without CAP_SYS_RESOURCE, a process that raises its own oom_score_adj may lower it back
+    // down to the prior score (at or above oom_score_adj_min).
+    ASSERT_THAT(WriteProcFile(self_score_path, "500"), SyscallResultIsOk());
+    ASSERT_THAT(WriteProcFile(self_score_path, "800"), SyscallResultIsOk());
+    ASSERT_THAT(WriteProcFile(self_score_path, "500"), SyscallResultIsOk());
+    std::string contents;
+    ASSERT_TRUE(files::ReadFileToString(self_score_path, &contents));
+    EXPECT_EQ(contents, "500\n");
+
+    // Legacy /proc/self/oom_adj compares against current oom_score_adj (500): 8 scales to
+    // 470 < 500 and must be rejected with EACCES even when 470 >= oom_score_adj_min.
+    EXPECT_THAT(WriteProcFile(self_adj_path, "8"), SyscallResultIsErrno(EACCES));
+
+    ASSERT_THAT(WriteProcFile(self_score_path, std::to_string(initial_score)), SyscallResultIsOk());
+    ASSERT_TRUE(files::ReadFileToString(self_score_path, &contents));
+    EXPECT_EQ(contents, std::to_string(initial_score) + "\n");
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+}
+
+TEST_F(ProcTaskDirTest, OomScoreAdjMinFloorAndCapSysResource) {
+  if (!test_helper::HasCapability(CAP_SYS_RESOURCE) && !test_helper::IsStarnix()) {
+    GTEST_SKIP() << "Requires CAP_SYS_RESOURCE to establish oom_score_adj_min floor.";
+  }
+
+  const std::string self_score_path = proc_path() + "/self/oom_score_adj";
+  const std::string self_adj_path = proc_path() + "/self/oom_adj";
+
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([self_score_path, self_adj_path] {
+    // Verify legacy oom_adj scaling while privileged.
+    ASSERT_THAT(WriteProcFile(self_adj_path, "-17"), SyscallResultIsOk());
+    std::string contents;
+    ASSERT_TRUE(files::ReadFileToString(self_score_path, &contents));
+    EXPECT_EQ(contents, "-1000\n");
+
+    ASSERT_THAT(WriteProcFile(self_adj_path, "15"), SyscallResultIsOk());
+    ASSERT_TRUE(files::ReadFileToString(self_score_path, &contents));
+    EXPECT_EQ(contents, "1000\n");
+
+    // Establish privileged floor oom_score_adj = oom_score_adj_min = 200, then drop capabilities.
+    ASSERT_THAT(WriteProcFile(self_score_path, "200"), SyscallResultIsOk());
+    test_helper::DropAllCapabilities();
+
+    // Unprivileged writes may raise 200 -> 500 -> 800 and lower back to 500 via oom_score_adj.
+    ASSERT_THAT(WriteProcFile(self_score_path, "500"), SyscallResultIsOk());
+    ASSERT_THAT(WriteProcFile(self_score_path, "800"), SyscallResultIsOk());
+    ASSERT_THAT(WriteProcFile(self_score_path, "500"), SyscallResultIsOk());
+    ASSERT_TRUE(files::ReadFileToString(self_score_path, &contents));
+    EXPECT_EQ(contents, "500\n");
+
+    // Legacy oom_adj compares against current oom_score_adj (500): 8 scales to 470 < 500 -> EACCES.
+    EXPECT_THAT(WriteProcFile(self_adj_path, "8"), SyscallResultIsErrno(EACCES));
+
+    // Forked child inherits both oom_score_adj (500) and oom_score_adj_min (200).
+    test_helper::ForkHelper grandchild_helper;
+    grandchild_helper.RunInForkedProcess([self_score_path] {
+      std::string inherited;
+      ASSERT_TRUE(files::ReadFileToString(self_score_path, &inherited));
+      EXPECT_EQ(inherited, "500\n");
+      ASSERT_THAT(WriteProcFile(self_score_path, "200"), SyscallResultIsOk());
+      EXPECT_THAT(WriteProcFile(self_score_path, "199"), SyscallResultIsErrno(EACCES));
+    });
+    ASSERT_TRUE(grandchild_helper.WaitForChildren());
+
+    // Lowering to the exact floor (200) succeeds; lowering below the floor (0) fails with EACCES.
+    ASSERT_THAT(WriteProcFile(self_score_path, "200"), SyscallResultIsOk());
+    EXPECT_THAT(WriteProcFile(self_score_path, "0"), SyscallResultIsErrno(EACCES));
+    ASSERT_TRUE(files::ReadFileToString(self_score_path, &contents));
+    EXPECT_EQ(contents, "200\n");
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+
+  // Legacy /proc/self/oom_adj writes never modify oom_score_adj_min:
+  // (1) Lowering via oom_adj (-17 -> -1000) does not lower a 0 floor established via oom_score_adj.
+  helper.RunInForkedProcess([self_score_path, self_adj_path] {
+    ASSERT_THAT(WriteProcFile(self_score_path, "0"), SyscallResultIsOk());
+    ASSERT_THAT(WriteProcFile(self_adj_path, "-17"), SyscallResultIsOk());
+    std::string contents;
+    ASSERT_TRUE(files::ReadFileToString(self_score_path, &contents));
+    EXPECT_EQ(contents, "-1000\n");
+
+    test_helper::DropAllCapabilities();
+    EXPECT_THAT(WriteProcFile(self_score_path, "-500"), SyscallResultIsErrno(EACCES));
+    ASSERT_TRUE(files::ReadFileToString(self_score_path, &contents));
+    EXPECT_EQ(contents, "-1000\n");
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+
+  // (2) Raising via oom_adj (0) does not raise a -1000 floor established via oom_score_adj:
+  // after dropping capabilities, oom_adj (-17 < current 0) fails with EACCES while
+  // oom_score_adj (-1000 >= floor -1000) succeeds.
+  helper.RunInForkedProcess([self_score_path, self_adj_path] {
+    ASSERT_THAT(WriteProcFile(self_score_path, "-1000"), SyscallResultIsOk());
+    ASSERT_THAT(WriteProcFile(self_adj_path, "0"), SyscallResultIsOk());
+    std::string contents;
+    ASSERT_TRUE(files::ReadFileToString(self_score_path, &contents));
+    EXPECT_EQ(contents, "0\n");
+
+    test_helper::DropAllCapabilities();
+    EXPECT_THAT(WriteProcFile(self_adj_path, "-17"), SyscallResultIsErrno(EACCES));
+    ASSERT_THAT(WriteProcFile(self_score_path, "-1000"), SyscallResultIsOk());
+    ASSERT_TRUE(files::ReadFileToString(self_score_path, &contents));
+    EXPECT_EQ(contents, "-1000\n");
   });
   ASSERT_TRUE(helper.WaitForChildren());
 }

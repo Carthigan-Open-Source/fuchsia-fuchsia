@@ -2192,9 +2192,38 @@ impl BytesFileOps for OomScoreFile {
     }
 }
 
-// Redefine these constants as i32 to avoid conversions below.
+// Redefine OOM_ADJUST_MAX and OOM_SCORE_ADJ_MAX as i32 to avoid conversions below.
 const OOM_ADJUST_MAX: i32 = uapi::OOM_ADJUST_MAX as i32;
 const OOM_SCORE_ADJ_MAX: i32 = uapi::OOM_SCORE_ADJ_MAX as i32;
+
+fn update_oom_score_adj(
+    current_task: &CurrentTask,
+    target: &TaskContainer,
+    oom_score_adj: i16,
+    legacy: bool,
+) -> Result<(), Errno> {
+    let task = target.get_task()?;
+    let thread_group = task.thread_group();
+    // Hold `state` across the capability check so `oom_score_adj` and `oom_score_adj_min`
+    // are validated and updated atomically without a TOCTOU race.
+    let mut state = thread_group.write();
+    let current_floor = if legacy { state.oom_score_adj } else { state.oom_score_adj_min };
+    let has_capability = if oom_score_adj < current_floor {
+        security::check_task_capable(current_task, CAP_SYS_RESOURCE).map_err(|_| errno!(EACCES))?;
+        true
+    } else {
+        // Use the `noaudit` check here because writes at or above `oom_score_adj_min` are
+        // allowed without `CAP_SYS_RESOURCE` (the capability only determines whether
+        // `oom_score_adj_min` is updated); calling `check_task_capable` would emit a spurious
+        // SELinux audit denial on a permitted unprivileged write.
+        !legacy && security::is_task_capable_noaudit(current_task, CAP_SYS_RESOURCE)
+    };
+    state.oom_score_adj = oom_score_adj;
+    if !legacy && has_capability {
+        state.oom_score_adj_min = oom_score_adj;
+    }
+    Ok(())
+}
 
 struct OomAdjFile {
     target: TaskContainer,
@@ -2208,31 +2237,21 @@ impl OomAdjFile {
 impl BytesFileOps for OomAdjFile {
     fn write(&self, current_task: &CurrentTask, data: Vec<u8>) -> Result<(), Errno> {
         let value = parse_i32_file(&data)?;
-        let oom_score_adj = if value == OOM_DISABLE {
-            OOM_SCORE_ADJ_MIN
+        if !(OOM_ADJUST_MIN..=OOM_ADJUST_MAX).contains(&value) && value != OOM_DISABLE {
+            return error!(EINVAL);
+        }
+        let oom_score_adj = if value == OOM_ADJUST_MAX {
+            OOM_SCORE_ADJ_MAX as i16
         } else {
-            if !(OOM_ADJUST_MIN..=OOM_ADJUST_MAX).contains(&value) {
-                return error!(EINVAL);
-            }
-            let fraction = (value - OOM_ADJUST_MIN) / (OOM_ADJUST_MAX - OOM_ADJUST_MIN);
-            fraction * (OOM_SCORE_ADJ_MAX - OOM_SCORE_ADJ_MIN) + OOM_SCORE_ADJ_MIN
+            ((value * OOM_SCORE_ADJ_MAX) / -OOM_DISABLE) as i16
         };
-        security::check_task_capable(current_task, CAP_SYS_RESOURCE)?;
-        let task = self.target.get_task()?;
-        task.write().oom_score_adj = oom_score_adj;
-        Ok(())
+        update_oom_score_adj(current_task, &self.target, oom_score_adj, true)
     }
 
     fn read(&self, _current_task: &CurrentTask) -> Result<Cow<'_, [u8]>, Errno> {
         let task = self.target.get_task()?;
-        let oom_score_adj = task.read().oom_score_adj;
-        let oom_adj = if oom_score_adj == OOM_SCORE_ADJ_MIN {
-            OOM_DISABLE
-        } else {
-            let fraction =
-                (oom_score_adj - OOM_SCORE_ADJ_MIN) / (OOM_SCORE_ADJ_MAX - OOM_SCORE_ADJ_MIN);
-            fraction * (OOM_ADJUST_MAX - OOM_ADJUST_MIN) + OOM_ADJUST_MIN
-        };
+        let oom_score_adj = i32::from(task.thread_group().read().oom_score_adj);
+        let oom_adj = ((oom_score_adj * -OOM_DISABLE) / OOM_SCORE_ADJ_MAX).min(OOM_ADJUST_MAX);
         Ok(serialize_for_file(oom_adj).into())
     }
 }
@@ -2253,15 +2272,12 @@ impl BytesFileOps for OomScoreAdjFile {
         if !(OOM_SCORE_ADJ_MIN..=OOM_SCORE_ADJ_MAX).contains(&value) {
             return error!(EINVAL);
         }
-        security::check_task_capable(current_task, CAP_SYS_RESOURCE)?;
-        let task = self.target.get_task()?;
-        task.write().oom_score_adj = value;
-        Ok(())
+        update_oom_score_adj(current_task, &self.target, value as i16, false)
     }
 
     fn read(&self, _current_task: &CurrentTask) -> Result<Cow<'_, [u8]>, Errno> {
         let task = self.target.get_task()?;
-        let oom_score_adj = task.read().oom_score_adj;
+        let oom_score_adj = task.thread_group().read().oom_score_adj;
         Ok(serialize_for_file(oom_score_adj).into())
     }
 }
@@ -2355,6 +2371,7 @@ mod tests {
     use assert_matches::assert_matches;
     use starnix_core::device::terminal::{TerminalSide, TtyState};
     use starnix_core::mm::{DesiredAddress, DumpPolicy, MappingOptions, ProtectionFlags};
+    use starnix_core::signals::syscalls::{RUsagePtr, sys_wait4};
     use starnix_core::task::dynamic_thread_spawner::SpawnRequestBuilder;
     use starnix_core::task::{ExitStatus, KernelFeatures, TaskStateCode};
     use starnix_core::testing::{
@@ -2375,6 +2392,7 @@ mod tests {
     use starnix_uapi::mount_flags::FileSystemFlags;
     use starnix_uapi::seal_flags::SealFlags;
     use starnix_uapi::signals::SIGCHLD;
+    use starnix_uapi::user_address::UserRef;
     use starnix_uapi::{CLONE_SIGHAND, CLONE_THREAD, CLONE_VM, SIG_IGN, gid_t, sigaction_t, uid_t};
     use test_case::test_case;
 
@@ -4380,6 +4398,246 @@ mod tests {
             std::mem::drop(old_mappings);
             current_task.trigger_delayed_releaser();
             assert!(old_weak_mm.upgrade().is_none());
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_oom_score_adj_and_oom_adj_thread_group_sync() {
+        spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
+            let leader = current_task.clone_task_for_test(0, Some(SIGCHLD));
+            let worker =
+                leader.clone_task_for_test((CLONE_THREAD | CLONE_SIGHAND | CLONE_VM) as u64, None);
+            let pid = leader.get_pid();
+            let tid = worker.get_tid();
+
+            let pid_score_file = current_task
+                .open_file(format!("/proc/{pid}/oom_score_adj").as_str().into(), OpenFlags::RDWR)
+                .expect("open /proc/<pid>/oom_score_adj");
+            let tid_score_file = current_task
+                .open_file(
+                    format!("/proc/{pid}/task/{tid}/oom_score_adj").as_str().into(),
+                    OpenFlags::RDWR,
+                )
+                .expect("open /proc/<pid>/task/<tid>/oom_score_adj");
+            let pid_adj_file = current_task
+                .open_file(format!("/proc/{pid}/oom_adj").as_str().into(), OpenFlags::RDWR)
+                .expect("open /proc/<pid>/oom_adj");
+
+            let read_str = |file: &FileHandle| {
+                let mut buf = VecOutputBuffer::new(64);
+                let n = file.read_at(current_task, 0, &mut buf).expect("read file");
+                String::from_utf8(buf.data()[..n].to_vec()).expect("utf8")
+            };
+
+            // Verify /proc/<pid>/oom_score_adj and /proc/<pid>/task/<tid>/oom_score_adj both
+            // reflect ThreadGroup::oom_score_adj.
+            leader.thread_group().write().oom_score_adj = 200;
+            assert_eq!(read_str(&pid_score_file), "200\n");
+            assert_eq!(read_str(&tid_score_file), "200\n");
+
+            // Writing via /proc/<pid>/task/<tid>/oom_score_adj updates ThreadGroup state.
+            tid_score_file
+                .write_at(current_task, 0, &mut VecInputBuffer::new(b"500\n"))
+                .expect("write 500 via tid");
+            assert_eq!(leader.thread_group().read().oom_score_adj, 500);
+            assert_eq!(read_str(&pid_score_file), "500\n");
+            assert_eq!(read_str(&pid_adj_file), "8\n");
+
+            // Verify .min(OOM_ADJUST_MAX) clamp on high oom_score_adj (999 * 17 / 1000 = 16 -> 15)
+            // and -999 readback (-999 * 17 / 1000 = -16, distinct from OOM_DISABLE = -17).
+            for (score_bytes, expected_adj) in [(b"999\n".as_slice(), "15\n"), (b"-999\n", "-16\n")]
+            {
+                pid_score_file
+                    .write_at(current_task, 0, &mut VecInputBuffer::new(score_bytes))
+                    .expect("write oom_score_adj");
+                assert_eq!(read_str(&pid_adj_file), expected_adj);
+            }
+
+            // Verify proc_pid_oom_score_adj(5) / linux/oom.h (-OOM_DISABLE = 17) scaling on
+            // oom_adj writes and reads.
+            for (adj_str, expected_score, expected_readback) in [
+                (b"-17\n".as_slice(), -1000i16, "-17\n"),
+                (b"-16\n".as_slice(), -941i16, "-15\n"),
+                (b"-8\n".as_slice(), -470i16, "-7\n"),
+                (b"0\n".as_slice(), 0i16, "0\n"),
+                (b"8\n".as_slice(), 470i16, "7\n"),
+                (b"15\n".as_slice(), 1000i16, "15\n"),
+            ] {
+                pid_adj_file
+                    .write_at(current_task, 0, &mut VecInputBuffer::new(adj_str))
+                    .expect("write oom_adj");
+                assert_eq!(leader.thread_group().read().oom_score_adj, expected_score);
+                assert_eq!(read_str(&pid_adj_file), expected_readback);
+            }
+
+            // Out-of-range inputs return EINVAL.
+            for bad_score in [b"-1001\n".as_slice(), b"1001\n".as_slice()] {
+                assert_eq!(
+                    pid_score_file.write_at(current_task, 0, &mut VecInputBuffer::new(bad_score)),
+                    error!(EINVAL)
+                );
+            }
+            for bad_adj in [b"-18\n".as_slice(), b"16\n".as_slice()] {
+                assert_eq!(
+                    pid_adj_file.write_at(current_task, 0, &mut VecInputBuffer::new(bad_adj)),
+                    error!(EINVAL)
+                );
+            }
+
+            drop(worker);
+            leader.thread_group().kill(ExitStatus::Exit(0), None);
+            drop(leader);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_oom_score_adj_cap_sys_resource_required_only_when_lowering() {
+        spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
+            let unpriv = current_task.clone_task_for_test(0, Some(SIGCHLD));
+            unpriv.set_creds(Credentials::with_ids(1000, 1000));
+            let pid = unpriv.get_pid();
+
+            let score_file = unpriv
+                .open_file(format!("/proc/{pid}/oom_score_adj").as_str().into(), OpenFlags::RDWR)
+                .expect("unpriv open own oom_score_adj");
+            let adj_file = unpriv
+                .open_file(format!("/proc/{pid}/oom_adj").as_str().into(), OpenFlags::RDWR)
+                .expect("unpriv open own oom_adj");
+
+            // Privileged caller sets oom_score_adj = 200, updating oom_score_adj_min = 200.
+            score_file
+                .write_at(current_task, 0, &mut VecInputBuffer::new(b"200\n"))
+                .expect("privileged set 200");
+            assert_eq!(unpriv.thread_group().read().oom_score_adj, 200);
+            assert_eq!(unpriv.thread_group().read().oom_score_adj_min, 200);
+
+            // Unprivileged caller can raise 200 -> 500 -> 800, re-write 800 -> 800, and lower
+            // back down to the oom_score_adj_min floor (800 -> 500 -> 200) via oom_score_adj.
+            score_file
+                .write_at(&unpriv, 0, &mut VecInputBuffer::new(b"500\n"))
+                .expect("raise 200 -> 500");
+            score_file
+                .write_at(&unpriv, 0, &mut VecInputBuffer::new(b"800\n"))
+                .expect("raise 500 -> 800");
+            score_file
+                .write_at(&unpriv, 0, &mut VecInputBuffer::new(b"800\n"))
+                .expect("rewrite 800 -> 800");
+            assert_eq!(unpriv.thread_group().read().oom_score_adj, 800);
+            assert_eq!(unpriv.thread_group().read().oom_score_adj_min, 200);
+
+            score_file
+                .write_at(&unpriv, 0, &mut VecInputBuffer::new(b"500\n"))
+                .expect("lower self-raised 800 -> 500 above oom_score_adj_min");
+            assert_eq!(unpriv.thread_group().read().oom_score_adj, 500);
+
+            // Legacy /proc/<pid>/oom_adj still compares against current oom_score_adj (500):
+            // writing 8 (scaled 470 < 500) fails with EACCES even though 470 >= oom_score_adj_min.
+            assert_eq!(
+                adj_file.write_at(&unpriv, 0, &mut VecInputBuffer::new(b"8\n")),
+                error!(EACCES)
+            );
+
+            // Lowering to the exact floor (200) via oom_score_adj succeeds, but below the floor
+            // (199 or 0) fails with EACCES.
+            score_file
+                .write_at(&unpriv, 0, &mut VecInputBuffer::new(b"200\n"))
+                .expect("lower to oom_score_adj_min floor 200");
+            assert_eq!(
+                score_file.write_at(&unpriv, 0, &mut VecInputBuffer::new(b"199\n")),
+                error!(EACCES)
+            );
+            assert_eq!(
+                score_file.write_at(&unpriv, 0, &mut VecInputBuffer::new(b"0\n")),
+                error!(EACCES)
+            );
+            assert_eq!(unpriv.thread_group().read().oom_score_adj, 200);
+
+            // Privileged caller (current_task with CAP_SYS_RESOURCE) can lower to -500 and
+            // updates oom_score_adj_min accordingly.
+            score_file
+                .write_at(current_task, 0, &mut VecInputBuffer::new(b"-500\n"))
+                .expect("CAP_SYS_RESOURCE lowers to -500");
+            assert_eq!(unpriv.thread_group().read().oom_score_adj, -500);
+            assert_eq!(unpriv.thread_group().read().oom_score_adj_min, -500);
+
+            // Privileged writes via legacy /proc/<pid>/oom_adj never modify oom_score_adj_min,
+            // whether lowering below or raising above the current floor.
+            adj_file
+                .write_at(current_task, 0, &mut VecInputBuffer::new(b"-17\n"))
+                .expect("CAP_SYS_RESOURCE lowers via oom_adj");
+            assert_eq!(unpriv.thread_group().read().oom_score_adj, -1000);
+            assert_eq!(unpriv.thread_group().read().oom_score_adj_min, -500);
+
+            adj_file
+                .write_at(current_task, 0, &mut VecInputBuffer::new(b"0\n"))
+                .expect("raise via oom_adj");
+            assert_eq!(unpriv.thread_group().read().oom_score_adj, 0);
+            assert_eq!(unpriv.thread_group().read().oom_score_adj_min, -500);
+
+            unpriv.thread_group().kill(ExitStatus::Exit(0), None);
+            drop(unpriv);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_oom_score_adj_and_oom_adj_preserved_for_zombie_until_reaped() {
+        spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
+            let mut parent = create_task(current_task.kernel(), "zombie_parent");
+            let child = parent.clone_task_for_test(0, Some(SIGCHLD));
+            let child_pid = child.get_pid();
+
+            let score_path = format!("/proc/{child_pid}/oom_score_adj");
+            let adj_path = format!("/proc/{child_pid}/oom_adj");
+            let score_file = current_task
+                .open_file(score_path.as_str().into(), OpenFlags::RDWR)
+                .expect("open child oom_score_adj");
+            score_file
+                .write_at(current_task, 0, &mut VecInputBuffer::new(b"-500\n"))
+                .expect("write -500");
+            drop(score_file);
+
+            // Drop child so it exits and remains an unreaped ProcessEntry::Zombie under `parent`.
+            drop(child);
+            assert_eq!(parent.thread_group().read().zombie_children.len(), 1);
+
+            let zombie_score_file = current_task
+                .open_file(score_path.as_str().into(), OpenFlags::RDONLY)
+                .expect("open unreaped zombie oom_score_adj");
+            let zombie_adj_file = current_task
+                .open_file(adj_path.as_str().into(), OpenFlags::RDONLY)
+                .expect("open unreaped zombie oom_adj");
+
+            let mut buf = VecOutputBuffer::new(64);
+            let n = zombie_score_file
+                .read_at(current_task, 0, &mut buf)
+                .expect("read unreaped zombie oom_score_adj");
+            assert_eq!(&buf.data()[..n], b"-500\n");
+
+            let mut adj_buf = VecOutputBuffer::new(64);
+            let adj_n = zombie_adj_file
+                .read_at(current_task, 0, &mut adj_buf)
+                .expect("read unreaped zombie oom_adj");
+            assert_eq!(&adj_buf.data()[..adj_n], b"-8\n");
+
+            // Reaping the zombie via wait4 removes it from PidTable.
+            let null_rusage = RUsagePtr::default();
+            assert_eq!(
+                sys_wait4(&mut parent, child_pid, UserRef::default(), 0, null_rusage),
+                Ok(child_pid)
+            );
+            let mut reaped_buf = VecOutputBuffer::new(64);
+            assert_eq!(zombie_score_file.read_at(current_task, 0, &mut reaped_buf), error!(ESRCH));
+            assert_eq!(zombie_adj_file.read_at(current_task, 0, &mut reaped_buf), error!(ESRCH));
+            assert_matches!(
+                current_task.open_file(score_path.as_str().into(), OpenFlags::RDONLY),
+                Err(e) if e == errno!(ENOENT)
+            );
+
+            parent.thread_group().kill(ExitStatus::Exit(0), None);
+            drop(parent);
         })
         .await;
     }

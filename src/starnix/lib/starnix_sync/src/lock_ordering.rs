@@ -291,6 +291,7 @@ lock_ordering! {
     TerminalMutableStateLock => TaskMutableStateLock,
     ThreadGroupLimits => SeLinuxQueryCacheResetLock,
     ThreadGroupMutableStateLock => DeviceTerminalsLock,
+    ThreadGroupMutableStateLock => SeLinuxQueryCacheResetLock,
     ThreadGroupMutableStateLock => TaskSchedulerStateLock,
     ThreadGroupPendingSignalsLock => IntervalTimerState,
     ThreadGroupPtraceesLock => ThreadGroupMutableStateLock,
