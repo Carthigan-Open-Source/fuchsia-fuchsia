@@ -2229,3 +2229,206 @@ async fn socket_read_clamps_max_bytes() {
     }
     assert!(got_write && got_read);
 }
+
+async fn drain_peer_and_expect_write(
+    fdomain: &mut FDomain,
+    cx: &mut Context<'_>,
+    flag: &FlagWaker,
+    peer: &handle::Socket,
+    tid_write: NonZeroU32,
+    payload: &[u8],
+    wake_failure_msg: &str,
+) {
+    let mut received = Vec::with_capacity(payload.len());
+    let mut chunk = vec![0u8; 65536];
+    let mut wrote_done = false;
+    while !wrote_done || received.len() < payload.len() {
+        loop {
+            match peer.read(&mut chunk) {
+                Ok(n) if n > 0 => received.extend_from_slice(&chunk[..n]),
+                Ok(_) | Err(zx::Status::SHOULD_WAIT) => break,
+                Err(e) => panic!("unexpected peer read error: {e:?}"),
+            }
+        }
+        if !wrote_done {
+            let _ =
+                fasync::TestExecutor::poll_until_stalled(futures::future::pending::<()>()).await;
+            assert!(flag.0.swap(false, Ordering::Relaxed), "{wake_failure_msg}");
+            let Poll::Ready(Some(FDomainEvent::WroteSocket(
+                got_tid,
+                Ok(proto::SocketWriteSocketResponse { wrote }),
+            ))) = Pin::new(&mut *fdomain).poll_next(cx)
+            else {
+                panic!("expected WroteSocket event");
+            };
+            assert_eq!(got_tid, tid_write);
+            assert_eq!(wrote as usize, payload.len());
+            wrote_done = true;
+        }
+    }
+    assert_eq!(received, payload);
+}
+
+#[fuchsia::test(allow_stalls = false)]
+async fn socket_write_completes_while_read_pending() {
+    let mut fdomain = FDomain::new_empty();
+    let (s_a, s_b) = handle::Socket::create_stream();
+    let tx_buf_max = s_a.info().unwrap().tx_buf_max;
+    let hid_a = proto::HandleId { id: 2 };
+    fdomain.handles.insert(hid_a, HandleState::new(AnyHandle::Socket(s_a), hid_a).unwrap());
+
+    let flag = Arc::new(FlagWaker(AtomicBool::new(false)));
+    let waker = Waker::from(Arc::clone(&flag));
+    let mut cx = Context::from_waker(&waker);
+
+    // Park a pending read so io_waiter initially watches only read signals.
+    let tid_read = 1.try_into().unwrap();
+    fdomain.read_socket(tid_read, proto::SocketReadSocketRequest { handle: hid_a, max_bytes: 64 });
+    assert!(Pin::new(&mut fdomain).poll_next(&mut cx).is_pending());
+    let _ = fasync::TestExecutor::poll_until_stalled(futures::future::pending::<()>()).await;
+    flag.0.store(false, Ordering::Relaxed);
+
+    // Queue a write larger than the socket buffer so it hits SHOULD_WAIT and must
+    // upgrade io_waiter to also watch write signals.
+    let tid_write = 2.try_into().unwrap();
+    let payload: Vec<u8> = (0..(tx_buf_max + 4096)).map(|i| (i % 251) as u8).collect();
+    fdomain.write_socket(
+        tid_write,
+        proto::SocketWriteSocketRequest { handle: hid_a, data: payload.clone() },
+    );
+    assert!(Pin::new(&mut fdomain).poll_next(&mut cx).is_pending());
+    let _ = fasync::TestExecutor::poll_until_stalled(futures::future::pending::<()>()).await;
+    flag.0.store(false, Ordering::Relaxed);
+
+    // Drain the peer socket outside FDomain; only io_waiter (ZX_SOCKET_WRITABLE)
+    // can wake our waker.
+    drain_peer_and_expect_write(
+        &mut fdomain,
+        &mut cx,
+        &flag,
+        &s_b,
+        tid_write,
+        &payload,
+        "draining peer socket did not wake FDomain while read was pending",
+    )
+    .await;
+
+    // Ensure the original pending read still wakes and completes once data arrives.
+    assert!(Pin::new(&mut fdomain).poll_next(&mut cx).is_pending());
+    let _ = fasync::TestExecutor::poll_until_stalled(futures::future::pending::<()>()).await;
+    flag.0.store(false, Ordering::Relaxed);
+
+    assert_eq!(s_b.write(b"done").unwrap(), 4);
+    let _ = fasync::TestExecutor::poll_until_stalled(futures::future::pending::<()>()).await;
+    assert!(flag.0.swap(false, Ordering::Relaxed), "peer write did not wake pending read");
+    let Poll::Ready(Some(FDomainEvent::SocketData(
+        got_tid,
+        Ok(proto::SocketData { data, is_datagram }),
+    ))) = Pin::new(&mut fdomain).poll_next(&mut cx)
+    else {
+        panic!("expected SocketData event");
+    };
+    assert_eq!(got_tid, tid_read);
+    assert!(!is_datagram);
+    assert_eq!(data, b"done");
+}
+
+#[fuchsia::test(allow_stalls = false)]
+async fn socket_write_completes_while_streaming_read_active() {
+    let mut fdomain = FDomain::new_empty();
+    let (s_a, s_b) = handle::Socket::create_stream();
+    let tx_buf_max = s_a.info().unwrap().tx_buf_max;
+    let hid_a = proto::HandleId { id: 2 };
+    fdomain.handles.insert(hid_a, HandleState::new(AnyHandle::Socket(s_a), hid_a).unwrap());
+
+    let flag = Arc::new(FlagWaker(AtomicBool::new(false)));
+    let waker = Waker::from(Arc::clone(&flag));
+    let mut cx = Context::from_waker(&waker);
+
+    // Enable streaming reads so io_waiter initially watches only read signals.
+    let tid_stream = 1.try_into().unwrap();
+    fdomain.read_socket_streaming_start(
+        tid_stream,
+        proto::SocketReadSocketStreamingStartRequest { handle: hid_a },
+    );
+    let FDomainEvent::SocketStreamingReadStart(got_tid, Ok(())) = fdomain.next().await.unwrap()
+    else {
+        panic!("expected SocketStreamingReadStart event");
+    };
+    assert_eq!(got_tid, tid_stream);
+    assert!(Pin::new(&mut fdomain).poll_next(&mut cx).is_pending());
+    let _ = fasync::TestExecutor::poll_until_stalled(futures::future::pending::<()>()).await;
+    flag.0.store(false, Ordering::Relaxed);
+
+    // Queue a write larger than the socket buffer so it hits SHOULD_WAIT.
+    let tid_write = 2.try_into().unwrap();
+    let payload: Vec<u8> = (0..(tx_buf_max + 4096)).map(|i| (i % 251) as u8).collect();
+    fdomain.write_socket(
+        tid_write,
+        proto::SocketWriteSocketRequest { handle: hid_a, data: payload.clone() },
+    );
+    assert!(Pin::new(&mut fdomain).poll_next(&mut cx).is_pending());
+    let _ = fasync::TestExecutor::poll_until_stalled(futures::future::pending::<()>()).await;
+    flag.0.store(false, Ordering::Relaxed);
+
+    // Drain the peer socket; io_waiter must wake FDomain for ZX_SOCKET_WRITABLE.
+    drain_peer_and_expect_write(
+        &mut fdomain,
+        &mut cx,
+        &flag,
+        &s_b,
+        tid_write,
+        &payload,
+        "draining peer socket did not wake FDomain while streaming read was active",
+    )
+    .await;
+}
+
+#[fuchsia::test(allow_stalls = false)]
+async fn socket_read_completes_while_write_pending() {
+    let mut fdomain = FDomain::new_empty();
+    let (s_a, s_b) = handle::Socket::create_stream();
+    let tx_buf_max = s_a.info().unwrap().tx_buf_max;
+    let hid_a = proto::HandleId { id: 2 };
+    fdomain.handles.insert(hid_a, HandleState::new(AnyHandle::Socket(s_a), hid_a).unwrap());
+
+    let flag = Arc::new(FlagWaker(AtomicBool::new(false)));
+    let waker = Waker::from(Arc::clone(&flag));
+    let mut cx = Context::from_waker(&waker);
+
+    // Fill the socket buffer so io_waiter initially watches only write signals.
+    let tid_write = 1.try_into().unwrap();
+    let payload = vec![0x3cu8; tx_buf_max + 4096];
+    fdomain
+        .write_socket(tid_write, proto::SocketWriteSocketRequest { handle: hid_a, data: payload });
+    assert!(Pin::new(&mut fdomain).poll_next(&mut cx).is_pending());
+    let _ = fasync::TestExecutor::poll_until_stalled(futures::future::pending::<()>()).await;
+    flag.0.store(false, Ordering::Relaxed);
+
+    // Queue a read while the write is blocked so io_waiter must upgrade to also watch
+    // read signals.
+    let tid_read = 2.try_into().unwrap();
+    fdomain.read_socket(tid_read, proto::SocketReadSocketRequest { handle: hid_a, max_bytes: 64 });
+    assert!(Pin::new(&mut fdomain).poll_next(&mut cx).is_pending());
+    let _ = fasync::TestExecutor::poll_until_stalled(futures::future::pending::<()>()).await;
+    flag.0.store(false, Ordering::Relaxed);
+
+    // Write from the peer outside FDomain without draining s_b; only ZX_SOCKET_READABLE
+    // on io_waiter can wake FDomain.
+    assert_eq!(s_b.write(b"ping").unwrap(), 4);
+    let _ = fasync::TestExecutor::poll_until_stalled(futures::future::pending::<()>()).await;
+    assert!(
+        flag.0.swap(false, Ordering::Relaxed),
+        "peer write did not wake FDomain while write was pending"
+    );
+    let Poll::Ready(Some(FDomainEvent::SocketData(
+        got_tid,
+        Ok(proto::SocketData { data, is_datagram }),
+    ))) = Pin::new(&mut fdomain).poll_next(&mut cx)
+    else {
+        panic!("expected SocketData event");
+    };
+    assert_eq!(got_tid, tid_read);
+    assert!(!is_datagram);
+    assert_eq!(data, b"ping");
+}
