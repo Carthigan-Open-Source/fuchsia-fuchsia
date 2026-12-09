@@ -244,6 +244,8 @@ static_library("acpica") {
     "$source_root/source/components/utilities/utxfinit.c",
     "$source_root/source/components/utilities/utxfmutex.c",
   ]
+
+  # Synced with BUILD.bazel:acpica, where acpica-fuchsia is Fuchsia-only.
   deps = [ "//zircon/system/ulib/acpica:acpica-fuchsia" ]
   defines = [ "_ALL_SOURCE" ]
   if (acpica_debug_output) {
