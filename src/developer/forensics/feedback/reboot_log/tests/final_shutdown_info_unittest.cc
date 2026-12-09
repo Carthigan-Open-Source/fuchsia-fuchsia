@@ -228,6 +228,8 @@ struct GracefulNoReportTestParams {
   std::vector<GracefulShutdownReason> reasons;
   cobalt::LastRebootReason expected_cobalt_reason;
   fuchsia_feedback::RebootReason expected_fidl_reboot_reason;
+  bool expected_planned;
+  std::string expected_snapshot_annotation_reason;
 };
 
 class FinalShutdownInfoGracefulNoReportTest
@@ -243,54 +245,72 @@ std::vector<GracefulNoReportTestParams> GracefulNoReportTestCases() {
           },
           .expected_cobalt_reason = cobalt::LastRebootReason::kSystemUpdate,
           .expected_fidl_reboot_reason = fuchsia_feedback::RebootReason::kSystemUpdate,
+          .expected_planned = true,
+          .expected_snapshot_annotation_reason = "system update",
       },
       {
           .test_name = "UserRequest",
           .reasons = {GracefulShutdownReason::kUserRequest},
           .expected_cobalt_reason = cobalt::LastRebootReason::kUserRequest,
           .expected_fidl_reboot_reason = fuchsia_feedback::RebootReason::kUserRequest,
+          .expected_planned = false,
+          .expected_snapshot_annotation_reason = "user request",
       },
       {
           .test_name = "SystemUpdate",
           .reasons = {GracefulShutdownReason::kSystemUpdate},
           .expected_cobalt_reason = cobalt::LastRebootReason::kSystemUpdate,
           .expected_fidl_reboot_reason = fuchsia_feedback::RebootReason::kSystemUpdate,
+          .expected_planned = true,
+          .expected_snapshot_annotation_reason = "system update",
       },
       {
           .test_name = "ZbiSwap",
           .reasons = {GracefulShutdownReason::kZbiSwap},
           .expected_cobalt_reason = cobalt::LastRebootReason::kZbiSwap,
           .expected_fidl_reboot_reason = fuchsia_feedback::RebootReason::kZbiSwap,
+          .expected_planned = false,
+          .expected_snapshot_annotation_reason = "ZBI swap",
       },
       {
           .test_name = "GracefulFdr",
           .reasons = {GracefulShutdownReason::kFdr},
           .expected_cobalt_reason = cobalt::LastRebootReason::kFactoryDataReset,
           .expected_fidl_reboot_reason = fuchsia_feedback::RebootReason::kFactoryDataReset,
+          .expected_planned = false,
+          .expected_snapshot_annotation_reason = "factory data reset",
       },
       {
           .test_name = "NetstackMigration",
           .reasons = {GracefulShutdownReason::kNetstackMigration},
           .expected_cobalt_reason = cobalt::LastRebootReason::kNetstackMigration,
           .expected_fidl_reboot_reason = fuchsia_feedback::RebootReason::kNetstackMigration,
+          .expected_planned = true,
+          .expected_snapshot_annotation_reason = "netstack migration",
       },
       {
           .test_name = "AndroidNoReason",
           .reasons = {GracefulShutdownReason::kAndroidNoReason},
           .expected_cobalt_reason = cobalt::LastRebootReason::kAndroidNoReason,
           .expected_fidl_reboot_reason = fuchsia_feedback::RebootReason::kAndroidNoReason,
+          .expected_planned = false,
+          .expected_snapshot_annotation_reason = "android no reason",
       },
       {
           .test_name = "DeveloperRequest",
           .reasons = {GracefulShutdownReason::kDeveloperRequest},
           .expected_cobalt_reason = cobalt::LastRebootReason::kDeveloperRequest,
           .expected_fidl_reboot_reason = fuchsia_feedback::RebootReason::kDeveloperRequest,
+          .expected_planned = false,
+          .expected_snapshot_annotation_reason = "developer request",
       },
       {
           .test_name = "BatteryDrained",
           .reasons = {GracefulShutdownReason::kBatteryDrained},
           .expected_cobalt_reason = cobalt::LastRebootReason::kBatteryDrained,
           .expected_fidl_reboot_reason = fuchsia_feedback::RebootReason::kBatteryDrained,
+          .expected_planned = false,
+          .expected_snapshot_annotation_reason = "battery drained",
       },
   };
 }
@@ -310,8 +330,12 @@ TEST_P(FinalShutdownInfoGracefulNoReportTest, CheckProperties) {
       /*uptime=*/std::nullopt, /*runtime=*/std::nullopt, /*critical_process=*/std::nullopt);
 
   EXPECT_FALSE(final_shutdown_info.IsCrash());
+  EXPECT_EQ(final_shutdown_info.OptionallyGraceful(), true);
+  EXPECT_EQ(final_shutdown_info.OptionallyPlanned(), params.expected_planned);
   EXPECT_EQ(final_shutdown_info.ToCobaltLastRebootReason(), params.expected_cobalt_reason);
   EXPECT_EQ(final_shutdown_info.ToFidlRebootReason(), params.expected_fidl_reboot_reason);
+  EXPECT_EQ(final_shutdown_info.ToSnapshotAnnotationReason(SpontaneousRebootReason::kSpontaneous),
+            params.expected_snapshot_annotation_reason);
 }
 
 struct GracefulTestParams {
@@ -321,6 +345,8 @@ struct GracefulTestParams {
   std::optional<fuchsia_feedback::RebootReason> expected_fidl_reboot_reason;
   std::string expected_crash_signature;
   std::string expected_crash_program_name;
+  bool expected_graceful;
+  std::string expected_snapshot_annotation_reason;
 };
 
 class FinalShutdownInfoGracefulTest : public testing::TestWithParam<GracefulTestParams> {};
@@ -334,6 +360,8 @@ std::vector<GracefulTestParams> GracefulTestCases() {
           .expected_fidl_reboot_reason = std::nullopt,
           .expected_crash_signature = "fuchsia-shutdown-undetermined-userspace-reason",
           .expected_crash_program_name = "system",
+          .expected_graceful = true,
+          .expected_snapshot_annotation_reason = "graceful",
       },
       {
           .test_name = "NotSupported",
@@ -342,6 +370,8 @@ std::vector<GracefulTestParams> GracefulTestCases() {
           .expected_fidl_reboot_reason = std::nullopt,
           .expected_crash_signature = "fuchsia-shutdown-undetermined-userspace-reason",
           .expected_crash_program_name = "system",
+          .expected_graceful = true,
+          .expected_snapshot_annotation_reason = "graceful",
       },
       {
           .test_name = "NotParseable",
@@ -350,6 +380,8 @@ std::vector<GracefulTestParams> GracefulTestCases() {
           .expected_fidl_reboot_reason = std::nullopt,
           .expected_crash_signature = "fuchsia-shutdown-undetermined-userspace-reason",
           .expected_crash_program_name = "system",
+          .expected_graceful = true,
+          .expected_snapshot_annotation_reason = "graceful",
       },
       {
           .test_name = "UnexpectedMultipleGraceful",
@@ -361,6 +393,8 @@ std::vector<GracefulTestParams> GracefulTestCases() {
           .expected_fidl_reboot_reason = std::nullopt,
           .expected_crash_signature = "fuchsia-shutdown-unexpected-userspace-reason",
           .expected_crash_program_name = "system",
+          .expected_graceful = true,
+          .expected_snapshot_annotation_reason = "graceful",
       },
       {
           .test_name = "HighTemperature",
@@ -369,6 +403,8 @@ std::vector<GracefulTestParams> GracefulTestCases() {
           .expected_fidl_reboot_reason = fuchsia_feedback::RebootReason::kHighTemperature,
           .expected_crash_signature = "fuchsia-shutdown-high-temperature",
           .expected_crash_program_name = "system",
+          .expected_graceful = true,
+          .expected_snapshot_annotation_reason = "device too hot",
       },
       {
           .test_name = "SessionFailure",
@@ -377,6 +413,8 @@ std::vector<GracefulTestParams> GracefulTestCases() {
           .expected_fidl_reboot_reason = fuchsia_feedback::RebootReason::kSessionFailure,
           .expected_crash_signature = "fuchsia-session-failure",
           .expected_crash_program_name = "system",
+          .expected_graceful = true,
+          .expected_snapshot_annotation_reason = "fatal session failure",
       },
       {
           .test_name = "SysmgrFailure",
@@ -385,6 +423,8 @@ std::vector<GracefulTestParams> GracefulTestCases() {
           .expected_fidl_reboot_reason = fuchsia_feedback::RebootReason::kSysmgrFailure,
           .expected_crash_signature = "fuchsia-sysmgr-failure",
           .expected_crash_program_name = "system",
+          .expected_graceful = true,
+          .expected_snapshot_annotation_reason = "fatal sysmgr failure",
       },
       {
           .test_name = "CriticalComponentFailure",
@@ -393,6 +433,8 @@ std::vector<GracefulTestParams> GracefulTestCases() {
           .expected_fidl_reboot_reason = fuchsia_feedback::RebootReason::kCriticalComponentFailure,
           .expected_crash_signature = "fuchsia-critical-component-failure",
           .expected_crash_program_name = "system",
+          .expected_graceful = true,
+          .expected_snapshot_annotation_reason = "fatal critical component failure",
       },
       {
           .test_name = "CriticalDriverFailure",
@@ -401,6 +443,8 @@ std::vector<GracefulTestParams> GracefulTestCases() {
           .expected_fidl_reboot_reason = fuchsia_feedback::RebootReason::kCriticalDriverFailure,
           .expected_crash_signature = "fuchsia-critical-driver-failure",
           .expected_crash_program_name = "system",
+          .expected_graceful = true,
+          .expected_snapshot_annotation_reason = "fatal critical driver failure",
       },
       {
           .test_name = "RetrySystemUpdate",
@@ -409,6 +453,8 @@ std::vector<GracefulTestParams> GracefulTestCases() {
           .expected_fidl_reboot_reason = fuchsia_feedback::RebootReason::kRetrySystemUpdate,
           .expected_crash_signature = "fuchsia-retry-system-update",
           .expected_crash_program_name = "system",
+          .expected_graceful = true,
+          .expected_snapshot_annotation_reason = "retry system update",
       },
       {
           .test_name = "OOM",
@@ -417,6 +463,8 @@ std::vector<GracefulTestParams> GracefulTestCases() {
           .expected_fidl_reboot_reason = fuchsia_feedback::RebootReason::kSystemOutOfMemory,
           .expected_crash_signature = "fuchsia-oom",
           .expected_crash_program_name = "system",
+          .expected_graceful = false,
+          .expected_snapshot_annotation_reason = "system out of memory",
       },
       {
           .test_name = "AndroidUnexpectedReason",
@@ -425,6 +473,8 @@ std::vector<GracefulTestParams> GracefulTestCases() {
           .expected_fidl_reboot_reason = fuchsia_feedback::RebootReason::kAndroidUnexpectedReason,
           .expected_crash_signature = "fuchsia-shutdown-android-unexpected-reason",
           .expected_crash_program_name = "android",
+          .expected_graceful = true,
+          .expected_snapshot_annotation_reason = "android unexpected reason",
       },
       {
           .test_name = "AndroidRescueParty",
@@ -433,6 +483,8 @@ std::vector<GracefulTestParams> GracefulTestCases() {
           .expected_fidl_reboot_reason = fuchsia_feedback::RebootReason::kAndroidRescueParty,
           .expected_crash_signature = "fuchsia-shutdown-android-rescue-party",
           .expected_crash_program_name = "android",
+          .expected_graceful = true,
+          .expected_snapshot_annotation_reason = "android rescue party",
       },
       {
           .test_name = "AndroidCriticalProcessFailure",
@@ -442,6 +494,8 @@ std::vector<GracefulTestParams> GracefulTestCases() {
               fuchsia_feedback::RebootReason::kAndroidCriticalProcessFailure,
           .expected_crash_signature = "fuchsia-shutdown-android-critical-process-failure",
           .expected_crash_program_name = "android",
+          .expected_graceful = true,
+          .expected_snapshot_annotation_reason = "android critical process failure",
       },
       {
           .test_name = "UserRequestDeviceStuck",
@@ -450,6 +504,8 @@ std::vector<GracefulTestParams> GracefulTestCases() {
           .expected_fidl_reboot_reason = fuchsia_feedback::RebootReason::kUserRequestDeviceStuck,
           .expected_crash_signature = "fuchsia-shutdown-user-request-device-stuck",
           .expected_crash_program_name = "system",
+          .expected_graceful = true,
+          .expected_snapshot_annotation_reason = "user request device stuck",
       },
       {
           .test_name = "SuspensionFailure",
@@ -458,6 +514,8 @@ std::vector<GracefulTestParams> GracefulTestCases() {
           .expected_fidl_reboot_reason = fuchsia_feedback::RebootReason::kSuspensionFailure,
           .expected_crash_signature = "fuchsia-shutdown-suspension-failure",
           .expected_crash_program_name = "system",
+          .expected_graceful = true,
+          .expected_snapshot_annotation_reason = "suspension failure",
       },
       {
           .test_name = "PowerLevelTransitionStuck",
@@ -466,6 +524,8 @@ std::vector<GracefulTestParams> GracefulTestCases() {
           .expected_fidl_reboot_reason = fuchsia_feedback::RebootReason::kPowerLevelTransitionStuck,
           .expected_crash_signature = "fuchsia-shutdown-power-level-transition-stuck",
           .expected_crash_program_name = "system",
+          .expected_graceful = true,
+          .expected_snapshot_annotation_reason = "power level transition stuck",
       },
   };
 }
@@ -485,13 +545,15 @@ TEST_P(FinalShutdownInfoGracefulTest, CheckProperties) {
       /*uptime=*/std::nullopt, /*runtime=*/std::nullopt, /*critical_process=*/std::nullopt);
 
   EXPECT_TRUE(final_shutdown_info.IsCrash());
+  EXPECT_EQ(final_shutdown_info.OptionallyGraceful(), params.expected_graceful);
+  EXPECT_EQ(final_shutdown_info.OptionallyPlanned(), false);
   EXPECT_EQ(final_shutdown_info.ToCobaltLastRebootReason(), params.expected_cobalt_reason);
   EXPECT_EQ(final_shutdown_info.ToFidlRebootReason(), params.expected_fidl_reboot_reason);
-
   EXPECT_EQ(final_shutdown_info.ToCrashSignature(SpontaneousRebootReason::kSpontaneous),
             params.expected_crash_signature);
-
   EXPECT_EQ(final_shutdown_info.ToCrashProgramName(), params.expected_crash_program_name);
+  EXPECT_EQ(final_shutdown_info.ToSnapshotAnnotationReason(SpontaneousRebootReason::kSpontaneous),
+            params.expected_snapshot_annotation_reason);
 }
 
 TEST(FinalShutdownInfoGracefulTest, InferredFdr) {
