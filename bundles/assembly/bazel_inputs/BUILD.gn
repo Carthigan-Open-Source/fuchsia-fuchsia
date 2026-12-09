@@ -1085,7 +1085,7 @@ group("wlan_policy") {
 }
 
 group("wlan_development") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/connectivity/wlan/tools/wlantool:wlan-dev" ]
+  deps = []
 }
 
 group("wlan_core") {

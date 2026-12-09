@@ -10,6 +10,7 @@ rustc_binary(
     name = "bin",
     srcs = ["src/main.rs"],
     binary_name = "wlan-dev",
+    crate_name = "wlan_dev",
     edition = "2024",
     target_compatible_with = ["@platforms//os:fuchsia"],
     visibility = ["//src/connectivity/wlan/tools/wlantool:__pkg__"],
