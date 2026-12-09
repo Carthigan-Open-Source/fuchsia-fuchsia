@@ -100,6 +100,7 @@ source_set("msd_vsi_entry") {
   deps =
       entry_deps + [
         ":msd_vsi_bind",
+        "src",
         "//src/graphics/magma/lib/magma_service/sys_driver:magma_driver_base",
       ]
 }
