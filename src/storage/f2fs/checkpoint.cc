@@ -191,14 +191,14 @@ zx_status_t F2fs::ValidateCheckpoint(block_t cp_addr, uint64_t *version, LockedP
     // The checkpoint header and its copy are located in the first and last blocks on a checkpoint
     // pack respectively.
     if (i == kFirstCheckpointHeaderBlock) {
-      uint32_t total_cp_blocks = LeToCpu(cp_block->cp_pack_total_block_count);
-      if (total_cp_blocks <= 2 || total_cp_blocks > superblock_info_->GetBlocksPerSeg()) {
-        return ZX_ERR_BAD_STATE;
+      zx::result total_cp_blocks = superblock_info_->GetCpPackTotalBlockCount(*cp_block);
+      if (total_cp_blocks.is_error()) {
+        return total_cp_blocks.error_value();
       }
       checkpoint_version = LeToCpu(cp_block->checkpoint_ver);
       header = std::move(cp_page);
       // Set |cp_addr| to read a copy of the header page in this checkpoint pack
-      cp_addr += total_cp_blocks - 1;
+      cp_addr += *total_cp_blocks - 1;
     } else if (checkpoint_version != LeToCpu(cp_block->checkpoint_ver)) {
       return ZX_ERR_BAD_STATE;
     }

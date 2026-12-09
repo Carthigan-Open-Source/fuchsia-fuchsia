@@ -5,6 +5,7 @@
 #include "src/storage/f2fs/fsck.h"
 
 #include <cstddef>
+#include <iomanip>
 #include <optional>
 #include <span>
 
@@ -574,11 +575,10 @@ zx_status_t FsckWorker::CheckDentries(uint32_t &child_count, uint32_t &child_fil
     // Should we check '.' and '..' entries?
     ZX_ASSERT(LeToCpu(dentries[i].hash_code) == hash_code);
     if (fsck_options_.verbose) {
-      char str[100];
-      std::sprintf(str, "\t[%3u] - no[0x%x] name[%s] len[0x%x] ino[0x%x] type[0x%x]",
-                   fsck_.dentry_depth, i, name.data(), LeToCpu(dentries[i].name_len),
-                   LeToCpu(dentries[i].ino), dentries[i].file_type);
-      FX_LOGS(INFO) << str;
+      FX_LOGS(INFO) << "\t[" << std::setw(3) << fsck_.dentry_depth << "] - no[0x" << std::hex << i
+                    << "] name[" << name << "] len[0x" << LeToCpu(dentries[i].name_len)
+                    << "] ino[0x" << LeToCpu(dentries[i].ino) << "] type[0x"
+                    << static_cast<uint32_t>(dentries[i].file_type) << "]";
     }
 
     auto ret = CheckNodeBlock(nullptr, LeToCpu(dentries[i].ino), ftype, NodeType::kTypeInode);
@@ -1169,10 +1169,9 @@ void FsckWorker::PrintInodeInfo(const Inode &inode) {
   DisplayMember(sizeof(uint32_t), inode.i_pino, "i_pino");
 
   if (namelen) {
-    char name[kMaxNameLen];
     DisplayMember(sizeof(uint32_t), inode.i_namelen, "i_namelen");
-    std::memcpy(name, inode.i_name, kMaxNameLen);
-    name[std::min(namelen, kMaxNameLen)] = '\0';
+    std::string_view name(reinterpret_cast<const char *>(inode.i_name),
+                          std::min(namelen, kMaxNameLen));
     DisplayMember(sizeof(char), name, "i_name");
   }
 
@@ -1321,10 +1320,7 @@ zx_status_t FsckWorker::GetValidSuperblock() {
 
 zx::result<std::pair<std::unique_ptr<BlockBuffer<Checkpoint>>, uint64_t>>
 FsckWorker::ValidateCheckpoint(block_t cp_addr) {
-  block_t blk_size = superblock_info_->GetBlocksize();
   uint64_t cur_version = 0, pre_version = 0;
-  uint32_t crc = 0;
-  uint32_t crc_offset;
 
   auto cp_block_ptr = std::make_unique<BlockBuffer<Checkpoint>>();
   auto &cp_block = *cp_block_ptr;
@@ -1333,31 +1329,25 @@ FsckWorker::ValidateCheckpoint(block_t cp_addr) {
     return zx::error(ZX_ERR_INTERNAL);
   }
 
-  crc_offset = LeToCpu(cp_block->checksum_offset);
-  if (crc_offset >= blk_size) {
-    return zx::error(ZX_ERR_INTERNAL);
-  }
-
-  crc = *reinterpret_cast<uint32_t *>(cp_block.get<uint8_t>() + crc_offset);
-  if (!F2fsCrcValid(crc, cp_block.get(), crc_offset)) {
+  if (zx::result crc = superblock_info_->GetCrcFromCheckpointBlock(&cp_block);
+      crc.is_error() || !F2fsCrcValid(*crc, cp_block.get(), LeToCpu(cp_block->checksum_offset))) {
     return zx::error(ZX_ERR_INTERNAL);
   }
 
   pre_version = LeToCpu(cp_block->checkpoint_ver);
 
   // Read the 2nd cp block in this CP pack
-  cp_addr += LeToCpu(cp_block->cp_pack_total_block_count) - 1;
+  zx::result total_cp_blocks = superblock_info_->GetCpPackTotalBlockCount(*cp_block);
+  if (total_cp_blocks.is_error()) {
+    return zx::error(ZX_ERR_INTERNAL);
+  }
+  cp_addr += *total_cp_blocks - 1;
   if (ReadBlock(&cp_block, cp_addr) != ZX_OK) {
     return zx::error(ZX_ERR_INTERNAL);
   }
 
-  crc_offset = LeToCpu(cp_block->checksum_offset);
-  if (crc_offset >= blk_size) {
-    return zx::error(ZX_ERR_INTERNAL);
-  }
-
-  crc = *reinterpret_cast<uint32_t *>(cp_block.get<uint8_t>() + crc_offset);
-  if (!F2fsCrcValid(crc, cp_block.get(), crc_offset)) {
+  if (zx::result crc = superblock_info_->GetCrcFromCheckpointBlock(&cp_block);
+      crc.is_error() || !F2fsCrcValid(*crc, cp_block.get(), LeToCpu(cp_block->checksum_offset))) {
     return zx::error(ZX_ERR_INTERNAL);
   }
 

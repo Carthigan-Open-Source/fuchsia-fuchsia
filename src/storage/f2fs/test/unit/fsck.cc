@@ -941,5 +941,137 @@ TEST(FsckTest, AllocateFreeSegmapInfoAfterSPO) {
   ASSERT_EQ(fsck.Run(), ZX_OK);
 }
 
+// It sets the CRC of |block| according to its |checksum_offset|.
+void SetCheckpointCrc(BlockBuffer<Checkpoint> &block) {
+  const uint32_t offset = LeToCpu(block->checksum_offset);
+  const uint32_t crc = CpuToLe(F2fsCrc32(block.get(), offset));
+  std::memcpy(block.get<uint8_t>() + offset, &crc, sizeof(crc));
+}
+
+TEST(FsckTest, InvalidCheckpointChecksumOffset) {
+  std::unique_ptr<BcacheMapper> bc;
+  FileTester::MkfsOnFakeDev(&bc);
+  auto sb_or = LoadSuperblock(*bc);
+  ASSERT_TRUE(sb_or.is_ok());
+
+  FsckWorker fsck(std::move(bc), FsckOptions{.repair = false});
+  ASSERT_EQ(fsck.GetValidSuperblock(), ZX_OK);
+
+  // The first and last blocks of a checkpoint pack have the checkpoint.
+  const block_t header_addr = LeToCpu((*sb_or)->cp_blkaddr);
+  BlockBuffer<Checkpoint> checkpoint;
+  ASSERT_EQ(fsck.ReadBlock(&checkpoint, header_addr), ZX_OK);
+  const block_t footer_addr = header_addr + LeToCpu(checkpoint->cp_pack_total_block_count) - 1;
+
+  const struct {
+    uint32_t checksum_offset;
+    bool is_valid;
+  } cases[] = {
+      {kChecksumOffset, true},
+      // It is not aligned.
+      {kChecksumOffset - 2, false},
+      // It is in the header.
+      {Checkpoint::GetHeaderByteSize() - static_cast<uint32_t>(sizeof(uint32_t)), false},
+  };
+  for (const auto &c : cases) {
+    BlockBuffer<Checkpoint> block(checkpoint);
+    block->checksum_offset = CpuToLe(c.checksum_offset);
+    SetCheckpointCrc(block);
+    ASSERT_EQ(fsck.WriteBlock(&block, header_addr), ZX_OK);
+    ASSERT_EQ(fsck.WriteBlock(&block, footer_addr), ZX_OK);
+    EXPECT_EQ(fsck.ValidateCheckpoint(header_addr).is_ok(), c.is_valid) << c.checksum_offset;
+  }
+}
+
+TEST(FsckTest, InvalidCpPackTotalBlockCount) {
+  std::unique_ptr<BcacheMapper> bc;
+  FileTester::MkfsOnFakeDev(&bc);
+  auto sb_or = LoadSuperblock(*bc);
+  ASSERT_TRUE(sb_or.is_ok());
+
+  FsckWorker fsck(std::move(bc), FsckOptions{.repair = false});
+  ASSERT_EQ(fsck.GetValidSuperblock(), ZX_OK);
+
+  const block_t header_addr = LeToCpu((*sb_or)->cp_blkaddr);
+  BlockBuffer<Checkpoint> checkpoint;
+  ASSERT_EQ(fsck.ReadBlock(&checkpoint, header_addr), ZX_OK);
+  ASSERT_TRUE(fsck.ValidateCheckpoint(header_addr).is_ok());
+
+  // A checkpoint pack has more than two blocks.
+  for (uint32_t count : {1U, 2U}) {
+    BlockBuffer<Checkpoint> block(checkpoint);
+    block->cp_pack_total_block_count = CpuToLe(count);
+    SetCheckpointCrc(block);
+    // It writes |block| to the first and last blocks of the pack.
+    ASSERT_EQ(fsck.WriteBlock(&block, header_addr), ZX_OK);
+    ASSERT_EQ(fsck.WriteBlock(&block, header_addr + count - 1), ZX_OK);
+    EXPECT_FALSE(fsck.ValidateCheckpoint(header_addr).is_ok()) << count;
+    // The other checkpoint pack is valid.
+    EXPECT_EQ(fsck.GetValidCheckpoint(), ZX_OK) << count;
+  }
+
+  // A checkpoint pack stays in a segment. With the count below, the last block of the pack is
+  // the first block of the next segment, which gets a copy of the checkpoint.
+  const uint32_t blocks_per_seg = 1U << LeToCpu((*sb_or)->log_blocks_per_seg);
+  checkpoint->cp_pack_total_block_count = CpuToLe(blocks_per_seg + 1);
+  SetCheckpointCrc(checkpoint);
+  ASSERT_EQ(fsck.WriteBlock(&checkpoint, header_addr), ZX_OK);
+  ASSERT_EQ(fsck.WriteBlock(&checkpoint, header_addr + blocks_per_seg), ZX_OK);
+  EXPECT_FALSE(fsck.ValidateCheckpoint(header_addr).is_ok());
+}
+
+// It creates a file whose name is |kMaxNameLen| long in the root directory of a new filesystem.
+void CreateFileWithMaxNameLen(std::unique_ptr<BcacheMapper> *bc, nid_t *ino) {
+  FileTester::MkfsOnFakeDev(bc);
+  std::unique_ptr<F2fs> fs;
+  async::Loop loop(&kAsyncLoopConfigAttachToCurrentThread);
+  FileTester::MountWithOptions(loop.dispatcher(), MountOptions{}, bc, &fs);
+
+  fbl::RefPtr<VnodeF2fs> root;
+  FileTester::CreateRoot(fs.get(), &root);
+  fbl::RefPtr<Dir> root_dir = fbl::RefPtr<Dir>::Downcast(std::move(root));
+
+  zx::result child = root_dir->Create(std::string(kMaxNameLen, 'a'), fs::CreationType::kFile);
+  ASSERT_TRUE(child.is_ok()) << child.status_string();
+  fbl::RefPtr<VnodeF2fs> child_vnode = fbl::RefPtr<VnodeF2fs>::Downcast(*std::move(child));
+  *ino = child_vnode->GetKey();
+
+  ASSERT_EQ(child_vnode->Close(), ZX_OK);
+  child_vnode = nullptr;
+  ASSERT_EQ(root_dir->Close(), ZX_OK);
+  root_dir = nullptr;
+
+  FileTester::Unmount(std::move(fs), bc);
+}
+
+TEST(FsckTest, VerboseWithMaxNameLen) {
+  std::unique_ptr<BcacheMapper> bc;
+  nid_t ino = 0;
+  ASSERT_NO_FATAL_FAILURE(CreateFileWithMaxNameLen(&bc, &ino));
+
+  // It prints the name of every directory entry.
+  FsckWorker fsck(std::move(bc), FsckOptions{.verbose = true});
+  ASSERT_EQ(fsck.Run(), ZX_OK);
+}
+
+TEST(FsckTest, PrintInodeWithMaxNameLen) {
+  std::unique_ptr<BcacheMapper> bc;
+  nid_t ino = 0;
+  ASSERT_NO_FATAL_FAILURE(CreateFileWithMaxNameLen(&bc, &ino));
+
+  FsckWorker fsck(std::move(bc), FsckOptions{.repair = false});
+  ASSERT_EQ(fsck.DoMount(), ZX_OK);
+
+  BlockBuffer<Node> node_block;
+  zx::result node_info = fsck.ReadNodeBlock(ino, node_block);
+  ASSERT_TRUE(node_info.is_ok());
+  ASSERT_EQ(LeToCpu(node_block->i.i_namelen), kMaxNameLen);
+
+  // It prints the inode including its name when the block count is invalid.
+  node_block->i.i_blocks = 0xdeadbeef;
+  ASSERT_EQ(fsck.WriteBlock(&node_block, node_info->blk_addr), ZX_OK);
+  EXPECT_EQ(fsck.Run(), ZX_ERR_INTERNAL);
+}
+
 }  // namespace
 }  // namespace f2fs
