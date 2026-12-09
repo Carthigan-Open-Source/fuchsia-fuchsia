@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use anyhow::{format_err, Context as _, Error};
+use anyhow::{Context as _, Error, format_err};
 use argh::FromArgs;
 use byteorder::{BigEndian, WriteBytesExt};
 use fidl_fuchsia_bluetooth_snoop::{
@@ -169,6 +169,22 @@ fn print_opts(opts: &Opt) {
     info!("{action} snoop log for \"{device}\". {truncate}Outputting {count}packets to {output}.",);
 }
 
+fn write_header(out: &mut impl io::Write, format: &Format) -> io::Result<()> {
+    match format {
+        Format::Pcap => out.write_all(pcap_header().as_slice())?,
+        Format::Pretty => {}
+    }
+    out.flush()
+}
+
+fn write_packet(out: &mut impl io::Write, format: &Format, packet: SnoopPacket) -> io::Result<()> {
+    match format {
+        Format::Pcap => out.write_all(to_pcap_fmt(packet).as_slice())?,
+        Format::Pretty => out.write_all(to_pretty_fmt(packet).as_bytes())?,
+    }
+    out.flush()
+}
+
 fn main_res() -> Result<(), Error> {
     // Parse and transform command line arguments.
     let opts: Opt = argh::from_env();
@@ -191,11 +207,7 @@ fn main_res() -> Result<(), Error> {
     let main_future = async {
         let snoop_svc = connect_to_protocol::<SnoopMarker>()
             .context("failed to connect to bluetooth snoop interface")?;
-        let _ = match format {
-            Format::Pcap => out.write(pcap_header().as_slice())?,
-            Format::Pretty => 0,
-        };
-        out.flush()?;
+        write_header(&mut out, &format)?;
 
         // Send request to start receiving snoop packets
         let (client, mut request_stream) =
@@ -231,11 +243,7 @@ fn main_res() -> Result<(), Error> {
                 if let Some(size) = truncate {
                     packet.data.as_mut().unwrap().truncate(size);
                 }
-                let _ = match format {
-                    Format::Pcap => out.write(to_pcap_fmt(packet).as_slice())?,
-                    Format::Pretty => out.write(to_pretty_fmt(packet).as_bytes())?,
-                };
-                out.flush()?;
+                write_packet(&mut out, &format, packet)?;
                 if let Some(count) = count {
                     pkt_count += 1;
                     if pkt_count == count {
@@ -255,5 +263,134 @@ fn main() {
     let _ = WriteLogger::init(LevelFilter::Info, Config::default(), io::stderr()).unwrap();
     if let Err(e) = main_res() {
         error!("Error: {e}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use byteorder::ReadBytesExt;
+
+    struct ShortWriter {
+        max_chunk: usize,
+        interrupt_once: bool,
+        buf: Vec<u8>,
+    }
+
+    impl ShortWriter {
+        fn new(max_chunk: usize, interrupt_once: bool) -> Self {
+            Self { max_chunk, interrupt_once, buf: Vec::new() }
+        }
+    }
+
+    impl io::Write for ShortWriter {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            if self.interrupt_once {
+                self.interrupt_once = false;
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "interrupted"));
+            }
+            let n = data.len().min(self.max_chunk);
+            self.buf.extend_from_slice(&data[..n]);
+            Ok(n)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn make_packet(
+        timestamp_nanos: i64,
+        is_received: bool,
+        format: PacketFormat,
+        data: Vec<u8>,
+    ) -> SnoopPacket {
+        SnoopPacket {
+            is_received: Some(is_received),
+            format: Some(format),
+            timestamp: Some(timestamp_nanos),
+            length: Some(data.len() as u32),
+            data: Some(data),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn write_pcap_line_writer_preserves_bytes_after_newline() {
+        // Stdout wraps LineWriter::with_capacity(1024, ...); a single `write()` call drops
+        // trailing bytes after the last 0x0a when that tail is >= 1024 bytes.
+        let mut payload1 = vec![0x01, b'\n'];
+        payload1.extend((0..1024).map(|i| {
+            let b = (i % 251) as u8;
+            if b == b'\n' { 0x0b } else { b }
+        }));
+        assert!(!payload1[2..].contains(&b'\n'));
+        assert!(payload1[2..].len() >= 1024);
+
+        let payload2 = vec![0x11, 0x22, 0x33, 0x44];
+        let pkt1 = make_packet(1_000_000_000, true, PacketFormat::AclData, payload1.clone());
+        let pkt2 = make_packet(2_000_000_000, false, PacketFormat::Event, payload2.clone());
+
+        let mut writer = io::LineWriter::with_capacity(1024, Vec::new());
+        write_header(&mut writer, &Format::Pcap).expect("write pcap header");
+        assert_eq!(writer.get_ref().as_slice(), pcap_header().as_slice());
+        write_packet(&mut writer, &Format::Pcap, pkt1.clone()).expect("write first packet");
+        write_packet(&mut writer, &Format::Pcap, pkt2.clone()).expect("write second packet");
+
+        let written = writer.get_ref().as_slice();
+
+        let mut expected = pcap_header();
+        expected.extend(to_pcap_fmt(pkt1));
+        expected.extend(to_pcap_fmt(pkt2));
+        assert_eq!(written, expected.as_slice());
+
+        // Verify PCAP record framing for both records following the 24-byte global header.
+        let header = pcap_header();
+        assert_eq!(&written[..header.len()], header.as_slice());
+        let mut cursor = io::Cursor::new(&written[header.len()..]);
+        for expected_payload in [&payload1, &payload2] {
+            let _ts_sec = cursor.read_u32::<BigEndian>().expect("read ts_sec");
+            let _ts_usec = cursor.read_u32::<BigEndian>().expect("read ts_usec");
+            let incl_len = cursor.read_u32::<BigEndian>().expect("read incl_len") as usize;
+            let orig_len = cursor.read_u32::<BigEndian>().expect("read orig_len") as usize;
+            assert_eq!(incl_len, expected_payload.len() + 5);
+            assert_eq!(orig_len, expected_payload.len() + 5);
+            cursor.set_position(cursor.position() + incl_len as u64);
+        }
+        assert_eq!(cursor.position() as usize, written.len() - header.len());
+    }
+
+    #[test]
+    fn write_pcap_handles_short_writes_and_interrupts() {
+        let pkt1 = make_packet(
+            1_000_002_000,
+            true,
+            PacketFormat::AclData,
+            vec![0x01, b'\n', 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09],
+        );
+        let pkt2 = make_packet(2_000_005_000, false, PacketFormat::Command, vec![0xaa, 0xbb, 0xcc]);
+
+        let mut writer = ShortWriter::new(7, true);
+        write_header(&mut writer, &Format::Pcap).expect("write pcap header");
+        writer.interrupt_once = true;
+        write_packet(&mut writer, &Format::Pcap, pkt1.clone()).expect("write first packet");
+        writer.interrupt_once = true;
+        write_packet(&mut writer, &Format::Pcap, pkt2.clone()).expect("write second packet");
+
+        let mut expected = pcap_header();
+        expected.extend(to_pcap_fmt(pkt1));
+        expected.extend(to_pcap_fmt(pkt2));
+        assert_eq!(writer.buf, expected);
+    }
+
+    #[test]
+    fn write_pretty_handles_short_writes_and_interrupts() {
+        let pkt = make_packet(1_000_002_000, true, PacketFormat::Event, vec![0xa1, 0xb2, 0xc3]);
+
+        let mut writer = ShortWriter::new(7, true);
+        write_header(&mut writer, &Format::Pretty).expect("write pretty header");
+        write_packet(&mut writer, &Format::Pretty, pkt.clone()).expect("write pretty packet");
+
+        assert_eq!(writer.buf, to_pretty_fmt(pkt).into_bytes());
     }
 }

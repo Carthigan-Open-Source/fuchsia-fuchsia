@@ -3,6 +3,8 @@
 # found in the LICENSE file.
 
 load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -27,4 +29,17 @@ rustc_binary(
         "//third_party/rust_crates/vendor:log",
         "//third_party/rust_crates/vendor:simplelog",
     ],
+)
+
+rustc_test(
+    name = "bt_snoop_cli_bin_test",
+    build_flags = ["//build/config/rust/lints:deny_unused_results"],
+    crate = ":bin",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+)
+
+fx_unittest_package(
+    name = "bt-snoop-cli-unittests",
+    unit_tests = [":bt_snoop_cli_bin_test"],
 )
