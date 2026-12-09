@@ -25,6 +25,7 @@
 
 #include <algorithm>
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include <ddktl/device.h>
@@ -32,7 +33,10 @@
 #include <fbl/auto_lock.h>
 #include <fbl/hard_int.h>
 #include <fbl/intrusive_double_list.h>
+#include <fbl/mutex.h>
 #include <fbl/null_lock.h>
+#include <fbl/ref_counted.h>
+#include <fbl/ref_ptr.h>
 #include <usb/descriptors.h>
 #include <usb/request-cpp.h>
 #include <usb/usb-request.h>
@@ -67,7 +71,6 @@ struct PortStatus : public fbl::DoublyLinkedListable<PortStatus*> {
 class UsbHubDevice;
 using UsbHub = ddk::Device<UsbHubDevice, ddk::Unbindable, ddk::Initializable, ddk::GetProtocolable>;
 using Request = usb::Request<void>;
-using CallbackRequest = usb::CallbackRequest<sizeof(std::max_align_t) * 4>;
 class UsbHubDevice : public UsbHub, public ddk::UsbHubInterfaceProtocol<UsbHubDevice> {
  public:
   explicit UsbHubDevice(zx_device_t* parent)
@@ -106,7 +109,11 @@ class UsbHubDevice : public UsbHub, public ddk::UsbHubInterfaceProtocol<UsbHubDe
   static zx_status_t Bind(std::unique_ptr<fpromise::executor> executor, zx_device_t* parent);
 
   void DdkUnbind(ddk::UnbindTxn txn);
-  // Public for testing
+  // Public for testing. Stops further interrupt queuing, cancels the
+  // interrupt endpoint, and wakes InterruptCallback(); may return while a
+  // request is still with the parent or port teardown is still running.
+  // Subsequent sequential calls return ZX_OK immediately; callers must not
+  // race Shutdown() against DdkUnbind() or DdkRelease().
   zx_status_t Shutdown();
 
   void DdkRelease() { delete this; }
@@ -206,8 +213,26 @@ class UsbHubDevice : public UsbHub, public ddk::UsbHubInterfaceProtocol<UsbHubDe
 
   fpromise::promise<Request, void> RequestQueue(Request request);
 
+  // State shared by InterruptCallback() and one queued interrupt request.
+  // Reference-counted so a completion arriving after Shutdown() gave up on the
+  // request touches neither UsbHubDevice nor InterruptCallback()'s stack.
+  struct InterruptAttempt : public fbl::RefCounted<InterruptAttempt> {
+    explicit InterruptAttempt(size_t parent_req_size) : parent_req_size(parent_req_size) {}
+
+    const size_t parent_req_size;
+    sync_completion_t done;
+    fbl::Mutex lock;
+    std::optional<Request> request __TA_GUARDED(lock);
+  };
+
   std::atomic<bool> shutting_down_ = false;
   std::atomic<bool> interrupt_endpoint_enabled_ = false;
+  // Serializes queuing the interrupt request against Shutdown()'s
+  // CancelAll(). Ordered before InterruptAttempt::lock; the completion
+  // callback must never acquire this lock.
+  fbl::Mutex interrupt_queue_lock_;
+  // Most recently queued attempt; Shutdown() wakes its waiter.
+  fbl::RefPtr<InterruptAttempt> interrupt_attempt_ __TA_GUARDED(interrupt_queue_lock_);
   fbl::Array<PortStatus> port_status_ __TA_GUARDED(async_execution_context_);
   fbl::DoublyLinkedList<PortStatus*> pending_enumeration_list_
       __TA_GUARDED(async_execution_context_);
@@ -222,7 +247,6 @@ class UsbHubDevice : public UsbHub, public ddk::UsbHubInterfaceProtocol<UsbHubDe
   std::unique_ptr<fpromise::executor> executor_;
   sync_completion_t thread_start_;  // Completion signaled when thread starts running.
   std::optional<thrd_t> callback_thread_;
-  sync_completion_t xfer_done_;
 
   std::optional<ddk::InitTxn> txn_;
   fbl::NullLock async_execution_context_;

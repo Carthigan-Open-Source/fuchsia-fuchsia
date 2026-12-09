@@ -10,11 +10,15 @@
 #include <stdlib.h>
 #include <threads.h>
 #include <unistd.h>
+#include <zircon/assert.h>
 #include <zircon/listnode.h>
 #include <zircon/time.h>
 #include <zircon/types.h>
 
+#include <algorithm>
 #include <atomic>
+#include <optional>
+#include <utility>
 
 #include "lib/sync/completion.h"
 
@@ -232,44 +236,65 @@ void UsbHubDevice::InterruptCallback() {
   size_t byte_padding =
       ((hub_bit_count - 1) / sizeof(uint8_t)) + 1;  // byte padding for handling response
   auto data = std::make_unique<uint8_t[]>(hub_bit_count + byte_padding);
-  zx_status_t data_status = ZX_OK;
-  size_t data_length;
-  auto handleCallback = [&](CallbackRequest cr) mutable {
+  const size_t parent_req_size = usb_.GetRequestSize();
+  std::optional<Request> request;
+  zx_status_t alloc_status =
+      Request::Alloc(&request, usb_ep_max_packet(&interrupt_endpoint_),
+                     interrupt_endpoint_.b_endpoint_address, parent_req_size);
+  ZX_ASSERT(alloc_status == ZX_OK && request.has_value());
+  // Run until device unbinds. Each pass queues one request and waits for it
+  // before handling ports, so no completion can overwrite data while read.
+  while (true) {
+    auto attempt = fbl::MakeRefCounted<InterruptAttempt>(parent_req_size);
+    usb_request_complete_callback_t completion = {};
+    completion.callback = [](void* ctx, usb_request_t* req) {
+      fbl::RefPtr<InterruptAttempt> completed =
+          fbl::ImportFromRawPtr(static_cast<InterruptAttempt*>(ctx));
+      {
+        fbl::AutoLock l(&completed->lock);
+        completed->request.emplace(req, completed->parent_req_size);
+      }
+      sync_completion_signal(&completed->done);
+    };
+    {
+      fbl::AutoLock l(&interrupt_queue_lock_);
+      if (shutting_down_) {
+        break;
+      }
+      interrupt_attempt_ = attempt;
+      // Adopted by callback; leaked with the request if the parent drops
+      // completions after a failed CancelAll().
+      fbl::RefPtr<InterruptAttempt> callback_ref = attempt;
+      completion.ctx = fbl::ExportToRawPtr(&callback_ref);
+      // Hold interrupt_queue_lock_ across RequestQueue() to serialize against
+      // Shutdown()'s CancelAll(); the completion callback never acquires it.
+      usb_request_t* raw_req = request->take();
+      request.reset();
+      usb_.RequestQueue(raw_req, &completion);
+    }
+    sync_completion_wait(&attempt->done, ZX_TIME_INFINITE);
+    {
+      fbl::AutoLock l(&attempt->lock);
+      request = std::exchange(attempt->request, std::nullopt);
+    }
+    // Shutdown() wakes this thread even if CancelAll() did not complete the
+    // request.
     if (shutting_down_) {
-      sync_completion_signal(&xfer_done_);
-      return;
+      break;
     }
-    data_status = cr.request()->response.status;
-    data_length = cr.request()->response.actual;
-    if (data_status != ZX_OK) {
-      sync_completion_signal(&xfer_done_);
-      return;
+    ZX_ASSERT(request.has_value());
+    if (request->request()->response.status != ZX_OK) {
+      break;
     }
+    size_t data_length = request->request()->response.actual;
     if (data_length > hub_bit_count) {
-      data_status = ZX_ERR_BAD_STATE;
       zxlogf(ERROR, "Data received from request is more than number of ports");
-      return;
+      break;
     }
-    size_t val = cr.CopyFrom(data.get(), cr.request()->response.actual, 0);
+    std::fill_n(data.get(), hub_bit_count + byte_padding, 0);
+    size_t val = request->CopyFrom(data.get(), data_length, 0);
     if (val != data_length) {
-      data_status = ZX_ERR_BAD_STATE;
       zxlogf(ERROR, "Could not copy data correctly");
-      return;
-    }
-    sync_completion_signal(&xfer_done_);
-    cr.Queue(usb_);
-  };
-  // Run until device unbinds
-  std::optional<CallbackRequest> request;
-  CallbackRequest::Alloc(&request, usb_ep_max_packet(&interrupt_endpoint_),
-                         interrupt_endpoint_.b_endpoint_address, usb_.GetRequestSize(),
-                         handleCallback);
-  request->Queue(usb_);
-  while (!shutting_down_) {
-    sync_completion_wait(&xfer_done_, ZX_TIME_INFINITE);
-    sync_completion_reset(&xfer_done_);
-
-    if (shutting_down_ || data_status != ZX_OK) {
       break;
     }
 
@@ -279,6 +304,7 @@ void UsbHubDevice::InterruptCallback() {
       zxlogf(ERROR, "usb_hub_interrupt_complete hub status changed");
     }
     // Iterate through the bitmap (bitmap length and port count is the same)
+    bool port_status_error = false;
     for (uint8_t port = 1; port <= hub_descriptor_.b_nbr_ports; port++) {
       uint8_t bit = port % 8;
       uint8_t byte = port / 8;
@@ -286,13 +312,17 @@ void UsbHubDevice::InterruptCallback() {
         auto port_result = GetPortStatus(PortNumber(static_cast<uint8_t>(port)));
         if (port_result.is_error()) {
           zxlogf(ERROR, "Could not get port status");
-          return;
+          port_status_error = true;
+          break;
         }
         auto port_number = PortNumber(static_cast<uint8_t>(port));
         fbl::AutoLock l(&async_execution_context_);
         port_status_[PortNumberToIndex(port_number).value()].status = port_result.value();
         HandlePortStatusChanged(port_number);
       }
+    }
+    if (port_status_error) {
+      break;
     }
   }
 
@@ -530,6 +560,12 @@ zx_status_t UsbHubDevice::Shutdown() {
   if (shutting_down_.exchange(true)) {
     return ZX_OK;
   }
+  fbl::RefPtr<InterruptAttempt> attempt;
+  {
+    // shutting_down_ is set, so no request is queued once this lock releases.
+    fbl::AutoLock l(&interrupt_queue_lock_);
+    attempt = std::move(interrupt_attempt_);
+  }
   zx_status_t cancel_status = ZX_OK;
   if (interrupt_endpoint_enabled_) {
     zx_status_t status = usb_.CancelAll(interrupt_endpoint_.b_endpoint_address);
@@ -541,7 +577,10 @@ zx_status_t UsbHubDevice::Shutdown() {
     }
   }
   // TODO(https://fxbug.dev/42163107): Cancel Control endpoint when supported
-  sync_completion_signal(&xfer_done_);
+  if (attempt) {
+    // Wake InterruptCallback() even if CancelAll() left the request pending.
+    sync_completion_signal(&attempt->done);
+  }
   return cancel_status;
 }
 
