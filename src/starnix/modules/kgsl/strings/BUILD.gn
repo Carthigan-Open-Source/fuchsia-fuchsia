@@ -2,10 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-group("strings") {
-  public_deps = [ ":kgsl_strings" ]
-}
-
 copy("copy_lib") {
   visibility = [ ":*" ]
   sources = [ "lib.rs" ]
