@@ -562,7 +562,7 @@ func callExprToGNWithConfig(expr *syntax.CallExpr, stmtComments *syntax.Comments
 		if attrsToOmit[ident.Name] || (hasRuleCfg && ruleCfg.omitsAttr(ident.Name)) {
 			continue
 		}
-		if bazelRule == "fx_cc_shared_library" && ident.Name == "shared_lib_name" {
+		if (bazelRule == "fx_cc_shared_library" || bazelRule == "fx_cc_shared_library_zx") && ident.Name == "shared_lib_name" {
 			// Converted to `output_name` by `fxCcSharedLibraryOutputNameToGN()`.
 			sharedLibName = binaryExpr.Y
 			continue
@@ -666,8 +666,8 @@ func callExprToGNWithConfig(expr *syntax.CallExpr, stmtComments *syntax.Comments
 	if lines := driverComponentNameToGN(bazelRule, name, remainingArgs); len(lines) > 0 {
 		ret = append(ret, indent(lines, 1)...)
 	}
-	if bazelRule == "fx_cc_shared_library" {
-		lines, err := fxCcSharedLibraryOutputNameToGN(nameExpr, sharedLibName, rawAttrs)
+	if bazelRule == "fx_cc_shared_library" || bazelRule == "fx_cc_shared_library_zx" {
+		lines, err := fxCcSharedLibraryOutputNameToGN(bazelRule, nameExpr, sharedLibName, rawAttrs)
 		if err != nil {
 			return nil, err
 		}

@@ -396,18 +396,22 @@ var attrsToOmitByRules = map[string]map[string]bool{
 	copyFileRule: {"allow_symlink": true, "is_executable": true},
 }
 
+// fxCcSharedLibUnsupportedAttrs lists attributes on `fx_cc_shared_library()`
+// and `fx_cc_shared_library_zx()` that have no GN `shared_library()` /
+// `zx_library()` equivalent (linker script inputs, Bazel-to-GN export target
+// generation, or a Bazel configuration transition).
+var fxCcSharedLibUnsupportedAttrs = map[string]bool{
+	"additional_linker_inputs": true,
+	"allow_use_in_gn":          true,
+	"transitive_features":      true,
+}
+
 // unsupportedAttrsByRules lists attributes that bazel2gn can't translate yet.
 // Dropping them would give the GN copy of a test different behavior, so
 // bazel2gn fails instead and the test needs `# @bazel2gn:skip`.
 var unsupportedAttrsByRules = map[string]map[string]bool{
-	// These `fx_cc_shared_library()` attributes have no GN `shared_library()`
-	// equivalent (linker script inputs, Bazel-to-GN export target generation, or
-	// a Bazel configuration transition).
-	"fx_cc_shared_library": {
-		"additional_linker_inputs": true,
-		"allow_use_in_gn":          true,
-		"transitive_features":      true,
-	},
+	"fx_cc_shared_library":    fxCcSharedLibUnsupportedAttrs,
+	"fx_cc_shared_library_zx": fxCcSharedLibUnsupportedAttrs,
 	// GN `python_binary()` stages its own sources at the top level of the
 	// archive and doesn't support `imports` (unlike `python_library()`).
 	"py_binary":       {"imports": true},
@@ -556,6 +560,10 @@ var fxCcZxAttrMap = mustMergeMaps(fxCcLibAttrMap, platformDepsAttrMap)
 var fxCcSharedLibAttrMap = mustMergeMaps(fxCcLibAttrMap, map[string]string{
 	"user_link_flags": "ldflags",
 })
+
+// fxCcSharedLibZxAttrMap maps from attribute names in `fx_cc_shared_library_zx()`
+// to GN `zx_library()` parameter names.
+var fxCcSharedLibZxAttrMap = mustMergeMaps(fxCcSharedLibAttrMap, platformDepsAttrMap)
 
 // rustCommonAttrMap maps from attribute names common in Bazel Rust rules to GN parameter names.
 // This map only includes attributes that have different names in Bazel and GN.
@@ -816,8 +824,10 @@ var attrMapsByRules = map[string]map[string]string{
 	"vulkan_test":           fxCcBinaryAttrMap,
 
 	// C++ Zircon
-	// These macros wrap `fx_cc_library()` and support `build_flags` and platform dep attributes.
-	"fx_cc_shared_library_zx": fxCcZxAttrMap,
+	// `fx_cc_shared_library_zx()` wraps `fx_cc_shared_library()`, whereas the
+	// source and static macros wrap `fx_cc_library()`. All support
+	// `build_flags` and platform dep attributes.
+	"fx_cc_shared_library_zx": fxCcSharedLibZxAttrMap,
 	"fx_cc_source_library_zx": fxCcZxAttrMap,
 	"fx_cc_static_library_zx": fxCcZxAttrMap,
 

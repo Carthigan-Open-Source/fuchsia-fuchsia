@@ -2949,6 +2949,33 @@ fx_cc_shared_library_zx(
 	sdk = "shared"
 }`,
 		},
+		{
+			name: "zx shared library user_link_flags and shared_lib_name",
+			bazel: `load("//build/bazel/rules/cc:fx_cc_shared_library_zx.bzl", "fx_cc_shared_library_zx")
+
+fx_cc_shared_library_zx(
+    name = "foo",
+    srcs = ["foo.cc"],
+    includes = ["include"],
+    shared_lib_name = "libcustom.so.1",
+    user_link_flags = ["-Wl,-z,defs"],
+)
+`,
+			wantGN: `zx_library("foo") {
+	output_name = "libcustom"
+	output_extension = "so.1"
+	sources = [
+		"foo.cc",
+	]
+	includes = [
+		"include",
+	]
+	ldflags = [
+		"-Wl,-z,defs",
+	]
+	sdk = "shared"
+}`,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := toSyntaxFile(t, tc.bazel)
@@ -2958,6 +2985,59 @@ fx_cc_shared_library_zx(
 			}
 			if diff := cmp.Diff(gotGN, tc.wantGN); diff != "" {
 				t.Errorf("Diff found after GN conversion (-got +want):\n%s\nBazel source:\n%s", diff, tc.bazel)
+			}
+		})
+	}
+}
+
+func TestZxSharedLibraryConversionErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		bazel   string
+		wantErr string
+	}{
+		{
+			name: "additional_linker_inputs",
+			bazel: `fx_cc_shared_library_zx(
+	name = "foo",
+	additional_linker_inputs = ["foo.ld"],
+	includes = ["include"],
+)`,
+			wantErr: `doesn't support attribute "additional_linker_inputs"`,
+		},
+		{
+			name: "allow_use_in_gn",
+			bazel: `fx_cc_shared_library_zx(
+	name = "foo",
+	allow_use_in_gn = True,
+	includes = ["include"],
+)`,
+			wantErr: `doesn't support attribute "allow_use_in_gn"`,
+		},
+		{
+			name: "transitive_features",
+			bazel: `fx_cc_shared_library_zx(
+	name = "foo",
+	includes = ["include"],
+	transitive_features = ["-asan"],
+)`,
+			wantErr: `doesn't support attribute "transitive_features"`,
+		},
+		{
+			name: "lib_prefixed_name_error_names_rule",
+			bazel: `fx_cc_shared_library_zx(
+	name = "libfoo",
+	includes = ["include"],
+)`,
+			wantErr: `fx_cc_shared_library_zx target "libfoo" without shared_lib_name would produce "liblibfoo.so" in Bazel`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := toSyntaxFile(t, tc.bazel)
+			if _, err := bazelToGN(f); err == nil {
+				t.Fatalf("Expected failure converting %s, got nil", tc.name)
+			} else if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("Expected error containing %q, got %q", tc.wantErr, err.Error())
 			}
 		})
 	}
