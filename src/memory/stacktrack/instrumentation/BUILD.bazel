@@ -7,6 +7,7 @@ load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 load("//build/bazel/rules/cc:fx_cc_library_headers.bzl", "fx_cc_library_headers")
 load("//build/bazel/rules/cc:fx_cc_shared_library.bzl", "fx_cc_shared_library")
+load("//build/bazel/rules/components:cml_shard.bzl", "cml_shard")
 load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
 load("//build/bazel/rules/rust:rustc_staticlib.bzl", "rustc_staticlib")
 load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
@@ -119,6 +120,12 @@ genrule(
 fx_cc_library_headers(
     name = "instrumentation.headers",
     hdrs = ["include/stacktrack/bind.h"],
+)
+
+cml_shard(
+    name = "collector.shard",
+    shard = "collector.shard.cml",
+    visibility = ["//src/memory/stacktrack/example:__pkg__"],
 )
 
 # Note: Fuchsia-only target matching platform-only deps via target_compatible_with.
