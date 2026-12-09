@@ -4,7 +4,16 @@
 
 """Macros for Go host tests that emulate Fuchsia using a product bundle."""
 
-load("@rules_fuchsia//fuchsia:assembly.bzl", "BUILD_TYPES", "fuchsia_test_product_bundle")
+load(
+    "@rules_fuchsia//fuchsia:assembly.bzl",
+    "BUILD_TYPES",
+    "fuchsia_product",
+    "fuchsia_product_bundle",
+    "fuchsia_test_product_bundle",
+)
+load("@rules_fuchsia//fuchsia/constraints:target_compatibility.bzl", "COMPATIBILITY")
+load("//build/bazel/rules/assembly:package_from_fuchsia_platform.bzl", "package_from_fuchsia_platform")
+load("//build/bazel/rules/assembly:product_configuration.bzl", "product_configuration")
 load("//build/bazel/rules/host_tests:host_go_test.bzl", "host_go_test")
 load("//build/bazel/rules/host_tests:host_test_data.bzl", "host_test_data_product_bundle")
 load("//build/bazel/rules/host_tests:test_tags.bzl", "NEEDS_ASSEMBLY_TAG")
@@ -19,7 +28,9 @@ def emulator_test_product_bundle(
         name,
         product_config_json = None,
         board_config = None,
+        bootfs_files_package = None,
         testonly = True,
+        visibility = None,
         **kwargs):
     """Define a test product bundle for emulator_go_test()s.
 
@@ -29,17 +40,76 @@ def emulator_test_product_bundle(
         no other settings.
       board_config: Board configuration. Defaults to the emulator board for the
         build's target CPU.
+      bootfs_files_package: An fx_bootfs_files_package() whose files are added
+        to bootfs, like GN's test_product_bundle(bootfs_files_labels = ...).
       testonly: Whether the product bundle targets are testonly. Defaults to
         True.
-      **kwargs: Common Bazel rule attributes (e.g. `tags`, `visibility`).
+      visibility: Visibility for the product bundle target.
+      **kwargs: Common Bazel rule attributes (e.g. `tags`).
     """
-    fuchsia_test_product_bundle(
-        name = name,
-        board_config = board_config or "//boards:default_for_emulator",
-        product_config_json = product_config_json or {
-            "platform": {"build_type": BUILD_TYPES.ENG},
-        },
+    board_config = board_config or "//boards:default_for_emulator"
+    product_config_json = product_config_json or {
+        "platform": {"build_type": BUILD_TYPES.ENG},
+    }
+    if not bootfs_files_package:
+        fuchsia_test_product_bundle(
+            name = name,
+            board_config = board_config,
+            product_config_json = product_config_json,
+            testonly = testonly,
+            visibility = visibility,
+            **kwargs
+        )
+        return
+
+    # fuchsia_test_product_bundle() can't add bootfs files, which only the
+    # in-tree product_configuration() supports, so assemble the same product
+    # bundle from its parts.
+    target_compatible_with = COMPATIBILITY.FUCHSIA_CONDITION
+
+    # Product configurations are built in the `fuchsia_sdk` configuration,
+    # where platform packages like fx_bootfs_files_package()s can't be
+    # compiled.
+    bootfs_files_package_name = name + ".bootfs_files_package"
+    package_from_fuchsia_platform(
+        name = bootfs_files_package_name,
+        package = bootfs_files_package,
+        target_compatible_with = target_compatible_with,
         testonly = testonly,
+        visibility = ["//visibility:private"],
+        **kwargs
+    )
+
+    product_config_name = name + ".product_config"
+    product_configuration(
+        name = product_config_name,
+        product_config_json = product_config_json,
+        bootfs_files_package = ":" + bootfs_files_package_name,
+        target_compatible_with = target_compatible_with,
+        testonly = testonly,
+        visibility = ["//visibility:private"],
+        **kwargs
+    )
+
+    product_name = name + ".product"
+    fuchsia_product(
+        name = product_name,
+        board_config = board_config,
+        platform_artifacts = "//build/bazel/assembly/assembly_input_bundles:platform_eng",
+        product_config = ":" + product_config_name,
+        target_compatible_with = target_compatible_with,
+        testonly = testonly,
+        visibility = ["//visibility:private"],
+        **kwargs
+    )
+
+    fuchsia_product_bundle(
+        name = name,
+        main = ":" + product_name,
+        product_bundle_name = name,
+        target_compatible_with = target_compatible_with,
+        testonly = testonly,
+        visibility = visibility,
         **kwargs
     )
 
