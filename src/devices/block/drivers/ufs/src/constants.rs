@@ -13,12 +13,15 @@ pub const AUTO_HIBERNATE_TIMER_US: u32 = 2000;
 pub const INTERCONNECT_TAG_UFS: u32 = u32::from_be_bytes(*b"UFS ");
 // TODO(https://fxbug.dev/588007813): Scale the active interconnect bandwidth vote from the
 // negotiated UniPro gear/lane rate instead of voting a fixed static ceiling.
-/// Average bandwidth voted on the interconnect path while the device is `Active`.
-pub const INTERCONNECT_AVG_BANDWIDTH_BPS: u64 = 2_000_000_000;
-/// Peak bandwidth voted on the interconnect path while the device is `Active`: two lanes at
-/// ~23.2 Gbps/lane (rounded from HS-G5 Rate B: 23,347.2 Mbps at 38.4 MHz or 23,296.0 Mbps at
-/// 52 MHz) after 8b/10b line coding (UFS 4.0 section 4.2 and section 6.4.1, Table 6.8).
-pub const INTERCONNECT_PEAK_BANDWIDTH_BPS: u64 = 4_640_000_000;
+/// Average bandwidth voted on the interconnect path until `RuntimeSleep` or suspend.
+///
+/// The vote stays in place while the link idles, so its size costs power even with no IO. On the
+/// board we measured, a 4.64 GB/s peak (two HS-G5 lanes) cost about 16 mW for as long as it was
+/// held and 2 GB/s about 3.5 mW, for at most 4% faster reads. 1 GB/s cost nothing measurable
+/// and is what the C++ driver votes.
+pub const INTERCONNECT_AVG_BANDWIDTH_BPS: u64 = 1_000_000_000;
+/// Peak bandwidth voted on the interconnect path; see [`INTERCONNECT_AVG_BANDWIDTH_BPS`].
+pub const INTERCONNECT_PEAK_BANDWIDTH_BPS: u64 = 1_000_000_000;
 /// Smallest MMIO window accepted for the host controller: the standard UFSHCI register map
 /// (host capabilities through the vendor-specific block) spans offsets `0x00..0xFF` (UFSHCI 4.0
 /// section 5.1).
