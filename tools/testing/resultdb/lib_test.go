@@ -2921,7 +2921,7 @@ func TestDetermineSubInvocationTarget(t *testing.T) {
 			},
 			want: SubInvocationTarget{
 				ModuleName:   "fuchsia-pkg/FTF/core.x64",
-				ModuleScheme: bundledJunitScheme,
+				ModuleScheme: bundledFuchsiaScheme,
 			},
 		},
 		{
@@ -2935,7 +2935,7 @@ func TestDetermineSubInvocationTarget(t *testing.T) {
 			},
 			want: SubInvocationTarget{
 				ModuleName:   "fuchsia-pkg/undefined",
-				ModuleScheme: bundledJunitScheme,
+				ModuleScheme: bundledFuchsiaScheme,
 			},
 		},
 		{
@@ -2946,7 +2946,7 @@ func TestDetermineSubInvocationTarget(t *testing.T) {
 			},
 			want: SubInvocationTarget{
 				ModuleName:   "host_x64/undefined",
-				ModuleScheme: bundledJunitScheme,
+				ModuleScheme: bundledFuchsiaScheme,
 			},
 		},
 		{
@@ -2957,7 +2957,7 @@ func TestDetermineSubInvocationTarget(t *testing.T) {
 			},
 			want: SubInvocationTarget{
 				ModuleName:   "undefined",
-				ModuleScheme: bundledJunitScheme,
+				ModuleScheme: bundledFuchsiaScheme,
 			},
 		},
 		{
@@ -2972,7 +2972,7 @@ func TestDetermineSubInvocationTarget(t *testing.T) {
 			},
 			want: SubInvocationTarget{
 				ModuleName:   "host_x64/Mobly",
-				ModuleScheme: bundledJunitScheme,
+				ModuleScheme: bundledFuchsiaScheme,
 			},
 		},
 	}
@@ -3034,7 +3034,7 @@ func TestBundledStructuredIdentifiersAndLimits(t *testing.T) {
 	}
 
 	// Direct normalizeStructuredTestID edge cases: *fixture, multi-component cases, and tight overhead (prefixBudget < 0).
-	fixtureTarget := SubInvocationTarget{ModuleName: "fuchsia-pkg/Rust", ModuleScheme: bundledJunitScheme}
+	fixtureTarget := SubInvocationTarget{ModuleName: "fuchsia-pkg/Rust", ModuleScheme: bundledFuchsiaScheme}
 	if id, ok := normalizeStructuredTestID(fixtureTarget, &sinkpb.TestIdentifier{
 		CoarseName:         "pkg",
 		FineName:           "mod",

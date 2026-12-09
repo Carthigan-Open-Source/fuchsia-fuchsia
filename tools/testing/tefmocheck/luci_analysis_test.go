@@ -964,7 +964,7 @@ func TestStructuredAndLegacyTestIDs(t *testing.T) {
 		want string
 	}{
 		{
-			name: "cased fuchsia-pkg gtest bundled under junit",
+			name: "cased fuchsia-pkg gtest bundled under fuchsia",
 			test: &runtests.TestDetails{
 				Name: "fuchsia-pkg://fuchsia.com/pkg#meta/my_test.cm",
 				TestResult: runtests.TestResult{
@@ -973,7 +973,7 @@ func TestStructuredAndLegacyTestIDs(t *testing.T) {
 					},
 				},
 			},
-			want: `:fuchsia-pkg/GoogleTest!junit:fuchsia-pkg\://fuchsia.com/pkg\#meta/my_test.cm:SuiteA#[\!Reserved\:Name]`,
+			want: `:fuchsia-pkg/GoogleTest!fuchsia:fuchsia-pkg\://fuchsia.com/pkg\#meta/my_test.cm:SuiteA#[\!Reserved\:Name]`,
 		},
 		{
 			name: "cased fuchsia-pkg gtest empty suite falls back to undefined",
@@ -985,7 +985,7 @@ func TestStructuredAndLegacyTestIDs(t *testing.T) {
 					},
 				},
 			},
-			want: `:fuchsia-pkg/GoogleTest/core.x64!junit:fuchsia-pkg\://fuchsia.com/pkg\#meta/my_test.cm:undefined#CaseOnly`,
+			want: `:fuchsia-pkg/GoogleTest/core.x64!fuchsia:fuchsia-pkg\://fuchsia.com/pkg\#meta/my_test.cm:undefined#CaseOnly`,
 		},
 		{
 			name: "cased fuchsia-pkg ftf uses undefined fine name and preserves FTF token",
@@ -997,7 +997,7 @@ func TestStructuredAndLegacyTestIDs(t *testing.T) {
 					},
 				},
 			},
-			want: `:fuchsia-pkg/FTF!junit:fuchsia-pkg\://fuchsia.com/flatland\#meta/flatland.cm:undefined#main`,
+			want: `:fuchsia-pkg/FTF!fuchsia:fuchsia-pkg\://fuchsia.com/flatland\#meta/flatland.cm:undefined#main`,
 		},
 		{
 			name: "cased fuchsia-pkg rust crate root",
@@ -1009,7 +1009,7 @@ func TestStructuredAndLegacyTestIDs(t *testing.T) {
 					},
 				},
 			},
-			want: `:fuchsia-pkg/Rust!junit:fuchsia-pkg\://fuchsia.com/rust_pkg\#meta/rust_test.cm:crate#tests\:\:it_works`,
+			want: `:fuchsia-pkg/Rust!fuchsia:fuchsia-pkg\://fuchsia.com/rust_pkg\#meta/rust_test.cm:crate#tests\:\:it_works`,
 		},
 		{
 			name: "cased fuchsia-pkg go uses directory and DisplayName",
@@ -1022,10 +1022,10 @@ func TestStructuredAndLegacyTestIDs(t *testing.T) {
 					},
 				},
 			},
-			want: `:fuchsia-pkg/Go!junit:fuchsia-pkg\://fuchsia.com/go_pkg\#meta/go_test.cm:src/foo#TestBar/sub\:1`,
+			want: `:fuchsia-pkg/Go!fuchsia:fuchsia-pkg\://fuchsia.com/go_pkg\#meta/go_test.cm:src/foo#TestBar/sub\:1`,
 		},
 		{
-			name: "cased host mobly bundled uniformly under junit",
+			name: "cased host mobly bundled uniformly under fuchsia",
 			test: &runtests.TestDetails{
 				Name: "host_x64/mobly_test",
 				TestResult: runtests.TestResult{
@@ -1034,10 +1034,10 @@ func TestStructuredAndLegacyTestIDs(t *testing.T) {
 					},
 				},
 			},
-			want: `:host_x64/Mobly!junit:host_x64/mobly_test:MySuite#test_foo`,
+			want: `:host_x64/Mobly!fuchsia:host_x64/mobly_test:MySuite#test_foo`,
 		},
 		{
-			name: "cased host gtest bundled uniformly under junit",
+			name: "cased host gtest bundled uniformly under fuchsia",
 			test: &runtests.TestDetails{
 				Name: "host_x64/gtest_bin",
 				TestResult: runtests.TestResult{
@@ -1046,7 +1046,7 @@ func TestStructuredAndLegacyTestIDs(t *testing.T) {
 					},
 				},
 			},
-			want: `:host_x64/GoogleTest!junit:host_x64/gtest_bin:SuiteA#Case1`,
+			want: `:host_x64/GoogleTest!fuchsia:host_x64/gtest_bin:SuiteA#Case1`,
 		},
 		{
 			name: "cased leading reserved character sanitizes coarseName",
@@ -1058,7 +1058,7 @@ func TestStructuredAndLegacyTestIDs(t *testing.T) {
 					},
 				},
 			},
-			want: `:\!leading/GoogleTest!junit:[\!leading/gtest_bin]:SuiteA#Case1`,
+			want: `:\!leading/GoogleTest!fuchsia:[\!leading/gtest_bin]:SuiteA#Case1`,
 		},
 	}
 	for _, tc := range caseTests {

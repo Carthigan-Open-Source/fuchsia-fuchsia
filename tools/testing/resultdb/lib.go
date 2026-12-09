@@ -69,7 +69,7 @@ const (
 	// https://source.chromium.org/chromium/infra/infra_superproject/+/main:infra/go/src/go.chromium.org/luci/resultdb/pbutil/common.go;l=53;drc=4ea817bdb4c03f2a48c98fc85a3151edf1c0cb86
 	MaxPropertiesSize = 20 * 1024
 
-	bundledJunitScheme = "junit"
+	bundledFuchsiaScheme = "fuchsia"
 )
 
 // UploadRequest represents a serialized payload to be posted to ResultSink.
@@ -232,6 +232,7 @@ type SubInvocationTarget struct {
 // splitProductBundleName splits a trailing "-<pb>" product-bundle suffix from
 // component names containing ".cm-", returning the canonical base name ending in
 // ".cm" and the suffix (or (name, "") if none).
+// TODO(b/540519279): Remove once product bundle is provided via Tags instead of a trailing ".cm-<pb>" suffix on test names.
 func splitProductBundleName(name string) (baseName, pb string) {
 	if idx := strings.LastIndex(name, ".cm-"); idx != -1 {
 		return name[:idx+len(".cm")], name[idx+len(".cm-"):]
@@ -260,7 +261,7 @@ func sharedCaseFormat(test *runtests.TestDetails) (format, conflictA, conflictB 
 // an executed test. ModuleName joins the non-empty parts of
 // [firstPathSegment(baseName), formatToken, pb] with "/". Caseless tests use
 // module_scheme="flat" and formatToken="flat"; multi-case tests use
-// module_scheme="junit" and the shared case format (falling back to
+// module_scheme="fuchsia" and the shared case format (falling back to
 // "undefined" when empty, conflicting, or "flat").
 func DetermineSubInvocationTarget(test *runtests.TestDetails) SubInvocationTarget {
 	baseName, pb := splitProductBundleName(test.Name)
@@ -275,7 +276,7 @@ func DetermineSubInvocationTarget(test *runtests.TestDetails) SubInvocationTarge
 		moduleScheme = "flat"
 		formatToken = "flat"
 	} else {
-		moduleScheme = bundledJunitScheme
+		moduleScheme = bundledFuchsiaScheme
 		format, _, _, hasConflict := sharedCaseFormat(test)
 		if hasConflict || format == "" || strings.EqualFold(format, "flat") {
 			formatToken = "undefined"
