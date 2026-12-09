@@ -549,8 +549,391 @@ def test_sdk_files_skipped():
             'load("@rules_cc//cc:defs.bzl", "cc_library")\n' +
             _VIOLATION_CALL
         ),
+        "src/internal_sdk/BUILD.bazel": (
+            'load("@internal_sdk//fuchsia:defs.bzl", "internal_rule")\n' +
+            'load("@rules_cc//cc:defs.bzl", "cc_library")\n' +
+            _VIOLATION_CALL
+        ),
     })
     asserts.eq(res.findings, ())
+
+def test_sdk_deps_targets_skipped():
+    res = _run_fuchsia_wrappers_test({
+        "src/cc_sdk/BUILD.bazel": """
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_shared_library")
+
+cc_library(
+    name = "sdk_cc_lib",
+    deps = ["@fuchsia_sdk//pkg/driver_component_cpp"],
+)
+
+cc_library(
+    name = "canonical_sdk_cc_lib",
+    deps = ["@@fuchsia_sdk//pkg/fdio"],
+)
+
+cc_library(
+    name = "internal_sdk_cc_lib",
+    deps = ["@internal_sdk//pkg/mock-mmio-reg"],
+)
+
+cc_library(
+    name = "impl_deps_sdk_cc_lib",
+    implementation_deps = ["@fuchsia_sdk//pkg/syslog_cpp"],
+)
+
+cc_shared_library(
+    name = "dynamic_deps_sdk_cc_shared",
+    dynamic_deps = ["@@internal_sdk//pkg/foo"],
+)
+
+cc_binary(
+    name = "add_expr_sdk_cc_bin",
+    deps = ["@fuchsia_sdk//pkg/zx"] + ["//third_party/foo"],
+)
+
+cc_library(
+    name = "sdk_only_select_cc_lib",
+    deps = select({
+        "//build/bazel/platforms:is_fuchsia_with_sdk_rules": ["@fuchsia_sdk//pkg/zx"],
+    }),
+)
+
+cc_library(
+    name = "fuchsia_os_select_cc_lib",
+    deps = select({
+        "@platforms//os:fuchsia": ["@fuchsia_sdk//pkg/zx"],
+        "//conditions:default": [],
+    }),
+)
+""",
+        "src/rust_sdk/BUILD.bazel": """
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_test")
+
+rust_binary(
+    name = "sdk_rust_bin",
+    link_deps = select({
+        "@platforms//os:fuchsia": ["@fuchsia_sdk//pkg/fdio"],
+        "//conditions:default": [],
+    }),
+)
+
+rust_test(
+    name = "sdk_rust_test",
+    deps = ["@fuchsia_sdk//pkg/zx"],
+)
+""",
+        "src/sdk_macros.bzl": """
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+
+def sdk_cc_macro(name, deps = []):
+    cc_library(
+        name = name,
+        deps = ["@fuchsia_sdk//pkg/driver_metadata_cpp"] + (deps or []),
+    )
+
+def sdk_native_macro(name):
+    native.cc_library(name = name, deps = ["@fuchsia_sdk//pkg/zx"])
+""",
+    })
+    asserts.eq(res.findings, ())
+
+def test_mixed_sdk_and_non_sdk_targets_in_same_file():
+    res = _run_fuchsia_wrappers_test({
+        "src/mixed/BUILD.bazel": """
+load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library")
+
+_UNUSED_SDK_VAR = "@fuchsia_sdk//pkg/zx"
+
+cc_library(
+    name = "sdk_impl",
+    deps = ["@fuchsia_sdk//pkg/zx"],
+)
+
+cc_library(
+    name = "headers",
+    hdrs = ["foo.h"],
+)
+
+cc_binary(
+    name = "tagged_bin",
+    tags = ["@fuchsia_sdk//pkg/zx"],
+)
+""",
+        "src/mixed_load_only_sdk_lib/BUILD.bazel": """
+load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library")
+
+cc_library(
+    name = "sdk_lib",
+    deps = ["@fuchsia_sdk//pkg/zx"],
+)
+
+cc_binary(
+    name = "platform_bin",
+    srcs = ["main.cc"],
+)
+""",
+        "src/mixed_bzl.bzl": """
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+
+deps = ["@fuchsia_sdk//pkg/zx"]
+
+def is_sdk_dep(dep):
+    return dep.startswith("@fuchsia_sdk//") or dep.startswith("@internal_sdk//")
+
+def platform_macro(name, deps = []):
+    cc_library(name = name, deps = deps)
+""",
+    })
+    asserts.eq(res.findings, (
+        testing.finding(
+            level = "error",
+            message = _load_msg("cc_binary", "@rules_cc//cc:defs.bzl", "fx_cc_binary", "//build/bazel/rules/cc:fx_cc_binary.bzl"),
+            filepath = "src/mixed/BUILD.bazel",
+            line = 2,
+            col = 32,
+            end_col = 43,
+        ),
+        testing.finding(
+            level = "error",
+            message = _load_msg("cc_library", "@rules_cc//cc:defs.bzl", "fx_cc_library", "//build/bazel/rules/cc:fx_cc_library.bzl", alt_wrapper = "fx_cc_{source,static}_library_zx", alt_module = "//build/bazel/rules/cc:fx_cc_{source,static}_library_zx.bzl"),
+            filepath = "src/mixed/BUILD.bazel",
+            line = 2,
+            col = 45,
+            end_col = 57,
+        ),
+        testing.finding(
+            level = "error",
+            message = _call_msg("cc_library", "fx_cc_library", "//build/bazel/rules/cc:fx_cc_library.bzl", alt_wrapper = "fx_cc_{source,static}_library_zx", alt_module = "//build/bazel/rules/cc:fx_cc_{source,static}_library_zx.bzl"),
+            filepath = "src/mixed/BUILD.bazel",
+            line = 11,
+            end_line = 14,
+            col = 1,
+            end_col = 2,
+        ),
+        testing.finding(
+            level = "error",
+            message = _call_msg("cc_binary", "fx_cc_binary", "//build/bazel/rules/cc:fx_cc_binary.bzl"),
+            filepath = "src/mixed/BUILD.bazel",
+            line = 16,
+            end_line = 19,
+            col = 1,
+            end_col = 2,
+        ),
+        testing.finding(
+            level = "error",
+            message = _load_msg("cc_library", "@rules_cc//cc:cc_library.bzl", "fx_cc_library", "//build/bazel/rules/cc:fx_cc_library.bzl", alt_wrapper = "fx_cc_{source,static}_library_zx", alt_module = "//build/bazel/rules/cc:fx_cc_{source,static}_library_zx.bzl"),
+            filepath = "src/mixed_bzl.bzl",
+            line = 2,
+            col = 38,
+            end_col = 50,
+        ),
+        testing.finding(
+            level = "error",
+            message = _call_msg("cc_library", "fx_cc_library", "//build/bazel/rules/cc:fx_cc_library.bzl", alt_wrapper = "fx_cc_{source,static}_library_zx", alt_module = "//build/bazel/rules/cc:fx_cc_{source,static}_library_zx.bzl"),
+            filepath = "src/mixed_bzl.bzl",
+            line = 10,
+            col = 5,
+            end_col = 41,
+        ),
+        testing.finding(
+            level = "error",
+            message = _load_msg("cc_binary", "@rules_cc//cc:defs.bzl", "fx_cc_binary", "//build/bazel/rules/cc:fx_cc_binary.bzl"),
+            filepath = "src/mixed_load_only_sdk_lib/BUILD.bazel",
+            line = 2,
+            col = 32,
+            end_col = 43,
+        ),
+        testing.finding(
+            level = "error",
+            message = _call_msg("cc_binary", "fx_cc_binary", "//build/bazel/rules/cc:fx_cc_binary.bzl"),
+            filepath = "src/mixed_load_only_sdk_lib/BUILD.bazel",
+            line = 9,
+            end_line = 12,
+            col = 1,
+            end_col = 2,
+        ),
+    ))
+
+def test_dual_mode_select_patterns_flagged():
+    res = _run_fuchsia_wrappers_test({
+        "src/dual_mode/BUILD.bazel": """
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+
+cc_library(
+    name = "dual_platform_and_sdk",
+    deps = select({
+        "@//build/bazel/platforms:is_fuchsia_platform": ["//zircon/system/ulib/zx"],
+        "@@//build/bazel/platforms:is_fuchsia_with_sdk_rules": ["@fuchsia_sdk//pkg/zx"],
+        "//conditions:default": [],
+    }),
+)
+
+cc_library(
+    name = "dual_inverse_sdk_and_default",
+    implementation_deps = select({
+        "//build/bazel/platforms:is_fuchsia_with_sdk_rules": ["@fuchsia_sdk//pkg/fbl_deprecated"],
+        "//conditions:default": ["//zircon/system/ulib/fbl"],
+    }),
+)
+
+cc_library(
+    name = "dual_sdk_rules_and_fuchsia_os",
+    deps = select({
+        "//build/bazel/platforms:is_fuchsia_with_sdk_rules": ["@fuchsia_sdk//pkg/zx"],
+        "@platforms//os:fuchsia": ["//zircon/system/ulib/zx"],
+        "//conditions:default": [],
+    }),
+)
+
+cc_library(
+    name = "dual_platform_and_fuchsia_os_without_sdk_rules",
+    deps = select({
+        "//build/bazel/platforms:is_fuchsia_platform": ["//zircon/system/ulib/zx"],
+        "@platforms//os:fuchsia": ["@fuchsia_sdk//pkg/zx"],
+        "//conditions:default": ["@fuchsia_sdk//pkg/fallback"],
+    }),
+)
+
+cc_library(
+    name = "dual_platform_and_default_without_sdk_rules",
+    deps = select({
+        "//build/bazel/platforms:is_fuchsia_platform": ["//zircon/system/ulib/zx"],
+        "//conditions:default": ["@fuchsia_sdk//pkg/zx"],
+    }),
+)
+
+cc_library(
+    name = "sdk_only_in_same_file",
+    deps = ["@fuchsia_sdk//pkg/driver_logging_cpp"],
+)
+
+cc_library(
+    name = "dual_plus_unconditional_sdk",
+    deps = [
+        "@fuchsia_sdk//pkg/driver_logging_cpp",
+    ] + select({
+        "//build/bazel/platforms:is_fuchsia_platform": ["//zircon/system/ulib/zx"],
+        "//build/bazel/platforms:is_fuchsia_with_sdk_rules": ["@fuchsia_sdk//pkg/zx"],
+        "//conditions:default": [],
+    }),
+)
+
+cc_library(
+    name = "default_branch_also_uses_sdk",
+    deps = select({
+        "//build/bazel/platforms:is_fuchsia_with_sdk_rules": ["@fuchsia_sdk//pkg/a"],
+        "//conditions:default": ["@fuchsia_sdk//pkg/b"],
+    }),
+)
+""",
+    })
+    asserts.eq(res.findings, (
+        testing.finding(
+            level = "error",
+            message = _load_msg("cc_library", "@rules_cc//cc:cc_library.bzl", "fx_cc_library", "//build/bazel/rules/cc:fx_cc_library.bzl", alt_wrapper = "fx_cc_{source,static}_library_zx", alt_module = "//build/bazel/rules/cc:fx_cc_{source,static}_library_zx.bzl"),
+            filepath = "src/dual_mode/BUILD.bazel",
+            line = 2,
+            col = 38,
+            end_col = 50,
+        ),
+        testing.finding(
+            level = "error",
+            message = _call_msg("cc_library", "fx_cc_library", "//build/bazel/rules/cc:fx_cc_library.bzl", alt_wrapper = "fx_cc_{source,static}_library_zx", alt_module = "//build/bazel/rules/cc:fx_cc_{source,static}_library_zx.bzl"),
+            filepath = "src/dual_mode/BUILD.bazel",
+            line = 4,
+            end_line = 11,
+            col = 1,
+            end_col = 2,
+        ),
+        testing.finding(
+            level = "error",
+            message = _call_msg("cc_library", "fx_cc_library", "//build/bazel/rules/cc:fx_cc_library.bzl", alt_wrapper = "fx_cc_{source,static}_library_zx", alt_module = "//build/bazel/rules/cc:fx_cc_{source,static}_library_zx.bzl"),
+            filepath = "src/dual_mode/BUILD.bazel",
+            line = 13,
+            end_line = 19,
+            col = 1,
+            end_col = 2,
+        ),
+        testing.finding(
+            level = "error",
+            message = _call_msg("cc_library", "fx_cc_library", "//build/bazel/rules/cc:fx_cc_library.bzl", alt_wrapper = "fx_cc_{source,static}_library_zx", alt_module = "//build/bazel/rules/cc:fx_cc_{source,static}_library_zx.bzl"),
+            filepath = "src/dual_mode/BUILD.bazel",
+            line = 21,
+            end_line = 28,
+            col = 1,
+            end_col = 2,
+        ),
+        testing.finding(
+            level = "error",
+            message = _call_msg("cc_library", "fx_cc_library", "//build/bazel/rules/cc:fx_cc_library.bzl", alt_wrapper = "fx_cc_{source,static}_library_zx", alt_module = "//build/bazel/rules/cc:fx_cc_{source,static}_library_zx.bzl"),
+            filepath = "src/dual_mode/BUILD.bazel",
+            line = 30,
+            end_line = 37,
+            col = 1,
+            end_col = 2,
+        ),
+        testing.finding(
+            level = "error",
+            message = _call_msg("cc_library", "fx_cc_library", "//build/bazel/rules/cc:fx_cc_library.bzl", alt_wrapper = "fx_cc_{source,static}_library_zx", alt_module = "//build/bazel/rules/cc:fx_cc_{source,static}_library_zx.bzl"),
+            filepath = "src/dual_mode/BUILD.bazel",
+            line = 39,
+            end_line = 45,
+            col = 1,
+            end_col = 2,
+        ),
+    ))
+
+def test_non_dependency_sdk_strings_in_conditions_flagged():
+    res = _run_fuchsia_wrappers_test({
+        "src/cond/BUILD.bazel": """
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+
+cc_library(
+    name = "comprehension_filter_sdk_string",
+    deps = [d for d in ["//src/a"] if not d.startswith("@fuchsia_sdk//")],
+)
+
+cc_library(
+    name = "ternary_test_sdk_string",
+    deps = ["//src/a"] if "//foo" == "@fuchsia_sdk//pkg/zx" else ["//src/b"],
+)
+
+cc_library(
+    name = "ternary_branch_sdk_dep_skipped",
+    deps = ["@fuchsia_sdk//pkg/zx"] if True else ["//src/b"],
+)
+""",
+    })
+    asserts.eq(res.findings, (
+        testing.finding(
+            level = "error",
+            message = _load_msg("cc_library", "@rules_cc//cc:cc_library.bzl", "fx_cc_library", "//build/bazel/rules/cc:fx_cc_library.bzl", alt_wrapper = "fx_cc_{source,static}_library_zx", alt_module = "//build/bazel/rules/cc:fx_cc_{source,static}_library_zx.bzl"),
+            filepath = "src/cond/BUILD.bazel",
+            line = 2,
+            col = 38,
+            end_col = 50,
+        ),
+        testing.finding(
+            level = "error",
+            message = _call_msg("cc_library", "fx_cc_library", "//build/bazel/rules/cc:fx_cc_library.bzl", alt_wrapper = "fx_cc_{source,static}_library_zx", alt_module = "//build/bazel/rules/cc:fx_cc_{source,static}_library_zx.bzl"),
+            filepath = "src/cond/BUILD.bazel",
+            line = 4,
+            end_line = 7,
+            col = 1,
+            end_col = 2,
+        ),
+        testing.finding(
+            level = "error",
+            message = _call_msg("cc_library", "fx_cc_library", "//build/bazel/rules/cc:fx_cc_library.bzl", alt_wrapper = "fx_cc_{source,static}_library_zx", alt_module = "//build/bazel/rules/cc:fx_cc_{source,static}_library_zx.bzl"),
+            filepath = "src/cond/BUILD.bazel",
+            line = 9,
+            end_line = 12,
+            col = 1,
+            end_col = 2,
+        ),
+    ))
 
 def test_policy_exempt_directories():
     res = _run_fuchsia_wrappers_test({

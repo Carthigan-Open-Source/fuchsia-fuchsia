@@ -19,6 +19,7 @@ load(
 load(
     "//scripts/shac/bazel.star",
     "_bazel_disallowed_workspace_root_package_labels",
+    "_bazel_fuchsia_wrappers",
     "_bazel_target_visibility",
 )  # buildifier: disable=same-origin-load
 
@@ -378,6 +379,69 @@ exports_files(
             # `exports_files()` has no `name` attribute and does not define a
             # target, so it is never covered by a target-scoped allowlist entry:
             ("some_targets_allowlisted/BUILD.bazel", 14),
+        ],
+    )
+
+def test_bazel_lint_framework_fuchsia_wrappers_mixed_targets_allowlist():
+    allowlist = testing.file(
+        content = json.encode({
+            "entries": [
+                {
+                    "bug": "https://fxbug.dev/590557050",
+                    "path": "mixed_allowlisted/BUILD.bazel",
+                    "targets": ["allowed_headers"],
+                },
+                {
+                    "bug": "https://fxbug.dev/590557050",
+                    "path": "mixed_partially_allowlisted/BUILD.bazel",
+                    "targets": ["allowed_headers"],
+                },
+            ],
+        }),
+        affected = False,
+    )
+    res = testing.run(
+        _bazel_fuchsia_wrappers,
+        files = {
+            "scripts/shac/bazel_lint/allowlists/bazel_fuchsia_wrappers.json": allowlist,
+            "mixed_allowlisted/BUILD.bazel": """
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+
+cc_library(
+    name = "sdk_impl",
+    deps = ["@fuchsia_sdk//pkg/zx"],
+)
+
+cc_library(
+    name = "allowed_headers",
+    hdrs = ["foo.h"],
+)
+""",
+            "mixed_partially_allowlisted/BUILD.bazel": """
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+
+cc_library(
+    name = "sdk_impl",
+    deps = ["@fuchsia_sdk//pkg/zx"],
+)
+
+cc_library(
+    name = "allowed_headers",
+    hdrs = ["foo.h"],
+)
+
+cc_library(
+    name = "unallowed_lib",
+    srcs = ["bar.cc"],
+)
+""",
+        },
+    )
+    asserts.eq(
+        [(f.filepath, f.line) for f in res.findings],
+        [
+            ("mixed_partially_allowlisted/BUILD.bazel", 2),
+            ("mixed_partially_allowlisted/BUILD.bazel", 14),
         ],
     )
 
