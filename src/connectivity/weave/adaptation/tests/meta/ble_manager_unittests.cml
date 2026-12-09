@@ -5,20 +5,12 @@
     include: [
         "//src/sys/test_runners/gtest/default.shard.cml",
         "inspect/client.shard.cml",
-
-        // Depends on system bluetooth capabilities.
         "syslog/client.shard.cml",
     ],
     program: {
         binary: "test/ble_manager_unittests",
     },
     use: [
-        {
-            protocol: [
-                "fuchsia.bluetooth.gatt.Server",
-                "fuchsia.bluetooth.le.Peripheral",
-            ],
-        },
         {
             directory: "pkg",
             from: "framework",
