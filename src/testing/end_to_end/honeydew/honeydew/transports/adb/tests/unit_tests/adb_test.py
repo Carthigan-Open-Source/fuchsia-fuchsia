@@ -20,6 +20,7 @@ import tempfile
 import threading
 import time
 import unittest
+from collections.abc import Callable
 from importlib import resources
 from pathlib import Path
 from typing import Any
@@ -41,7 +42,7 @@ _HOST_PORT = 15000
 _DEVICE_PORT = 25000
 
 
-def _fake_adbd_run(initial_uid: str = "2000") -> Any:
+def _fake_adbd_run(initial_uid: str = "2000") -> Callable[..., str]:
     """Returns a fake `Adb.run` whose `id -u` follows the last root/unroot."""
     uid = initial_uid
 
@@ -107,12 +108,16 @@ class AdbTests(unittest.TestCase):
     @mock.patch("glob.glob", autospec=True)
     def test_check_adb_sysfs_success(self, mock_glob: mock.Mock) -> None:
         """Test _check_adb_sysfs success path."""
-        mock_glob.side_effect = lambda pattern: {
-            "/sys/bus/usb/devices/*": ["/sys/bus/usb/devices/1-1"],
-            "/sys/bus/usb/devices/1-1/*:*.*/bInterfaceClass": [
-                "/sys/bus/usb/devices/1-1/1-1:1.0/bInterfaceClass"
-            ],
-        }.get(pattern, [])
+
+        def _mock_glob(pattern: str) -> list[str]:
+            return {
+                "/sys/bus/usb/devices/*": ["/sys/bus/usb/devices/1-1"],
+                "/sys/bus/usb/devices/1-1/*:*.*/bInterfaceClass": [
+                    "/sys/bus/usb/devices/1-1/1-1:1.0/bInterfaceClass"
+                ],
+            }.get(pattern, [])
+
+        mock_glob.side_effect = _mock_glob
 
         mock_files = {
             "/sys/bus/usb/devices/1-1/idVendor": "18d1\n",
@@ -140,12 +145,16 @@ class AdbTests(unittest.TestCase):
         self, mock_glob: mock.Mock
     ) -> None:
         """Test _check_adb_sysfs success path when target_serial is None."""
-        mock_glob.side_effect = lambda pattern: {
-            "/sys/bus/usb/devices/*": ["/sys/bus/usb/devices/1-1"],
-            "/sys/bus/usb/devices/1-1/*:*.*/bInterfaceClass": [
-                "/sys/bus/usb/devices/1-1/1-1:1.0/bInterfaceClass"
-            ],
-        }.get(pattern, [])
+
+        def _mock_glob(pattern: str) -> list[str]:
+            return {
+                "/sys/bus/usb/devices/*": ["/sys/bus/usb/devices/1-1"],
+                "/sys/bus/usb/devices/1-1/*:*.*/bInterfaceClass": [
+                    "/sys/bus/usb/devices/1-1/1-1:1.0/bInterfaceClass"
+                ],
+            }.get(pattern, [])
+
+        mock_glob.side_effect = _mock_glob
 
         mock_files = {
             "/sys/bus/usb/devices/1-1/idVendor": "18d1\n",
@@ -298,11 +307,14 @@ class AdbTests(unittest.TestCase):
         mock_time.monotonic.return_value = 100.0
         self._check_connection_patcher.stop()
         try:
-            for case, kwargs, expected_timeout in (
+            cases: tuple[
+                tuple[str, dict[str, float | None], float | None], ...
+            ] = (
                 ("default", {}, adb.DEFAULT_CHECK_CONNECTION_TIMEOUT_SECS),
                 ("custom", {"timeout": 15.0}, 15.0),
                 ("none", {"timeout": None}, None),
-            ):
+            )
+            for case, kwargs, expected_timeout in cases:
                 with self.subTest(case=case):
                     mock_server = mock.create_autospec(
                         adb_server.AdbServer, instance=True
@@ -915,11 +927,14 @@ class AdbTests(unittest.TestCase):
         """Test on_device_boot resets root state, checks connection, and caches adbd PID."""
         self._check_connection_patcher.stop()
         try:
-            for case, kwargs, expected_timeout in (
+            cases: tuple[
+                tuple[str, dict[str, float | None], float | None], ...
+            ] = (
                 ("default", {}, adb.DEFAULT_CHECK_CONNECTION_TIMEOUT_SECS),
                 ("custom", {"timeout": 15.0}, 15.0),
                 ("none", {"timeout": None}, None),
-            ):
+            )
+            for case, kwargs, expected_timeout in cases:
                 with self.subTest(case=case):
                     self.adb_obj._is_root = True
                     self.adb_obj._rooted_by_context = True
@@ -1143,11 +1158,12 @@ class AdbTests(unittest.TestCase):
         """Test check_connection runs wait-for-device with default, custom, and None timeouts."""
         self._check_connection_patcher.stop()
         try:
-            for case, kwargs, expected_timeout in (
+            cases: tuple[tuple[str, dict[str, Any], float | None], ...] = (
                 ("default", {}, adb.DEFAULT_CHECK_CONNECTION_TIMEOUT_SECS),
                 ("custom", {"timeout": 10.0}, 10.0),
                 ("none", {"timeout": None}, None),
-            ):
+            )
+            for case, kwargs, expected_timeout in cases:
                 with self.subTest(serial="usb", case=case):
                     mock_run.reset_mock()
                     self.adb_obj.check_connection(**kwargs)
@@ -4239,10 +4255,10 @@ class ResolveVendorKeysPathTests(unittest.TestCase):
         """Test end-to-end extraction of the actual bundled honeydew.data/adb_keys.tar."""
         has_bundled_tar = False
         try:
-            from honeydew import data  # type: ignore[attr-defined]
-
             has_bundled_tar = (
-                resources.files(data).joinpath("adb_keys.tar").is_file()
+                resources.files("honeydew.data")
+                .joinpath("adb_keys.tar")
+                .is_file()
             )
         except (ImportError, FileNotFoundError, AttributeError, TypeError):
             pass

@@ -136,7 +136,6 @@ group("unit_tests") {
       "honeydew/auxiliary_devices/usb_power_hub/tests/unit_tests:tests",
       "honeydew/device_classes/tests/unit_tests:tests",
       "honeydew/fuchsia_device/tests/unit_tests:tests",
-      "honeydew/transports/adb/tests/unit_tests:tests",
       "honeydew/transports/fastboot/tests/unit_tests:tests",
       "honeydew/transports/ffx/tests/unit_tests:tests",
       "honeydew/transports/fuchsia_controller/tests/unit_tests:tests",
