@@ -45,6 +45,8 @@ impl Golden {
         for entry in entries.into_iter() {
             let entry = if entry.as_ref().starts_with("lib/libstd-") {
                 "lib/libstd-*".to_string()
+            } else if entry.as_ref().starts_with("lib/libvfs-") {
+                "lib/libvfs-*".to_string()
             } else {
                 entry.as_ref().to_string()
             };
@@ -103,6 +105,14 @@ mod tests {
         golden.add_many_required(vec!["lib/libstd-12345678.so"]);
         assert_eq!(golden.entries.get("lib/libstd-*"), Some(&true));
         assert!(golden.entries.get("lib/libstd-12345678.so").is_none());
+    }
+
+    #[test]
+    fn test_libvfs_substitution() {
+        let mut golden = Golden::default();
+        golden.add_many_required(vec!["lib/libvfs-1069634238.so"]);
+        assert_eq!(golden.entries.get("lib/libvfs-*"), Some(&true));
+        assert!(golden.entries.get("lib/libvfs-1069634238.so").is_none());
     }
 
     #[test]
