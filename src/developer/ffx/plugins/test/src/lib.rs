@@ -26,6 +26,7 @@ use fho::{FfxContext, FfxMain, FfxTool, return_user_error};
 use futures::FutureExt;
 use itertools::Itertools;
 use run_test_suite_lib::output::Reporter;
+use safe_string::TermSafe;
 use schemars::JsonSchema;
 use serde::Serialize;
 use signal_hook::consts::signal::{SIGINT, SIGTERM};
@@ -131,6 +132,10 @@ impl FfxMain for TestTool {
     }
 }
 
+// A single test case entry returned by `ffx test list-cases`.
+// `Serialize` preserves the raw `name` verbatim for lossless machine JSON output, whereas
+// `std::fmt::Display` escapes terminal control characters via `TermSafe::from_str_escaped`.
+// Note: kept as a non-doc comment so `schemars` does not alter the machine-writer JSON schema.
 #[derive(Debug, Clone, Serialize, JsonSchema, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum TestName {
@@ -140,11 +145,13 @@ pub enum TestName {
 
 impl std::fmt::Display for TestName {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let message = match self {
-            Self::Test { name } => name,
-            Self::NoNameGiven => &"<No name>".to_string(),
-        };
-        write!(f, "{}", message)
+        match self {
+            Self::Test { name } if safe_string::contains_control_characters(name) => {
+                write!(f, "{}", TermSafe::from_str_escaped(name))
+            }
+            Self::Test { name } => f.write_str(name),
+            Self::NoNameGiven => f.write_str("<No name>"),
+        }
     }
 }
 
@@ -624,8 +631,13 @@ async fn get_tests(
             .collect();
         machine_cases.append(&mut m_cases);
     }
-    let cases_str = machine_cases.clone().into_iter().map(|c| format!("{}", c)).join("\n");
-    writer.machine_or(&TestToolMessage::ListTests { tests: machine_cases }, cases_str).bug()?;
+    let message = TestToolMessage::ListTests { tests: machine_cases };
+    writer
+        .machine_or_else(&message, || match &message {
+            TestToolMessage::ListTests { tests } => tests.iter().join("\n"),
+            _ => unreachable!(),
+        })
+        .bug()?;
     Ok(())
 }
 
@@ -1411,5 +1423,24 @@ mod test {
             }
         }
         assert!(found_test_file);
+    }
+
+    #[fuchsia::test]
+    fn test_name_display_escapes_control_characters() {
+        let raw = "suite::bad\x1b[31m\nfake\r\u{009b}H\x7f-日本語";
+        let test_name = TestName::Test { name: raw.to_string() };
+        assert_eq!(test_name.to_string(), "suite::bad\\u{1b}[31m\\nfake\\r\\u{9b}H\\u{7f}-日本語");
+        assert_eq!(
+            TestName::Test { name: "clean::日本語".to_string() }.to_string(),
+            "clean::日本語"
+        );
+        assert_eq!(TestName::NoNameGiven.to_string(), "<No name>");
+
+        // Machine JSON output stays lossless and matches schema.
+        let msg = TestToolMessage::ListTests { tests: vec![test_name, TestName::NoNameGiven] };
+        let val = serde_json::to_value(&msg).expect("serialize ListTests");
+        VerifiedMachineWriter::<TestToolMessage>::verify_schema(&val)
+            .expect("ListTests JSON must match schema");
+        assert_eq!(val["list_tests"]["tests"][0]["test"]["name"], raw);
     }
 }
