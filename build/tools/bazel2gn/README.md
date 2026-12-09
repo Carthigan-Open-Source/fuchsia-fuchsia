@@ -142,13 +142,13 @@ GN-built packages contain the GN-built `.so`, and Bazel-built packages contain
 the Bazel-built one. To avoid this, make GN use the Bazel-built library in the
 toolchain that matches Bazel's build configuration (see
 `//build/bazel/bazel_shared_library.gni`). Both macros define a
-`<name>_gn_outputs` target for this, which is passed to GN as `bazel_target`
+`<name>.gn_outputs` target for this, which is passed to GN as `bazel_target`
 with a `raw_attribute` annotation:
 
 ```bzl
 # In GN, the Bazel-built library replaces the GN-built one in the toolchain that
 # matches Bazel's build configuration. See //build/bazel/bazel_shared_library.gni.
-# @bazel2gn:raw_attribute:bazel_target = ":foo_gn_outputs"
+# @bazel2gn:raw_attribute:bazel_target = ":foo.gn_outputs"
 idk_cc_shared_library(
     name = "foo",
     ...

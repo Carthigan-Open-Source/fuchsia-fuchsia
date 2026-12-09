@@ -129,7 +129,7 @@ if (is_fuchsia) {
     public_configs = [ ":include" ]
     visibility = [ "*" ]
     public_deps = [ "//src/zircon/lib/zircon" ]
-    bazel_target = ":backend_fuchsia_globals_gn_outputs"
+    bazel_target = ":backend_fuchsia_globals.gn_outputs"
   }
 }
 

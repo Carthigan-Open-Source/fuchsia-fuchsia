@@ -159,7 +159,7 @@ def _fx_cc_shared_library_common_impl(
 
         if allow_use_in_gn:
             shared_library_gn_outputs(
-                name = name + "_gn_outputs",
+                name = name + ".gn_outputs",
                 shared_library = ":" + cc_shared_library_name,
                 deprecation = deprecation,
                 tags = tags,
@@ -296,7 +296,7 @@ fx_cc_shared_library = macro(
         built `.so` in `DefaultInfo.files`, transitive runtime shared libraries
         in `DefaultInfo.default_runfiles`, and headers and dynamic link inputs
         in `CcInfo`.
-      * `{name}_gn_outputs` (when `allow_use_in_gn = True`): a
+      * `{name}.gn_outputs` (when `allow_use_in_gn = True`): a
         `shared_library_gn_outputs()` target exposing the stripped `.so`,
         unstripped `.so`, link stub, and `.ifs` file for `bazel_shared_library()`
         in GN.
@@ -347,7 +347,7 @@ fx_cc_shared_library = macro(
     inherit_attrs = fx_cc_library,
     attrs = _FX_CC_SHARED_LIBRARY_COMMON_ATTRS | {
         "allow_use_in_gn": attr.bool(
-            doc = """If `True`, also defines `{name}_gn_outputs` via
+            doc = """If `True`, also defines `{name}.gn_outputs` via
             `shared_library_gn_outputs()` so the Bazel-built shared library can
             be imported into GN with `bazel_shared_library()`.
             """,

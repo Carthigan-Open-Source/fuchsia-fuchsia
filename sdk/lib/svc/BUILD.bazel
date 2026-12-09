@@ -8,7 +8,7 @@ package(default_applicable_licenses = ["//:license"])
 
 # In GN, the Bazel-built library replaces the GN-built one in the toolchain that
 # matches Bazel's build configuration. See //build/bazel/bazel_shared_library.gni.
-# @bazel2gn:raw_attribute:bazel_target = ":svc_gn_outputs"
+# @bazel2gn:raw_attribute:bazel_target = ":svc.gn_outputs"
 idk_cc_shared_library(
     name = "svc",
     srcs = ["dir.cc"],

@@ -310,7 +310,7 @@ def _idk_cc_prebuilt_library_impl(
         # The files used by the GN `bazel_shared_library` support to import this
         # library into the GN graph. See //build/bazel/bazel_shared_library.gni.
         shared_library_gn_outputs(
-            name = name + "_gn_outputs",
+            name = name + ".gn_outputs",
             prebuilt_library = ":%s" % underlying_library_info_target_name,
             testonly = testonly,
         )

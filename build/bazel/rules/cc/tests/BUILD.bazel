@@ -570,7 +570,7 @@ filegroup(
         ":test_stub_without_lib_prefix.link_stub",
         ":test_subdir_fx_cc_shared_library",
         "//build/bazel/rules/cc/tests/src/fx_shlib",
-        "//build/bazel/rules/cc/tests/src/fx_shlib:fx_shlib_gn_outputs",
+        "//build/bazel/rules/cc/tests/src/fx_shlib:fx_shlib.gn_outputs",
         "//build/bazel/rules/cc/tests/src/fx_shlib_consumer",
         "//build/bazel/rules/cc/tests/src/shlib_consumer",
         "//build/bazel/rules/cc/tests/src/top_shlib",

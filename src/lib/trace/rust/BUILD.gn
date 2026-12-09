@@ -117,7 +117,7 @@ group("tests") {
 # //build/bazel/bazel_shared_library.gni.
 bazel_shared_library("rust-trace-provider") {
   visibility = [ ":*" ]
-  bazel_target = ":rust-trace-provider_gn_outputs"
+  bazel_target = ":rust-trace-provider.gn_outputs"
   sources = [ "trace-provider/trace_provider.cc" ]
   deps = [
     "//sdk/lib/async-loop:async-loop-cpp",
