@@ -15,6 +15,7 @@ package_group(
         "//build/...",
         "//products/...",
         "//src/security/...",
+        "//src/tests/...",
         "//vendor/...",
     ],
 )
