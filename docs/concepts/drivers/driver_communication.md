@@ -355,7 +355,13 @@ a file that looks like `/dev/class/input-report/000`. In this case,
 the client may receive a channel that speaks the `fuchsia.input.report` FIDL.
 
 Drivers can use the [`DevfsAddArgs`][devfs-add-args] table to export
-themselves into `devfs` when they add a new node.
+themselves into `devfs` when they add a new node. To publish a node under
+`/dev/class/<class_name>`, a driver must also declare `<class_name>` in its
+manifest (`capabilities: [ { devfs_class: "<class_name>" } ]` in
+[`.dml`][dml-devfs-class], or `program.devfs_class_names` in raw
+[`.cml`][driver-runner-devfs-class]); disallowed class names fail `Node.AddChild`
+with `NodeError.UNSUPPORTED_ARGS`. When omitted entirely, the driver manager
+currently falls back to a temporary transition allowlist for unmigrated drivers.
 
 The following events take place for non-driver to driver communication:
 
@@ -380,11 +386,13 @@ effort.
 
 <!-- Code links -->
 [servicememberwatcher]: https://cs.opensource.google/fuchsia/fuchsia/+/main:sdk/lib/component/incoming/cpp/service_member_watcher.h
-[class-names]: https://cs.opensource.google/fuchsia/fuchsia/+/main:src/devices/bin/driver_manager/devfs/class_names.h;l=48
+[class-names]: https://cs.opensource.google/fuchsia/fuchsia/+/main:src/devices/bin/driver_manager/devfs/class_names.h;l=56
 
 <!-- Other docs -->
 [devfs-migration-guide]: /docs/contribute/open_projects/drivers/devfs_to_service.md
 [devfs-migration-debugging]: /docs/contribute/open_projects/drivers/devfs_to_service.md#debugging
+[dml-devfs-class]: /docs/development/drivers/dml_reference.md#devfs-class-capabilities
+[driver-runner-devfs-class]: /docs/concepts/components/v2/driver_runner.md#devfs-class-names
 
 [driver-manager]: driver_framework.md#driver-manager
 [driver-runtime]: driver_framework.md#driver_runtime

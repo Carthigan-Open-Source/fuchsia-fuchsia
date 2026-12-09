@@ -110,6 +110,8 @@ The `program` section defines driver execution parameters and bind rules for sta
 | `bind` | object | Structured bind block for standalone drivers (see [Hardware bus blocks](#4-hardware-bus-blocks)). Note: string bind paths are not allowed in DML. |
 | `driver_name` | string | Driver name override (primarily used in board manifests). |
 
+Note: Unlike raw `.cml` manifests, `program.devfs_class_names` is rejected directly in `.dml`; legacy drivers must declare `capabilities[].devfs_class` instead (see [Devfs class capabilities](#devfs-class-capabilities)).
+
 #### Example: Standalone driver program block
 
 ```json5
@@ -193,9 +195,11 @@ capabilities: [
 
 `driver_config` entries are stripped from the generated `.cml` (and `constraints`/`defs`/`required` fields are stripped from service capabilities). When `dmlc compile-driver` is executed with `--h-output`, `--cc-output`, or `--rs-output`, it generates complete C++ and Rust parser code that parses and validates incoming metadata against the schema.
 
-##### Devfs class capabilities (`devfs_class`)
+##### Devfs class capabilities (`devfs_class`) {:#devfs-class-capabilities}
 
-Drivers that publish nodes under `/dev/class/<name>` declare allowed class names using `devfs_class` entries in `capabilities` (either a single non-empty string or a non-empty array of unique strings):
+Note: `devfs` is deprecated. New drivers should expose FIDL [service capabilities](/docs/concepts/drivers/driver_communication.md) instead of adding `devfs_class` entries. To migrate an existing driver off `devfs`, see [Migrating from devfs to services](/docs/contribute/open_projects/drivers/devfs_to_service.md).
+
+Legacy drivers that publish nodes under `/dev/class/<name>` declare allowed class names using `devfs_class` entries in `capabilities` (either a single non-empty string or a non-empty array of unique strings):
 
 ```json5
 capabilities: [
@@ -213,6 +217,7 @@ capabilities: [
 * Each name is validated against the canonical list in `//src/devices/bin/driver_manager/devfs/class_names.h` (unknown names, empty strings, empty arrays `[]`, and duplicates within an array or across entries are rejected).
 * A `devfs_class` entry must not be combined with other keys (such as `service` or `protocol`) in the same capability object.
 * `dmlc` strips `devfs_class` entries from the generated `.cml` `capabilities` array and lowers all declared names (flattened in declaration order) into `program.devfs_class_names` in the generated `.cml`. Writing `program.devfs_class_names` directly in a `.dml` file is rejected.
+* At runtime, `driver_manager` checks `devfs_args.class_name` during `Node.AddChild` against the owning driver component (walking primary parents while in the `OwnedByParent` state) and fails disallowed names (or nodes without an owning driver component) with `NodeError.UNSUPPORTED_ARGS`. Declaring `devfs_class` replaces the temporary transition allowlist with no fallback; omitting it omits `program.devfs_class_names` from the generated `.cml`, which currently falls back to the temporary transition allowlist for unmigrated drivers. See [Driver runner: Devfs class names](/docs/concepts/components/v2/driver_runner.md#devfs-class-names) for raw `.cml` details (including explicit `[]`, which `.dml` does not allow).
 * Note: before removing a class name from `class_names.h`, remove all `devfs_class` declarations referencing it from driver `.dml` manifests (including external/vendor repositories) first.
 
 #### Expose
@@ -366,7 +371,7 @@ Define constants in a top-level `constants` object containing integer (including
 
 * **Unprefixed lookup (`"name"` / `"ns.name"`)**: Reference constants directly by their flattened name (such as `"g12b_clk.AUDIO"`, `"pci.VID.INTEL"`, or `"AX88179_PID"`). Matching string values are replaced in place with the constant's typed value (integer, string, or boolean) before the manifest is parsed.
 * **Single-pass resolution**: Resolution runs in a single pass, so a string constant whose value matches another constant name is never re-resolved.
-* **Scoped to data and bind fields**: Constant resolution applies only to data and bind sections (`program.bind`, `use[].bind` / `use[].constraints`, and in board manifests `offer[]` constraints and driver-config payload fields, `children[]` non-structural fields such as `compatible`/`driver_host`/`id`/`metadata[].data`, and `iommus[]` non-`name` fields). Structural identifiers (including top-level `name`, `composite_name`, `include`, `constants`, `program.binary`, `use[].name`, `use[].service`, `children[].name`/`url`/`metadata[].id`, and `offer[].name`/`from`/`to`/`service`/`driver_config`) are never rewritten.
+* **Scoped to data and bind fields**: Constant resolution applies only to data and bind sections (`program.bind`, `use[].bind` / `use[].constraints`, and in board manifests `offer[]` constraints and driver-config payload fields, `children[]` non-structural fields such as `compatible`/`driver_host`/`id`/`metadata[].data`, and `iommus[]` non-`name` fields). Structural identifiers (including top-level `name`, `composite_name`, `include`, `constants`, `program.binary`, `use[].name`, `use[].service`, `capabilities[].devfs_class`, `children[].name`/`url`/`metadata[].id`, and `offer[].name`/`from`/`to`/`service`/`driver_config`) are never rewritten.
 * **Namespace typo detection**: If an unresolved dotted string matches a known constant namespace (such as `"pci.VID"`) or falls inside a known constant namespace (such as `"pci.VID.GOOGEL"` or `"pci.TYPO.GOOGLE"`), `dmlc` fails with a compile error. Plain non-constant strings (including bare strings matching a top-level namespace name like `"pci"`, or standard `fuchsia.*` protocol and service identifiers) pass through untouched.
 
 #### Board shard merging
