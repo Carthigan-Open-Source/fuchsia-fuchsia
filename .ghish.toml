@@ -7,11 +7,9 @@
 # Local overrides can be set via `git config --local ghish.<section>.<key> <val>`.
 
 [ci]
-hide_tag_filters = ["hide-in-gerrit:subbuild"]
 local_presubmit_hint = "fx lint"
 
 [issue]
-default_component = 1360843
 trailer_format = "Bug: {id}"
 
 [worktree]

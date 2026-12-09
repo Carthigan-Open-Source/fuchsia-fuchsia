@@ -1,4 +1,6 @@
 Name: tools ghish
 URL: https://pigweed.googlesource.com/pigweed/pigweed
-Revision: e8553e04e7ef5879a795fde3937f5f95c0197699
+Revision: 2c9895a75e954be1d4415a16cab442fa1f87ce40
 Security Critical: no
+License: Apache-2.0
+License File: LICENSE
