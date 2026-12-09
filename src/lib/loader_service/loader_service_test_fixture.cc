@@ -72,8 +72,8 @@ void LoaderServiceTest::CreateTestDirectory(const std::vector<TestDirectoryEntry
 void LoaderServiceTest::AddDirectoryEntry(const fbl::RefPtr<memfs::VnodeDir>& root,
                                           TestDirectoryEntry entry) {
   ASSERT_FALSE(entry.path.empty());
-  ASSERT_FALSE(cpp20::starts_with(std::string_view{entry.path}, '/'));
-  ASSERT_FALSE(cpp20::ends_with(std::string_view{entry.path}, '/'));
+  ASSERT_FALSE(entry.path.starts_with('/'));
+  ASSERT_FALSE(entry.path.ends_with('/'));
 
   zx::vmo vmo;
   ASSERT_OK(zx::vmo::create(entry.file_contents.size(), 0, &vmo));

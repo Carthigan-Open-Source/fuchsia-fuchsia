@@ -8,7 +8,6 @@
 #include <fidl/fuchsia.io/cpp/common_types.h>
 #include <fidl/fuchsia.io/cpp/natural_types.h>
 #include <lib/fit/function.h>
-#include <lib/stdcompat/string_view.h>
 #include <lib/zx/result.h>
 #include <limits.h>
 #include <stdint.h>
