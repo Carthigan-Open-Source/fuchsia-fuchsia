@@ -10,12 +10,13 @@ use fidl_fuchsia_bluetooth::ErrorCode;
 use fidl_fuchsia_bluetooth_bredr as bredr;
 use fidl_fuchsia_bluetooth_rfcomm_test::RfcommTestRequest;
 use fuchsia_bluetooth::profile::{SecurityRequirements, security_requirements_satisfied};
-use fuchsia_bluetooth::types::{Channel, PeerId};
+use fuchsia_bluetooth::types::PeerId;
 use futures::FutureExt;
 use futures::future::FusedFuture;
 use futures::lock::Mutex;
 use log::{debug, info, trace, warn};
 use std::collections::{HashMap, HashSet};
+use std::fmt::Debug;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -24,6 +25,7 @@ use std::task::{Context, Poll};
 use crate::rfcomm::diagnostics::Diagnostics;
 use crate::rfcomm::inspect::{ChannelRegistrationInspect, ClientsInspect, RfcommServerInspect};
 use crate::rfcomm::session::{Session, SessionRunner};
+use crate::rfcomm::transport::BrEdrChannel;
 use crate::rfcomm::types::status_to_rls_error;
 use crate::types::ConnectionReceiverClient;
 
@@ -116,13 +118,17 @@ impl<D: Diagnostics> Clients<D> {
     /// Delivers the `channel` to the client that has registered the `server_channel`.
     /// Returns an error if delivery fails, if there is no such client, or if `session_security`
     /// does not satisfy the client's registered security requirements.
-    pub async fn deliver_channel(
+    pub async fn deliver_channel<C: BrEdrChannel>(
         &self,
         peer_id: PeerId,
         server_channel: ServerChannel,
-        channel: Channel,
+        channel: C,
         session_security: Option<&SecurityRequirements>,
-    ) -> Result<(), Error> {
+    ) -> Result<(), Error>
+    where
+        bredr::Channel: TryFrom<C>,
+        <bredr::Channel as TryFrom<C>>::Error: Debug,
+    {
         trace!(peer_id:%, server_channel:%; "Delivering RFCOMM channel to client");
         let inner = self.inner.lock().await;
         let client = inner
@@ -143,9 +149,11 @@ impl<D: Diagnostics> Clients<D> {
         if client.connection_receiver.is_closed() {
             return Err(format_err!("connection receiver peer closed"));
         }
+        let fidl_channel = bredr::Channel::try_from(channel)
+            .map_err(|e| format_err!("Failed to convert RFCOMM channel to FIDL: {e:?}"))?;
         client
             .connection_receiver
-            .connected(peer_id, bredr::Channel::try_from(channel).unwrap(), protocol)
+            .connected(peer_id, fidl_channel, protocol)
             .map_err(|e| format_err!("{e:?}"))
     }
 }
@@ -158,14 +166,14 @@ impl<D: Diagnostics> Clients<D> {
 pub struct SessionFuture {
     runner: SessionRunner,
     /// Removes the peer's session entry from `RfcommServer`. Boxed so that `SessionFuture` is not
-    /// generic over the server's `Diagnostics` type.
+    /// generic over the server's `BrEdrChannel` or `Diagnostics` types.
     detach_session: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl SessionFuture {
-    fn new<D: Diagnostics>(
+    fn new<C: BrEdrChannel, D: Diagnostics>(
         runner: SessionRunner,
-        session: DetachableWeak<PeerId, Session<D>>,
+        session: DetachableWeak<PeerId, Session<C, D>>,
     ) -> Self {
         Self { runner, detach_session: Some(Box::new(move || session.detach())) }
     }
@@ -206,20 +214,20 @@ impl Drop for SessionFuture {
 }
 
 /// The RfcommServer handles connection requests from profiles clients and remote peers.
-pub struct RfcommServer<D: Diagnostics> {
+pub struct RfcommServer<C: BrEdrChannel, D: Diagnostics> {
     /// The currently registered profile clients of the RFCOMM server.
     clients: Clients<D>,
 
     /// Active sessions between us and a remote peer. Each Session will multiplex
     /// RFCOMM connections over a single L2CAP channel.
     /// There can only be one session per remote peer. See RFCOMM Section 5.2.
-    sessions: DetachableMap<PeerId, Session<D>>,
+    sessions: DetachableMap<PeerId, Session<C, D>>,
 
     /// Inspect node for Sessions to attach to.
     inspect: RfcommServerInspect<D>,
 }
 
-impl<D: Diagnostics> RfcommServer<D> {
+impl<C: BrEdrChannel, D: Diagnostics> RfcommServer<C, D> {
     pub fn new() -> Self {
         Self {
             clients: Clients::new(),
@@ -277,7 +285,11 @@ impl<D: Diagnostics> RfcommServer<D> {
         peer_id: PeerId,
         server_channel: ServerChannel,
         responder: bredr::ProfileConnectResponder,
-    ) -> Result<(), Error> {
+    ) -> Result<(), Error>
+    where
+        bredr::Channel: TryFrom<C>,
+        <bredr::Channel as TryFrom<C>>::Error: Debug,
+    {
         trace!(peer_id:%, server_channel:%; "Opening RFCOMM channel");
 
         match self.sessions.get(&peer_id).and_then(|s| s.upgrade()) {
@@ -287,11 +299,15 @@ impl<D: Diagnostics> RfcommServer<D> {
                 Err(format_err!("Invalid peer ID {peer_id}"))
             }
             Some(session) => {
-                let channel_opened_callback =
-                    Box::new(move |channel: Result<Channel, ErrorCode>| {
-                        let channel = channel.map(|c| bredr::Channel::try_from(c).unwrap());
-                        responder.send(channel).map_err(|e| format_err!("{e:?}"))
+                let channel_opened_callback = Box::new(move |channel: Result<C, ErrorCode>| {
+                    let channel = channel.and_then(|c| {
+                        bredr::Channel::try_from(c).map_err(|e| {
+                            warn!("Failed to convert RFCOMM channel to FIDL: {e:?}");
+                            ErrorCode::Failed
+                        })
                     });
+                    responder.send(channel).map_err(|e| format_err!("{e:?}"))
+                });
                 session.open_rfcomm_channel(server_channel, channel_opened_callback).await;
                 Ok(())
             }
@@ -306,13 +322,17 @@ impl<D: Diagnostics> RfcommServer<D> {
     pub fn new_l2cap_connection(
         &mut self,
         peer_id: PeerId,
-        l2cap: Channel,
+        l2cap: C,
         security_requirements: Option<SecurityRequirements>,
-    ) -> Result<SessionFuture, Error> {
+    ) -> Result<SessionFuture, Error>
+    where
+        bredr::Channel: TryFrom<C>,
+        <bredr::Channel as TryFrom<C>>::Error: Debug,
+    {
         if self.is_active_session(&peer_id) {
             return Err(format_err!("RFCOMM Session already exists with peer {peer_id}"));
         }
-        info!(peer_id:%, max_tx:% = l2cap.max_tx_size(); "Handling new L2CAP connection for the RFCOMM PSM");
+        info!(peer_id:%, max_tx:% = l2cap.max_tx_packet_size(); "Handling new L2CAP connection for the RFCOMM PSM");
 
         // Create a new RFCOMM Session with the provided `channel_opened_callback` which will be
         // called anytime an RFCOMM channel is created. Opened RFCOMM channels will be delivered
@@ -387,6 +407,7 @@ mod tests {
     use fidl::endpoints::{create_proxy, create_proxy_and_stream};
     use fidl_fuchsia_bluetooth_bredr::ConnectionReceiver2Marker;
     use fuchsia_async as fasync;
+    use fuchsia_bluetooth::types::Channel;
     use futures::task::Poll;
     use futures::{SinkExt, StreamExt};
     use std::pin::pin;
@@ -394,7 +415,7 @@ mod tests {
 
     use crate::rfcomm::test_util::{expect_frame_received_by_peer, inspect, send_peer_frame};
 
-    fn setup_rfcomm_manager() -> (fasync::TestExecutor, RfcommServer<()>) {
+    fn setup_rfcomm_manager() -> (fasync::TestExecutor, RfcommServer<Channel, ()>) {
         let exec = fasync::TestExecutor::new();
         let rfcomm = RfcommServer::new();
         (exec, rfcomm)
@@ -402,7 +423,7 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_allocate_server_channel() {
-        let mut rfcomm = RfcommServer::<()>::new();
+        let mut rfcomm = RfcommServer::<Channel, ()>::new();
 
         let expected_free_channels = ServerChannel::all().count();
         assert_eq!(rfcomm.available_server_channels().await, expected_free_channels);

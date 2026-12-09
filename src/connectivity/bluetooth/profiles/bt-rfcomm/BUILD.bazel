@@ -27,6 +27,7 @@ rustc_binary(
         "src/rfcomm/session/mod.rs",
         "src/rfcomm/session/multiplexer.rs",
         "src/rfcomm/test_util.rs",
+        "src/rfcomm/transport.rs",
         "src/rfcomm/types.rs",
         "src/types.rs",
     ],

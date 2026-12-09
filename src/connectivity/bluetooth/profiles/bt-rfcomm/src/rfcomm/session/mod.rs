@@ -7,7 +7,7 @@ use bt_rfcomm::frame::mux_commands::*;
 use bt_rfcomm::frame::{CommandResponse, Frame, FrameData, FrameParseError, UIHData, UserData};
 use bt_rfcomm::{DLCI, Role, ServerChannel, max_packet_size_from_l2cap_mtu};
 use fidl_fuchsia_bluetooth::ErrorCode;
-use fuchsia_bluetooth::types::{Channel, ConnectionBackendType, PeerId};
+use fuchsia_bluetooth::types::PeerId;
 use futures::channel::mpsc;
 use futures::future::{AbortHandle, BoxFuture, Fuse, FusedFuture, abortable, pending, poll_fn};
 use futures::lock::Mutex;
@@ -32,16 +32,16 @@ use self::channel::{ChannelRunner, FlowControlledData};
 use self::multiplexer::{DlcNegotiationParameters, SessionMultiplexer, SessionParameters};
 use crate::rfcomm::diagnostics::Diagnostics;
 use crate::rfcomm::inspect::SessionInspect;
+use crate::rfcomm::transport::BrEdrChannel;
 use crate::rfcomm::types::Error;
 
 /// A function used to relay an opened inbound RFCOMM channel to a local client.
-pub type ChannelOpenedFn = Box<
-    dyn Fn(ServerChannel, Channel) -> BoxFuture<'static, Result<(), anyhow::Error>> + Send + Sync,
->;
+pub type ChannelOpenedFn<C> =
+    Box<dyn Fn(ServerChannel, C) -> BoxFuture<'static, Result<(), anyhow::Error>> + Send + Sync>;
 
 /// Represents the callback for a pending open channel request initiated by a local client.
-pub type ChannelRequestFn =
-    Box<dyn FnOnce(Result<Channel, ErrorCode>) -> Result<(), anyhow::Error> + Send + Sync>;
+pub type ChannelRequestFn<C> =
+    Box<dyn FnOnce(Result<C, ErrorCode>) -> Result<(), anyhow::Error> + Send + Sync>;
 
 /// Maintains the set of outstanding frames that have been sent to the remote peer.
 /// Provides an API for inserting and removing sent Frames that expect a response.
@@ -140,25 +140,25 @@ enum SessionEvent {
 ///
 /// Parses and handles incoming RFCOMM frames, maintains multiplexer state and role, and
 /// multiplexes opened RFCOMM channels. Outgoing frames are sent via `outgoing_frame_sender`.
-struct SessionInner<D: Diagnostics> {
+struct SessionInner<C: BrEdrChannel, D: Diagnostics> {
     /// The session multiplexer that manages the current state of the session and any opened
     /// RFCOMM channels.
-    multiplexer: SessionMultiplexer<D>,
+    multiplexer: SessionMultiplexer<C, D>,
     /// Outstanding frames that have been sent to the remote peer and are awaiting responses.
     outstanding_frames: OutstandingFrames,
     /// Open channel requests that are waiting for either multiplexer startup, parameter
     /// negotiation, or channel establishment to complete.
-    pending_channels: HashMap<ServerChannel, ChannelRequestFn>,
+    pending_channels: HashMap<ServerChannel, ChannelRequestFn<C>>,
     /// Sender used to relay outgoing frames to be sent to the remote peer.
     outgoing_frame_sender: mpsc::Sender<Frame>,
     /// The channel opened callback that is called anytime a new RFCOMM channel is opened. The
     /// `SessionInner` will relay the client end of the channel to this closure.
-    channel_opened_fn: ChannelOpenedFn,
+    channel_opened_fn: ChannelOpenedFn<C>,
     /// The inspect node for this object.
     inspect: SessionInspect<D>,
 }
 
-impl<D: Diagnostics> SessionInner<D> {
+impl<C: BrEdrChannel, D: Diagnostics> SessionInner<C, D> {
     /// Creates and returns an RFCOMM `SessionInner` that represents a Session between this device
     /// and a remote peer.
     /// `max_packet_size` is the maximum RFCOMM packet size that can be sent over the underlying
@@ -169,11 +169,11 @@ impl<D: Diagnostics> SessionInner<D> {
     pub fn create(
         max_packet_size: u16,
         outgoing_frame_sender: mpsc::Sender<Frame>,
-        channel_opened_fn: ChannelOpenedFn,
-        backend_type: ConnectionBackendType,
+        channel_opened_fn: ChannelOpenedFn<C>,
+        channel_config: C::Config,
     ) -> Self {
         Self {
-            multiplexer: SessionMultiplexer::create(max_packet_size, backend_type),
+            multiplexer: SessionMultiplexer::create(max_packet_size, channel_config),
             outstanding_frames: OutstandingFrames::new(),
             pending_channels: HashMap::new(),
             outgoing_frame_sender,
@@ -201,7 +201,7 @@ impl<D: Diagnostics> SessionInner<D> {
         self.attach_multiplexer_inspect();
     }
 
-    fn multiplexer(&mut self) -> &mut SessionMultiplexer<D> {
+    fn multiplexer(&mut self) -> &mut SessionMultiplexer<C, D> {
         &mut self.multiplexer
     }
 
@@ -322,7 +322,7 @@ impl<D: Diagnostics> SessionInner<D> {
     fn relay_outbound_channel_result_to_client(
         &mut self,
         server_channel: ServerChannel,
-        channel_result: Result<Channel, ErrorCode>,
+        channel_result: Result<C, ErrorCode>,
     ) -> Result<(), Error> {
         if let Some(callback) = self.pending_channels.remove(&server_channel) {
             return callback(channel_result).map_err(|e| Error::Other(format_err!("{e:?}").into()));
@@ -335,7 +335,7 @@ impl<D: Diagnostics> SessionInner<D> {
     async fn relay_inbound_channel_to_client(
         &self,
         server_channel: ServerChannel,
-        channel: Channel,
+        channel: C,
     ) -> Result<(), Error> {
         (self.channel_opened_fn)(server_channel, channel)
             .await
@@ -395,7 +395,7 @@ impl<D: Diagnostics> SessionInner<D> {
     pub async fn open_remote_channel(
         &mut self,
         server_channel: ServerChannel,
-        channel_request_fn: ChannelRequestFn,
+        channel_request_fn: ChannelRequestFn<C>,
     ) -> Result<(), Error> {
         // Fail immediately if the session runner has finished or been dropped so we don't park the
         // callback in `pending_channels` with no active runner to send frames or cancel it.
@@ -1009,19 +1009,19 @@ pub type SessionRunner = Runner;
 /// which processes incoming bytes from the remote peer and forwards outgoing frames. Dropping
 /// `Session` signals its [`SessionRunner`] to abort on its next poll. The session's inner state
 /// is released once the runner resolves or is dropped.
-pub struct Session<D: Diagnostics> {
+pub struct Session<C: BrEdrChannel, D: Diagnostics> {
     /// Aborts the associated [`SessionRunner`] when this session is dropped.
     _runner_handle: RunnerHandle,
-    inner: Arc<Mutex<SessionInner<D>>>,
+    inner: Arc<Mutex<SessionInner<C, D>>>,
 }
 
-impl<D: Diagnostics> std::fmt::Debug for Session<D> {
+impl<C: BrEdrChannel, D: Diagnostics> std::fmt::Debug for Session<C, D> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Session").finish_non_exhaustive()
     }
 }
 
-impl<D: Diagnostics> Session<D> {
+impl<C: BrEdrChannel, D: Diagnostics> Session<C, D> {
     /// Creates a new RFCOMM Session with peer over the `l2cap_channel`. Opened RFCOMM channels
     /// will be relayed using the `channel_opened_callback`.
     ///
@@ -1029,24 +1029,24 @@ impl<D: Diagnostics> Session<D> {
     /// session. Dropping `Session` aborts the returned [`SessionRunner`] so its next poll resolves.
     pub fn create(
         id: PeerId,
-        l2cap_channel: Channel,
-        channel_opened_callback: ChannelOpenedFn,
+        l2cap_channel: C,
+        channel_opened_callback: ChannelOpenedFn<C>,
     ) -> (Self, SessionRunner) {
         // The `session_inner` drives the state machine for an RFCOMM session. It receives incoming
         // RFCOMM packets and sends outgoing packets (intended for the remote peer) via the
         // `frames_to_peer_sender`.
         let (frames_to_peer_sender, frame_receiver) = mpsc::channel(MAX_CONCURRENT_FRAMES);
-        let l2cap_mtu = u16::try_from(l2cap_channel.max_tx_size()).unwrap_or(u16::MAX);
+        let l2cap_mtu = u16::try_from(l2cap_channel.max_tx_packet_size()).unwrap_or(u16::MAX);
         let max_rfcomm_packet_size = max_packet_size_from_l2cap_mtu(l2cap_mtu);
-        let backend_type = l2cap_channel.connection_type();
+        let channel_config = l2cap_channel.config();
         info!(
-            "Creating RFCOMM Session (ID: {id:?}) over L2CAP channel with backend {backend_type:?}"
+            "Creating RFCOMM Session (ID: {id:?}) over L2CAP channel with backend {channel_config:?}"
         );
         let session_inner = Arc::new(Mutex::new(SessionInner::create(
             max_rfcomm_packet_size,
             frames_to_peer_sender,
             channel_opened_callback,
-            backend_type,
+            channel_config,
         )));
         let (runner, runner_handle) = SessionRunner::new(Self::session_task(
             id,
@@ -1078,8 +1078,8 @@ impl<D: Diagnostics> Session<D> {
     /// disconnects, the `l2cap` channel will close, and therefore the task will terminate.
     async fn session_task(
         peer_id: PeerId,
-        l2cap: Channel,
-        session_inner: Arc<Mutex<SessionInner<D>>>,
+        l2cap: C,
+        session_inner: Arc<Mutex<SessionInner<C, D>>>,
         frame_receiver: mpsc::Receiver<Frame>,
     ) {
         // `Session::peer_processing_task()` uses this mpsc::channel to relay data received from the
@@ -1107,7 +1107,7 @@ impl<D: Diagnostics> Session<D> {
     /// Processes frames-to-be-sent from the `pending_writes` queue and sends them to the
     /// remote peer.
     async fn peer_processing_task(
-        mut l2cap_channel: Channel,
+        mut l2cap_channel: C,
         mut pending_writes: mpsc::Receiver<Frame>,
         mut data_sender: mpsc::Sender<Vec<u8>>,
     ) {
@@ -1178,7 +1178,7 @@ impl<D: Diagnostics> Session<D> {
     pub async fn open_rfcomm_channel(
         &self,
         server_channel: ServerChannel,
-        channel_request_cb: ChannelRequestFn,
+        channel_request_cb: ChannelRequestFn<C>,
     ) {
         let mut w_inner = self.inner.lock().await;
         if let Err(e) = w_inner.open_remote_channel(server_channel, channel_request_cb).await {
@@ -1218,6 +1218,7 @@ mod tests {
     };
     use diagnostics_assertions::assert_data_tree;
     use fuchsia_async as fasync;
+    use fuchsia_bluetooth::types::{Channel, ConnectionBackendType};
     use futures::channel::oneshot;
     use futures::task::Poll;
     use futures::{Future, SinkExt};
@@ -1296,14 +1297,15 @@ mod tests {
             backend_type,
         )));
         let session_fut =
-            Session::<()>::session_task(PeerId(1), local, session_inner, frame_receiver);
+            Session::<Channel, ()>::session_task(PeerId(1), local, session_inner, frame_receiver);
 
         (session_fut, remote)
     }
 
     /// Creates a ChannelOpenedFn that relays inbound RFCOMM channels using the `channel_sender`.
     /// Tests should use the returned Receiver to assert on the delivery of opened RFCOMM channels.
-    fn create_inbound_relay() -> (ChannelOpenedFn, mpsc::Receiver<Result<Channel, ErrorCode>>) {
+    fn create_inbound_relay()
+    -> (ChannelOpenedFn<Channel>, mpsc::Receiver<Result<Channel, ErrorCode>>) {
         let (channel_sender, channel_receiver) = mpsc::channel(0);
         let f = Box::new(move |_server_channel, channel| {
             let mut sender = channel_sender.clone();
@@ -1318,7 +1320,8 @@ mod tests {
 
     /// Creates a ChannelRequestFn that relays outbound RFCOMM channels using the `channel_sender`.
     /// Tests should use the returned Receiver to assert on delivery of outbound channels.
-    fn create_outbound_relay() -> (ChannelRequestFn, mpsc::Receiver<Result<Channel, ErrorCode>>) {
+    fn create_outbound_relay()
+    -> (ChannelRequestFn<Channel>, mpsc::Receiver<Result<Channel, ErrorCode>>) {
         let (channel_sender, channel_receiver) = mpsc::channel(0);
         let f = Box::new(move |channel: Result<Channel, ErrorCode>| {
             let mut sender = channel_sender.clone();
@@ -1331,8 +1334,11 @@ mod tests {
     /// Creates and returns 1) A SessionInner 2) A stream of outgoing frames to be sent to the
     /// remote peer. Use this to validate SessionInner behavior and 3) A stream of opened RFCOMM
     /// channels. Use this to validate channel establishment.
-    fn setup_session()
-    -> (SessionInner<()>, mpsc::Receiver<Frame>, mpsc::Receiver<Result<Channel, ErrorCode>>) {
+    fn setup_session() -> (
+        SessionInner<Channel, ()>,
+        mpsc::Receiver<Frame>,
+        mpsc::Receiver<Result<Channel, ErrorCode>>,
+    ) {
         let (channel_opened_fn, channel_receiver) = create_inbound_relay();
         let (outgoing_frame_sender, outgoing_frames) = mpsc::channel(0);
         let session = SessionInner::create(
@@ -1349,7 +1355,7 @@ mod tests {
     #[track_caller]
     fn handle_and_expect_frame(
         exec: &mut fasync::TestExecutor,
-        session: &mut SessionInner<()>,
+        session: &mut SessionInner<Channel, ()>,
         outgoing_frames: &mut mpsc::Receiver<Frame>,
         frame: Frame,
         expected: FrameData,
@@ -1630,7 +1636,8 @@ mod tests {
         let id = PeerId(992);
         let (remote, local) = create_test_channels(transport);
         let channel_opened_fn = Box::new(|_server_channel, _channel| async { Ok(()) }.boxed());
-        let (_session, mut session_runner) = Session::<()>::create(id, local, channel_opened_fn);
+        let (_session, mut session_runner) =
+            Session::<Channel, ()>::create(id, local, channel_opened_fn);
 
         // Session should still be active.
         exec.run_until_stalled(&mut session_runner)
@@ -1652,7 +1659,7 @@ mod tests {
         let (local, remote) = create_test_channels(transport);
         let channel_opened_fn = Box::new(|_server_channel, _channel| async { Ok(()) }.boxed());
         let (session, mut session_runner) =
-            Session::<()>::create(PeerId(1), local, channel_opened_fn);
+            Session::<Channel, ()>::create(PeerId(1), local, channel_opened_fn);
 
         let mut remote_closed = pin!(remote.closed());
         exec.run_until_stalled(&mut session_runner).expect_pending("session active");
@@ -1674,7 +1681,7 @@ mod tests {
         let (local, mut remote) = create_test_channels(transport);
         let channel_opened_fn = Box::new(|_server_channel, _channel| async { Ok(()) }.boxed());
         let (session, mut session_runner) =
-            Session::<()>::create(PeerId(1), local, channel_opened_fn);
+            Session::<Channel, ()>::create(PeerId(1), local, channel_opened_fn);
 
         // Drive the session and start the multiplexer so `session.close()` exercises sending
         // `DISC(0)` onto the closed outgoing frame channel after the runner is dropped.
@@ -2470,7 +2477,7 @@ mod tests {
         let (mut remote, local) = create_test_channels(transport);
         let (channel_open_fn, _inbound_channels) = create_inbound_relay();
         let (session, mut session_runner) =
-            Session::<()>::create(PeerId(42), local, channel_open_fn);
+            Session::<Channel, ()>::create(PeerId(42), local, channel_open_fn);
         let (outbound_fn, mut outbound_channels) = create_outbound_relay();
 
         // Local profile client requests to open an RFCOMM channel.
@@ -2506,7 +2513,7 @@ mod tests {
         let (remote, local) = create_test_channels(transport);
         let (channel_open_fn, _inbound_channels) = create_inbound_relay();
         let (session, mut session_runner) =
-            Session::<()>::create(PeerId(52), local, channel_open_fn);
+            Session::<Channel, ()>::create(PeerId(52), local, channel_open_fn);
         exec.run_until_stalled(&mut session_runner).expect_pending("session active");
 
         // Some local client (via the RfcommTest API) requests to close the RFCOMM session.
@@ -2532,7 +2539,7 @@ mod tests {
         let (mut remote, local) = create_test_channels(transport);
         let (channel_open_fn, _inbound_channels) = create_inbound_relay();
         let (session, mut session_runner) =
-            Session::<()>::create(PeerId(52), local, channel_open_fn);
+            Session::<Channel, ()>::create(PeerId(52), local, channel_open_fn);
 
         // Manually start the multiplexer.
         {
@@ -2660,7 +2667,7 @@ mod tests {
             create_test_channels_with_max_tx(transport, l2cap_max_packet_size);
         let (channel_open_fn, _inbound_channels) = create_inbound_relay();
         let (session, mut session_runner) =
-            Session::<()>::create(PeerId(321), local, channel_open_fn);
+            Session::<Channel, ()>::create(PeerId(321), local, channel_open_fn);
         let (outbound_fn, mut outbound_channels) = create_outbound_relay();
 
         // 1. Simulate local profile client requesting to open an RFCOMM channel.
@@ -3386,7 +3393,7 @@ mod tests {
         let (local, mut remote) = create_test_channels(transport);
         let (channel_open_fn, _inbound_channels) = create_inbound_relay();
         let (session, mut session_runner) =
-            Session::<()>::create(PeerId(1), local, channel_open_fn);
+            Session::<Channel, ()>::create(PeerId(1), local, channel_open_fn);
 
         exec.run_until_stalled(&mut session_runner)
             .expect_pending("session should remain active while remote is live");
@@ -3471,7 +3478,7 @@ mod tests {
         let (local, mut remote) = create_test_channels(transport);
         let (channel_open_fn, _inbound_channels) = create_inbound_relay();
         let (session, mut session_runner) =
-            Session::<()>::create(PeerId(2), local, channel_open_fn);
+            Session::<Channel, ()>::create(PeerId(2), local, channel_open_fn);
 
         exec.run_until_stalled(&mut session_runner)
             .expect_pending("session should remain active while remote is live");
@@ -3557,7 +3564,8 @@ mod tests {
     fn setup_started_session(
         exec: &mut fasync::TestExecutor,
         transport: Transport,
-    ) -> (Session<()>, SessionRunner, Channel, mpsc::Receiver<Result<Channel, ErrorCode>>) {
+    ) -> (Session<Channel, ()>, SessionRunner, Channel, mpsc::Receiver<Result<Channel, ErrorCode>>)
+    {
         let (local, mut remote) = create_test_channels(transport);
         let (channel_open_fn, inbound_channels) = create_inbound_relay();
         let (session, mut session_runner) = Session::create(PeerId(1), local, channel_open_fn);
@@ -3733,7 +3741,7 @@ mod tests {
         exec: &mut fasync::TestExecutor,
         transport: Transport,
         user_dlci: DLCI,
-    ) -> (Session<()>, SessionRunner, Channel, Channel) {
+    ) -> (Session<Channel, ()>, SessionRunner, Channel, Channel) {
         let (session, mut session_runner, mut remote, mut inbound_channels) =
             setup_started_session(exec, transport);
         let client_channel = establish_inbound_dlc(
@@ -4014,5 +4022,100 @@ mod tests {
         let tx1 = Frame::parse(Role::Responder, true, &tx1_bytes).expect("valid UIH frame");
         assert_eq!(tx1.dlci, dlci1);
         assert_user_data_frame(&tx1, UserData { information: vec![0x66] }, None);
+    }
+
+    /// Minimal in-memory `BrEdrChannel` implementation used to verify that `Session` is
+    /// independent of `fuchsia_bluetooth::types::Channel`.
+    struct TestChannel {
+        tx: mpsc::UnboundedSender<Vec<u8>>,
+        rx: mpsc::UnboundedReceiver<Vec<u8>>,
+        max_tx: usize,
+    }
+
+    impl futures::Stream for TestChannel {
+        type Item = Result<Vec<u8>, mpsc::TrySendError<Vec<u8>>>;
+
+        fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            Pin::new(&mut self.rx).poll_next(cx).map(|opt| opt.map(Ok))
+        }
+    }
+
+    impl futures::Sink<Vec<u8>> for TestChannel {
+        type Error = mpsc::TrySendError<Vec<u8>>;
+
+        fn poll_ready(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn start_send(self: Pin<&mut Self>, item: Vec<u8>) -> Result<(), Self::Error> {
+            self.tx.unbounded_send(item)
+        }
+
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            self.tx.close_channel();
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl BrEdrChannel for TestChannel {
+        type ChannelError = mpsc::TrySendError<Vec<u8>>;
+        type Config = ();
+
+        fn max_tx_packet_size(&self) -> usize {
+            self.max_tx
+        }
+
+        fn write(&mut self, bytes: &[u8]) -> Result<(), Self::ChannelError> {
+            self.tx.unbounded_send(bytes.to_vec())
+        }
+
+        fn config(&self) -> Self::Config {}
+
+        fn create_pair(_config: &Self::Config, max_tx_size: u16) -> (Self, Self) {
+            let (tx1, rx1) = mpsc::unbounded();
+            let (tx2, rx2) = mpsc::unbounded();
+            let max_tx = usize::from(max_tx_size);
+            (Self { tx: tx1, rx: rx2, max_tx }, Self { tx: tx2, rx: rx1, max_tx })
+        }
+    }
+
+    #[fuchsia::test]
+    fn session_works_with_custom_bredr_channel() {
+        let mut exec = fasync::TestExecutor::new();
+        let (local, mut remote) = TestChannel::create_pair(&(), MAX_PACKET_SIZE_FOR_TEST);
+        let channel_opened_fn: ChannelOpenedFn<TestChannel> =
+            Box::new(|_sc, _ch| async { Ok(()) }.boxed());
+        let (_session, mut runner) =
+            Session::<TestChannel, ()>::create(PeerId(1), local, channel_opened_fn);
+        exec.run_until_stalled(&mut runner).expect_pending("session active");
+
+        // Send SABM(0) on the custom channel and expect UA(0) back.
+        let sabm = Frame::make_sabm_command(Role::Unassigned, DLCI::MUX_CONTROL_DLCI);
+        let mut buf = vec![0; sabm.encoded_len()];
+        sabm.encode(&mut buf[..]).expect("SABM encodes");
+        remote.write(&buf).expect("write succeeds");
+        exec.run_until_stalled(&mut runner).expect_pending("session active");
+
+        let resp_bytes = exec
+            .run_until_stalled(&mut remote.next())
+            .expect("response ready")
+            .expect("some")
+            .expect("ok");
+        let resp = Frame::parse(Role::Responder, false, &resp_bytes).expect("valid frame");
+        assert_eq!(resp.dlci, DLCI::MUX_CONTROL_DLCI);
+        assert_eq!(resp.data, FrameData::UnnumberedAcknowledgement);
     }
 }

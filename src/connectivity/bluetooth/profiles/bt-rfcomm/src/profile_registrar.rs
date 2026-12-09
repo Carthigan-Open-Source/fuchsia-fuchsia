@@ -15,7 +15,7 @@ use fuchsia_bluetooth::profile::{
     ChannelParameters, ProtocolDescriptor, Psm, ServiceDefinition,
     l2cap_connect_parameters_with_security, psm_from_protocol,
 };
-use fuchsia_bluetooth::types::PeerId;
+use fuchsia_bluetooth::types::{Channel, PeerId};
 use futures::channel::mpsc;
 use futures::select;
 use futures::stream::{BoxStream, FusedStream, Stream, StreamExt};
@@ -145,7 +145,7 @@ pub struct ProfileRegistrar {
     registered_services: Services,
     /// The server that handles allocating RFCOMM server channels, incoming/outgoing connections,
     /// and multiplexing client channels over the RFCOMM L2CAP PSM.
-    rfcomm_server: RfcommServer<fuchsia_inspect::Node>,
+    rfcomm_server: RfcommServer<Channel, fuchsia_inspect::Node>,
     /// Scope owning the background driver tasks for active RFCOMM sessions so dropping the
     /// registrar cancels them.
     session_tasks: fasync::Scope,

@@ -14,6 +14,9 @@ mod server;
 /// The RFCOMM Session that multiplexes connections over a single L2CAP channel.
 mod session;
 
+/// A generic packet channel interface used by the RFCOMM implementation.
+pub(crate) mod transport;
+
 /// RFCOMM-specific types.
 mod types;
 

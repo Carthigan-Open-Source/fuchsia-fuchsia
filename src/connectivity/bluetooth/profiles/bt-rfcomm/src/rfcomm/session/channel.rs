@@ -4,7 +4,6 @@
 
 use bt_rfcomm::frame::{Frame, UserData};
 use bt_rfcomm::{DLCI, Role};
-use fuchsia_bluetooth::types::Channel;
 use futures::channel::mpsc;
 use futures::future::{BoxFuture, Fuse};
 use futures::{FutureExt, Sink, SinkExt, Stream, StreamExt, select};
@@ -17,6 +16,7 @@ use super::{Runner, RunnerHandle};
 
 use crate::rfcomm::diagnostics::Diagnostics;
 use crate::rfcomm::inspect::{FlowControllerInspect, SessionChannelInspect};
+use crate::rfcomm::transport::BrEdrChannel;
 use crate::rfcomm::types::Error;
 
 /// Upper bound for the number of credits we allow a remote device to have.
@@ -509,15 +509,15 @@ impl ChannelHandle {
     ///
     /// - `application_channel`: The local client channel used to relay RX/TX user data.
     /// - `frame_sender`: Sends outgoing RFCOMM frames (user data and `DISC`) to the remote peer.
-    fn create(
+    fn create<C: BrEdrChannel>(
         role: Role,
         dlci: DLCI,
         flow_controller: Box<dyn FlowController>,
-        application_channel: Channel,
+        application_channel: C,
         mut frame_sender: mpsc::Sender<Frame>,
     ) -> (Self, ChannelRunner) {
         let (data_from_peer_sender, data_from_peer_receiver) = mpsc::unbounded();
-        let max_packet_size = application_channel.max_tx_size();
+        let max_packet_size = application_channel.max_tx_packet_size();
         let (client_writer, client_reader) = application_channel.split();
         // TX Processing Task -> Flow Controller Task: Used to send TX data to the peer via the
         // flow controller.
@@ -652,9 +652,9 @@ impl<D: Diagnostics> SessionChannel<D> {
     /// [`ChannelRunner`] will be canceled and a new runner will be returned for `channel`.
     ///
     /// Returns an error if the channel parameters have not been negotiated.
-    pub fn establish(
+    pub fn establish<C: BrEdrChannel>(
         &mut self,
-        channel: Channel,
+        channel: C,
         data_to_peer_sender: mpsc::Sender<Frame>,
     ) -> Result<ChannelRunner, Error> {
         let channel_parameters =
@@ -712,6 +712,7 @@ mod tests {
     use diagnostics_assertions::assert_data_tree;
     use fuchsia_async as fasync;
     use fuchsia_async::DurationExt;
+    use fuchsia_bluetooth::types::Channel;
     use fuchsia_sync::Mutex;
     use futures::future::FusedFuture;
     use std::pin::Pin;
