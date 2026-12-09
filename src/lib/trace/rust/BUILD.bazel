@@ -57,6 +57,7 @@ rustc_library(
         # library to be linked dynamically for librust-trace-provider.so; see
         # group("rust-trace-provider-for-rust") in BUILD.gn.
         ":rust-trace-provider",  # @bazel2gn:path_overwrite::rust-trace-provider-for-rust
+        "//zircon/system/ulib/trace-engine",
         "//zircon/system/ulib/trace-provider",
     ],
     visibility = ["//:__subpackages__"],
@@ -64,6 +65,7 @@ rustc_library(
         "//sdk/lib/async/rust",
         "//sdk/lib/async/rust/sys",
         "//sdk/rust/zx",
+        "//third_party/rust_crates/vendor:futures",
     ],
 )
 
@@ -74,8 +76,12 @@ rustc_test(
     edition = "2024",
     target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
+        "//sdk/fidl/fuchsia.tracing:fuchsia.tracing_rust",
+        "//sdk/fidl/fuchsia.tracing.provider:fuchsia.tracing.provider_rust",
         "//sdk/lib/async/rust/scope_dispatcher",
+        "//src/lib/fidl/rust/fidl",
         "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
     ],
 )
 

@@ -205,6 +205,7 @@ rustc_library("trace-provider") {
   edition = "2024"
   link_deps = [
     ":rust-trace-provider-for-rust",
+    "//zircon/system/ulib/trace-engine",
     "//zircon/system/ulib/trace-provider",
   ]
   visibility = [ "//*" ]
@@ -212,6 +213,7 @@ rustc_library("trace-provider") {
     "//sdk/lib/async/rust",
     "//sdk/lib/async/rust/sys",
     "//sdk/rust/zx",
+    "//third_party/rust_crates:futures",
   ]
 }
 if (is_fuchsia) {
@@ -221,17 +223,24 @@ if (is_fuchsia) {
     edition = "2024"
     link_deps = [
       ":rust-trace-provider-for-rust",
+      "//zircon/system/ulib/trace-engine",
       "//zircon/system/ulib/trace-provider",
     ]
-    deps = [
-             "//sdk/lib/async/rust",
-             "//sdk/lib/async/rust/sys",
-             "//sdk/rust/zx",
-           ] +
-           [
-             "//sdk/lib/async/rust/scope_dispatcher",
-             "//src/lib/fuchsia",
-           ]
+    deps =
+        [
+          "//sdk/lib/async/rust",
+          "//sdk/lib/async/rust/sys",
+          "//sdk/rust/zx",
+          "//third_party/rust_crates:futures",
+        ] +
+        [
+          "//sdk/fidl/fuchsia.tracing:fuchsia.tracing_rust",
+          "//sdk/fidl/fuchsia.tracing.provider:fuchsia.tracing.provider_rust",
+          "//sdk/lib/async/rust/scope_dispatcher",
+          "//src/lib/fidl/rust/fidl",
+          "//src/lib/fuchsia",
+          "//src/lib/fuchsia-async",
+        ]
     output_name = "fuchsia_trace_provider_lib_test"
   }
 }
