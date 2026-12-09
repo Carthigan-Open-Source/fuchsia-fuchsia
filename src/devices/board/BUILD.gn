@@ -14,7 +14,6 @@ group("drivers") {
     "drivers/sherlock",
     "drivers/sherlock:sherlock-factory",
     "drivers/sherlock/post-init",
-    "drivers/vim3-devicetree:bazel_package",
     "drivers/vim3-dml",
   ]
 

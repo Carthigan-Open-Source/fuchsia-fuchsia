@@ -9300,15 +9300,6 @@ From //build/images/vbmeta.gni:14
 
 From //build/images/vbmeta.gni:14
 
-### use_vim3_dml
-
-If true, use the newer vim3-dml driver instead of the vim3-devicetree
-driver.
-
-**Current value (from the default):** `true`
-
-From //boards/vim3/args.gni:9
-
 ### using_fuchsia_sdk
 
 Only set in buildroots where targets configure themselves for use with the

@@ -577,14 +577,6 @@
             "bug": "https://fxbug.dev/570203009"
         },
         {
-            "path": "src/devices/board/drivers/vim3-devicetree/BUILD.bazel",
-            "targets": [
-                "vim3-devicetree",
-                "vim3-devicetree-test-package"
-            ],
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
             "path": "src/devices/clock/drivers/vim3-clk/BUILD.bazel",
             "targets": [
                 "vim3-clk",

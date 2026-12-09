@@ -68,7 +68,6 @@ group("bazel_tests") {
     "//examples/drivers/transport/driver/v2:driver_transport_example_test",
     "//sdk/lib/driver/devicetree/examples/example-board:example-board-test",
     "//src/connectivity/wlan/drivers/third_party/intel/iwlwifi/test:iwlwifi_test_pkg",
-    "//src/devices/board/drivers/vim3-devicetree:vim3-devicetree-test",
     "//src/devices/clock/drivers/vim3-clk:vim3-clk-test",
     "//src/devices/gpio/drivers/aml-gpio:aml-gpio-test",
     "//src/devices/i2c/drivers/aml-i2c:aml-i2c-test",

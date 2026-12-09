@@ -2,8 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 {
-    // VIM3 BTI IDs from
-    // //src/devices/board/drivers/vim3-devicetree/dts/vim3-iommu.h.
+    // VIM3 BTI IDs.
     constants: {
         vim3_bti: {
             DWMAC: 0x1,

@@ -23,7 +23,7 @@
   RAM: '2GB+ DDR4'
   storage: '16GB+ eMMC5.1'
   manufacturer_link: 'https://www.khadas.com/vim3'
-  board_driver_location: '/src/devices/board/drivers/vim3-devicetree'
+  board_driver_location: '/src/devices/board/drivers/vim3-dml'
 - name: 'NUC11TNHi5'
   description: 'Intel NUC based on 11th Gen i5'
   architecture: 'x64'

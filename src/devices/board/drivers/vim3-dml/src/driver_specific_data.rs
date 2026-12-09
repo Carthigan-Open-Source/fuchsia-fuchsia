@@ -46,7 +46,6 @@ pub static VIM3_DRIVER_METADATA: dml_config::parser::DriverSpecificMetadata = ph
 };
 
 /// Returns the SRAM base address for the NNA.
-/// This matches the value in `src/devices/board/drivers/vim3-devicetree/visitors/vim3-nna.cc`.
 fn get_aml_nna_metadata() -> anyhow::Result<Vec<u8>> {
     let sram_base: u64 = u64::from(a311d_hw::NNA_SRAM_BASE);
     Ok(sram_base.to_le_bytes().to_vec())
