@@ -24,10 +24,7 @@ alias(
         "arm64": ":qemu-arm64",
         "riscv64": ":riscv64",
     }.get(target_cpu, ":x64"),
-    visibility = [
-        ":board_users",
-        "//src/tests:__subpackages__",
-    ],
+    visibility = [":board_users"],
 )
 
 alias(
