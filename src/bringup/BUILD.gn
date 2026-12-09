@@ -21,6 +21,7 @@ bazel_test_suite("bazel_tests") {
     # Packaged into bringup bootfs via GN //src/bringup/tests:bootfs-tests,
     # not core/minimal images.
     "//src/bringup/bin/console-launcher:shell-permissions-bootfs-test",
+    "//src/bringup/tests/bootfs_test:running-on-bootfs-test",
   ]
 }
 
