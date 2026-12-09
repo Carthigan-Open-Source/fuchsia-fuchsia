@@ -4,7 +4,6 @@
 
 #include "src/developer/debug/debug_agent/zxdump_collector.h"
 
-#include <lib/fdio/fd.h>
 #include <lib/fit/result.h>
 #include <lib/syslog/cpp/macros.h>
 #include <lib/zx/job.h>
@@ -13,29 +12,30 @@
 #include <lib/zxdump/dump.h>
 #include <lib/zxdump/elf-search.h>
 #include <lib/zxdump/task.h>
-#include <lib/zxdump/zstd-writer.h>
+#include <zircon/assert.h>
 #include <zircon/syscalls.h>
 #include <zircon/syscalls/debug.h>
 #include <zircon/syscalls/object.h>
 
 #include <algorithm>
-#include <cerrno>
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <ctime>
+#include <memory>
 #include <optional>
 #include <set>
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include <fbl/algorithm.h>
-#include <fbl/unique_fd.h>
+#include <zstd/zstd.h>
 
 #include "src/developer/debug/debug_agent/zircon_utils.h"
 #include "src/developer/debug/debug_agent/zxdump_suspender.h"
@@ -194,21 +194,146 @@ template <typename ZxdumpError>
 zx_status_t ErrorStatus(const ZxdumpError& error) {
   return error.status_ != ZX_OK ? error.status_ : ZX_ERR_INTERNAL;
 }
-zx_status_t WriterErrorStatus(int error) {
-  if (error == EPIPE || error == ECONNRESET) {
-    return ZX_ERR_PEER_CLOSED;
-  }
-  return ZX_ERR_IO;
-}
-
 template <typename DumpError>
 zx_status_t DumpErrorStatus(const DumpError& error) {
   if (error.dump_error_) {
-    return WriterErrorStatus(error.dump_error_->error_);
+    return *error.dump_error_;
   }
   return error.status_ != ZX_OK ? error.status_ : ZX_ERR_IO;
 }
 
+fit::result<zx_status_t> WriteAllToSocket(const zx::socket& socket, zxdump::ByteView chunk) {
+  while (!chunk.empty()) {
+    size_t actual = 0;
+    zx_status_t status = socket.write(0, chunk.data(), chunk.size(), &actual);
+    if (status == ZX_OK) {
+      chunk = chunk.subspan(actual);
+      continue;
+    }
+    if (status == ZX_ERR_SHOULD_WAIT) {
+      zx_signals_t pending = 0;
+      status = socket.wait_one(ZX_SOCKET_WRITABLE | ZX_SOCKET_PEER_CLOSED, zx::time::infinite(),
+                               &pending);
+      if (status != ZX_OK) {
+        return fit::error(status);
+      }
+      if ((pending & ZX_SOCKET_WRITABLE) == 0) {
+        return fit::error(ZX_ERR_PEER_CLOSED);
+      }
+      continue;
+    }
+    return fit::error(status);
+  }
+  return fit::ok();
+}
+
+// Adapts zxdump's offset-based write callback to stream level-1 zstd-compressed chunks into
+// |destination|, zero-filling sparse offset gaps. Callers must call ResetOffset() between
+// artifacts and call Finish() to flush the final frame.
+class ZstdSocketWriter {
+ public:
+  explicit ZstdSocketWriter(zx::socket destination)
+      : ctx_(ZSTD_createCStream()),
+        buffer_(std::make_unique<std::byte[]>(ZSTD_CStreamOutSize())),
+        destination_(std::move(destination)) {
+    ZSTD_CCtx_setParameter(ctx_, ZSTD_c_compressionLevel, 1);
+    ZSTD_CCtx_setParameter(ctx_, ZSTD_c_enableLongDistanceMatching, 1);
+    const unsigned int workers = std::min(4u, std::thread::hardware_concurrency());
+    ZSTD_CCtx_setParameter(ctx_, ZSTD_c_nbWorkers, static_cast<int>(workers));
+  }
+
+  ~ZstdSocketWriter() { ZSTD_freeCStream(ctx_); }
+
+  ZstdSocketWriter(const ZstdSocketWriter&) = delete;
+  ZstdSocketWriter& operator=(const ZstdSocketWriter&) = delete;
+
+  auto WriteCallback() {
+    return [this](size_t offset, zxdump::ByteView data) -> fit::result<zx_status_t> {
+      return Write(offset, data);
+    };
+  }
+
+  void ResetOffset() { offset_ = 0; }
+
+  fit::result<zx_status_t> Finish() {
+    size_t compress_result = 0;
+    do {
+      ZSTD_inBuffer in = {};
+      ZSTD_outBuffer out = {
+          .dst = buffer_.get(),
+          .size = ZSTD_CStreamOutSize(),
+          .pos = buffer_pos_,
+      };
+      compress_result = ZSTD_compressStream2(ctx_, &out, &in, ZSTD_e_end);
+      buffer_pos_ = out.pos;
+      if (ZSTD_isError(compress_result)) {
+        LOGS(Error) << "Zstd Finish failed: " << ZSTD_getErrorName(compress_result);
+        return fit::error(ZX_ERR_IO);
+      }
+      if (auto flush = Flush(); flush.is_error()) {
+        return flush.take_error();
+      }
+    } while (compress_result != 0);
+    return fit::ok();
+  }
+
+ private:
+  fit::result<zx_status_t> Flush() {
+    zxdump::ByteView out{buffer_.get(), buffer_pos_};
+    buffer_pos_ = 0;
+    if (out.empty()) {
+      return fit::ok();
+    }
+    return WriteAllToSocket(destination_, out);
+  }
+
+  fit::result<zx_status_t> CompressChunk(zxdump::ByteView data) {
+    ZSTD_inBuffer in = {.src = data.data(), .size = data.size(), .pos = 0};
+    while (in.pos < in.size) {
+      ZSTD_outBuffer out = {
+          .dst = buffer_.get(),
+          .size = ZSTD_CStreamOutSize(),
+          .pos = buffer_pos_,
+      };
+      size_t result = ZSTD_compressStream2(ctx_, &out, &in, ZSTD_e_continue);
+      buffer_pos_ = out.pos;
+      if (ZSTD_isError(result)) {
+        LOGS(Error) << "Zstd Write failed: " << ZSTD_getErrorName(result);
+        return fit::error(ZX_ERR_IO);
+      }
+      if (in.pos < in.size) {
+        if (auto flush = Flush(); flush.is_error()) {
+          return flush.take_error();
+        }
+      }
+    }
+    offset_ += in.pos;
+    return fit::ok();
+  }
+
+  fit::result<zx_status_t> Write(size_t offset, zxdump::ByteView data) {
+    ZX_ASSERT(offset >= offset_);
+    ZX_ASSERT(!data.empty());
+
+    // Zero-fill any holes before |offset|.
+    while (offset > offset_) {
+      static constexpr std::byte kZero[32] = {};
+      auto pad = zxdump::ByteView{kZero, sizeof(kZero)}.subspan(
+          0, std::min(offset - offset_, sizeof(kZero)));
+      if (auto result = CompressChunk(pad); result.is_error()) {
+        return result.take_error();
+      }
+    }
+
+    return CompressChunk(data);
+  }
+
+  ZSTD_CStream* ctx_ = nullptr;
+  std::unique_ptr<std::byte[]> buffer_;
+  size_t buffer_pos_ = 0;
+  size_t offset_ = 0;
+  zx::socket destination_;
+};
 // Appends stack pointers (and arm64 shadow call stack pointers x18) of every thread in |process|.
 // When |restricted_state_addrs| is provided, also reads each thread's Starnix restricted-state VMO
 // so restricted-mode stacks are retained even while the thread is suspended in normal mode.
@@ -312,13 +437,10 @@ zx::result<std::optional<size_t>> ValidateSharedOwner(
 
 constexpr size_t kMaxArchiveMemberSize = 9'999'999'999ULL;
 
-zx_status_t WriteProcessCore(zxdump::ZstdWriter& writer, zxdump::ProcessDump& dump) {
+zx_status_t WriteProcessCore(ZstdSocketWriter& writer, zxdump::ProcessDump& dump) {
   writer.ResetOffset();
-  if (auto headers = dump.DumpHeaders(writer.AccumulateFragmentsCallback()); headers.is_error()) {
+  if (auto headers = dump.DumpHeaders(writer.WriteCallback()); headers.is_error()) {
     return DumpErrorStatus(headers.error_value());
-  }
-  if (auto write = writer.WriteFragments(); write.is_error()) {
-    return WriterErrorStatus(write.error_value().error_);
   }
   if (auto memory = dump.DumpMemory(writer.WriteCallback()); memory.is_error()) {
     return DumpErrorStatus(memory.error_value());
@@ -326,7 +448,7 @@ zx_status_t WriteProcessCore(zxdump::ZstdWriter& writer, zxdump::ProcessDump& du
   return ZX_OK;
 }
 
-zx_status_t WriteMemberHeader(zxdump::ZstdWriter& writer, std::string_view name, size_t size,
+zx_status_t WriteMemberHeader(ZstdSocketWriter& writer, std::string_view name, size_t size,
                               time_t date) {
   if (size > kMaxArchiveMemberSize) {
     return ZX_ERR_OUT_OF_RANGE;
@@ -343,7 +465,7 @@ zx_status_t WriteMemberHeader(zxdump::ZstdWriter& writer, std::string_view name,
 // map, VMO, and thread note buffers are released immediately after writing.
 zx_status_t CollectAndWriteProcess(const SuspendedProcess& proc, uint64_t page_size, time_t now,
                                    ThreadPointers pointers, bool write_member_header,
-                                   zxdump::ZstdWriter& writer) {
+                                   ZstdSocketWriter& writer) {
   zx::process dup;
   if (zx_status_t status = proc.handle.duplicate(ZX_RIGHT_SAME_RIGHTS, &dup); status != ZX_OK) {
     return status;
@@ -386,7 +508,7 @@ std::unordered_map<zx_koid_t, uint64_t> ReadRestrictedStateAddrs(const Suspended
   return {};
 }
 
-zx_status_t DumpSingleProcess(zx::process target, uint64_t page_size, zxdump::ZstdWriter& writer) {
+zx_status_t DumpSingleProcess(zx::process target, uint64_t page_size, ZstdSocketWriter& writer) {
   const time_t now = std::time(nullptr);
   auto suspended = ZxdumpSuspender::SuspendProcess(std::move(target));
   if (suspended.is_error()) {
@@ -405,7 +527,7 @@ zx_status_t DumpSingleProcess(zx::process target, uint64_t page_size, zxdump::Zs
 
 // Suspends and collects all direct processes of |root_job| in one single pass, then streams the
 // job archive (!<arch>). Child jobs are not recursed into.
-zx_status_t DumpJobArchive(zx::job root_job, uint64_t page_size, zxdump::ZstdWriter& writer) {
+zx_status_t DumpJobArchive(zx::job root_job, uint64_t page_size, ZstdSocketWriter& writer) {
   const time_t now = std::time(nullptr);
 
   auto suspended = ZxdumpSuspender::SuspendJob(root_job);
@@ -480,12 +602,8 @@ zx_status_t DumpJobArchive(zx::job root_job, uint64_t page_size, zxdump::ZstdWri
       return ErrorStatus(stub_size.error_value());
     }
     writer.ResetOffset();
-    if (auto headers = root_dump.DumpHeaders(writer.AccumulateFragmentsCallback(), now);
-        headers.is_error()) {
+    if (auto headers = root_dump.DumpHeaders(writer.WriteCallback(), now); headers.is_error()) {
       return DumpErrorStatus(headers.error_value());
-    }
-    if (auto write = writer.WriteFragments(); write.is_error()) {
-      return WriterErrorStatus(write.error_value().error_);
     }
   }
 
@@ -521,20 +639,14 @@ zx_status_t StreamZxdump(zx::handle task, zx::socket destination) {
     return ZX_ERR_NOT_SUPPORTED;
   }
 
-  fbl::unique_fd fd;
-  if (zx_status_t status = fdio_fd_create(destination.release(), fd.reset_and_get_address());
-      status != ZX_OK) {
-    return status;
-  }
-
   const uint64_t page_size = zx_system_get_page_size();
-  zxdump::ZstdWriter writer(std::move(fd));
+  ZstdSocketWriter writer(std::move(destination));
   zx_status_t status = basic.type == ZX_OBJ_TYPE_PROCESS
                            ? DumpSingleProcess(zx::process(task.release()), page_size, writer)
                            : DumpJobArchive(zx::job(task.release()), page_size, writer);
   if (status == ZX_OK) {
     if (auto finish = writer.Finish(); finish.is_error()) {
-      status = WriterErrorStatus(finish.error_value().error_);
+      status = finish.error_value();
     }
   }
   return status;

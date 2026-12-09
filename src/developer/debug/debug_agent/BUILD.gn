@@ -168,6 +168,7 @@ static_library("lib") {
       "//sdk/lib/stdcompat",
       "//src/lib/diagnostics/fidl_log_message_parser",
       "//src/lib/zxdump",
+      "//third_party/zstd",
     ]
 
     # Fuchsia architecture-specific files.
