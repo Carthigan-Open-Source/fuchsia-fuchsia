@@ -12,7 +12,7 @@ use fuchsia_async as fasync;
 use fuchsia_audio_device::AudioStreamItem;
 use fuchsia_bluetooth::inspect::DataStreamInspect;
 use fuchsia_bluetooth::types::PeerId;
-use fuchsia_inspect::Node;
+use fuchsia_inspect::{self as inspect, Node, NumericProperty as _};
 use fuchsia_inspect_derive::{AttachError, Inspect};
 use fuchsia_sync::Mutex;
 use fuchsia_trace as trace;
@@ -21,6 +21,7 @@ use futures::future::{BoxFuture, Shared, WeakShared};
 use futures::task::{Context, Poll};
 use futures::{FutureExt, SinkExt, Stream, StreamExt, TryFutureExt, TryStreamExt};
 use log::{info, trace, warn};
+use std::num::NonZeroU32;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -30,6 +31,137 @@ use crate::media::AudioSourceType;
 
 pub mod audio_out_stream;
 pub mod big_ben_stream;
+
+/// Additional scheduling and encoder IPC jitter tolerance beyond one packet duration before
+/// treating a late packet batch as an underflow.
+///
+/// The per-batch tolerance is `last_packet_duration + UNDERFLOW_JITTER_TOLERANCE`:
+/// - One packet duration absorbs the natural sawtooth beat between 10 ms `AudioOutStream` reads
+///   and `EncodedStream` flushes (for example, up to ~20.34 ms for AAC at 44.1 kHz, where
+///   1024-sample frames are flushed on 30 ms boundaries with a 1, 1, 1, 2 cadence).
+/// - Adding 25 ms absorbs encoder IPC and scheduler jitter while staying well below
+///   `DEFAULT_SOURCE_FLUSH_TIMEOUT` (100 ms).
+const UNDERFLOW_JITTER_TOLERANCE: zx::MonotonicDuration = zx::MonotonicDuration::from_millis(25);
+
+/// Converts a sample count at `sampling_frequency` (Hz) into a duration without cumulative
+/// rounding drift.
+fn samples_to_duration(samples: u64, sampling_frequency: NonZeroU32) -> zx::MonotonicDuration {
+    let nanos = (u128::from(samples) * 1_000_000_000) / u128::from(sampling_frequency.get());
+    zx::MonotonicDuration::from_nanos(nanos.min(i64::MAX as u128) as i64)
+}
+
+/// Component-level Inspect metrics for A2DP source streaming.
+#[derive(Default, Inspect)]
+pub struct SourceMetrics {
+    /// Cumulative A2DP source RTP packets sent.
+    packets_sent: inspect::UintProperty,
+    /// Cumulative active source streaming time in nanoseconds.
+    streaming_duration_ns: inspect::UintProperty,
+    /// Cumulative count of source cadence underflows.
+    underflow_count: inspect::UintProperty,
+    /// Cumulative duration in nanoseconds by which packets missed their expected cadence time
+    /// during underflows.
+    underflow_duration_ns: inspect::UintProperty,
+    inspect_node: inspect::Node,
+}
+
+impl SourceMetrics {
+    fn record_sent(&self, packets: u64, streaming_duration_ns: u64) {
+        let _ = self.packets_sent.add(packets);
+        if streaming_duration_ns > 0 {
+            let _ = self.streaming_duration_ns.add(streaming_duration_ns);
+        }
+    }
+
+    fn record_underflow(&self, duration_ns: u64) {
+        let _ = self.underflow_count.add(1);
+        let _ = self.underflow_duration_ns.add(duration_ns);
+    }
+}
+
+struct CadenceAnchor {
+    /// Timestamp at which the current cadence anchor began.
+    start_time: fasync::MonotonicInstant,
+    /// Total audio samples emitted since `start_time`.
+    samples_since_anchor: u64,
+    /// Timestamp of the most recent packet batch sent.
+    last_sent_at: fasync::MonotonicInstant,
+    /// Audio duration represented by the most recent packet batch.
+    last_packet_duration: zx::MonotonicDuration,
+}
+
+impl CadenceAnchor {
+    fn new(
+        now: fasync::MonotonicInstant,
+        emitted_samples: u64,
+        batch_duration: zx::MonotonicDuration,
+    ) -> Self {
+        Self {
+            start_time: now,
+            samples_since_anchor: emitted_samples,
+            last_sent_at: now,
+            last_packet_duration: batch_duration,
+        }
+    }
+}
+
+/// Tracks A2DP source RTP packet cadence for a single active `RunningTask` and reports
+/// cumulative streaming and underflow metrics to `SourceMetrics`.
+///
+/// A fresh tracker is created for each `RunningTask`, so stream pauses (`AudioDisabled`) and
+/// peer disconnects reset the cadence anchor rather than counting idle gaps as underflows.
+struct SourceCadenceTracker {
+    sampling_frequency: NonZeroU32,
+    metrics: Arc<SourceMetrics>,
+    anchor: Option<CadenceAnchor>,
+}
+
+impl SourceCadenceTracker {
+    fn new(sampling_frequency: NonZeroU32, metrics: Arc<SourceMetrics>) -> Self {
+        Self { sampling_frequency, metrics, anchor: None }
+    }
+
+    fn record_sent(&mut self, packets: u64, emitted_samples: u64, now: fasync::MonotonicInstant) {
+        if packets == 0 {
+            return;
+        }
+
+        let batch_duration = samples_to_duration(emitted_samples, self.sampling_frequency);
+        let Some(anchor) = self.anchor.as_mut() else {
+            self.metrics.record_sent(packets, 0);
+            self.anchor = Some(CadenceAnchor::new(now, emitted_samples, batch_duration));
+            return;
+        };
+
+        if now < anchor.last_sent_at {
+            self.metrics.record_sent(packets, 0);
+            *anchor = CadenceAnchor::new(now, emitted_samples, batch_duration);
+            return;
+        }
+
+        let elapsed_ns = u64::try_from((now - anchor.last_sent_at).into_nanos()).unwrap_or(0);
+        self.metrics.record_sent(packets, elapsed_ns);
+
+        let expected_at = anchor.start_time
+            + samples_to_duration(anchor.samples_since_anchor, self.sampling_frequency);
+        let tolerance = anchor.last_packet_duration + UNDERFLOW_JITTER_TOLERANCE;
+        if now > expected_at + tolerance {
+            let underflow_ns = u64::try_from((now - expected_at).into_nanos()).unwrap_or(0);
+            self.metrics.record_underflow(underflow_ns);
+            *anchor = CadenceAnchor::new(now, emitted_samples, batch_duration);
+        } else if now < expected_at {
+            // Re-anchor when packets arrive ahead of schedule (e.g. a ring-buffer catch-up burst
+            // or the second frame of a double-frame sawtooth flush) so early packets do not
+            // accumulate unbounded future credit that would mask subsequent stalls.
+            *anchor = CadenceAnchor::new(now, emitted_samples, batch_duration);
+        } else {
+            anchor.samples_since_anchor =
+                anchor.samples_since_anchor.saturating_add(emitted_samples);
+            anchor.last_sent_at = now;
+            anchor.last_packet_duration = batch_duration;
+        }
+    }
+}
 
 pub trait AudioSourceStream:
     Stream<Item = fuchsia_audio_device::Result<AudioStreamItem>> + Send + Unpin
@@ -64,6 +196,8 @@ pub struct Builder {
     stream_builder: Arc<Box<dyn AudioSourceStreamBuilder>>,
     /// Whether AAC has been detected to be available
     aac_available: bool,
+    /// Inspect metrics shared across all source tasks.
+    source_metrics: Arc<SourceMetrics>,
 }
 
 fn build_sbc_source() -> MediaCodecConfig {
@@ -162,6 +296,7 @@ impl Builder {
     pub async fn new(
         source_type: AudioSourceType,
         mut aac_available: bool,
+        source_metrics: Arc<SourceMetrics>,
     ) -> Result<Self, MediaTaskError> {
         let stream_builder: Box<dyn AudioSourceStreamBuilder> = match source_type {
             AudioSourceType::AudioOut => Box::new(audio_out_stream::AudioOutStream {}),
@@ -180,7 +315,12 @@ impl Builder {
                 aac_available = false;
             }
         }
-        Ok(Self { source_type, stream_builder: Arc::new(stream_builder), aac_available })
+        Ok(Self {
+            source_type,
+            stream_builder: Arc::new(stream_builder),
+            aac_available,
+            source_metrics,
+        })
     }
 
     pub(crate) fn configure_task(
@@ -205,6 +345,7 @@ impl Builder {
             self.stream_builder.clone(),
             peer_id.clone(),
             codec_config,
+            self.source_metrics.clone(),
         ))
     }
 }
@@ -246,6 +387,8 @@ pub(crate) struct ConfiguredTask {
     /// Future if the task is running or has ran and and the shared future has not been dropped.
     /// Used to indicate errors for set_delay as we currently do not support updating delays dynamically.
     running: Option<WeakShared<BoxFuture<'static, Result<MediaTaskStatus, MediaTaskError>>>>,
+    /// Inspect metrics shared across all source tasks.
+    source_metrics: Arc<SourceMetrics>,
     /// Inspect node
     inspect: fuchsia_inspect::Node,
 }
@@ -258,6 +401,7 @@ impl ConfiguredTask {
         stream_builder: Arc<Box<dyn AudioSourceStreamBuilder>>,
         peer_id: PeerId,
         codec_config: &MediaCodecConfig,
+        source_metrics: Arc<SourceMetrics>,
     ) -> Self {
         Self {
             peer_id,
@@ -268,6 +412,7 @@ impl ConfiguredTask {
             codec_config: codec_config.clone(),
             delay: Duration::ZERO,
             running: None,
+            source_metrics,
             inspect: Default::default(),
         }
     }
@@ -319,6 +464,7 @@ impl MediaTaskRunner for ConfiguredTask {
             encoded_stream,
             stream,
             data_stream_inspect,
+            self.source_metrics.clone(),
         );
         self.running = stream_task.result_fut.downgrade();
         Ok(Box::new(stream_task))
@@ -366,11 +512,15 @@ impl RunningTask {
         mut encoded_stream: EncodedStream,
         mut media_stream: MediaStream,
         mut data_stream_inspect: DataStreamInspect,
+        source_metrics: Arc<SourceMetrics>,
     ) -> Result<MediaTaskStatus, MediaTaskError> {
         data_stream_inspect.start();
+        let sampling_frequency = NonZeroU32::new(codec_config.sampling_frequency()?)
+            .ok_or(bt_avdtp::Error::OutOfRange)?;
         let frames_per_encoded = codec_config.pcm_frames_per_encoded_frame() as u32;
         let max_tx_size = media_stream.max_tx_size()?;
         let mut packet_builder = codec_config.make_packet_builder(max_tx_size)?;
+        let mut cadence_tracker = SourceCadenceTracker::new(sampling_frequency, source_metrics);
         while let Some(item) =
             encoded_stream.try_next().await.map_err(|e| MediaTaskError::Other(e.to_string()))?
         {
@@ -381,6 +531,7 @@ impl RunningTask {
                 }
             };
 
+            let prev_buffered = u64::from(packet_builder.buffered_samples());
             let packets = match packet_builder.add_frame(encoded, frames_per_encoded) {
                 Err(e) => {
                     warn!("Can't add packet to RTP packet: {:?}", e);
@@ -388,6 +539,14 @@ impl RunningTask {
                 }
                 Ok(packets) => packets,
             };
+            if packets.is_empty() {
+                continue;
+            }
+            let after_buffered = u64::from(packet_builder.buffered_samples());
+            let emitted_samples = prev_buffered
+                .saturating_add(u64::from(frames_per_encoded))
+                .saturating_sub(after_buffered);
+            let packets_count = packets.len() as u64;
 
             for packet in packets {
                 trace::duration_begin!("bt-a2dp", "Media:PacketSent");
@@ -400,6 +559,11 @@ impl RunningTask {
                     .record_transferred(packet.len(), fasync::MonotonicInstant::now());
                 trace::duration_end!("bt-a2dp", "Media:PacketSent");
             }
+            cadence_tracker.record_sent(
+                packets_count,
+                emitted_samples,
+                fasync::MonotonicInstant::now(),
+            );
         }
         Ok(MediaTaskStatus::Stopped)
     }
@@ -409,10 +573,11 @@ impl RunningTask {
         encoded_stream: EncodedStream,
         media_stream: MediaStream,
         inspect: DataStreamInspect,
+        source_metrics: Arc<SourceMetrics>,
     ) -> Self {
         let (sender, receiver) = oneshot::channel();
         let stream_task_fut =
-            Self::stream_task(codec_config, encoded_stream, media_stream, inspect);
+            Self::stream_task(codec_config, encoded_stream, media_stream, inspect, source_metrics);
         let wrapped_task = fasync::Task::spawn(async move {
             trace::instant!("bt-a2dp", "Media:Start", trace::Scope::Thread);
             let result = stream_task_fut.await;
@@ -446,12 +611,260 @@ impl MediaTask for RunningTask {
 mod tests {
     use super::*;
 
+    use diagnostics_assertions::assert_data_tree;
+
+    const FREQ_48KHZ: NonZeroU32 = NonZeroU32::new(48_000).unwrap();
+    const FREQ_44_1KHZ: NonZeroU32 = NonZeroU32::new(44_100).unwrap();
+
+    fn attach_source_metrics(inspector: &inspect::Inspector) -> Arc<SourceMetrics> {
+        let mut metrics = SourceMetrics::default();
+        inspector.root().record_child("audio_metrics", |metrics_node| {
+            metrics.iattach(metrics_node, "source").expect("attach source metrics");
+        });
+        Arc::new(metrics)
+    }
+
     #[cfg(not(feature = "test_encoding"))]
     #[fuchsia::test]
     async fn test_encoding_fails_in_non_encoding_test_environment() {
-        let builder_result = Builder::new(AudioSourceType::BigBen, false).await;
+        let builder_result =
+            Builder::new(AudioSourceType::BigBen, false, Arc::new(SourceMetrics::default())).await;
 
         assert!(builder_result.is_err());
+    }
+
+    #[fuchsia::test]
+    async fn cadence_tracker_steady_sbc_and_aac() {
+        // Steady SBC at 48 kHz, 5 frames * 128 samples = 640 samples/packet (13.333 ms).
+        let sbc_inspector = inspect::Inspector::default();
+        let sbc_metrics = attach_source_metrics(&sbc_inspector);
+        let mut sbc_tracker = SourceCadenceTracker::new(FREQ_48KHZ, sbc_metrics);
+        let t0 = fasync::MonotonicInstant::from_nanos(1_000_000_000);
+        for i in 0..100u64 {
+            let now = t0 + samples_to_duration(640 * i, FREQ_48KHZ);
+            sbc_tracker.record_sent(1, 640, now);
+        }
+        assert_data_tree!(sbc_inspector, root: {
+            audio_metrics: {
+                source: {
+                    packets_sent: 100u64,
+                    streaming_duration_ns: 1_320_000_000u64,
+                    underflow_count: 0u64,
+                    underflow_duration_ns: 0u64,
+                },
+            },
+        });
+
+        // Steady AAC at 44.1 kHz, 1024 samples/packet (~23.22 ms).
+        let aac_inspector = inspect::Inspector::default();
+        let aac_metrics = attach_source_metrics(&aac_inspector);
+        let mut aac_tracker = SourceCadenceTracker::new(FREQ_44_1KHZ, aac_metrics);
+        for i in 0..100u64 {
+            let now = t0 + samples_to_duration(1024 * i, FREQ_44_1KHZ);
+            aac_tracker.record_sent(1, 1024, now);
+        }
+        let expected_aac_duration_ns =
+            u64::try_from(samples_to_duration(1024 * 99, FREQ_44_1KHZ).into_nanos()).unwrap();
+        assert_data_tree!(aac_inspector, root: {
+            audio_metrics: {
+                source: {
+                    packets_sent: 100u64,
+                    streaming_duration_ns: expected_aac_duration_ns,
+                    underflow_count: 0u64,
+                    underflow_duration_ns: 0u64,
+                },
+            },
+        });
+    }
+
+    #[fuchsia::test]
+    async fn cadence_tracker_aac_44100_sawtooth_no_underflow() {
+        let inspector = inspect::Inspector::default();
+        let metrics = attach_source_metrics(&inspector);
+        let mut tracker = SourceCadenceTracker::new(FREQ_44_1KHZ, metrics);
+
+        // Simulate 10 ms AudioOutStream reads (441 PCM frames) feeding EncodedStream, which
+        // flushes whenever >= 1024 unflushed frames accumulate (every 30 ms, emitting a 1, 1, 1, 2
+        // frame sawtooth peaking at ~20.34 ms behind ideal cadence).
+        let t0 = fasync::MonotonicInstant::from_nanos(1_000_000_000);
+        let mut encoder_buffered_samples = 0u64;
+        let mut unflushed_samples = 0u64;
+        let mut first_sent_at = None;
+        let mut last_sent_at = t0;
+        let mut total_packets = 0u64;
+
+        for tick in 0..60u64 {
+            let now = t0 + zx::MonotonicDuration::from_millis((tick * 10) as i64);
+            encoder_buffered_samples += 441;
+            unflushed_samples += 441;
+            if unflushed_samples >= 1024 {
+                unflushed_samples = 0;
+                while encoder_buffered_samples >= 1024 {
+                    encoder_buffered_samples -= 1024;
+                    tracker.record_sent(1, 1024, now);
+                    if first_sent_at.is_none() {
+                        first_sent_at = Some(now);
+                    }
+                    last_sent_at = now;
+                    total_packets += 1;
+                }
+            }
+        }
+
+        let expected_duration_ns =
+            u64::try_from((last_sent_at - first_sent_at.unwrap()).into_nanos()).unwrap();
+        assert_eq!(total_packets, 25);
+        assert_data_tree!(inspector, root: {
+            audio_metrics: {
+                source: {
+                    packets_sent: 25u64,
+                    streaming_duration_ns: expected_duration_ns,
+                    underflow_count: 0u64,
+                    underflow_duration_ns: 0u64,
+                },
+            },
+        });
+    }
+
+    #[fuchsia::test]
+    async fn cadence_tracker_catch_up_burst_does_not_mask_stall() {
+        let inspector = inspect::Inspector::default();
+        let metrics = attach_source_metrics(&inspector);
+        let mut tracker = SourceCadenceTracker::new(FREQ_48KHZ, metrics);
+
+        // Simulate a ~110 ms ring-buffer catch-up burst (8 SBC packets of 640 samples = 106.7 ms)
+        // drained at dt = 0, such as after resuming from AudioDisabled or a stall. Re-anchoring on
+        // early packets ensures the burst cannot bank ~93 ms of future credit.
+        // (Note: BigBen's 1-second test bursts intentionally leave ~1 s gaps that exceed the
+        // 100 ms source flush timeout.)
+        let t0 = fasync::MonotonicInstant::from_nanos(1_000_000_000);
+        for _ in 0..8 {
+            tracker.record_sent(1, 640, t0);
+        }
+
+        // Two normal packets at steady 48 kHz SBC cadence (13.333 ms per packet).
+        let t1 = t0 + samples_to_duration(640, FREQ_48KHZ);
+        let t2 = t0 + samples_to_duration(1280, FREQ_48KHZ);
+        tracker.record_sent(1, 640, t1);
+        tracker.record_sent(1, 640, t2);
+
+        // Next packet is expected at t0 + 40 ms (1920 samples) with deadline ~78.33 ms.
+        // A 70 ms stall after t2 (arriving at ~96.67 ms) must not be masked by the initial burst.
+        let expected_at = t0 + samples_to_duration(1920, FREQ_48KHZ);
+        let stall_time = t2 + zx::MonotonicDuration::from_millis(70);
+        tracker.record_sent(1, 640, stall_time);
+
+        // Subsequent steady packets relative to the resynced anchor must not false-trigger.
+        tracker.record_sent(1, 640, stall_time + samples_to_duration(640, FREQ_48KHZ));
+        let final_time = stall_time + samples_to_duration(1280, FREQ_48KHZ);
+        tracker.record_sent(1, 640, final_time);
+
+        let expected_underflow_ns = u64::try_from((stall_time - expected_at).into_nanos()).unwrap();
+        let expected_streaming_ns = u64::try_from((final_time - t0).into_nanos()).unwrap();
+        assert_data_tree!(inspector, root: {
+            audio_metrics: {
+                source: {
+                    packets_sent: 13u64,
+                    streaming_duration_ns: expected_streaming_ns,
+                    underflow_count: 1u64,
+                    underflow_duration_ns: expected_underflow_ns,
+                },
+            },
+        });
+    }
+
+    #[fuchsia::test]
+    async fn cadence_tracker_detects_stall_and_resyncs() {
+        let inspector = inspect::Inspector::default();
+        let metrics = attach_source_metrics(&inspector);
+        let mut tracker = SourceCadenceTracker::new(FREQ_48KHZ, metrics);
+
+        // SBC 48 kHz, 640 samples/packet = 13,333,333 ns; tolerance = 38,333,333 ns.
+        let t0 = fasync::MonotonicInstant::from_nanos(1_000_000_000);
+        tracker.record_sent(1, 640, t0);
+        tracker.record_sent(1, 640, t0 + samples_to_duration(640, FREQ_48KHZ));
+
+        // Expected at t0 + 26,666,666 ns; deadline is t0 + 64,999,999 ns.
+        // Stall until t0 + 100,000,000 ns -> underflow of 73,333,334 ns and anchor resync.
+        let stall_time = t0 + zx::MonotonicDuration::from_millis(100);
+        tracker.record_sent(1, 640, stall_time);
+
+        // Subsequent steady packets relative to the resynced anchor must not false-trigger.
+        tracker.record_sent(1, 640, stall_time + samples_to_duration(640, FREQ_48KHZ));
+        tracker.record_sent(1, 640, stall_time + samples_to_duration(1280, FREQ_48KHZ));
+
+        let expected_underflow_ns = 100_000_000u64
+            - u64::try_from(samples_to_duration(1280, FREQ_48KHZ).into_nanos()).unwrap();
+        let expected_streaming_ns = 100_000_000u64
+            + u64::try_from(samples_to_duration(1280, FREQ_48KHZ).into_nanos()).unwrap();
+        assert_data_tree!(inspector, root: {
+            audio_metrics: {
+                source: {
+                    packets_sent: 5u64,
+                    streaming_duration_ns: expected_streaming_ns,
+                    underflow_count: 1u64,
+                    underflow_duration_ns: expected_underflow_ns,
+                },
+            },
+        });
+    }
+
+    #[fuchsia::test]
+    async fn cadence_tracker_multiple_sessions_ignore_pause_gap() {
+        let inspector = inspect::Inspector::default();
+        let metrics = attach_source_metrics(&inspector);
+        let t0 = fasync::MonotonicInstant::from_nanos(1_000_000_000);
+
+        // First streaming session (3 packets over 40 ms).
+        {
+            let mut session1 = SourceCadenceTracker::new(FREQ_48KHZ, metrics.clone());
+            session1.record_sent(1, 1024, t0);
+            session1.record_sent(1, 1024, t0 + zx::MonotonicDuration::from_millis(20));
+            session1.record_sent(1, 1024, t0 + zx::MonotonicDuration::from_millis(40));
+        }
+
+        // Long 60-second idle pause (e.g. AudioDisabled or peer disconnect) before next session.
+        let session2_start = t0 + zx::MonotonicDuration::from_seconds(60);
+        {
+            let mut session2 = SourceCadenceTracker::new(FREQ_48KHZ, metrics.clone());
+            session2.record_sent(1, 1024, session2_start);
+            session2.record_sent(1, 1024, session2_start + zx::MonotonicDuration::from_millis(20));
+            session2.record_sent(1, 1024, session2_start + zx::MonotonicDuration::from_millis(40));
+        }
+
+        assert_data_tree!(inspector, root: {
+            audio_metrics: {
+                source: {
+                    packets_sent: 6u64,
+                    streaming_duration_ns: 80_000_000u64,
+                    underflow_count: 0u64,
+                    underflow_duration_ns: 0u64,
+                },
+            },
+        });
+    }
+
+    #[fuchsia::test]
+    async fn cadence_tracker_guards_backwards_time() {
+        let t0 = fasync::MonotonicInstant::from_nanos(500_000_000);
+        let backwards_inspector = inspect::Inspector::default();
+        let backwards_metrics = attach_source_metrics(&backwards_inspector);
+        let mut backwards_tracker = SourceCadenceTracker::new(FREQ_48KHZ, backwards_metrics);
+        backwards_tracker.record_sent(1, 1024, t0);
+        // Backwards timestamp must not underflow duration arithmetic or record an underflow.
+        let earlier = t0 - zx::MonotonicDuration::from_millis(100);
+        backwards_tracker.record_sent(1, 1024, earlier);
+        backwards_tracker.record_sent(1, 1024, earlier + zx::MonotonicDuration::from_millis(20));
+        assert_data_tree!(backwards_inspector, root: {
+            audio_metrics: {
+                source: {
+                    packets_sent: 3u64,
+                    streaming_duration_ns: 20_000_000u64,
+                    underflow_count: 0u64,
+                    underflow_duration_ns: 0u64,
+                },
+            },
+        });
     }
 
     #[cfg(feature = "test_encoding")]
@@ -461,7 +874,6 @@ mod tests {
         use bt_a2dp::media_types::*;
         use bt_avdtp::MediaCodecType;
         use bt_channel_test_support::{Transport, create_test_channels};
-        use fuchsia_inspect as inspect;
         use fuchsia_sync::{Mutex, RwLock};
         use futures::StreamExt;
         use std::sync::Arc;
@@ -470,7 +882,10 @@ mod tests {
 
         #[fuchsia::test]
         async fn configures_source_from_codec_config() {
-            let builder = Builder::new(AudioSourceType::BigBen, false).await.expect("can encode");
+            let builder =
+                Builder::new(AudioSourceType::BigBen, false, Arc::new(SourceMetrics::default()))
+                    .await
+                    .expect("can encode");
 
             // Minimum SBC requirements are mono, 48kHz
             let mono_config = MediaCodecConfig::min_sbc();
@@ -505,10 +920,12 @@ mod tests {
         #[test_case(Transport::Fidl ; "fidl")]
         #[fuchsia::test]
         async fn source_media_stream_stats(transport: Transport) {
-            let builder = Builder::new(AudioSourceType::BigBen, false).await.expect("can encode");
-
-            let inspector = inspect::component::inspector();
+            let inspector = inspect::Inspector::default();
             let root = inspector.root();
+            let source_metrics = attach_source_metrics(&inspector);
+            let builder = Builder::new(AudioSourceType::BigBen, false, source_metrics)
+                .await
+                .expect("can encode");
 
             // Minimum SBC requirements are mono, 48kHz
             let mono_config = MediaCodecConfig::min_sbc();
@@ -528,7 +945,7 @@ mod tests {
             // Yield to let the sender task complete its continuation and update inspect.
             fasync::Timer::new(std::time::Duration::from_millis(50)).await;
 
-            let hierarchy = inspect::reader::read(inspector).await.expect("read the inspect");
+            let hierarchy = inspect::reader::read(&inspector).await.expect("read the inspect");
 
             // We don't know exactly how many were sent at this point, but make sure we got at
             // least some recorded.
@@ -545,6 +962,11 @@ mod tests {
                 ])
                 .expect("missing property");
             assert_gt!(bytes_per_second_current.uint().expect("uint"), 0);
+
+            let packets_sent = hierarchy
+                .get_property_by_path(&vec!["audio_metrics", "source", "packets_sent"])
+                .expect("missing packets_sent property");
+            assert_gt!(packets_sent.uint().expect("uint"), 0);
         }
 
         struct MockAudioSourceStream {
@@ -621,6 +1043,7 @@ mod tests {
                 Arc::new(Box::new(builder)),
                 PeerId(1),
                 &mono_config,
+                Arc::new(SourceMetrics::default()),
             );
 
             let (local, _remote) = create_test_channels(transport);

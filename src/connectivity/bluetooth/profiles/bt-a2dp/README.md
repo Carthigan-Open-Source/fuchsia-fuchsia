@@ -59,6 +59,13 @@ To view the current state of the profile, use `ffx inspect show core/bt-a2dp`.
 
 ```
  root:
+      [present when an in-band encoding source is enabled]
+      audio_metrics:
+        source:
+          packets_sent = 1234
+          streaming_duration_ns = 25000000000
+          underflow_count = 0
+          underflow_duration_ns = 0
       connected:
         preferred_peer_direction = Sink [or Source]
         local_streams:

@@ -35,6 +35,12 @@ pub trait RtpPacketBuilder: Send {
     /// Returns a vector of packets that are ready to be transmitted (which can be empty),
     /// or an Error if the frame could not be added.
     fn add_frame(&mut self, frame: Vec<u8>, samples: u32) -> Result<Vec<Vec<u8>>, Error>;
+
+    /// Returns the number of audio samples currently buffered in the builder awaiting emission
+    /// in a future RTP packet.
+    fn buffered_samples(&self) -> u32 {
+        0
+    }
 }
 
 /// A PacketBuilder that implements the SBC RTP Payload format as specified in A2DP 1.3.2 Section
@@ -118,6 +124,10 @@ impl RtpPacketBuilder for SbcRtpPacketBuilder {
             packets.push(self.build_packet());
         }
         Ok(packets)
+    }
+
+    fn buffered_samples(&self) -> u32 {
+        self.samples
     }
 }
 
@@ -386,5 +396,54 @@ mod tests {
         // Smaller than RTP_HEADER_LEN must return an error instead of panicking on underflow.
         let mut builder_under = AacRtpPacketBuilder::new(RTP_HEADER_LEN - 4);
         assert!(builder_under.add_frame(vec![0xf0], 1).is_err());
+    }
+
+    #[test]
+    fn buffered_samples_tracks_sbc_and_aac_builders() {
+        // SBC MTU-overflow path: 2 bytes payload space after header (12 + 1).
+        let mut sbc_mtu = SbcRtpPacketBuilder::new(RTP_HEADER_LEN + 3);
+        assert_eq!(sbc_mtu.buffered_samples(), 0);
+
+        assert!(sbc_mtu.add_frame(vec![0x01], 128).unwrap().is_empty());
+        assert_eq!(sbc_mtu.buffered_samples(), 128);
+
+        assert!(sbc_mtu.add_frame(vec![0x02], 128).unwrap().is_empty());
+        assert_eq!(sbc_mtu.buffered_samples(), 256);
+
+        // Next frame overflows MTU: previous 256 samples are emitted, new 128 remain buffered.
+        let prev = sbc_mtu.buffered_samples();
+        let packets = sbc_mtu.add_frame(vec![0x03], 128).unwrap();
+        assert_eq!(packets.len(), 1);
+        assert_eq!(sbc_mtu.buffered_samples(), 128);
+        assert_eq!(prev + 128 - sbc_mtu.buffered_samples(), 256);
+
+        // An oversized frame error leaves buffered_samples unchanged.
+        assert!(sbc_mtu.add_frame(vec![0x01, 0x02, 0x03], 128).is_err());
+        assert_eq!(sbc_mtu.buffered_samples(), 128);
+
+        // SBC MAX_FRAMES_PER_PACKET path: 15th frame flushes everything.
+        let mut sbc_max_frames = SbcRtpPacketBuilder::new(200);
+        for i in 1..SbcRtpPacketBuilder::MAX_FRAMES_PER_PACKET {
+            assert!(sbc_max_frames.add_frame(vec![0xaa], 128).unwrap().is_empty());
+            assert_eq!(sbc_max_frames.buffered_samples(), (i as u32) * 128);
+        }
+        let prev = sbc_max_frames.buffered_samples();
+        let packets = sbc_max_frames.add_frame(vec![0xaa], 128).unwrap();
+        assert_eq!(packets.len(), 1);
+        assert_eq!(sbc_max_frames.buffered_samples(), 0);
+        assert_eq!(
+            prev + 128 - sbc_max_frames.buffered_samples(),
+            (SbcRtpPacketBuilder::MAX_FRAMES_PER_PACKET as u32) * 128
+        );
+
+        // AAC never buffers frames across add_frame calls (single packet or fragmented).
+        let mut aac = AacRtpPacketBuilder::new(RTP_HEADER_LEN + 2);
+        assert_eq!(aac.buffered_samples(), 0);
+        let packets = aac.add_frame(vec![0x01, 0x02], 1024).unwrap();
+        assert_eq!(packets.len(), 1);
+        assert_eq!(aac.buffered_samples(), 0);
+        let fragmented = aac.add_frame(vec![0x01, 0x02, 0x03, 0x04], 1024).unwrap();
+        assert_eq!(fragmented.len(), 2);
+        assert_eq!(aac.buffered_samples(), 0);
     }
 }
