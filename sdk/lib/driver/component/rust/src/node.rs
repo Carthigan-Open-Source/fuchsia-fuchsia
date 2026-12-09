@@ -151,7 +151,15 @@ impl NodeBuilder {
     }
 
     /// Exports the child node to devfs under `/dev/class/{class_name}` using the given
-    /// `fuchsia.device.fs/Connector` client channel.
+    /// `fuchsia.device.fs/Connector` client channel. Prefer FIDL service capabilities in new
+    /// drivers.
+    ///
+    /// `class_name` must be declared via `capabilities[].devfs_class` in `.dml` (or
+    /// `program.devfs_class_names` in raw `.cml`); when omitted entirely, `driver_manager`
+    /// currently falls back to a transition allowlist for unmigrated drivers. Disallowed
+    /// names (or nodes without an owning driver component) fail `Node.AddChild` with
+    /// `fuchsia.driver.framework/NodeError.UNSUPPORTED_ARGS`, which [`Node::add_child`] and
+    /// [`Node::add_owned_child`] log and map to [`Status::INTERNAL`].
     pub fn add_devfs_connector(
         mut self,
         class_name: impl Into<String>,

@@ -74,6 +74,15 @@ type DriverStartArgs = resource table {
     ///      default dispatcher's thread.
     ///   4. "default_dispatcher_scheduler_role" (optional): the scheduler role to
     ///      set for the default dispatcher created for the driver.
+    ///   5. "devfs_class_names" (optional, legacy): an array of strings listing
+    ///      the `/dev/class/` names this driver may pass in
+    ///      `DevfsAddArgs.class_name` (deprecated in favor of FIDL services;
+    ///      generated from `capabilities[].devfs_class` in `.dml`). Fails
+    ///      driver start with `ZX_ERR_INVALID_ARGS` if set to any other value
+    ///      type. Setting this field (including `[]`, which denies all class
+    ///      names) replaces the temporary transition allowlist with no
+    ///      fallback; omitting it currently falls back to the temporary
+    ///      transition allowlist for unmigrated drivers.
     4: program fuchsia.data.Dictionary;
 
     /// Incoming namespace provided to the driver.
