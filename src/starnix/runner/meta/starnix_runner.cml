@@ -166,6 +166,7 @@
                 "fuchsia.power.powercap.Client",
                 "fuchsia.power.suspend.Stats",
                 "fuchsia.power.system.ActivityGovernor",
+                "fuchsia.storage.cache.CacheControl",
                 "fuchsia.storage.mapping.FileMapper",
                 "fuchsia.time.external.Adjust",
                 "fuchsia.tracing.provider.Registry",

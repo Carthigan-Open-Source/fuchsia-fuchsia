@@ -48,6 +48,7 @@ use anyhow::{Context, Error, anyhow, bail};
 use event_listener as _;
 use fidl::endpoints::Proxy as _;
 use fidl_fuchsia_storage_block as fblock;
+use fidl_fuchsia_storage_cache as fcache;
 use fidl_fuchsia_storage_mapping as fmapping;
 use fuchsia_async as fasync;
 use fuchsia_hash::{HASH_SIZE, Hash};
@@ -137,8 +138,8 @@ struct CachedBlob {
     // `update_retain_state` closes it immediately once all child VMOs and retainers drop rather
     // than caching it in `unreferenced_lru`.
     evicted: AtomicBool,
-    // Set when `evict` explicitly closes `vmo_key` on `mapping_session`, suppressing the
-    // fire-and-forget close spawned by `Drop`.
+    // Set when `evict` or `clear_cache` explicitly closes `vmo_key` on `mapping_session`,
+    // suppressing the fire-and-forget close spawned by `Drop`.
     closed: AtomicBool,
 }
 
@@ -1857,8 +1858,9 @@ impl BlobPagerAndVerifier {
         }
     }
 
-    /// Evicts all unreferenced blobs from the internal LRU cache.
-    pub fn clear_cache(&self) {
+    /// Evicts all unreferenced blobs from the internal LRU cache and closes their
+    /// `MappingSession` keys sequentially before returning.
+    pub async fn clear_cache(&self) {
         let evicted = {
             let mut state = self.cache.state.lock();
             state.unreferenced_lru.clear();
@@ -1893,7 +1895,24 @@ impl BlobPagerAndVerifier {
             }
             evicted
         };
-        drop(evicted);
+
+        // Mark `closed` and drop each `CachedBlob` right before awaiting `close(key)` so that
+        // cancelling this future mid-loop still lets `Drop` clean up any remaining blobs.
+        for cached in evicted {
+            let key = cached.vmo_key;
+            cached.closed.store(true, Ordering::Release);
+            drop(cached);
+            match self.cache.mapping_session.close(key).await {
+                Ok(Ok(())) => {}
+                Ok(Err(raw)) => {
+                    let status = zx::Status::err_from_raw(raw);
+                    log::warn!(status:?, key; "Failed to close cleared blob mapping");
+                }
+                Err(error) => {
+                    log::warn!(error:?, key; "FIDL error closing cleared blob mapping");
+                }
+            }
+        }
     }
 
     /// Creates a new BlobPagerAndVerifier with the default LRU cache capacity.
@@ -2177,6 +2196,39 @@ impl BlobPagerAndVerifier {
                             let _ = responder.send(res.map_err(zx::Status::into_raw));
                         }
                         fmapping::FileMapperRequest::_UnknownMethod { .. } => {}
+                    }
+                }
+            }
+        })
+    }
+
+    /// Returns a VFS [`vfs::service::Service`] that serves
+    /// `fuchsia.storage.cache/CacheControl`.
+    ///
+    /// `ClearCaches` evicts all unreferenced blobs from the internal cache and closes their
+    /// underlying mapping sessions before replying.
+    pub fn get_cache_control_handler(self: &Arc<Self>) -> Arc<vfs::service::Service> {
+        let verifier = self.clone();
+        vfs::service::host(move |mut stream: fcache::CacheControlRequestStream| {
+            let verifier = verifier.clone();
+            async move {
+                while let Some(request) = stream.try_next().await.unwrap_or_else(|error| {
+                    log::error!(error:?; "error reading CacheControl request");
+                    None
+                }) {
+                    match request {
+                        fcache::CacheControlRequest::ClearCaches { responder } => {
+                            verifier.clear_cache().await;
+                            if let Err(error) = responder.send(Ok(()))
+                                && !error.is_closed()
+                            {
+                                log::error!(
+                                    error:?;
+                                    "error sending CacheControl.ClearCaches response"
+                                );
+                            }
+                        }
+                        fcache::CacheControlRequest::_UnknownMethod { .. } => {}
                     }
                 }
             }
@@ -4765,6 +4817,132 @@ mod tests {
     }
 
     #[fuchsia::test]
+    async fn test_cache_control_handler_evicts_unreferenced_blobs() {
+        let (mapping_proxy, mut mapping_stream) =
+            fidl::endpoints::create_proxy_and_stream::<fmapping::MappingProviderMarker>();
+        let (mapper_proxy, mut mapper_stream) =
+            fidl::endpoints::create_proxy_and_stream::<fblock::MapperMarker>();
+        let (opened_tx, mut opened_rx) = mpsc::unbounded();
+        let (closed_tx, mut closed_rx) = mpsc::unbounded();
+
+        let _mapping_task = fasync::Task::spawn(async move {
+            if let Some(fmapping::MappingProviderRequest::OpenSession { session, responder }) =
+                mapping_stream.try_next().await.expect("try_next failed")
+            {
+                let mapping_vmo = zx::Vmo::create(zx::system_get_page_size().into())
+                    .expect("zx::Vmo::create failed");
+                responder.send(Ok(mapping_vmo)).expect("send failed");
+
+                let mut session_stream = session.into_stream();
+                while let Some(request) = session_stream.try_next().await.expect("try_next failed")
+                {
+                    match request {
+                        fmapping::MappingSessionRequest::Open { key, identifier, responder } => {
+                            opened_tx.unbounded_send((key, identifier)).unwrap();
+                            responder.send(Ok(8192)).expect("send failed");
+                        }
+                        fmapping::MappingSessionRequest::Close { key, responder } => {
+                            closed_tx.unbounded_send(key).unwrap();
+                            responder.send(Ok(())).expect("send failed");
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        });
+
+        let _mapper_task = fasync::Task::spawn(async move {
+            if let Some(fblock::MapperRequest::OpenSession { session, responder, .. }) =
+                mapper_stream.try_next().await.expect("try_next failed")
+            {
+                responder.send(Ok(())).expect("send failed");
+                let mut session_stream = session.into_stream();
+                while let Some(_request) = session_stream.try_next().await.expect("try_next failed")
+                {
+                }
+            }
+        });
+
+        let pager_and_verifier = Arc::new(
+            BlobPagerAndVerifier::new(&mapping_proxy, &mapper_proxy)
+                .await
+                .expect("BlobPagerAndVerifier::new failed"),
+        );
+
+        let scope = vfs::execution_scope::ExecutionScope::new();
+        let (cache_control, cache_control_server) =
+            fidl::endpoints::create_proxy::<fcache::CacheControlMarker>();
+        fidl_fuchsia_io::Flags::PROTOCOL_SERVICE
+            .to_object_request(cache_control_server.into_channel())
+            .handle(|object_request| {
+                vfs::service::serve(
+                    pager_and_verifier.get_cache_control_handler(),
+                    scope.clone(),
+                    &fidl_fuchsia_io::Flags::PROTOCOL_SERVICE,
+                    object_request,
+                )
+            });
+
+        let unreferenced_hash: [u8; 32] = [0x11; 32];
+        let referenced_hash: [u8; 32] = [0x22; 32];
+
+        // Open and drop `unreferenced_hash`; it should stay in the LRU cache until ClearCaches.
+        let unreferenced_vmo =
+            pager_and_verifier.create_vmo(&unreferenced_hash).await.expect("create_vmo failed");
+        let (unreferenced_key, _) = opened_rx.next().await.expect("missing Open for unreferenced");
+        let unreferenced_koid = unreferenced_vmo.info().expect("vmo info failed").parent_koid;
+        drop(unreferenced_vmo);
+
+        let cached_vmo =
+            pager_and_verifier.create_vmo(&unreferenced_hash).await.expect("create_vmo failed");
+        assert_eq!(
+            cached_vmo.info().expect("cached_vmo info failed").parent_koid,
+            unreferenced_koid
+        );
+        drop(cached_vmo);
+
+        // Keep `referenced_hash` open across ClearCaches.
+        let referenced_vmo =
+            pager_and_verifier.create_vmo(&referenced_hash).await.expect("create_vmo failed");
+        let (_referenced_key, _) = opened_rx.next().await.expect("missing Open for referenced");
+        let referenced_koid = referenced_vmo.info().expect("vmo info failed").parent_koid;
+
+        cache_control
+            .clear_caches()
+            .await
+            .expect("clear_caches fidl failed")
+            .map_err(zx::Status::err_from_raw)
+            .expect("clear_caches failed");
+
+        // Evicting `unreferenced_hash` must have awaited closing its mapping session key before
+        // `ClearCaches` replied.
+        assert_eq!(closed_rx.try_recv().expect("missing Close for unreferenced"), unreferenced_key);
+        assert!(closed_rx.try_recv().is_err());
+
+        // `referenced_hash` must remain cached with the same parent VMO.
+        let referenced_vmo_2 =
+            pager_and_verifier.create_vmo(&referenced_hash).await.expect("create_vmo failed");
+        assert_eq!(
+            referenced_vmo_2.info().expect("referenced_vmo_2 info failed").parent_koid,
+            referenced_koid
+        );
+
+        // Re-opening `unreferenced_hash` opens a fresh mapping and creates a new parent VMO.
+        let unreferenced_vmo_2 =
+            pager_and_verifier.create_vmo(&unreferenced_hash).await.expect("create_vmo failed");
+        let (reopened_key, _) = opened_rx.next().await.expect("missing re-Open for unreferenced");
+        assert_ne!(reopened_key, unreferenced_key);
+        assert_ne!(
+            unreferenced_vmo_2.info().expect("unreferenced_vmo_2 info failed").parent_koid,
+            unreferenced_koid
+        );
+
+        drop(referenced_vmo);
+        drop(referenced_vmo_2);
+        drop(unreferenced_vmo_2);
+    }
+
+    #[fuchsia::test]
     async fn test_multiple_child_sessions_same_parent_blob() {
         let blob_size = 32 * 1024usize;
         let mut blob_data = vec![0u8; blob_size];
@@ -5498,7 +5676,7 @@ mod tests {
         {
             fasync::Timer::new(std::time::Duration::from_millis(5)).await;
         }
-        env.pager_and_verifier.clear_cache();
+        env.pager_and_verifier.clear_cache().await;
         assert!(cache.get_by_key(TEST_VMO_KEY).is_none());
 
         assert!(
@@ -6044,7 +6222,7 @@ mod tests {
         let (session2, server2) = fidl::endpoints::create_proxy::<fmapping::FileSessionMarker>();
         env.pager_and_verifier.open_child_session(&hash, server2).expect("open session 2");
         drop(parent_vmo);
-        env.pager_and_verifier.clear_cache();
+        env.pager_and_verifier.clear_cache().await;
         assert!(env.pager_and_verifier.cache.get_by_key(TEST_VMO_KEY).is_some());
 
         let child_rx = env.take_child_rx().await;
@@ -6084,7 +6262,7 @@ mod tests {
 
         // `session2` is still mounted: `key_c` still works and `retained_parent` still prevents
         // parent eviction.
-        env.pager_and_verifier.clear_cache();
+        env.pager_and_verifier.clear_cache().await;
         assert!(env.pager_and_verifier.cache.get_by_key(TEST_VMO_KEY).is_some());
         send_child_data(&mut sender, &env.blob_data, key_c, 0, 8192, 4096);
         let mut buf_c = vec![0u8; 4096];
@@ -6160,7 +6338,7 @@ mod tests {
         // blocked: drop `parent_vmo`, unregister `child_key`, and call `clear_cache()`.
         drop(parent_vmo);
         env.pager_and_verifier.cache.unregister_child_vmo(child_key);
-        env.pager_and_verifier.clear_cache();
+        env.pager_and_verifier.clear_cache().await;
 
         // `retained_parent` must keep `TEST_VMO_KEY` in `blob_states_by_key` so delivering `Data`
         // resolves the blocked worker's read cleanly.

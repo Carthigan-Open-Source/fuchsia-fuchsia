@@ -258,7 +258,7 @@ impl Directory for ErofsBlobSubdir {
                     .await
                     .expect("ClearCaches transport error")
                     .expect("ClearCaches failed");
-                this.fs.clear_unreferenced_blobs();
+                this.fs.clear_unreferenced_blobs().await;
                 let vmo = this.fs.get_vmo(&this.blob_hash).await;
                 *blob_guard = Some(VmoBlob::new(vmo, this.blob_hash.into()));
                 drop(blob_guard);
@@ -332,7 +332,7 @@ async fn main() {
         let mut buf = [0u8; 1];
         vmo.read(&mut buf, 0).expect("warm-up read failed");
     }
-    fs.clear_unreferenced_blobs();
+    fs.clear_unreferenced_blobs().await;
 
     let metadata_bytes = build_bundle_metadata();
     let debug_proxy = fs.connect_to_debug();

@@ -20,10 +20,12 @@ use crate::vfs::{
     UnlinkKind, fileops_impl_dataless, fileops_impl_delegate_read_write_and_seek,
     fileops_impl_nonseekable, fileops_impl_noop_sync,
 };
+use fidl_fuchsia_storage_cache as fstorage_cache;
+use fuchsia_component::client::connect_to_protocol_sync;
 use fuchsia_rcu::{RcuArc, RcuBox, RcuDroppable, RcuReadScope, RcuWeak};
 use fuchsia_rcu_collections::rcu_raw_hash_map::RcuRawHashMap;
 use smallvec::SmallVec;
-use starnix_logging::log_warn;
+use starnix_logging::{log_debug, log_warn};
 use starnix_sync::{LockDepMutex, LockGuarded, MountSubmountsLock, MountsLock, NamespaceFlagsLock};
 use starnix_uapi::arc_key::{ArcKey, PtrKey, WeakKey};
 use starnix_uapi::auth::Credentials;
@@ -2508,11 +2510,16 @@ impl Mounts {
         Ok(())
     }
 
-    /// Drops cached directory entries and backend caches across all mounted filesystems.
+    /// Drops cached directory entries, backend caches across all mounted filesystems, and
+    /// unreferenced blobs in the system-wide blob pager cache.
     ///
     /// Callers must not hold VFS directory, cache, or mount locks, as triggering delayed releases
     /// can execute deferred cleanups that acquire subsystem locks.
     pub fn drop_caches(&self, current_task: &CurrentTask) {
+        self.drop_caches_with(current_task, drop_blob_pager_caches);
+    }
+
+    fn drop_caches_with(&self, current_task: &CurrentTask, clear_blob_pager_caches: impl FnOnce()) {
         let filesystems = self.unique_filesystems();
         // First purge all directory entry caches so that stacked filesystems (like OverlayFs)
         // drop references to underlying DirEntries/FsNodes before backend caches are cleared.
@@ -2522,8 +2529,43 @@ impl Mounts {
             // caches are cleared without accumulating a large queue across all filesystems.
             current_task.trigger_delayed_releaser();
         }
+        // Clear blob pager caches after Starnix has dropped its own dcache/delayed-release VMO
+        // references, and before dropping backend filesystem caches so that closing blob mapping
+        // sessions releases their `OpenedNode<FxBlob>` handles before Fxfs clears its caches.
+        clear_blob_pager_caches();
         for fs in &filesystems {
             fs.drop_backend_caches();
+        }
+    }
+}
+
+fn drop_blob_pager_caches() {
+    drop_blob_pager_caches_with(|| {
+        connect_to_protocol_sync::<fstorage_cache::CacheControlMarker>()
+    });
+}
+
+fn drop_blob_pager_caches_with(
+    connect: impl FnOnce() -> Result<fstorage_cache::CacheControlSynchronousProxy, anyhow::Error>,
+) {
+    let proxy = match connect() {
+        Ok(proxy) => proxy,
+        Err(e) => {
+            log_debug!(e:%; "failed to connect to fuchsia.storage.cache.CacheControl");
+            return;
+        }
+    };
+    match proxy.clear_caches(zx::MonotonicInstant::INFINITE) {
+        Ok(Ok(())) => {}
+        Ok(Err(raw)) => {
+            let status = zx::Status::err_from_raw(raw);
+            log_warn!(status:?; "fuchsia.storage.cache.CacheControl.ClearCaches returned error");
+        }
+        Err(e) if e.is_closed() => {
+            log_debug!(e:%; "fuchsia.storage.cache.CacheControl unavailable");
+        }
+        Err(e) => {
+            log_warn!(e:%; "fuchsia.storage.cache.CacheControl.ClearCaches failed");
         }
     }
 }
@@ -2579,6 +2621,7 @@ impl Drop for Submount {
 
 #[cfg(test)]
 mod test {
+    use super::fstorage_cache;
     use crate::fs::tmpfs::TmpFs;
     use crate::task::CurrentTask;
     use crate::testing::spawn_kernel_and_run;
@@ -2589,6 +2632,7 @@ mod test {
         LookupContext, MemoryDirectoryFile, MountInfo, Namespace, NamespaceNode, RenameFlags,
         SymlinkMode, SymlinkTarget, UnlinkKind, WhatToMount, fs_node_impl_dir_readonly,
     };
+    use futures::TryStreamExt as _;
     use starnix_types::vfs::default_statfs;
     use starnix_uapi::arc_key::PtrKey;
     use starnix_uapi::auth::FsCred;
@@ -3066,6 +3110,7 @@ mod test {
     struct DropCachesTestFs {
         live_nodes: Arc<AtomicUsize>,
         live_at_drop_caches: Arc<AtomicUsize>,
+        events: Arc<std::sync::Mutex<Vec<&'static str>>>,
     }
 
     impl FileSystemOps for DropCachesTestFs {
@@ -3080,6 +3125,7 @@ mod test {
         fn drop_caches(&self, _fs: &FileSystem) -> Result<(), Errno> {
             self.live_at_drop_caches
                 .store(self.live_nodes.load(Ordering::SeqCst), Ordering::SeqCst);
+            self.events.lock().unwrap().push("drop_backend_caches");
             Ok(())
         }
     }
@@ -3119,6 +3165,7 @@ mod test {
         ) -> Result<(), Errno> {
             if info.mode.is_reg() {
                 assert!(self.live_nodes.fetch_sub(1, Ordering::SeqCst) > 0);
+                self.events.lock().unwrap().push("forget");
             }
             Ok(())
         }
@@ -3135,6 +3182,7 @@ mod test {
             let ops = DropCachesTestFs {
                 live_nodes: Arc::new(AtomicUsize::new(0)),
                 live_at_drop_caches: Arc::new(AtomicUsize::new(usize::MAX)),
+                ..Default::default()
             };
             let test_fs = FileSystem::new(
                 &kernel,
@@ -3186,6 +3234,92 @@ mod test {
             current_task.trigger_delayed_releaser();
             assert_eq!(weak_fs.strong_count(), 0);
             assert_eq!(ops.live_nodes.load(Ordering::SeqCst), 0);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_drop_caches_sends_blob_pager_cache_control_request() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let root_fs = TmpFs::new_fs(&kernel);
+            let _mnt_node = root_fs.root().create_dir(&current_task, "mnt".into()).unwrap();
+            let ns = Namespace::new(root_fs);
+
+            let ops = DropCachesTestFs {
+                live_nodes: Arc::new(AtomicUsize::new(0)),
+                live_at_drop_caches: Arc::new(AtomicUsize::new(usize::MAX)),
+                ..Default::default()
+            };
+            let test_fs = FileSystem::new(
+                &kernel,
+                CacheMode::Cached(CacheConfig { capacity: 16 }),
+                ops.clone(),
+                FileSystemOptions::default(),
+            )
+            .unwrap();
+            let root_ino = test_fs.allocate_ino();
+            test_fs.create_root(root_ino, ops.clone());
+
+            let mnt_dir = ns
+                .root()
+                .lookup_child(&current_task, &mut LookupContext::default(), "mnt".into())
+                .unwrap();
+            mnt_dir.mount(WhatToMount::Fs(test_fs), MountpointFlags::empty()).unwrap();
+            drop(mnt_dir);
+
+            {
+                let mounted_mnt = ns
+                    .root()
+                    .lookup_child(&current_task, &mut LookupContext::default(), "mnt".into())
+                    .unwrap();
+                let _cached_child = mounted_mnt
+                    .lookup_child(
+                        &current_task,
+                        &mut LookupContext::default(),
+                        "cached_file".into(),
+                    )
+                    .unwrap();
+            }
+            assert_eq!(ops.live_nodes.load(Ordering::SeqCst), 1);
+
+            let (client_end, server_end) =
+                fidl::endpoints::create_endpoints::<fstorage_cache::CacheControlMarker>();
+            let sync_proxy = client_end.into_sync_proxy();
+            let server_events = ops.events.clone();
+
+            let server_thread = std::thread::spawn(move || {
+                fuchsia_async::LocalExecutor::default().run_singlethreaded(async move {
+                    let mut stream = server_end.into_stream();
+                    while let Some(request) = stream.try_next().await.unwrap() {
+                        match request {
+                            fstorage_cache::CacheControlRequest::ClearCaches { responder } => {
+                                server_events.lock().unwrap().push("clear_blob_pager_caches");
+                                responder.send(Ok(())).unwrap();
+                            }
+                            fstorage_cache::CacheControlRequest::_UnknownMethod { .. } => {}
+                        }
+                    }
+                });
+            });
+
+            kernel.mounts.drop_caches_with(&current_task, || {
+                super::drop_blob_pager_caches_with(|| Ok(sync_proxy));
+            });
+            assert_eq!(
+                *ops.events.lock().unwrap(),
+                vec!["forget", "clear_blob_pager_caches", "drop_backend_caches"]
+            );
+
+            // Verify that a closed channel is handled cleanly without panicking.
+            let (closed_client, closed_server) =
+                fidl::endpoints::create_endpoints::<fstorage_cache::CacheControlMarker>();
+            drop(closed_server);
+            kernel.mounts.drop_caches_with(&current_task, || {
+                super::drop_blob_pager_caches_with(|| Ok(closed_client.into_sync_proxy()));
+            });
+
+            server_thread.join().unwrap();
         })
         .await;
     }

@@ -245,6 +245,7 @@
                 "fuchsia.scheduler.RoleManager",
                 "fuchsia.starnix.psi.PsiProvider",
                 "fuchsia.starnix.runner.Manager",
+                "fuchsia.storage.cache.CacheControl",
                 "fuchsia.storage.mapping.FileMapper",
                 "fuchsia.sys2.BootController",
                 "fuchsia.sysinfo.SysInfo",

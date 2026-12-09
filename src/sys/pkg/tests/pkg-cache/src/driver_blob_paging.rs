@@ -280,3 +280,122 @@ async fn driver_blob_paging_gc_reclaims_space_after_held_vmo_drops() {
 
     env.stop().await;
 }
+
+#[fuchsia::test]
+async fn cache_control_unavailable_without_driver_blob_paging() {
+    let env = TestEnv::builder().cpp_blobfs().use_driver_blob_paging(false).build().await;
+    env.block_until_started().await;
+
+    let err = env
+        .proxies
+        .cache_control
+        .clear_caches()
+        .await
+        .expect_err("expected PEER_CLOSED when driver blob paging is disabled");
+    assert!(err.is_closed(), "expected closed channel error, got {err:?}");
+
+    env.stop().await;
+}
+
+#[fuchsia::test]
+async fn cache_control_clear_caches_evicts_unreferenced_blobs() {
+    let env = TestEnv::builder().fxblob().use_driver_blob_paging(true).build().await;
+    env.block_until_started().await;
+
+    let unreferenced_content = "unreferenced blob content".as_bytes();
+    let unreferenced_hash = fuchsia_merkle::root_from_slice(unreferenced_content);
+    let referenced_content = "referenced blob content".as_bytes();
+    let referenced_hash = fuchsia_merkle::root_from_slice(referenced_content);
+
+    let pkg = PackageBuilder::new("clear-caches-pkg")
+        .add_resource_at("data/unreferenced.txt", unreferenced_content)
+        .add_resource_at("data/referenced.txt", referenced_content)
+        .build()
+        .await
+        .expect("build package failed");
+
+    let _dir = crate::get_and_verify_package(
+        &env.proxies.package_cache,
+        fidl_fuchsia_pkg::GcProtection::OpenPackageTracking,
+        &pkg,
+    )
+    .await;
+
+    // Open and drop the unreferenced blob; it should remain cached in BlobPagerAndVerifier's LRU.
+    let vmo = env
+        .proxies
+        .blob_reader
+        .get_vmo(&unreferenced_hash.into())
+        .await
+        .expect("get_vmo fidl failed")
+        .map_err(zx::Status::err_from_raw)
+        .expect("get_vmo failed");
+    let unreferenced_koid = vmo.info().expect("vmo info failed").parent_koid;
+    drop(vmo);
+
+    let vmo_cached = env
+        .proxies
+        .blob_reader
+        .get_vmo(&unreferenced_hash.into())
+        .await
+        .expect("get_vmo fidl failed")
+        .map_err(zx::Status::err_from_raw)
+        .expect("get_vmo failed");
+    assert_eq!(vmo_cached.info().expect("vmo_cached info failed").parent_koid, unreferenced_koid);
+    drop(vmo_cached);
+
+    // Keep a handle to the referenced blob open across ClearCaches.
+    let referenced_vmo = env
+        .proxies
+        .blob_reader
+        .get_vmo(&referenced_hash.into())
+        .await
+        .expect("get_vmo fidl failed")
+        .map_err(zx::Status::err_from_raw)
+        .expect("get_vmo failed");
+    let referenced_koid = referenced_vmo.info().expect("referenced_vmo info failed").parent_koid;
+
+    env.proxies
+        .cache_control
+        .clear_caches()
+        .await
+        .expect("clear_caches fidl failed")
+        .map_err(zx::Status::err_from_raw)
+        .expect("clear_caches failed");
+
+    // The referenced blob must not have been evicted.
+    let referenced_vmo_2 = env
+        .proxies
+        .blob_reader
+        .get_vmo(&referenced_hash.into())
+        .await
+        .expect("get_vmo fidl failed")
+        .map_err(zx::Status::err_from_raw)
+        .expect("get_vmo failed");
+    assert_eq!(
+        referenced_vmo_2.info().expect("referenced_vmo_2 info failed").parent_koid,
+        referenced_koid
+    );
+
+    // The unreferenced blob should have been evicted, so re-opening creates a new parent VMO.
+    let unreferenced_vmo_2 = env
+        .proxies
+        .blob_reader
+        .get_vmo(&unreferenced_hash.into())
+        .await
+        .expect("get_vmo fidl failed")
+        .map_err(zx::Status::err_from_raw)
+        .expect("get_vmo failed");
+    assert_ne!(
+        unreferenced_vmo_2.info().expect("unreferenced_vmo_2 info failed").parent_koid,
+        unreferenced_koid
+    );
+    assert_eq!(
+        unreferenced_vmo_2
+            .read_to_vec::<u8>(0, unreferenced_content.len() as u64)
+            .expect("read_to_vec failed"),
+        unreferenced_content
+    );
+
+    env.stop().await;
+}

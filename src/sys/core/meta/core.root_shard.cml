@@ -343,6 +343,7 @@
                 "fuchsia.process.Resolver",
                 "fuchsia.scheduler.deprecated.ProfileProvider",
                 "fuchsia.scheduler.RoleManager",
+                "fuchsia.storage.cache.CacheControl",
                 "fuchsia.storage.mapping.FileMapper",
                 "fuchsia.sysinfo.SysInfo",
                 "fuchsia.sysmem.Allocator",
