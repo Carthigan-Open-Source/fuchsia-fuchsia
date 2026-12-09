@@ -160,6 +160,21 @@ cipd_prebuilt("my_tool") {
     `default_toolchain` and exposes a forwarding `group()` in all other
     toolchains, so downstream targets can depend on it from any toolchain
     without duplicating fetches.
+-   **Licensing**: When a GN prebuilt ships its own license file (or nested
+    `.spdx.json` document), declare `cipd_prebuilt_license("license")` (from
+    `//build/prebuilt/cipd_prebuilt.gni`) with `public_package_name` and
+    `paths = [ "//prebuilt/.../<LICENSE>" ]` (plus optional
+    `extra_license_files` for checked-in `NOTICE.fuchsia` files outside
+    `//prebuilt/`), and attach `applicable_licenses = [ ":license" ]` on the
+    prebuilt targets. For multi-architecture packages, declare separate
+    per-architecture `cipd_prebuilt_license()` targets so builds only fetch the
+    active architecture. Prefer `cipd_prebuilt_license()` over wiring
+    `license()` and `cipd_prebuilt()` manually; any `cipd_prebuilt()` or other
+    generator target listed in a `license()` target's `deps` must set
+    `applicable_licenses = [ "//build/licenses:no_license" ]` because SPDX
+    metadata collection walks `license()` `deps` and file-scoped
+    `applicable_licenses` applies to sibling targets (omitting `no_license`
+    causes recursive license lookup errors or GN dependency cycles).
 
 ### Consuming a GN Prebuilt
 

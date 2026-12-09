@@ -1926,7 +1926,10 @@ foreach(_target_type, _built_in_target_types_with_internal_wrapper) {
         # On-demand prebuilt targets (`cipd_prebuilt()`) declare their source
         # `//prebuilt/...` paths in `cipd_prebuilts` metadata rather than Ninja
         # `inputs` (since those files may not exist prior to the fetch action).
-        if (defined(_metadata.cipd_prebuilts)) {
+        # Skip legacy source-tree `README.fuchsia` lookup when the target
+        # declares explicit `applicable_licenses` (such as a `license()` backed
+        # by a staged `cipd_prebuilt("license_text")` target).
+        if (defined(_metadata.cipd_prebuilts) && _applicable_licenses == []) {
           foreach(cipd_entry, _metadata.cipd_prebuilts) {
             foreach(cipd_path, cipd_entry.paths) {
               _resources += [ "//${cipd_path}" ]

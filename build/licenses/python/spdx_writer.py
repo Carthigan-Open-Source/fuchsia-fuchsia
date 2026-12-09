@@ -8,6 +8,7 @@ import dataclasses
 import hashlib
 import json
 import os
+import posixpath
 
 from file_access import FileAccess
 from gn_label import GnLabel
@@ -20,15 +21,62 @@ from spdx_types.spdx_types import (
 )
 
 
+def _normalize_cipd_prebuilt_root(
+    cipd_prebuilt_root: str | None,
+) -> str | None:
+    """Normalizes a Fuchsia source-root-relative CIPD prebuilt root path.
+
+    Args:
+        cipd_prebuilt_root: Optional POSIX path relative to the Fuchsia source
+            root (e.g., "out/default/gen" or "out/default/gen/"), optionally
+            prefixed with GN's "//" (e.g., "//out/default/gen"). OS absolute
+            paths (starting with a single "/") and malformed "///" prefixes are
+            not valid.
+
+    Returns:
+        Normalized source-root-relative path without a leading "//" or trailing
+        "/", or None when `cipd_prebuilt_root` is None, empty, "//", or ".".
+
+    Raises:
+        ValueError: If `cipd_prebuilt_root` is an absolute filesystem path,
+            starts with "///", or escapes the source root via "..".
+    """
+    if cipd_prebuilt_root is None:
+        return None
+    without_gn_prefix = cipd_prebuilt_root.removeprefix("//")
+    if without_gn_prefix.startswith("/"):
+        raise ValueError(
+            "cipd_prebuilt_root must be a source-relative or //-prefixed "
+            f"path, got {cipd_prebuilt_root!r}"
+        )
+    stripped = without_gn_prefix.rstrip("/")
+    if not stripped:
+        return None
+    normalized = posixpath.normpath(stripped)
+    if normalized == ".." or normalized.startswith("../"):
+        raise ValueError(
+            "cipd_prebuilt_root must stay within the source root, "
+            f"got {cipd_prebuilt_root!r}"
+        )
+    if normalized == ".":
+        return None
+    return normalized
+
+
 @dataclasses.dataclass(frozen=False)
 class SpdxWriter:
     "SPDX json file writer"
 
     file_access: FileAccess
     builder: SpdxDocumentBuilder
+    cipd_prebuilt_root: str | None
 
     @staticmethod
-    def create(root_package_name: str, file_access: FileAccess) -> SpdxWriter:
+    def create(
+        root_package_name: str,
+        file_access: FileAccess,
+        cipd_prebuilt_root: str | None = None,
+    ) -> SpdxWriter:
         builder = SpdxDocumentBuilder.create(
             root_package_name=root_package_name,
             creators=[f"Tool: {os.path.basename(__file__)}"],
@@ -36,8 +84,23 @@ class SpdxWriter:
         writer = SpdxWriter(
             file_access=file_access,
             builder=builder,
+            cipd_prebuilt_root=_normalize_cipd_prebuilt_root(
+                cipd_prebuilt_root
+            ),
         )
         return writer
+
+    def _license_cross_ref_url(self, license_label: GnLabel) -> str:
+        if license_label.url_str:
+            return license_label.url_str
+        if self.cipd_prebuilt_root is not None:
+            prefix = f"{self.cipd_prebuilt_root}/prebuilt/"
+            if license_label.path_str.startswith(prefix):
+                canonical_path = license_label.path_str[
+                    len(self.cipd_prebuilt_root) + 1 :
+                ]
+                return GnLabel.from_path(canonical_path).url()
+        return license_label.url()
 
     def add_package_with_licenses(
         self,
@@ -61,7 +124,7 @@ class SpdxWriter:
                 ),
                 name=public_package_name,
                 extracted_text=license_text,
-                cross_refs=[license_label.url()],
+                cross_refs=[self._license_cross_ref_url(license_label)],
                 debug_hint=collection_hints,
             )
             self.builder.add_license(license)

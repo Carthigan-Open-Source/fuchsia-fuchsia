@@ -40,13 +40,14 @@ rule implementations, Jiri snapshot metadata, and build platform constraints.
 ## 2. Package Structure & File Inventory
 
 -   **`cipd_prebuilt.gni`**: Defines `cipd_prebuilt_root` (the
-    `default_toolchain` `root_gen_dir`) and the `cipd_prebuilt()` GN template.
+    `default_toolchain` `root_gen_dir`), `cipd_prebuilt()`, and
+    `cipd_prebuilt_license()`.
 -   **`fetch_cipd_prebuilt.sh`**: Bash helper invoked by `cipd_prebuilt()`
     actions to call `jiri fetch-package` and materialize requested paths into
     `${cipd_prebuilt_root}/prebuilt/...`.
 -   **`BUILD.gn`**: Self-tests (`:tests`) verifying cross-toolchain GN staging,
-    `host_test_data()` `test_runtime_deps` preservation, and
-    `on_demand_migration:tests`.
+    `cipd_prebuilt_license()` SPDX generation, `host_test_data()`
+    `test_runtime_deps` preservation, and `on_demand_migration:tests`.
 -   **`METADATA.textproto` & `OWNERS`**: Issue-tracker governance metadata and
     directory ownership (`include /build/GIT_CLONE_FUCHSIA_OWNERS`).
 -   **Mirrored prebuilt packages (`<path>/BUILD.bazel`, `<path>/BUILD.gn`)**:
@@ -86,9 +87,20 @@ rule implementations, Jiri snapshot metadata, and build platform constraints.
     older than the latest Jiri snapshot, symlinks or hardlinks would appear
     stale to Ninja on every incremental build (violating
     [`//docs/development/build/ninja_no_op.md`](/docs/development/build/ninja_no_op.md)).
--   **Metadata**: Each target attaches `metadata.cipd_prebuilts` recording its
-    label and checkout-relative `paths`, and disables `check_for_output_dir_leaks`
-    and `repeatable` re-execution on multi-MB prebuilt payloads.
+-   **Metadata & SPDX license collection**: Each target attaches
+    `metadata.cipd_prebuilts` recording its label and checkout-relative `paths`,
+    and disables `check_for_output_dir_leaks` and `repeatable` re-execution on
+    multi-MB prebuilt payloads. Prebuilts carrying in-archive licenses mirror
+    Bazel's build-graph pattern via `cipd_prebuilt_license()`, which stages the
+    license file(s) with a private `cipd_prebuilt("${target_name}_text")`
+    (`applicable_licenses = [ "//build/licenses:no_license" ]`) and exposes a
+    `license(target_name)` target (optionally combining checked-in
+    `extra_license_files`) attached via `applicable_licenses`. When explicit
+    `applicable_licenses` are set, `BUILDCONFIG.gn` skips legacy source-tree
+    `README.fuchsia` lookup, `generated_licenses_spdx()` materializes staged
+    licenses via its metadata target's build edges, and `spdx_writer.py`
+    canonicalizes staged `cipd_prebuilt_root` `crossRefs` back to
+    `prebuilt/...` URLs.
 
 ### 3.2 Bazel (`cipd_prebuilt.bzl` & `fetch_cipd_prebuilt.py`)
 

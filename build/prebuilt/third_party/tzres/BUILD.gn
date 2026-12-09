@@ -4,7 +4,13 @@
 
 import("//build/prebuilt/cipd_prebuilt.gni")
 
+cipd_prebuilt_license("license") {
+  public_package_name = "tzres"
+  paths = [ "//prebuilt/third_party/tzres/LICENSE" ]
+}
+
 cipd_prebuilt("tzres") {
+  applicable_licenses = [ ":license" ]
   paths = [
     "//prebuilt/third_party/tzres/metaZones.res",
     "//prebuilt/third_party/tzres/timezoneTypes.res",
