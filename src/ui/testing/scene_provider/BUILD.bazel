@@ -4,6 +4,7 @@
 
 load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
 load(
     "//build/bazel/rules/components:fx_component.bzl",
     "fx_component",
@@ -13,6 +14,7 @@ load(
     "//build/bazel/rules/packages:fx_packaged_binary.bzl",
     "fx_packaged_binary",
 )
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -21,13 +23,14 @@ fx_cc_binary(
     srcs = ["main.cc"],
     gn_output_name = "scene_provider",
     tags = ["manual"],
-    # Uses Fuchsia-only Zircon/FIDL headers and deps via :lib and //sdk/lib/sys/cpp.
+    # Uses Fuchsia-only Zircon/FIDL headers and deps via :lib and //sdk/lib/component.
     target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
         ":lib",
         "//sdk/lib/async-loop:async-loop-cpp",
         "//sdk/lib/async-loop:async-loop-default",
-        "//sdk/lib/sys/cpp",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/component/outgoing/cpp",
         "//sdk/lib/syslog/cpp",
     ],
 )
@@ -39,14 +42,16 @@ fx_cc_library(
     # Uses Fuchsia-only Zircon/FIDL headers and deps.
     target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
-        "//sdk/fidl/fuchsia.element:fuchsia.element_hlcpp",
-        "//sdk/fidl/fuchsia.session.scene:fuchsia.session.scene_hlcpp",
-        "//sdk/fidl/fuchsia.ui.app:fuchsia.ui.app_hlcpp",
-        "//sdk/fidl/fuchsia.ui.observation.test:fuchsia.ui.observation.test_hlcpp",
-        "//sdk/fidl/fuchsia.ui.test.scene:fuchsia.ui.test.scene_hlcpp",
-        "//sdk/lib/sys/cpp",
+        "//sdk/fidl/fuchsia.element:fuchsia.element_cpp",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+        "//sdk/fidl/fuchsia.session.scene:fuchsia.session.scene_cpp",
+        "//sdk/fidl/fuchsia.ui.observation.test:fuchsia.ui.observation.test_cpp",
+        "//sdk/fidl/fuchsia.ui.test.scene:fuchsia.ui.test.scene_cpp",
+        "//sdk/fidl/fuchsia.ui.views:fuchsia.ui.views_cpp",
+        "//sdk/lib/async",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/fit",
         "//sdk/lib/syslog/cpp",
-        "//sdk/lib/ui/scenic/cpp",
         "//src/lib/fsl",
     ],
     alwayslink = True,
@@ -73,4 +78,37 @@ fx_component(
     compiled_manifest = ":scene_provider_manifest",
     visibility = ["//src/ui/testing/ui_test_realm:__pkg__"],
     deps = [":bin_packaged"],
+)
+
+fx_cc_test_binary(
+    name = "scene_provider_unittest",
+    srcs = ["scene_provider_unittest.cc"],
+    tags = ["manual"],
+    # Uses Fuchsia-only Zircon/FIDL headers and deps via :lib and //sdk/lib/component.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":lib",
+        "//sdk/fidl/fuchsia.element:fuchsia.element_cpp",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+        "//sdk/fidl/fuchsia.session.scene:fuchsia.session.scene_cpp",
+        "//sdk/fidl/fuchsia.ui.app:fuchsia.ui.app_cpp",
+        "//sdk/fidl/fuchsia.ui.observation.geometry:fuchsia.ui.observation.geometry_cpp",
+        "//sdk/fidl/fuchsia.ui.test.scene:fuchsia.ui.test.scene_cpp",
+        "//sdk/fidl/fuchsia.ui.views:fuchsia.ui.views_cpp",
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/component/outgoing/cpp",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/loop_fixture",
+        "//zircon/system/ulib/sync:sync-cpp",
+        "//zircon/system/ulib/zx",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "scene-provider-tests",
+    max_log_severity = "ERROR",
+    unit_tests = [":scene_provider_unittest"],
 )
