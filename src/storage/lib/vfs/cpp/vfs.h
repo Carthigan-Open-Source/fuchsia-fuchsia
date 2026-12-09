@@ -170,8 +170,9 @@ class Vfs {
   bool ReadonlyLocked() const __TA_REQUIRES(vfs_lock_) { return readonly_; }
 
   // Trim trailing slashes from name before sending it to internal filesystem functions. This also
-  // validates whether the name has internal slashes and rejects them. Returns failure if the
-  // resulting name is too long, empty, or contains slashes after trimming.
+  // validates whether the name has internal slashes or embedded NULs and rejects them. Returns
+  // failure if the resulting name is too long, empty, or contains slashes or embedded NULs after
+  // trimming.
   //
   // Returns true iff name is suffixed with a trailing slash indicating an explicit reference to a
   // directory.

@@ -114,3 +114,34 @@ async fn rename_with_slash_in_path_fails() {
         assert_eq!(status.err().unwrap(), zx::Status::INVALID_ARGS.into_raw());
     }
 }
+
+#[fuchsia::test]
+async fn rename_with_embedded_nul_fails() {
+    let harness = TestHarness::new().await;
+    if !harness.config.supports_modify_directory || !harness.config.supports_get_token {
+        return;
+    }
+
+    let dir = harness.get_directory(vec![file(TEST_FILE, vec![])], harness.dir_rights.all_flags());
+    for bad_name in ["\0", "a\0b"] {
+        let status = dir
+            .rename(bad_name, zx::Event::from(get_token(&dir).await), "dest")
+            .await
+            .expect("rename fidl failed");
+        assert_eq!(
+            status.expect_err("rename with embedded NUL src succeeded"),
+            zx::Status::INVALID_ARGS.into_raw(),
+            "src={bad_name:?}"
+        );
+
+        let status = dir
+            .rename(TEST_FILE, zx::Event::from(get_token(&dir).await), bad_name)
+            .await
+            .expect("rename fidl failed");
+        assert_eq!(
+            status.expect_err("rename with embedded NUL dst succeeded"),
+            zx::Status::INVALID_ARGS.into_raw(),
+            "dst={bad_name:?}"
+        );
+    }
+}

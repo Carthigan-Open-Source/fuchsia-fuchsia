@@ -19,6 +19,7 @@
 #include <zircon/errors.h>
 #include <zircon/types.h>
 
+#include <algorithm>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -55,9 +56,17 @@ struct VdirCookie;
 class FuchsiaVfs;
 #endif
 
+namespace internal {
+
+constexpr bool ContainsSlashOrNul(std::string_view name) {
+  return std::ranges::any_of(name, [](char c) { return c == '/' || c == '\0'; });
+}
+
+}  // namespace internal
+
 inline bool IsValidName(std::string_view name) {
   return !name.empty() && name != "." && name != ".." && name.length() <= NAME_MAX &&
-         !cpp23::contains(name, '/');
+         !internal::ContainsSlashOrNul(name);
 }
 
 // The VFS interface declares a default abstract Vnode class with common operations that may be

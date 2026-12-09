@@ -465,9 +465,8 @@ impl<DirectoryType: Directory> BaseConnection<DirectoryType> {
         target_parent_token: flex_client::NullableHandle,
         target_name: String,
     ) -> Result<(), Status> {
-        if source_name.contains('/') || target_name.contains('/') {
-            return Err(Status::INVALID_ARGS);
-        }
+        crate::name::validate_name(source_name)?;
+        crate::name::validate_name(&target_name)?;
 
         // To avoid rights escalation, we must make sure that the connection to the source directory
         // has the maximal set of file rights.  We do not check for EXECUTE because mutable

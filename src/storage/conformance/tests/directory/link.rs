@@ -126,3 +126,21 @@ async fn io2_link() {
         }
     }
 }
+
+#[fuchsia::test]
+async fn link_with_embedded_nul_fails() {
+    let harness = TestHarness::new().await;
+    if !harness.config.supports_modify_directory || !harness.config.supports_get_token {
+        return;
+    }
+
+    let dir = harness.get_directory(vec![file(TEST_FILE, vec![])], harness.dir_rights.all_flags());
+    for bad_name in ["\0", "a\0b"] {
+        let status = dir.link(bad_name, get_token(&dir).await, "dest").await.expect("link failed");
+        assert_eq!(zx::Status::ok(status), Err(zx::Status::INVALID_ARGS), "src={bad_name:?}");
+
+        let status =
+            dir.link(TEST_FILE, get_token(&dir).await, bad_name).await.expect("link failed");
+        assert_eq!(zx::Status::ok(status), Err(zx::Status::INVALID_ARGS), "dst={bad_name:?}");
+    }
+}

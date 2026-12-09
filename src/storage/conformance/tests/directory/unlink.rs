@@ -147,3 +147,23 @@ async fn unlink_must_be_directory() {
         zx::sys::ZX_ERR_NOT_DIR
     );
 }
+
+#[fuchsia::test]
+async fn unlink_with_embedded_nul_fails() {
+    let harness = TestHarness::new().await;
+    if !harness.config.supports_modify_directory {
+        return;
+    }
+
+    let dir = harness.get_directory(vec![], harness.dir_rights.all_flags());
+    for bad_name in ["\0", "a\0b"] {
+        assert_eq!(
+            dir.unlink(bad_name, &fio::UnlinkOptions::default())
+                .await
+                .expect("unlink fidl failed")
+                .expect_err("unlink with embedded NUL succeeded"),
+            zx::sys::ZX_ERR_INVALID_ARGS,
+            "name={bad_name:?}"
+        );
+    }
+}
