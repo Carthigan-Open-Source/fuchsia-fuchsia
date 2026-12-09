@@ -904,7 +904,7 @@ impl VolumesDirectory {
                 let opened_node =
                     volume.volume().open_file_by_id(oid).await.map_err(map_to_status)?;
 
-                (opened_node.into_dyn(), oid.to_string())
+                (opened_node, oid.to_string())
             }
             _ => return Err(zx::Status::INVALID_ARGS),
         };

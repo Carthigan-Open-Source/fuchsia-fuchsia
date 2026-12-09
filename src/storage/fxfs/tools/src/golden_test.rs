@@ -23,7 +23,7 @@ use fidl_fuchsia_storage_mapping as fmapping;
 use fuchsia_async as fasync;
 use fuchsia_fs::directory::{DirEntry, DirentKind, open_file, read_file, readdir_inclusive};
 use fuchsia_hash::Hash;
-use fxfs::filesystem::FxFilesystem;
+use fxfs::filesystem::{FxFilesystem, FxFilesystemBuilder, OpenFxFilesystem};
 use fxfs::fsck;
 use fxfs::log::*;
 use fxfs::object_store::volume::root_volume;
@@ -31,6 +31,7 @@ use fxfs::serialized_types::{AES_JOURNAL_ENCRYPTION_VERSION, LATEST_VERSION, Ver
 use fxfs_crypto::Crypt;
 use fxfs_insecure_crypto::new_insecure_crypt;
 use fxfs_make_blob_image::BLOB_VOLUME_NAME;
+use fxfs_platform::fuchsia::driver_pager::DriverPagerImpl;
 use fxfs_platform::fuchsia::fxblob::BlobDirectory;
 use fxfs_platform::fuchsia::fxblob::mapping_provider::BlobMappingProvider;
 use fxfs_platform::fuchsia::volume::{FxVolumeAndRoot, MemoryPressureConfig};
@@ -486,10 +487,24 @@ async fn check_blob_volume(
     Ok(())
 }
 
+async fn open_with_driver_pager(
+    device: DeviceHolder,
+) -> Result<(OpenFxFilesystem, fasync::Scope), Error> {
+    let mapper_scope = fasync::Scope::new();
+    let (mapper_proxy, mapper_server) = create_proxy::<fblock::MapperMarker>();
+    let mapper_device = (*device).clone();
+    mapper_scope.spawn(async move {
+        serve_device_mapper(mapper_device, mapper_server.into_stream()).await;
+    });
+    let driver_pager = Arc::new(DriverPagerImpl::new(&mapper_proxy).await?);
+    let fs = FxFilesystemBuilder::new().driver_pager(Some(driver_pager)).open(device).await?;
+    Ok((fs, mapper_scope))
+}
+
 /// Validates an image by looking for expected data and performing an fsck.
 async fn check_image(path: &Path) -> Result<(), Error> {
     let device = DeviceHolder::new(load_device(path)?);
-    let fs = FxFilesystem::open(device).await?;
+    let (fs, mapper_scope) = open_with_driver_pager(device).await?;
     let version = fs.journal().super_block_header().earliest_version;
 
     let insecure_crypt = new_insecure_crypt();
@@ -562,10 +577,11 @@ async fn check_image(path: &Path) -> Result<(), Error> {
         volumes_dir.terminate().await;
     }
     fs.close().await?;
+    mapper_scope.cancel().await;
     let device = fs.take_device().await;
     device.reopen(false);
 
-    let fs = FxFilesystem::open(device).await?;
+    let (fs, _mapper_scope) = open_with_driver_pager(device).await?;
     {
         let volumes_dir = VolumesDirectory::new(
             root_volume(fs.clone()).await.expect("Root volume creation"),
