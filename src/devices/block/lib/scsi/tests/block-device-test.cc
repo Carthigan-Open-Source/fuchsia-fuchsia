@@ -406,16 +406,16 @@ class BlockDeviceTest : public ::testing::Test {
     EXPECT_OK(client->channel().wait_one(ZX_CHANNEL_PEER_CLOSED, zx::time::infinite(), &signals));
   }
 
-  void SetUpCommands(uint64_t block_count = kFakeBlocks) {
+  void SetUpCommands(uint64_t block_count = kFakeBlocks, bool unmap_supported = true) {
     default_seq_ = 0;
     const bool is_large = block_count > UINT32_MAX;
     const int total_times = is_large ? 10 : 9;
     // Set up default command expectations.
-    driver_test().RunInDriverContext([this, block_count, is_large,
+    driver_test().RunInDriverContext([this, block_count, is_large, unmap_supported,
                                       total_times](TestController& controller) {
       controller.ExpectCall(
-          [this, block_count, is_large](uint8_t target, uint16_t lun, iovec cdb, bool is_write,
-                                        iovec data) -> auto {
+          [this, block_count, is_large, unmap_supported](uint8_t target, uint16_t lun, iovec cdb,
+                                                         bool is_write, iovec data) -> auto {
             EXPECT_EQ(target, kTarget);
             EXPECT_EQ(lun, kLun);
 
@@ -587,8 +587,8 @@ class BlockDeviceTest : public ::testing::Test {
                 VPDLogicalBlockProvisioning provisioning = {};
                 provisioning.peripheral_qualifier_device_type = 0;
                 provisioning.page_code = scsi::InquiryCDB::kLogicalBlockProvisioningVpdPageCode;
-                provisioning.set_lbpu(true);
-                provisioning.set_provisioning_type(0x02);  // The logical unit is thin provisioned
+                provisioning.set_lbpu(unmap_supported);
+                provisioning.set_provisioning_type(unmap_supported ? 0x02 : 0x00);
                 memcpy(data.iov_base, &provisioning, sizeof(provisioning));
                 break;
               }
@@ -1414,6 +1414,11 @@ TEST_F(BlockDeviceTest, BlockServerTrim) {
   ASSERT_OK(client_end);
   auto client = block_client::RemoteBlockDevice::Create(std::move(client_end.value())).value();
 
+  fuchsia_storage_block::wire::BlockInfo info;
+  ASSERT_OK(client->BlockGetInfo(&info));
+  EXPECT_TRUE(
+      static_cast<bool>(info.flags & fuchsia_storage_block::wire::DeviceFlag::kTrimSupport));
+
   BlockFifoRequest request = {
       .command = {.opcode = BLOCK_OPCODE_TRIM},
       .vmoid = BLOCK_VMOID_INVALID,
@@ -1953,6 +1958,114 @@ TEST_F(BlockDeviceTest, BindFailsOnZeroBlockSize) {
                       /*use_read_write_12=*/false));
     ASSERT_TRUE(result.is_error());
     EXPECT_EQ(result.error_value(), ZX_ERR_INVALID_ARGS);
+  });
+}
+
+TEST_F(BlockDeviceTest, BlockServerTrimUnsupportedOmitsFlag) {
+  SetUpCommands(kFakeBlocks, /*unmap_supported=*/false);
+  driver_test().RunInDriverContext([&](TestController& controller) {
+    auto result =
+        BlockDevice::Bind(&controller, kTarget, kLun, kTransferSize,
+                          DeviceOptions(/*check_unmap_support=*/true, /*use_mode_sense_6=*/true,
+                                        /*use_read_write_12=*/true));
+    ASSERT_OK(result);
+    device_ = std::move(result.value());
+  });
+  ASSERT_NE(device_, nullptr);
+  std::string instance_name(device_->DeviceName().c_str());
+
+  auto client_end =
+      driver_test().Connect<fuchsia_hardware_block_volume::Service::Volume>(instance_name);
+  ASSERT_OK(client_end);
+  auto client = block_client::RemoteBlockDevice::Create(std::move(client_end.value())).value();
+
+  fuchsia_storage_block::wire::BlockInfo info;
+  ASSERT_OK(client->BlockGetInfo(&info));
+  EXPECT_FALSE(
+      static_cast<bool>(info.flags & fuchsia_storage_block::wire::DeviceFlag::kTrimSupport));
+
+  driver_test().RunInDriverContext(
+      [&](TestController& controller) { controller.ExpectCall(nullptr, 0); });
+  BlockFifoRequest request = {
+      .command = {.opcode = BLOCK_OPCODE_TRIM},
+      .vmoid = BLOCK_VMOID_INVALID,
+      .length = 1,
+      .vmo_offset = 0,
+      .dev_offset = 1,
+  };
+  EXPECT_EQ(client->FifoTransaction(&request, 1), ZX_ERR_NOT_SUPPORTED);
+}
+
+TEST_F(BlockDeviceTest, ReadWriteBufferValidates24BitFields) {
+  driver_test().RunInDriverContext([&](TestController& controller) {
+    controller.ExpectCall(nullptr, 0);
+
+    uint8_t buf[16] = {};
+    constexpr uint32_t kOver24Bit = 0x01000000;
+    EXPECT_EQ(controller.ReadBuffer(kTarget, kLun, /*mod=*/0x02, /*buffer_id=*/0, kOver24Bit,
+                                    {.iov_base = buf, .iov_len = sizeof(buf)}),
+              ZX_ERR_OUT_OF_RANGE);
+    EXPECT_EQ(controller.WriteBuffer(kTarget, kLun, /*mod=*/0x02, /*buffer_id=*/0, kOver24Bit,
+                                     {.iov_base = buf, .iov_len = sizeof(buf)}),
+              ZX_ERR_OUT_OF_RANGE);
+    EXPECT_EQ(controller.ReadBuffer(kTarget, kLun, /*mod=*/0x02, /*buffer_id=*/0,
+                                    /*buffer_offset=*/0, {.iov_base = buf, .iov_len = kOver24Bit}),
+              ZX_ERR_OUT_OF_RANGE);
+    EXPECT_EQ(controller.WriteBuffer(kTarget, kLun, /*mod=*/0x02, /*buffer_id=*/0,
+                                     /*buffer_offset=*/0, {.iov_base = buf, .iov_len = kOver24Bit}),
+              ZX_ERR_OUT_OF_RANGE);
+    EXPECT_EQ(
+        controller.ReadBuffer(kTarget, kLun, /*mod=*/0x02, /*buffer_id=*/0, /*buffer_offset=*/0,
+                              {.iov_base = buf, .iov_len = static_cast<size_t>(UINT32_MAX) + 1}),
+        ZX_ERR_OUT_OF_RANGE);
+    EXPECT_EQ(
+        controller.WriteBuffer(kTarget, kLun, /*mod=*/0x02, /*buffer_id=*/0, /*buffer_offset=*/0,
+                               {.iov_base = buf, .iov_len = static_cast<size_t>(UINT32_MAX) + 1}),
+        ZX_ERR_OUT_OF_RANGE);
+
+    static constexpr uint32_t kMax24Bit = 0x00ffffff;
+    controller.ExpectCall(
+        [](uint8_t target, uint16_t lun, iovec cdb, bool is_write, iovec data) -> zx_status_t {
+          EXPECT_EQ(target, kTarget);
+          EXPECT_EQ(lun, kLun);
+          EXPECT_EQ(data.iov_len, size_t{kMax24Bit});
+          if (!is_write) {
+            if (cdb.iov_len != sizeof(ReadBufferCDB)) {
+              ADD_FAILURE() << "Unexpected ReadBufferCDB length: " << cdb.iov_len;
+              return ZX_ERR_INVALID_ARGS;
+            }
+            ReadBufferCDB decoded = {};
+            memcpy(&decoded, cdb.iov_base, sizeof(decoded));
+            EXPECT_EQ(decoded.opcode, Opcode::READ_BUFFER);
+            EXPECT_EQ(decoded.buffer_offset[0], 0xff);
+            EXPECT_EQ(decoded.buffer_offset[1], 0xff);
+            EXPECT_EQ(decoded.buffer_offset[2], 0xff);
+            EXPECT_EQ(decoded.allocation_length[0], 0xff);
+            EXPECT_EQ(decoded.allocation_length[1], 0xff);
+            EXPECT_EQ(decoded.allocation_length[2], 0xff);
+          } else {
+            if (cdb.iov_len != sizeof(WriteBufferCDB)) {
+              ADD_FAILURE() << "Unexpected WriteBufferCDB length: " << cdb.iov_len;
+              return ZX_ERR_INVALID_ARGS;
+            }
+            WriteBufferCDB decoded = {};
+            memcpy(&decoded, cdb.iov_base, sizeof(decoded));
+            EXPECT_EQ(decoded.opcode, Opcode::WRITE_BUFFER);
+            EXPECT_EQ(decoded.buffer_offset[0], 0xff);
+            EXPECT_EQ(decoded.buffer_offset[1], 0xff);
+            EXPECT_EQ(decoded.buffer_offset[2], 0xff);
+            EXPECT_EQ(decoded.parameter_list_length[0], 0xff);
+            EXPECT_EQ(decoded.parameter_list_length[1], 0xff);
+            EXPECT_EQ(decoded.parameter_list_length[2], 0xff);
+          }
+          return ZX_OK;
+        },
+        /*times=*/2);
+
+    EXPECT_OK(controller.ReadBuffer(kTarget, kLun, /*mod=*/0x02, /*buffer_id=*/0, kMax24Bit,
+                                    {.iov_base = buf, .iov_len = kMax24Bit}));
+    EXPECT_OK(controller.WriteBuffer(kTarget, kLun, /*mod=*/0x02, /*buffer_id=*/0, kMax24Bit,
+                                     {.iov_base = buf, .iov_len = kMax24Bit}));
   });
 }
 

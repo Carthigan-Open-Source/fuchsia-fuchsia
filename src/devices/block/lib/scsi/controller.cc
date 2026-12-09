@@ -577,11 +577,18 @@ zx_status_t Controller::ReadBuffer(uint8_t target, uint16_t lun, uint8_t mod, ui
   cdb.opcode = Opcode::READ_BUFFER;
   cdb.mod = mod;
   cdb.buffer_id = buffer_id;
-  block::WriteToBigEndian24(buffer_offset, cdb.buffer_offset);
+  if (zx_status_t status = block::WriteToBigEndian24(buffer_offset, cdb.buffer_offset);
+      status != ZX_OK) {
+    return status;
+  }
   if (data.iov_len > UINT32_MAX) {
     return ZX_ERR_OUT_OF_RANGE;
   }
-  block::WriteToBigEndian24(static_cast<uint32_t>(data.iov_len), cdb.allocation_length);
+  if (zx_status_t status =
+          block::WriteToBigEndian24(static_cast<uint32_t>(data.iov_len), cdb.allocation_length);
+      status != ZX_OK) {
+    return status;
+  }
 
   zx_status_t status = ExecuteCommandSync(target, lun, {.iov_base = &cdb, .iov_len = sizeof(cdb)},
                                           /*is_write=*/false, data);
@@ -598,11 +605,18 @@ zx_status_t Controller::WriteBuffer(uint8_t target, uint16_t lun, uint8_t mod, u
   cdb.opcode = Opcode::WRITE_BUFFER;
   cdb.mod = mod;
   cdb.buffer_id = buffer_id;
-  block::WriteToBigEndian24(buffer_offset, cdb.buffer_offset);
+  if (zx_status_t status = block::WriteToBigEndian24(buffer_offset, cdb.buffer_offset);
+      status != ZX_OK) {
+    return status;
+  }
   if (data.iov_len > UINT32_MAX) {
     return ZX_ERR_OUT_OF_RANGE;
   }
-  block::WriteToBigEndian24(static_cast<uint32_t>(data.iov_len), cdb.parameter_list_length);
+  if (zx_status_t status =
+          block::WriteToBigEndian24(static_cast<uint32_t>(data.iov_len), cdb.parameter_list_length);
+      status != ZX_OK) {
+    return status;
+  }
 
   zx_status_t status = ExecuteCommandSync(target, lun, {.iov_base = &cdb, .iov_len = sizeof(cdb)},
                                           /*is_write=*/true, data);
