@@ -8,6 +8,11 @@ load("//build/bazel/rules/host_tests:host_go_test.bzl", "host_go_test")
 
 package(default_applicable_licenses = ["//:license"])
 
+exports_files(
+    ["README.md"],
+    visibility = ["//tools/check-licenses:__pkg__"],
+)
+
 go_library(
     name = "util",
     srcs = [
