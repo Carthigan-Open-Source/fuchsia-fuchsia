@@ -4839,7 +4839,7 @@ mod test {
             // 2. Update attributes. This should dirty the node.
             fs.root()
                 .node
-                .update_attributes(current_task, /* force = */ false, |attrs| {
+                .update_attributes(current_task, FsNodeAttrFlags::empty(), |attrs| {
                     attrs.time_modify += UtcDuration::from_seconds(1);
                     Ok(())
                 })
@@ -6475,7 +6475,7 @@ mod test {
             assert_eq!(
                 root.entry.node.update_attributes(
                     &current_task,
-                    /* force = */ false,
+                    FsNodeAttrFlags::empty(),
                     |info| {
                         info.casefold = true;
                         Ok(())

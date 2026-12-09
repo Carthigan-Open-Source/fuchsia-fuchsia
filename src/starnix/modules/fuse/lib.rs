@@ -1639,10 +1639,10 @@ impl FsNodeOps for FuseNode {
             CheckAccessReason::ChangeTimestamps { now } => {
                 // Without `default_permissions`, discretionary ownership checks for explicit
                 // timestamp updates (`!now`) are delegated to the FUSE daemon after
-                // `FsNode::update_attributes_with_flags` enforces `setattr`. When setting both
+                // `FsNode::update_attributes` enforces `setattr`. When setting both
                 // timestamps to the current time (`now`), match
                 // `FsNode::default_check_access_impl`: skip the write access check here when the
-                // caller is the owner or holds `CAP_FOWNER` (`FsNode::update_attributes_with_flags`
+                // caller is the owner or holds `CAP_FOWNER` (`FsNode::update_attributes`
                 // subsequently enforces `write` via `security::check_fs_node_setattr_access`), and
                 // enforce `write` MAC permission otherwise.
                 if !now || security::is_task_capable_noaudit(current_task, CAP_FOWNER) {

@@ -2274,7 +2274,7 @@ impl NamespaceNode {
     /// Truncates the node to 0 bytes after `open(2)` and `security::file_open()` have succeeded.
     ///
     /// Unlike path-based [`Self::truncate`], skips node-level access and `setattr` checks because
-    /// the open path already enforced write access and `check_truncate_access()` (unless
+    /// the open path already enforced write access and `check_setattr_access()` (unless
     /// [`OpenAccessCheck::skip`] was used) and `security::file_open()` already enforced
     /// `file { open }`. Acquires a [`FileWriteGuardMode::WriteFile`] reservation for the duration
     /// of the truncation so actively executing files fail with `ETXTBSY`.

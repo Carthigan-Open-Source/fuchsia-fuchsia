@@ -371,7 +371,7 @@ impl OverlayNode {
                             }
                             entry.entry().node.update_attributes(
                                 current_task,
-                                /* force = */ false,
+                                FsNodeAttrFlags::empty(),
                                 |node_info| {
                                     node_info.uid = cred.uid;
                                     node_info.gid = cred.gid;
@@ -928,40 +928,40 @@ impl FsNodeOps for OverlayNodeOps {
         new_info: &FsNodeInfo,
         has: FsNodeAttrFlags,
     ) -> Result<(), Errno> {
+        // Outer `FsNode::update_attributes` already verified mounter access via
+        // `OverlayNodeOps::check_setattr_access`; pass `FORCE` so we do not run the mounter's
+        // SELinux check (and emit duplicate audit records) a second time on `upper`.
+        const FORWARDED_ATTRS: FsNodeAttrFlags = FsNodeAttrFlags::TIME_MODIFY
+            .union(FsNodeAttrFlags::TIME_ACCESS)
+            .union(FsNodeAttrFlags::TIMES_NOW)
+            .union(FsNodeAttrFlags::MODE)
+            .union(FsNodeAttrFlags::UID)
+            .union(FsNodeAttrFlags::GID)
+            .union(FsNodeAttrFlags::RDEV);
+        let forwarded = (has & FORWARDED_ATTRS) | FsNodeAttrFlags::FORCE;
         self.node.as_mounter(current_task, || {
             let upper = self.node.ensure_upper(current_task, &node.fs())?.entry();
-            upper.node.update_attributes_with_flags(
-                current_task,
-                has & (FsNodeAttrFlags::FORCE
-                    | FsNodeAttrFlags::MODE
-                    | FsNodeAttrFlags::UID
-                    | FsNodeAttrFlags::GID
-                    | FsNodeAttrFlags::RDEV
-                    | FsNodeAttrFlags::TIME_ACCESS
-                    | FsNodeAttrFlags::TIME_MODIFY
-                    | FsNodeAttrFlags::TIMES_NOW),
-                |info| {
-                    if has.contains(FsNodeAttrFlags::TIME_MODIFY) {
-                        info.time_modify = new_info.time_modify;
-                    }
-                    if has.contains(FsNodeAttrFlags::TIME_ACCESS) {
-                        info.time_access = new_info.time_access;
-                    }
-                    if has.contains(FsNodeAttrFlags::MODE) {
-                        info.mode = new_info.mode;
-                    }
-                    if has.contains(FsNodeAttrFlags::UID) {
-                        info.uid = new_info.uid;
-                    }
-                    if has.contains(FsNodeAttrFlags::GID) {
-                        info.gid = new_info.gid;
-                    }
-                    if has.contains(FsNodeAttrFlags::RDEV) {
-                        info.rdev = new_info.rdev;
-                    }
-                    Ok(())
-                },
-            )
+            upper.node.update_attributes(current_task, forwarded, |info| {
+                if has.contains(FsNodeAttrFlags::TIME_MODIFY) {
+                    info.time_modify = new_info.time_modify;
+                }
+                if has.contains(FsNodeAttrFlags::TIME_ACCESS) {
+                    info.time_access = new_info.time_access;
+                }
+                if has.contains(FsNodeAttrFlags::MODE) {
+                    info.mode = new_info.mode;
+                }
+                if has.contains(FsNodeAttrFlags::UID) {
+                    info.uid = new_info.uid;
+                }
+                if has.contains(FsNodeAttrFlags::GID) {
+                    info.gid = new_info.gid;
+                }
+                if has.contains(FsNodeAttrFlags::RDEV) {
+                    info.rdev = new_info.rdev;
+                }
+                Ok(())
+            })
         })
     }
 
@@ -987,27 +987,21 @@ impl FsNodeOps for OverlayNodeOps {
         })
     }
 
-    fn check_truncate_access(
+    fn check_setattr_access(
         &self,
         node: &FsNode,
         current_task: &CurrentTask,
+        has: FsNodeAttrFlags,
         file: Option<&FileObject>,
         audit_context: security::Auditable<'_>,
     ) -> Result<(), Errno> {
         self.node.as_mounter(current_task, || {
             if let Some(upper) = self.node.upper.get() {
-                upper.entry().node.check_truncate_access(current_task, file, audit_context)
+                upper.entry().node.check_setattr_access(current_task, has, file, audit_context)
             } else {
-                // Verify mounter write access against the overlay node without triggering copy-up
-                // on denial; if allowed, `append_lock_write()` copies the file up before
-                // truncation.
-                security::check_fs_node_setattr_access(
-                    current_task,
-                    node,
-                    FsNodeAttrFlags::SIZE,
-                    file,
-                    audit_context,
-                )
+                // Verify mounter access against the overlay node without triggering copy-up on
+                // denial; if allowed, the operation copies the file up before mutating it.
+                security::check_fs_node_setattr_access(current_task, node, has, file, audit_context)
             }
         })
     }
@@ -1753,7 +1747,7 @@ impl OverlayStack {
             if work.entry().node.fetch_and_refresh_info(current_task)?.mode != mode!(IFDIR, 0o000) {
                 work.entry().node.update_attributes(
                     current_task,
-                    /* force = */ false,
+                    FsNodeAttrFlags::empty(),
                     |node_info| {
                         node_info.mode = mode!(IFDIR, 0o000);
                         Ok(())

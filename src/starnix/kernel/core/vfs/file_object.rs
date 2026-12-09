@@ -19,8 +19,9 @@ use crate::vfs::fsverity::{
 pub use crate::vfs::pipe::{SpliceInputBuffer, SpliceOutputBuffer};
 use crate::vfs::{
     ActiveNamespaceNode, AppendLockWriteGuard, DirentSink, EpollFileObject, EpollKey, FallocMode,
-    FdTableId, FileMapping, FileSystemHandle, FileWriteGuardMode, FileWriteGuardRef, FsNodeHandle,
-    FsString, FscryptPolicyFlags, NamespaceNode, RecordLockCommand, RecordLockOwner,
+    FdTableId, FileMapping, FileSystemHandle, FileWriteGuardMode, FileWriteGuardRef,
+    FsNodeAttrFlags, FsNodeHandle, FsString, FscryptPolicyFlags, NamespaceNode, RecordLockCommand,
+    RecordLockOwner,
 };
 use starnix_crypt::EncryptionKeyId;
 use starnix_lifecycle::{ObjectReleaser, ReleaserAction};
@@ -1302,7 +1303,7 @@ pub fn default_vfs_ioctl(
             } else {
                 // Don't deadlock! update_attributes will also lock the attributes.
                 std::mem::drop(attributes);
-                file.node().update_attributes(current_task, /* force = */ false, |info| {
+                file.node().update_attributes(current_task, FsNodeAttrFlags::empty(), |info| {
                     info.encryption_policy = Some(new_policy);
                     Ok(())
                 })?;

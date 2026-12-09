@@ -827,21 +827,25 @@ pub trait FsNodeOps: Send + Sync + AsAny + 'static {
         return node.append_lock.write(current_task);
     }
 
-    /// Performs filesystem-specific access checks before `current_task` changes the size of `node`
-    /// via truncation.
+    /// Performs filesystem-specific access checks before `current_task` updates attributes
+    /// indicated by `has` on `node` (including size changes via truncation).
     ///
-    /// Called by [`FsNode::check_truncate_access`] after the LSM check on `node` itself. Layered
+    /// Called by [`FsNode::check_setattr_access`] after the LSM check on `node` itself. Layered
     /// filesystems (such as OverlayFS) override this to also verify access on the underlying node
-    /// before privilege bits are cleared or truncation mutates file contents.
+    /// before privilege bits are cleared or the operation mutates the node.
     ///
-    /// `file` is `Some` for both `ftruncate(2)` and deferred `open(2)` `O_TRUNC` (unlike
+    /// When called from [`FsNode::update_attributes`], `node.info` is write-locked by the caller,
+    /// so implementations must not lock `node.info`.
+    ///
+    /// `file` is `Some` only for `ftruncate(2)` and deferred `open(2)` `O_TRUNC` (unlike
     /// [`Self::truncate`] below, where `file` is `None` for `O_TRUNC`), and `None` for path-based
-    /// `truncate(2)`. When forwarded by a layered filesystem, `file` may refer to an outer layered
-    /// [`FileObject`].
-    fn check_truncate_access(
+    /// updates as well as other FD-based updates such as `fchmod(2)` and `fchown(2)`. When
+    /// forwarded by a layered filesystem, `file` may refer to an outer layered [`FileObject`].
+    fn check_setattr_access(
         &self,
         _node: &FsNode,
         _current_task: &CurrentTask,
+        _has: FsNodeAttrFlags,
         _file: Option<&FileObject>,
         _audit_context: security::Auditable<'_>,
     ) -> Result<(), Errno> {
@@ -895,6 +899,9 @@ pub trait FsNodeOps: Send + Sync + AsAny + 'static {
     }
 
     /// Update node attributes persistently.
+    ///
+    /// Invoked by [`FsNode::update_attributes`] while holding `node.info.write()`, so
+    /// implementations must not lock `node.info`.
     ///
     /// Implementations must enforce prerequisites for attribute changes (for example,
     /// enabling casefold on a non-empty directory must return [`ENOTEMPTY`]).
@@ -2076,7 +2083,7 @@ impl FsNode {
         if length > MAX_LFS_FILESIZE as u64 {
             return error!(EINVAL);
         }
-        self.check_truncate_access(current_task, None, audit_context)?;
+        self.check_setattr_access(current_task, FsNodeAttrFlags::SIZE, None, audit_context)?;
 
         // Per `truncate(2)`:
         // "ETXTBSY: The file is an executable file that is being executed."
@@ -2096,7 +2103,7 @@ impl FsNode {
 
     /// Truncates the node to 0 bytes after `open(2)` and `security::file_open()` have succeeded.
     ///
-    /// Callers must have already enforced open-time write access and `check_truncate_access()`
+    /// Callers must have already enforced open-time write access and `check_setattr_access()`
     /// (unless [`OpenAccessCheck::skip`] was requested). Acquires a
     /// [`FileWriteGuardMode::WriteFile`] reservation for the duration of the truncation so
     /// actively executing files fail with `ETXTBSY` even for non-writable `O_TRUNC` opens.
@@ -2149,30 +2156,34 @@ impl FsNode {
         // "With ftruncate(), the file must be open for writing; with truncate(),
         // the file must be writable."
 
-        self.check_truncate_access(current_task, Some(file), (&file.name.entry).into())?;
+        self.check_setattr_access(
+            current_task,
+            FsNodeAttrFlags::SIZE,
+            Some(file),
+            (&file.name.entry).into(),
+        )?;
         self.truncate_common(current_task, Some(file), length)
     }
 
-    /// Checks whether `current_task` is allowed to change the size of this node via truncation.
+    /// Checks whether `current_task` is allowed to set the attributes indicated by `has` on this
+    /// node.
     ///
-    /// `file` is `Some` for both `ftruncate(2)` and deferred `open(2)` `O_TRUNC` (unlike
+    /// When called from [`FsNode::update_attributes`], `self.info` is write-locked by the caller,
+    /// so [`FsNodeOps::check_setattr_access`] overrides must not lock `self.info`.
+    ///
+    /// `file` is `Some` only for `ftruncate(2)` and deferred `open(2)` `O_TRUNC` (unlike
     /// [`FsNodeOps::truncate`], where `file` is `None` for `O_TRUNC`), and `None` for path-based
-    /// `truncate(2)`. When forwarded by a layered filesystem, `file` may refer to an outer layered
-    /// [`FileObject`].
-    pub fn check_truncate_access(
+    /// updates as well as other FD-based updates such as `fchmod(2)` and `fchown(2)`. When
+    /// forwarded by a layered filesystem, `file` may refer to an outer layered [`FileObject`].
+    pub fn check_setattr_access(
         &self,
         current_task: &CurrentTask,
+        has: FsNodeAttrFlags,
         file: Option<&FileObject>,
         audit_context: security::Auditable<'_>,
     ) -> Result<(), Errno> {
-        security::check_fs_node_setattr_access(
-            current_task,
-            self,
-            FsNodeAttrFlags::SIZE,
-            file,
-            audit_context,
-        )?;
-        self.ops().check_truncate_access(self, current_task, file, audit_context)
+        security::check_fs_node_setattr_access(current_task, self, has, file, audit_context)?;
+        self.ops().check_setattr_access(self, current_task, has, file, audit_context)
     }
 
     // Called by `truncate_with_audit`, `truncate_after_open`, and `ftruncate` above.
@@ -2440,40 +2451,24 @@ impl FsNode {
 
     /// Updates node attributes and persists changes via [`FsNodeOps::update_attributes`].
     ///
-    /// If `force` is `true`, bypasses [`security::check_fs_node_setattr_access`] (for example,
-    /// during kernel-enforced privilege revocation or when forwarding an already-checked update to
-    /// an underlying node).
-    ///
-    /// For directory-level attributes like `casefold` and `wrapping_key_id`, callers should
-    /// use directory helpers (such as [`DirEntry::set_casefold`]) to synchronize child caches
-    /// and directory locks.
-    pub fn update_attributes<F>(
-        &self,
-        current_task: &CurrentTask,
-        force: bool,
-        mutator: F,
-    ) -> Result<(), Errno>
-    where
-        F: FnOnce(&mut FsNodeInfo) -> Result<(), Errno>,
-    {
-        let flags = if force { FsNodeAttrFlags::FORCE } else { FsNodeAttrFlags::empty() };
-        self.update_attributes_with_flags(current_task, flags, mutator)
-    }
-
-    /// Updates node attributes with explicit [`FsNodeAttrFlags`] intent and persists changes via
-    /// [`FsNodeOps::update_attributes`].
-    ///
-    /// `requested` may include [`FsNodeAttrFlags::FORCE`] to bypass
-    /// [`security::check_fs_node_setattr_access`], as well as attribute flags (such as
-    /// `TIME_ACCESS`, `TIME_MODIFY`, and `TIMES_NOW`) that must be preserved even when the mutated
-    /// field matches the cached [`FsNodeInfo`].
+    /// Explicit `requested` flags are merged with flags inferred from fields mutated by `mutator`.
+    /// No-op attribute updates return early when `requested` includes no
+    /// non-[`FsNodeAttrFlags::FORCE`] flags and `info` is unchanged.
     ///
     /// Preconditions on `requested`:
     /// - [`FsNodeAttrFlags::SIZE`] is disallowed.
     /// - [`FsNodeAttrFlags::TIMES_NOW`] requires both [`FsNodeAttrFlags::TIME_ACCESS`] and
     ///   [`FsNodeAttrFlags::TIME_MODIFY`]; timestamp updates without `TIMES_NOW` are treated as
     ///   explicit updates requiring `setattr`.
-    pub fn update_attributes_with_flags<F>(
+    ///
+    /// Including [`FsNodeAttrFlags::FORCE`] in `requested` bypasses
+    /// [`FsNode::check_setattr_access`] (for example, during kernel-enforced privilege revocation or
+    /// when forwarding an already-checked update to an underlying node).
+    ///
+    /// For directory-level attributes like `casefold` and `wrapping_key_id`, callers should
+    /// use directory helpers (such as [`DirEntry::set_casefold`]) to synchronize child caches
+    /// and directory locks.
+    pub fn update_attributes<F>(
         &self,
         current_task: &CurrentTask,
         requested: FsNodeAttrFlags,
@@ -2510,7 +2505,6 @@ impl FsNode {
         if *info == new_info && requested_attrs.is_empty() {
             return Ok(());
         }
-        new_info.time_status_change = utc::utc_now();
 
         let mut has = FsNodeAttrFlags::empty();
         has.set(FsNodeAttrFlags::TIME_MODIFY, info.time_modify != new_info.time_modify);
@@ -2531,18 +2525,13 @@ impl FsNode {
         }
         let force = requested.contains(FsNodeAttrFlags::FORCE);
         if !force {
-            security::check_fs_node_setattr_access(
-                current_task,
-                &self,
-                has,
-                None,
-                security::Auditable::None,
-            )?;
+            self.check_setattr_access(current_task, has, None, security::Auditable::None)?;
         }
 
-        // Call `update_attributes(..)` if any persisted attributes changed.
+        new_info.time_status_change = utc::utc_now();
+
+        // Call `update_attributes(..)` if any persisted attributes changed or were requested.
         if !has.is_empty() {
-            has.set(FsNodeAttrFlags::FORCE, force);
             self.ops().update_attributes(self, current_task, &new_info, has)?;
         }
 
@@ -2562,7 +2551,7 @@ impl FsNode {
         mut mode: FileMode,
     ) -> Result<(), Errno> {
         mount.check_readonly_filesystem()?;
-        self.update_attributes(current_task, /* force = */ false, |info| {
+        self.update_attributes(current_task, FsNodeAttrFlags::empty(), |info| {
             if info.uid != current_task.current_creds().fsuid {
                 security::check_task_capable(current_task, CAP_FOWNER)?;
             }
@@ -2583,7 +2572,7 @@ impl FsNode {
         group: Option<gid_t>,
     ) -> Result<(), Errno> {
         mount.check_readonly_filesystem()?;
-        self.update_attributes(current_task, /* force = */ false, |info| {
+        self.update_attributes(current_task, FsNodeAttrFlags::empty(), |info| {
             if security::is_task_capable_noaudit(current_task, CAP_CHOWN) {
                 info.chown(owner, group);
                 return Ok(());
@@ -3105,7 +3094,7 @@ impl FsNode {
         // by `security.capability` is not left with `S_ISUID` still set after
         // `security.capability` has been removed.
         if clear_suid_and_sgid {
-            self.update_attributes(current_task, /* force = */ true, |info| {
+            self.update_attributes(current_task, FsNodeAttrFlags::FORCE, |info| {
                 info.clear_suid_and_sgid_bits();
                 Ok(())
             })?;
@@ -3166,10 +3155,10 @@ impl FsNode {
             flags.set(FsNodeAttrFlags::TIME_MODIFY, mtime != TimeUpdateType::Omit);
             flags.set(FsNodeAttrFlags::TIMES_NOW, now);
             // This function is called by `utimensat(2)` to update the access and modification
-            // times. Use `update_attributes_with_flags()` to forward updates to filesystems that
-            // manage timestamps, preserve attribute checks and `st_ctime` updates when timestamps
-            // match cached values, and distinguish current-time updates from explicit updates.
-            self.update_attributes_with_flags(current_task, flags, |info| {
+            // times. Use `update_attributes()` to forward updates to filesystems that manage
+            // timestamps, preserve attribute checks and `st_ctime` updates when timestamps match
+            // cached values, and distinguish current-time updates from explicit updates.
+            self.update_attributes(current_task, flags, |info| {
                 let now = utc::utc_now();
                 let get_time = |time: TimeUpdateType| match time {
                     TimeUpdateType::Now => Some(now),
@@ -3818,7 +3807,7 @@ mod tests {
 
             assert!(!file_node.node.fs().has_casefold_support());
             assert_eq!(
-                file_node.node.update_attributes(&current_task, /* force = */ false, |info| {
+                file_node.node.update_attributes(&current_task, FsNodeAttrFlags::empty(), |info| {
                     info.casefold = true;
                     Ok(())
                 }),
@@ -4130,7 +4119,7 @@ mod tests {
 
             let mut mutator_called = false;
             assert_eq!(
-                node.update_attributes(&current_task, false, |_info| {
+                node.update_attributes(&current_task, FsNodeAttrFlags::empty(), |_info| {
                     mutator_called = true;
                     error!(EPERM)
                 }),
@@ -4139,7 +4128,7 @@ mod tests {
             assert!(!mutator_called);
 
             assert_eq!(
-                node.update_attributes(&current_task, false, |_info| {
+                node.update_attributes(&current_task, FsNodeAttrFlags::empty(), |_info| {
                     mutator_called = true;
                     Ok(())
                 }),
