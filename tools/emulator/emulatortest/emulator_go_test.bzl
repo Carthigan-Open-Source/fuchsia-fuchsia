@@ -15,14 +15,13 @@ visibility([
 ])
 
 def emulator_test_product_bundle(
+        *,
         name,
         product_config_json = None,
         board_config = None,
+        testonly = True,
         **kwargs):
     """Define a test product bundle for emulator_go_test()s.
-
-    emulator_go_test() calls this itself, so only use it directly to share one
-    product bundle across several tests through their `product_bundle`.
 
     Args:
       name: Name of the product bundle target.
@@ -30,8 +29,9 @@ def emulator_test_product_bundle(
         no other settings.
       board_config: Board configuration. Defaults to the emulator board for the
         build's target CPU.
-      **kwargs: Common Bazel rule attributes (e.g. `tags`, `testonly`,
-        `visibility`).
+      testonly: Whether the product bundle targets are testonly. Defaults to
+        True.
+      **kwargs: Common Bazel rule attributes (e.g. `tags`, `visibility`).
     """
     fuchsia_test_product_bundle(
         name = name,
@@ -39,14 +39,14 @@ def emulator_test_product_bundle(
         product_config_json = product_config_json or {
             "platform": {"build_type": BUILD_TYPES.ENG},
         },
+        testonly = testonly,
         **kwargs
     )
 
 def emulator_go_test(
+        *,
         name,
-        product_config_json = None,
-        board_config = None,
-        product_bundle = None,
+        product_bundle,
         test_args = [],
         test_data = [],
         tags = [],
@@ -54,9 +54,8 @@ def emulator_go_test(
         **kwargs):
     """Define a host_go_test() that runs an emulator against a product bundle.
 
-    Unless `product_bundle` is set, builds an emulator_test_product_bundle()
-    named `<name>_product_bundle`. Either way, stages the product bundle into
-    the test's runtime directory and passes it via `--emulator.pb-path`.
+    Stages `product_bundle` into the test's runtime directory and passes it via
+    `--emulator.pb-path`.
 
     Attaches `"fuchsia:needs_assembly"` so `regenerator.py` routes the test
     through `//build/bazel/assembly_host_tests`, which supplies IDK, board BIBs, and
@@ -66,14 +65,9 @@ def emulator_go_test(
 
     Args:
       name: Name of the host_test target.
-      product_config_json: Product configuration for the test product bundle.
-        See emulator_test_product_bundle().
-      board_config: Board configuration for the test product bundle. See
-        emulator_test_product_bundle().
-      product_bundle: An existing product bundle target to stage instead of
-        building one, e.g. to share one emulator_test_product_bundle() across
-        several tests. Can't be combined with `product_config_json` or
-        `board_config`.
+      product_bundle: Product bundle target to stage and pass to the test via
+        `--emulator.pb-path`, typically defined with
+        emulator_test_product_bundle() or gn_product_bundle().
       test_args: Arguments passed to the Go test binary.
       test_data: Additional host_test_data / data dependencies.
       tags: Additional Bazel tags for the test target.
@@ -87,23 +81,8 @@ def emulator_go_test(
     # Keep `:all` from building the product bundle for tests that are
     # themselves excluded from wildcards.
     pb_tags = ["manual"] if "manual" in test_tags else []
-    pb_dest = name + "_product_bundle"
-
-    if product_bundle:
-        if product_config_json != None or board_config != None:
-            fail("product_bundle can't be combined with product_config_json or board_config")
-    else:
-        emulator_test_product_bundle(
-            name = pb_dest,
-            product_config_json = product_config_json,
-            board_config = board_config,
-            testonly = True,
-            tags = pb_tags,
-            visibility = ["//visibility:private"],
-        )
-        product_bundle = ":" + pb_dest
-
-    pb_data_name = name + "_product_bundle_data"
+    pb_dest = name + ".product_bundle"
+    pb_data_name = name + ".product_bundle_data"
     host_test_data_product_bundle(
         name = pb_data_name,
         product_bundle = product_bundle,
