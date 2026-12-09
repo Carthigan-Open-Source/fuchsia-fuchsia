@@ -1019,6 +1019,52 @@ TEST_F(SmaysHarness, GetPortStatusErrorRemovesDevicesAndLeavesNoInterruptRequest
   EXPECT_EQ(fake_device()->interrupt_requests_in_flight(), 0);
 }
 
+TEST_F(SmaysHarness, GetPortStatusErrorClearsPendingEnumerationList) {
+  sync_completion_t port4_added;
+  sync_completion_t port4_removed;
+  std::atomic<uint32_t> port1_removed_count = 0;
+  std::atomic<uint32_t> unexpected_port_calls = 0;
+  SetConnectCallback([&](uint32_t port, usb_speed_t speed) {
+    if (port == 4) {
+      sync_completion_signal(speed == kDisconnectedSpeed ? &port4_removed : &port4_added);
+      return ZX_OK;
+    }
+    if (port == 1) {
+      if (speed == kDisconnectedSpeed) {
+        port1_removed_count++;
+      } else {
+        // Port 2 is queued in pending_enumeration_list_; fail its post-reset
+        // GetPortStatus() before InterruptCallback() finishes enumerating it.
+        fake_device()->SetGetPortStatusStatus(ZX_ERR_IO);
+      }
+      return ZX_OK;
+    }
+    unexpected_port_calls++;
+    return ZX_ERR_INVALID_ARGS;
+  });
+  auto stop_dispatching = StartDispatching();
+  auto unbind = fit::defer([&] { UnbindDevice(); });
+
+  // Enumerate port 4 so teardown (ports 1..4) reports port 4 removed last,
+  // strictly after port 2 is removed from pending_enumeration_list_.
+  const uint32_t parked_before = fake_device()->WaitForInterruptParked();
+  ConnectDevice(3, USB_SPEED_HIGH);
+  Interrupt();
+  sync_completion_wait(&port4_added, ZX_TIME_INFINITE);
+  fake_device()->WaitForInterruptParked(parked_before + 1);
+
+  ConnectDevice(0, USB_SPEED_HIGH);
+  ConnectDevice(1, USB_SPEED_HIGH);
+  Interrupt();
+
+  sync_completion_wait(&port4_removed, ZX_TIME_INFINITE);
+  EXPECT_FALSE(device()->HasPendingEnumerationsForTesting());
+  EXPECT_EQ(fake_device()->interrupt_requests_in_flight(), 0);
+  UnbindDevice();
+  EXPECT_EQ(port1_removed_count.load(), 1u);
+  EXPECT_EQ(unexpected_port_calls.load(), 0u);
+}
+
 // Completes the interrupt request with `actual` bytes, which UsbHubDevice must
 // reject, and expects port 4 to be reported removed.
 void ExpectInvalidInterruptLengthRemovesDevice(SmaysHarness* harness, size_t actual) {

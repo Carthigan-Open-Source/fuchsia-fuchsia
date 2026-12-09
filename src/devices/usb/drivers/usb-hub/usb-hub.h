@@ -115,6 +115,14 @@ class UsbHubDevice : public UsbHub, public ddk::UsbHubInterfaceProtocol<UsbHubDe
   // race Shutdown() against DdkUnbind() or DdkRelease().
   zx_status_t Shutdown();
 
+  // Public for testing. async_execution_context_ is a NullLock, so callers
+  // must synchronize with InterruptCallback() after its final mutation of
+  // pending_enumeration_list_.
+  bool HasPendingEnumerationsForTesting() {
+    fbl::AutoLock l(&async_execution_context_);
+    return !pending_enumeration_list_.is_empty();
+  }
+
   void DdkRelease() { delete this; }
 
   zx::result<usb_hub_descriptor_t> GetUsbHubDescriptor(uint16_t type) {
