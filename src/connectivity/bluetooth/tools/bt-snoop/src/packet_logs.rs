@@ -228,10 +228,7 @@ pub(crate) fn write_pcap_packet_header<W: Write>(
 // https://wiki.wireshark.org/Development/LibpcapFileFormat#Record_.28Packet.29_Header
 pub(crate) fn append_pcap<W: Write>(mut buffer: W, pkt: &SnoopPacket) -> Result<(), Error> {
     write_pcap_packet_header(&mut buffer, pkt)?;
-    let written = buffer.write(&pkt.payload)?;
-    if written != pkt.payload.len() {
-        warn!("Couldn't write entire payload, only wrote {} < {}", written, pkt.payload.len());
-    }
+    buffer.write_all(&pkt.payload)?;
     Ok(())
 }
 
@@ -293,5 +290,37 @@ mod tests {
         append_pcap(&mut output, &pkt).expect("write to succeed");
         let expected = vec![0, 0, 0, 0, 0, 15, 66, 63, 0, 0, 0, 5, 0, 0, 0, 5, 0, 0, 0, 0, 4];
         assert_eq!(output, expected);
+    }
+
+    #[test]
+    fn test_append_pcap_handles_short_writes() {
+        struct ShortWriter {
+            max_chunk: usize,
+            buf: Vec<u8>,
+        }
+
+        impl Write for ShortWriter {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                let n = data.len().min(self.max_chunk);
+                self.buf.extend_from_slice(&data[..n]);
+                Ok(n)
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let ts = zx::MonotonicInstant::from_nanos(123 * 1_000_000_000);
+        let payload = vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+        let pkt = SnoopPacket::new(true, PacketFormat::AclData, ts, payload.clone());
+
+        let mut expected = vec![];
+        append_pcap(&mut expected, &pkt).expect("write to vec to succeed");
+
+        let mut writer = ShortWriter { max_chunk: 3, buf: vec![] };
+        append_pcap(&mut writer, &pkt).expect("short writes to succeed");
+        assert_eq!(writer.buf.len(), PCAP_PACKET_HEADER_SIZE + payload.len());
+        assert_eq!(writer.buf, expected);
     }
 }
