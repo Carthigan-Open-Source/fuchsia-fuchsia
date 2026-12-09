@@ -253,14 +253,7 @@ impl PeerInner {
     }
 
     fn handle_incoming_command(&self, packet: Packet) {
-        let waker = {
-            let mut lock = self.incoming_requests.lock();
-            lock.queue.push_back(packet);
-            match &lock.listener {
-                CommandListener::Some(waker) => Some(waker.clone()),
-                _ => None,
-            }
-        };
+        let waker = self.incoming_requests.lock().push(packet);
         if let Some(waker) = waker {
             waker.wake();
         }
@@ -344,7 +337,7 @@ impl Stream for CommandStream {
 
 impl Drop for CommandStream {
     fn drop(&mut self) {
-        self.inner.incoming_requests.lock().listener = CommandListener::None;
+        self.inner.incoming_requests.lock().clear();
     }
 }
 
@@ -398,6 +391,29 @@ impl Packet {
 struct CommandQueue {
     listener: CommandListener,
     queue: VecDeque<Packet>,
+}
+
+impl CommandQueue {
+    /// Buffers an incoming command up to `TxLabel::NUM_LABELS` (the AVCTP maximum of 16
+    /// outstanding transaction labels per channel; see AVCTP 1.4 Section 6.1.1 and AVRCP 1.6.2
+    /// Section 5.5). Drops the newest incoming packet when full. Returns any registered waker to
+    /// notify outside the lock.
+    fn push(&mut self, packet: Packet) -> Option<Waker> {
+        if self.queue.len() >= TxLabel::NUM_LABELS {
+            trace!("incoming command queue full, dropping command");
+            return None;
+        }
+        self.queue.push_back(packet);
+        match &self.listener {
+            CommandListener::Some(waker) => Some(waker.clone()),
+            _ => None,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.listener = CommandListener::None;
+        self.queue.clear();
+    }
 }
 
 #[derive(Debug)]

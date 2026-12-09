@@ -506,3 +506,74 @@ fn peer_disconnect_wakes_all_waiting_streams(transport_mode: Transport) {
     assert!(matches!(exec.run_until_stalled(&mut resp_task), Poll::Ready(None)));
     assert!(matches!(exec.run_until_stalled(&mut cmd_stream_task), Poll::Ready(None)));
 }
+
+#[test_case(Transport::Socket ; "socket")]
+#[test_case(Transport::Fidl ; "fidl")]
+#[fuchsia::test]
+fn incoming_requests_bounded_and_cleared_on_drop(transport_mode: Transport) {
+    let mut exec = fasync::TestExecutor::new();
+    let (peer, mut socket) = setup_peer(transport_mode);
+
+    // Send an outgoing command so we can pump recv_all via its response stream.
+    let mut cmd = peer.send_command(&[0xAA]).expect("send cmd");
+    expect_remote_recv(&mut exec, &[0x00, 0x11, 0x0e, 0xAA], &mut socket);
+
+    // An incoming command arriving before take_command_stream() is buffered and delivered once
+    // the stream is taken.
+    exec.run_until_stalled(&mut socket.send(vec![0x00, 0x11, 0x0e, 0x01]))
+        .expect("write")
+        .expect("write ok");
+    assert!(exec.run_until_stalled(&mut cmd.next()).is_pending());
+    let mut stream = peer.take_command_stream();
+    assert_eq!(next_request(&mut stream, &mut exec).body(), &[0x01]);
+
+    // Incoming commands are buffered up to TxLabel::NUM_LABELS in FIFO order; excess is dropped.
+    for i in 0..(TxLabel::NUM_LABELS + 5) {
+        let header = ((i % TxLabel::NUM_LABELS) as u8) << 4;
+        exec.run_until_stalled(&mut socket.send(vec![header, 0x11, 0x0e, i as u8]))
+            .expect("write")
+            .expect("write ok");
+    }
+    assert!(exec.run_until_stalled(&mut cmd.next()).is_pending());
+    assert_eq!(peer.inner.incoming_requests.lock().queue.len(), TxLabel::NUM_LABELS);
+
+    // Draining one command yields the oldest entry and frees a slot for a new command.
+    let first = next_request(&mut stream, &mut exec);
+    assert_eq!(first.body(), &[0]);
+    exec.run_until_stalled(&mut socket.send(vec![0x00, 0x11, 0x0e, 0xFF]))
+        .expect("write")
+        .expect("write ok");
+    assert!(exec.run_until_stalled(&mut cmd.next()).is_pending());
+    assert_eq!(peer.inner.incoming_requests.lock().queue.len(), TxLabel::NUM_LABELS);
+
+    // Dropping CommandStream clears any buffered requests.
+    drop(stream);
+    assert!(peer.inner.incoming_requests.lock().queue.is_empty());
+}
+
+#[fuchsia::test]
+fn command_queue_push_returns_waker_until_full() {
+    let mut queue = CommandQueue::default();
+    queue.listener = CommandListener::Some(Waker::noop().clone());
+    let make_packet = |b| Packet {
+        header: Header::new(
+            TxLabel::try_from(0).unwrap(),
+            AV_REMOTE_PROFILE.clone(),
+            MessageType::Command,
+            false,
+        ),
+        body: vec![b],
+    };
+
+    for i in 0..TxLabel::NUM_LABELS {
+        assert!(queue.push(make_packet(i as u8)).is_some());
+    }
+    // Once full, push drops the packet and does not return a waker.
+    assert!(queue.push(make_packet(0xFF)).is_none());
+    assert_eq!(queue.queue.len(), TxLabel::NUM_LABELS);
+
+    queue.clear();
+    assert!(matches!(queue.listener, CommandListener::None));
+    assert!(queue.queue.is_empty());
+    assert!(queue.push(make_packet(0x01)).is_none());
+}
