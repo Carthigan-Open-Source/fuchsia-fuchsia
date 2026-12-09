@@ -9,14 +9,32 @@ import socket
 import time
 from collections.abc import Sequence
 
+from honeydew import errors
 from honeydew.transports import transport
 from honeydew.transports.serial import errors as serial_errors
-from honeydew.utils import decorators
+from honeydew.utils import common, decorators
 
 _LOGGER: logging.Logger = logging.getLogger(__name__)
 
 
 _CARRIAGE_RETURN: bytes = b"\r\n\r\n"
+
+# Default timeout for `Serial.read()`. Preserves the historical 1-second socket
+# timeout while allowing callers to override or disable it.
+_DEFAULT_READ_TIMEOUT_SECS = 1.0
+
+
+def _format_timeout_message(action: str, timeout: float | None) -> str:
+    if timeout is not None:
+        return f"Timed out after {timeout} seconds while {action}"
+    return f"Timed out while {action}"
+
+
+def _remaining_timeout(deadline: float, timeout_message: str) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise errors.HoneydewTimeoutError(timeout_message)
+    return remaining
 
 
 class Serial(transport.Transport):
@@ -43,10 +61,10 @@ class Serial(transport.Transport):
         """Verifies that Serial transport is supported by the Fuchsia device."""
         # All Fuchsia devices support Serial transport.
 
-    @decorators.liveness_check
     def read(
         self,
         size: int = 512,
+        timeout: float | None = _DEFAULT_READ_TIMEOUT_SECS,
     ) -> str:
         """Reads bytes directly from the serial port and decodes them as a utf-8 string.
 
@@ -56,13 +74,31 @@ class Serial(transport.Transport):
 
         Args:
             size: The number of bytes to read.
+            timeout: Maximum time in seconds to wait for the read (including
+                connecting to the serial socket). Must not be NaN. Defaults to
+                1.0 second. If None or positive infinity, no time limit is
+                applied. Non-positive values fail immediately.
 
         Returns:
             The bytes decoded into a utf-8 string.
 
         Raises:
-            SerialError: In case of failure.
+            HoneydewTimeoutError: If reading from the serial port times out or
+                `timeout` is `<= 0`.
+            SerialError: In case of other failure.
         """
+        validated_timeout = common.validate_timeout_arg(timeout=timeout)
+        return self._read(size=size, timeout=validated_timeout)
+
+    @decorators.liveness_check
+    def _read(self, size: int, timeout: float | None) -> str:
+        """Reads bytes from the serial port using a validated timeout."""
+        timeout_message = _format_timeout_message(
+            f"reading from the serial port of '{self._device_name}'",
+            timeout,
+        )
+        deadline = None if timeout is None else time.monotonic() + timeout
+
         _LOGGER.debug(
             "Reading %d bytes from the serial port of '%s'",
             size,
@@ -71,13 +107,13 @@ class Serial(transport.Transport):
 
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-                s.settimeout(1)
+                s.settimeout(timeout)
                 s.connect(self._socket_path)
+                if deadline is not None:
+                    s.settimeout(_remaining_timeout(deadline, timeout_message))
                 return s.recv(size).decode("utf-8", errors="ignore")
         except socket.timeout as e:
-            raise serial_errors.SerialError(
-                f"Timed out while reading from the serial port of '{self._device_name}'"
-            ) from e
+            raise errors.HoneydewTimeoutError(timeout_message) from e
         except socket.error as e:
             raise serial_errors.SerialError(
                 f"Failed to read from the serial port of '{self._device_name}'"
