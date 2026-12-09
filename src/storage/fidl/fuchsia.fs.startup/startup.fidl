@@ -89,6 +89,10 @@ type CheckOptions = resource table {
     /// indicates the component URL of the filesystem that we should run fsck with.  It must be
     /// provided for FVM backed volumes.  At time of writing, this is ignored by Fxfs.
     2: uri string:1024;
+
+    /// If true, attempt to repair repairable warnings found during the check, if the volume or
+    /// filesystem is mounted writable and the implementation supports it.  Defaults to false.
+    3: repair_warnings bool;
 };
 
 // TODO(https://fxbug.dev/42172184): Figure out a more flexible configuration option strategy.
@@ -155,8 +159,9 @@ closed protocol Volume {
         guid array<uint8, 16>;
     }) error zx.Status;
 
-    /// Check the volume for consistency.  If the volume is encrypted, `options.crypt` should
-    /// provide all key access for the given volume.
+    /// Check the volume for consistency.  If `options.repair_warnings` is true and the volume is
+    /// writable, may attempt to repair some or all of the repairable warnings found.  If the
+    /// volume is encrypted, `options.crypt` should provide all key access for the given volume.
     strict Check(resource struct {
         options CheckOptions;
     }) -> () error zx.Status;

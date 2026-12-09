@@ -1470,8 +1470,10 @@ impl VolumesDirectory {
             warnings = result.warnings.len();
             "Volume check complete"
         );
-        if !result.warnings.is_empty() && !fs.options().read_only {
-            if let Some(store) = fs.object_manager().store(store_id) {
+        if options.repair_warnings.unwrap_or(false) && !result.warnings.is_empty() {
+            if fs.options().read_only {
+                warn!(store_id; "Skipping warning repair on read-only filesystem");
+            } else if let Some(store) = fs.object_manager().store(store_id) {
                 fsck::repair_warnings(&store, crypt, &result.warnings).await;
             } else {
                 warn!(store_id; "Store missing during warning repair");
@@ -5837,7 +5839,11 @@ mod tests {
                 .handle_check(
                     "enc_vol",
                     store_id,
-                    CheckOptions { crypt: Some(crypt_client), ..Default::default() },
+                    CheckOptions {
+                        crypt: Some(crypt_client),
+                        repair_warnings: Some(true),
+                        ..Default::default()
+                    },
                 )
                 .await
                 .expect("read-only handle_check failed");
@@ -5853,6 +5859,76 @@ mod tests {
         .await
         .expect_err("read-only handle_check should not have repaired");
         read_only_fs.close().await.expect("close read_only_fs failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_handle_check_skips_repair_when_disabled() {
+        let crypt: Arc<dyn Crypt> = Arc::new(new_insecure_crypt());
+        let (device, store_id) = create_encrypted_volume_with_warning(crypt.clone()).await;
+
+        device.reopen(false);
+        let writable_fs = FxFilesystem::open(device).await.expect("open writable_fs failed");
+        let fail_on_warning_options = FsckOptions { fail_on_warning: true, ..Default::default() };
+        {
+            let writable_volumes = VolumesDirectory::new(
+                root_volume(writable_fs.clone()).await.expect("root_volume failed"),
+                Weak::new(),
+                None,
+                Arc::new(PageFaultCounter::new().expect("PageFaultCounter::new failed")),
+                MemoryPressureConfig::default(),
+            )
+            .await
+            .expect("VolumesDirectory::new failed");
+            let store = writable_fs.object_manager().store(store_id).unwrap();
+            assert!(store.is_locked());
+
+            // Default (unset) repair_warnings must not repair warnings.
+            let (crypt_client, _crypt_task) = new_insecure_crypt_client();
+            writable_volumes
+                .handle_check(
+                    "enc_vol",
+                    store_id,
+                    CheckOptions { crypt: Some(crypt_client), ..Default::default() },
+                )
+                .await
+                .expect("handle_check with default repair_warnings failed");
+            assert!(store.is_locked());
+            fsck_volume_with_options(
+                writable_fs.as_ref(),
+                &fail_on_warning_options,
+                store_id,
+                Some(crypt.clone()),
+            )
+            .await
+            .expect_err("default handle_check should not have repaired");
+
+            // Explicit repair_warnings = false must not repair warnings.
+            let (crypt_client, _crypt_task) = new_insecure_crypt_client();
+            writable_volumes
+                .handle_check(
+                    "enc_vol",
+                    store_id,
+                    CheckOptions {
+                        crypt: Some(crypt_client),
+                        repair_warnings: Some(false),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("handle_check with repair_warnings=false failed");
+            assert!(store.is_locked());
+            fsck_volume_with_options(
+                writable_fs.as_ref(),
+                &fail_on_warning_options,
+                store_id,
+                Some(crypt),
+            )
+            .await
+            .expect_err("handle_check with repair_warnings=false should not have repaired");
+
+            writable_volumes.terminate().await;
+        }
+        writable_fs.close().await.expect("close writable_fs failed");
     }
 
     #[fuchsia::test]
@@ -5879,7 +5955,11 @@ mod tests {
                 .handle_check(
                     "enc_vol",
                     store_id,
-                    CheckOptions { crypt: Some(crypt_client), ..Default::default() },
+                    CheckOptions {
+                        crypt: Some(crypt_client),
+                        repair_warnings: Some(true),
+                        ..Default::default()
+                    },
                 )
                 .await
                 .expect("writable handle_check failed");

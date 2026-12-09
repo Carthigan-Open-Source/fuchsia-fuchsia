@@ -588,6 +588,11 @@ impl ServingVolume {
 }
 
 impl ServingMultiVolumeFilesystem {
+    /// Wraps an already-serving multivolume filesystem's exposed directory.
+    pub fn from_exposed_dir(exposed_dir: fio::DirectoryProxy) -> Self {
+        Self { component: None, exposed_dir: Some(exposed_dir) }
+    }
+
     /// Returns whether the given volume exists.
     pub async fn has_volume(&self, volume: &str) -> Result<bool, Error> {
         let path = format!("volumes/{}", volume);
