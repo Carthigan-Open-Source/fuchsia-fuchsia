@@ -1097,12 +1097,14 @@ impl Task {
             let tracer_tg = ptrace.core_state.thread_group.upgrade();
             if let Some(tracer_tg) = tracer_tg {
                 drop(state);
-                let mut tracer_state = tracer_tg.write();
                 if tracer_tg.is_exited() {
                     // An exited tracer has already detached its ptracees and cannot accept new
                     // zombies.
+                    tracer_tg.ptracees.lock().remove(&self.persistent_info);
+                    self.write().clear_ptrace();
                     return;
                 }
+                let mut tracer_state = tracer_tg.write();
 
                 let exit_status = self.exit_status().unwrap_or_default();
                 let zombie = ZombieProcess {
@@ -1120,6 +1122,9 @@ impl Task {
                 };
 
                 tracer_state.zombie_ptracees.add(pids, self.tid.clone(), zombie);
+                // `set_stopped()` notified the tracer before the zombie was queued; notify again
+                // now that it's waitable.
+                self.write().notify_ptracers();
             };
         }
     }

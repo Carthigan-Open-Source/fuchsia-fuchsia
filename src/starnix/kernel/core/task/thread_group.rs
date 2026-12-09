@@ -915,6 +915,10 @@ impl ThreadGroup {
     pub fn remove(&self, mut pids: PidTableGuard<'_>, task: &Arc<Task>) {
         task.set_ptrace_zombie(&mut pids);
 
+        // Disconnect under the PID table lock so a waiting tracer observes the task either as an
+        // attached tracee or as a queued zombie ptracee, never as neither.
+        task.ptrace_disconnect();
+
         let mut state = self.write();
 
         if !state.tasks.remove(&task.persistent_info) {
@@ -4281,6 +4285,48 @@ mod test {
                     Some(current_task.get_pid())
                 );
             }
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_set_ptrace_zombie_notifies_tracer_waiter() {
+        spawn_kernel_and_run(async |current_task| {
+            let child = current_task.clone_task_for_test(0, Some(SIGCHLD));
+            assert_eq!(
+                ptrace_attach(
+                    current_task,
+                    &child.tid,
+                    PtraceAttachType::Attach,
+                    UserAddress::NULL,
+                ),
+                Ok(SUCCESS)
+            );
+
+            // Transition to `ForceAwake` first so `set_ptrace_zombie()`'s `set_stopped()` call is
+            // a no-op and only the post-queue `notify_ptracers()` can wake `waiter`.
+            child.write().set_stopped(StopState::ForceAwake, None, None, None);
+
+            let waiter = Waiter::new();
+            child
+                .read()
+                .ptrace
+                .as_ref()
+                .expect("ptrace state")
+                .tracer_waiters()
+                .wait_async(&waiter);
+
+            {
+                let mut pids = current_task.kernel().pids.lock();
+                child.set_ptrace_zombie(&mut pids);
+            }
+            assert_eq!(
+                waiter.wait_until(current_task, zx::MonotonicInstant::INFINITE_PAST),
+                Ok(())
+            );
+
+            child.thread_group().kill(ExitStatus::Exit(0), None);
+            drop(child);
         })
         .await;
     }

@@ -352,8 +352,6 @@ impl CurrentTask {
         // the thread group are always valid.
         self.task.thread_group().remove(self.kernel().pids.lock(), &self.task);
 
-        self.ptrace_disconnect();
-
         // Drain any delayed releases queued while detaching from the thread group or ptrace state
         // (for example, dropping the last reference to a controlling terminal's devpts node).
         // Release actions drained here run after the task has been removed from its thread group
