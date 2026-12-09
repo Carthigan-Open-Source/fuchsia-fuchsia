@@ -12,7 +12,6 @@ fx_cc_library(
     srcs = ["fake_codec_adapter.cc"],
     hdrs = ["fake_codec_adapter.h"],
     includes = ["."],
-    public_configs = [":test_utils_include_config"],
     # Uses Fuchsia-only FIDL, Zircon, and codec_impl APIs.
     target_compatible_with = ["@platforms//os:fuchsia"],
     visibility = [
