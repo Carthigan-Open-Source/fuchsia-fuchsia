@@ -10,9 +10,6 @@ pub mod expect;
 /// Mock utilities for fuchsia.bluetooth.sys.
 pub mod sys;
 
-/// Mock utilities for fuchsia.bluetooth.gatt.
-pub mod gatt;
-
 /// Mock utilities for fuchsia.bluetooth.gatt2.
 pub mod gatt2;
 

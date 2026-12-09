@@ -12,7 +12,6 @@ rustc_library(
     name = "bt-fidl-mocks",
     srcs = [
         "src/expect.rs",
-        "src/gatt.rs",
         "src/gatt2.rs",
         "src/hci.rs",
         "src/le.rs",
@@ -30,7 +29,6 @@ rustc_library(
     ],
     deps = [
         "//sdk/fidl/fuchsia.bluetooth:fuchsia.bluetooth_rust",
-        "//sdk/fidl/fuchsia.bluetooth.gatt:fuchsia.bluetooth.gatt_rust",
         "//sdk/fidl/fuchsia.bluetooth.gatt2:fuchsia.bluetooth.gatt2_rust",
         "//sdk/fidl/fuchsia.bluetooth.le:fuchsia.bluetooth.le_rust",
         "//sdk/fidl/fuchsia.bluetooth.sys:fuchsia.bluetooth.sys_rust",
