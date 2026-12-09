@@ -11,12 +11,16 @@ use fidl_fuchsia_media_sessions2::{
 };
 use fuchsia_async::{self as fasync, TimeoutExt};
 use fuchsia_component::client::connect_to_protocol;
+use fuchsia_inspect as inspect;
+use fuchsia_inspect_derive::{AttachError, Inspect};
 use fuchsia_sync::RwLock;
 use futures::{Future, TryStreamExt, future};
 use log::{trace, warn};
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
+use crate::media::inspect::MediaSessionsInspect;
 use crate::media::media_state::{
     MEDIA_SESSION_ADDRESSED_PLAYER_ID, MEDIA_SESSION_DISPLAYABLE_NAME, MediaState, TrackIdGenerator,
 };
@@ -33,6 +37,22 @@ pub(crate) struct MediaSessionId(pub u64);
 #[derive(Debug, Clone)]
 pub(crate) struct MediaSessions {
     inner: Arc<RwLock<MediaSessionsInner>>,
+}
+
+impl Inspect for &mut MediaSessions {
+    fn iattach(self, parent: &inspect::Node, name: impl AsRef<str>) -> Result<(), AttachError> {
+        self.inner.write().iattach(parent, name)
+    }
+}
+
+/// Drop guard that marks the `SessionsWatcher` stream inactive when `watch_media_sessions`
+/// returns or is cancelled.
+struct WatcherActiveGuard(Arc<RwLock<MediaSessionsInner>>);
+
+impl Drop for WatcherActiveGuard {
+    fn drop(&mut self) {
+        self.0.write().set_watcher_active(false);
+    }
 }
 
 impl MediaSessions {
@@ -125,6 +145,8 @@ impl MediaSessions {
         mut watcher_requests: SessionsWatcherRequestStream,
     ) -> Result<(), anyhow::Error> {
         let sessions_inner = self.inner.clone();
+        sessions_inner.write().set_watcher_active(true);
+        let _watcher_guard = WatcherActiveGuard(sessions_inner.clone());
         while let Some(req) =
             watcher_requests.try_next().await.expect("Failed to serve Watcher service")
         {
@@ -193,6 +215,14 @@ pub(crate) struct MediaSessionsInner {
     notifications: HashMap<fidl_avrcp::NotificationEvent, BoundedQueue<NotificationData>>,
     // Shared monotonic track ID allocator across all sessions on our virtual player.
     track_id_generator: TrackIdGenerator,
+    // Inspect state for tracked sessions and notifications.
+    inspect: MediaSessionsInspect,
+}
+
+impl Inspect for &mut MediaSessionsInner {
+    fn iattach(self, parent: &inspect::Node, name: impl AsRef<str>) -> Result<(), AttachError> {
+        self.inspect.iattach(parent, name)
+    }
 }
 
 impl MediaSessionsInner {
@@ -202,7 +232,12 @@ impl MediaSessionsInner {
             map: HashMap::new(),
             notifications: HashMap::new(),
             track_id_generator: TrackIdGenerator::default(),
+            inspect: MediaSessionsInspect::default(),
         }
+    }
+
+    fn set_watcher_active(&mut self, active: bool) {
+        self.inspect.set_watcher_active(active);
     }
 
     pub fn get_active_session(&self) -> Option<MediaState> {
@@ -248,6 +283,7 @@ impl MediaSessionsInner {
         if Some(id) == self.active_session_id.as_ref() {
             let _ = self.update_target_session_id(None);
         }
+        self.inspect.remove_session(id);
         self.map.remove(id)
     }
 
@@ -261,6 +297,7 @@ impl MediaSessionsInner {
                 warn!("Error clearing the responder: {e:?}");
             }
         }
+        self.inspect.update_outstanding_notifications(&self.notifications);
         trace!("After evicting cleared responders: {:?}", self.notifications);
     }
 
@@ -277,7 +314,9 @@ impl MediaSessionsInner {
         }
 
         self.clear_notification_responders();
-        std::mem::replace(&mut self.active_session_id, id)
+        let prev = std::mem::replace(&mut self.active_session_id, id);
+        self.inspect.record_active_session_id(self.active_session_id);
+        prev
     }
 
     /// Update outstanding notification responders for the active session.
@@ -303,6 +342,7 @@ impl MediaSessionsInner {
             })
             .collect();
 
+        self.inspect.update_outstanding_notifications(&self.notifications);
         trace!("Notifications after evicting updated responders: {:?}", self.notifications);
     }
 
@@ -318,13 +358,12 @@ impl MediaSessionsInner {
         F: Fn(DiscoveryProxy, MediaSessionId) -> Result<SessionControlProxy, Error>,
     {
         let track_id_generator = &mut self.track_id_generator;
-        self.map
-            .entry(id)
-            .or_insert({
-                let session_proxy = create_fn(discovery, id)?;
-                MediaState::new(session_proxy)
-            })
-            .update_session_info(delta, track_id_generator);
+        let state = match self.map.entry(id) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => entry.insert(MediaState::new(create_fn(discovery, id)?)),
+        };
+        state.update_session_info(delta, track_id_generator);
+        self.inspect.record_session_update(id, state.session_info_ref());
 
         // Update any outstanding notification responders with the change in state.
         self.update_notification_responders();
@@ -434,8 +473,9 @@ impl MediaSessionsInner {
 
     /// Updates all sessions with the Fuchsia-local battery `status`.
     fn update_battery_status(&mut self, status: fidl_avrcp::BatteryStatus) {
-        for (_session_id, state) in self.map.iter_mut() {
+        for (session_id, state) in self.map.iter_mut() {
             state.update_battery_status(status);
+            self.inspect.record_battery_status(session_id, status);
         }
 
         // Update any outstanding notification responders for the active session as the battery
@@ -465,12 +505,18 @@ pub(crate) mod tests {
     use crate::tests::generate_empty_watch_notification;
 
     use assert_matches::assert_matches;
+    use diagnostics_assertions::assert_data_tree;
     use fidl::endpoints::create_proxy_and_stream;
     use fidl_fuchsia_bluetooth_avrcp::{NotificationEvent, TargetHandlerMarker};
+    use fidl_fuchsia_media as fidl_media_types;
     use fidl_fuchsia_media_sessions2 as fidl_media;
+    use fuchsia_inspect::Inspector;
+    use fuchsia_inspect_derive::WithInspect;
     use futures::FutureExt;
     use futures::future::join_all;
     use futures::task::Poll;
+    use std::cell::Cell;
+    use std::pin::pin;
 
     /// Creates the MediaSessions object and sets an active session if `is_active` = true.
     /// Returns the object and the id of the set active session.
@@ -706,6 +752,73 @@ pub(crate) mod tests {
             ValidPlayStatus::new(None, None, Some(fidl_avrcp::PlaybackStatus::Playing)),
             new_state.session_info().get_play_status().clone()
         );
+    }
+
+    #[fuchsia::test]
+    async fn create_or_update_session_calls_create_fn_once_per_session() {
+        let (discovery, _request_stream) = create_proxy::<DiscoveryMarker>();
+        let mut sessions = MediaSessionsInner::new();
+        let create_calls = Cell::new(0usize);
+        let create_fn = |disc, session_id| {
+            create_calls.set(create_calls.get() + 1);
+            create_session_control_proxy(disc, session_id)
+        };
+
+        let id = MediaSessionId(1234);
+        assert_matches!(
+            sessions.create_or_update_session(
+                discovery.clone(),
+                id,
+                SessionInfoDelta::default(),
+                &create_fn,
+            ),
+            Ok(())
+        );
+        assert_eq!(create_calls.get(), 1);
+
+        // Subsequent updates to the same session should not call `create_fn` again,
+        // while still applying the updated session state.
+        let update_delta = fidl_media::SessionInfoDelta {
+            player_status: Some(fidl_media::PlayerStatus {
+                player_state: Some(fidl_media::PlayerState::Playing),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_matches!(
+            sessions.create_or_update_session(discovery.clone(), id, update_delta, &create_fn),
+            Ok(())
+        );
+        assert_eq!(create_calls.get(), 1);
+        assert_eq!(
+            sessions.map.get(&id).expect("session should exist").session_info().get_play_status(),
+            ValidPlayStatus::new(None, None, Some(fidl_avrcp::PlaybackStatus::Playing))
+        );
+
+        // Creating a different session or recreating a cleared session calls `create_fn` again.
+        let other_id = MediaSessionId(5678);
+        assert_matches!(
+            sessions.create_or_update_session(
+                discovery.clone(),
+                other_id,
+                SessionInfoDelta::default(),
+                &create_fn,
+            ),
+            Ok(())
+        );
+        assert_eq!(create_calls.get(), 2);
+
+        let _ = sessions.clear_session(&id);
+        assert_matches!(
+            sessions.create_or_update_session(
+                discovery,
+                id,
+                SessionInfoDelta::default(),
+                &create_fn,
+            ),
+            Ok(())
+        );
+        assert_eq!(create_calls.get(), 3);
     }
 
     #[fuchsia::test]
@@ -1266,5 +1379,370 @@ pub(crate) mod tests {
             ..Default::default()
         }];
         assert_eq!(res, Ok(expected));
+    }
+
+    #[fuchsia::test]
+    fn inspect_session_lifecycle_and_privacy() {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(555_555_555));
+
+        let inspector = Inspector::default();
+        let sessions = MediaSessions::create()
+            .with_inspect(inspector.root(), "media_sessions")
+            .expect("can attach inspect");
+
+        // Initial tree before starting the watcher has no active session or sessions.
+        assert_data_tree!(@executor exec, inspector, root: {
+            media_sessions: {
+                addressed_player_id: u64::from(MEDIA_SESSION_ADDRESSED_PLAYER_ID),
+                watcher_active: false,
+                sessions: {},
+                outstanding_notifications: {},
+            }
+        });
+
+        let (discovery, _discovery_stream) = create_proxy::<DiscoveryMarker>();
+        let (watcher_proxy, watcher_stream) =
+            create_proxy_and_stream::<fidl_media::SessionsWatcherMarker>();
+        let mut watch_fut = pin!(sessions.watch_media_sessions(discovery, watcher_stream));
+        assert_matches!(exec.run_until_stalled(&mut watch_fut), Poll::Pending);
+
+        assert_data_tree!(@executor exec, inspector, root: {
+            media_sessions: {
+                addressed_player_id: u64::from(MEDIA_SESSION_ADDRESSED_PLAYER_ID),
+                watcher_active: true,
+                sessions: {},
+                outstanding_notifications: {},
+            }
+        });
+
+        // First update creates session 1234 and marks it active. Include all supported metadata
+        // fields with sentinel values to verify raw strings are not exposed in Inspect.
+        let delta1 = fidl_media::SessionInfoDelta {
+            metadata: Some(fidl_media_types::Metadata {
+                properties: vec![
+                    fidl_media_types::Property {
+                        label: fidl_media_types::METADATA_LABEL_TITLE.to_string(),
+                        value: "Secret Title".to_string(),
+                    },
+                    fidl_media_types::Property {
+                        label: fidl_media_types::METADATA_LABEL_ARTIST.to_string(),
+                        value: "Secret Artist".to_string(),
+                    },
+                    fidl_media_types::Property {
+                        label: fidl_media_types::METADATA_LABEL_ALBUM.to_string(),
+                        value: "Secret Album".to_string(),
+                    },
+                    fidl_media_types::Property {
+                        label: fidl_media_types::METADATA_LABEL_TRACK_NUMBER.to_string(),
+                        value: "3".to_string(),
+                    },
+                    fidl_media_types::Property {
+                        label: fidl_media_types::METADATA_LABEL_GENRE.to_string(),
+                        value: "Secret Genre".to_string(),
+                    },
+                ],
+            }),
+            player_status: Some(create_player_status()),
+            ..Default::default()
+        };
+        let mut send_fut = pin!(watcher_proxy.session_updated(1234, &delta1));
+        assert_matches!(exec.run_until_stalled(&mut send_fut), Poll::Pending);
+        assert_matches!(exec.run_until_stalled(&mut watch_fut), Poll::Pending);
+        assert_matches!(exec.run_until_stalled(&mut send_fut), Poll::Ready(Ok(())));
+
+        assert_data_tree!(@executor exec, inspector, root: {
+            media_sessions: {
+                addressed_player_id: 1u64,
+                watcher_active: true,
+                active_session_id: 1234u64,
+                sessions: {
+                    "1234": {
+                        play_status: {
+                            playback_status: "Playing",
+                            song_length_ms: 123u64,
+                            song_position_ms: 55u64,
+                            timeline_function: {
+                                subject_time: 0i64,
+                                reference_time: 500_000_000i64,
+                                subject_delta: 1u64,
+                                reference_delta: 1u64,
+                            },
+                        },
+                        player_application_settings: {
+                            repeat_status_mode: "Off",
+                            shuffle_mode: "AllTrackShuffle",
+                        },
+                        media_info: {
+                            track_id: 1u64,
+                            has_title: true,
+                            has_artist_name: true,
+                            has_album_name: true,
+                            has_track_number: true,
+                            has_genre: true,
+                        },
+                        battery_status: "Normal",
+                        updates_received: 1u64,
+                        last_updated: 555_555_555i64,
+                    },
+                },
+                outstanding_notifications: {},
+            }
+        });
+
+        // Second update on session 1234 increments `updates_received` and updates `last_updated`.
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(700_000_000));
+        let delta1_repeat = fidl_media::SessionInfoDelta {
+            player_status: Some(fidl_media::PlayerStatus {
+                repeat_mode: Some(fidl_media::RepeatMode::Group),
+                shuffle_on: Some(false),
+                player_state: Some(fidl_media::PlayerState::Paused),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut send_fut = pin!(watcher_proxy.session_updated(1234, &delta1_repeat));
+        assert_matches!(exec.run_until_stalled(&mut send_fut), Poll::Pending);
+        assert_matches!(exec.run_until_stalled(&mut watch_fut), Poll::Pending);
+        assert_matches!(exec.run_until_stalled(&mut send_fut), Poll::Ready(Ok(())));
+
+        // Non-active second session leaves `active_session_id` at 1234.
+        let delta2 = fidl_media::SessionInfoDelta::default();
+        let mut send_fut = pin!(watcher_proxy.session_updated(5678, &delta2));
+        assert_matches!(exec.run_until_stalled(&mut send_fut), Poll::Pending);
+        assert_matches!(exec.run_until_stalled(&mut watch_fut), Poll::Pending);
+        assert_matches!(exec.run_until_stalled(&mut send_fut), Poll::Ready(Ok(())));
+
+        assert_data_tree!(@executor exec, inspector, root: {
+            media_sessions: {
+                addressed_player_id: 1u64,
+                watcher_active: true,
+                active_session_id: 1234u64,
+                sessions: {
+                    "1234": {
+                        play_status: {
+                            playback_status: "Paused",
+                            song_position_ms: 200u64,
+                            timeline_function: {
+                                subject_time: 0i64,
+                                reference_time: 500_000_000i64,
+                                subject_delta: 1u64,
+                                reference_delta: 1u64,
+                            },
+                        },
+                        player_application_settings: {
+                            repeat_status_mode: "GroupRepeat",
+                            shuffle_mode: "Off",
+                        },
+                        media_info: {
+                            track_id: 1u64,
+                            has_title: true,
+                            has_artist_name: true,
+                            has_album_name: true,
+                            has_track_number: true,
+                            has_genre: true,
+                        },
+                        battery_status: "Normal",
+                        updates_received: 2u64,
+                        last_updated: 700_000_000i64,
+                    },
+                    "5678": {
+                        play_status: {
+                            playback_status: "Stopped",
+                        },
+                        player_application_settings: {
+                            repeat_status_mode: "Off",
+                            shuffle_mode: "Off",
+                        },
+                        media_info: {
+                            track_id: u64::MAX,
+                            has_title: false,
+                            has_artist_name: false,
+                            has_album_name: false,
+                            has_track_number: false,
+                            has_genre: false,
+                        },
+                        battery_status: "Normal",
+                        updates_received: 1u64,
+                        last_updated: 700_000_000i64,
+                    },
+                },
+                outstanding_notifications: {},
+            }
+        });
+
+        // Making 5678 locally active updates `active_session_id`.
+        let delta2_active =
+            fidl_media::SessionInfoDelta { is_locally_active: Some(true), ..Default::default() };
+        let mut send_fut = pin!(watcher_proxy.session_updated(5678, &delta2_active));
+        assert_matches!(exec.run_until_stalled(&mut send_fut), Poll::Pending);
+        assert_matches!(exec.run_until_stalled(&mut watch_fut), Poll::Pending);
+        assert_matches!(exec.run_until_stalled(&mut send_fut), Poll::Ready(Ok(())));
+
+        // Removing session 1234 removes only its node; 5678 remains active.
+        let mut remove_fut = pin!(watcher_proxy.session_removed(1234));
+        assert_matches!(exec.run_until_stalled(&mut remove_fut), Poll::Pending);
+        assert_matches!(exec.run_until_stalled(&mut watch_fut), Poll::Pending);
+        assert_matches!(exec.run_until_stalled(&mut remove_fut), Poll::Ready(Ok(())));
+
+        assert_data_tree!(@executor exec, inspector, root: {
+            media_sessions: {
+                addressed_player_id: 1u64,
+                watcher_active: true,
+                active_session_id: 5678u64,
+                sessions: {
+                    "5678": contains {
+                        updates_received: 2u64,
+                    },
+                },
+                outstanding_notifications: {},
+            }
+        });
+
+        // Removing the active session clears both its node and `active_session_id`.
+        let mut remove_fut = pin!(watcher_proxy.session_removed(5678));
+        assert_matches!(exec.run_until_stalled(&mut remove_fut), Poll::Pending);
+        assert_matches!(exec.run_until_stalled(&mut watch_fut), Poll::Pending);
+        assert_matches!(exec.run_until_stalled(&mut remove_fut), Poll::Ready(Ok(())));
+
+        // Dropping the watcher proxy terminates `watch_media_sessions` and clears `watcher_active`.
+        drop(watcher_proxy);
+        assert_matches!(exec.run_until_stalled(&mut watch_fut), Poll::Ready(Ok(())));
+
+        assert_data_tree!(@executor exec, inspector, root: {
+            media_sessions: {
+                addressed_player_id: 1u64,
+                watcher_active: false,
+                sessions: {},
+                outstanding_notifications: {},
+            }
+        });
+    }
+
+    #[fuchsia::test]
+    async fn inspect_outstanding_notifications_and_battery_status() {
+        let inspector = Inspector::default();
+        let (discovery, _request_stream) = create_proxy::<DiscoveryMarker>();
+        let (mut proxy, mut stream) = create_proxy_and_stream::<TargetHandlerMarker>();
+
+        let mut sessions = MediaSessionsInner::new()
+            .with_inspect(inspector.root(), "media_sessions")
+            .expect("can attach inspect");
+
+        let id = MediaSessionId(42);
+        let _ = sessions.update_target_session_id(Some(id));
+        sessions
+            .create_or_update_session(
+                discovery,
+                id,
+                SessionInfoDelta::default(),
+                &create_session_control_proxy,
+            )
+            .expect("create session");
+
+        let (_fut_track, resp_track) =
+            generate_empty_watch_notification(&mut proxy, &mut stream).await.expect("valid req");
+        let (_fut_pas1, resp_pas1) =
+            generate_empty_watch_notification(&mut proxy, &mut stream).await.expect("valid req");
+        let (_fut_pas2, resp_pas2) =
+            generate_empty_watch_notification(&mut proxy, &mut stream).await.expect("valid req");
+        let (fut_batt, resp_batt) =
+            generate_empty_watch_notification(&mut proxy, &mut stream).await.expect("valid req");
+
+        assert_matches!(
+            sessions.register_notification(
+                NotificationEvent::TrackChanged,
+                fidl_avrcp::Notification { track_id: Some(u64::MAX), ..Default::default() }.into(),
+                0,
+                resp_track,
+            ),
+            Ok(None)
+        );
+        let pas_current = fidl_avrcp::Notification {
+            application_settings: Some(fidl_avrcp::PlayerApplicationSettings {
+                shuffle_mode: Some(fidl_avrcp::ShuffleMode::Off),
+                repeat_status_mode: Some(fidl_avrcp::RepeatStatusMode::Off),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_matches!(
+            sessions.register_notification(
+                NotificationEvent::PlayerApplicationSettingChanged,
+                pas_current.clone().into(),
+                0,
+                resp_pas1,
+            ),
+            Ok(None)
+        );
+        assert_matches!(
+            sessions.register_notification(
+                NotificationEvent::PlayerApplicationSettingChanged,
+                pas_current.into(),
+                0,
+                resp_pas2,
+            ),
+            Ok(None)
+        );
+        assert_matches!(
+            sessions.register_notification(
+                NotificationEvent::BattStatusChanged,
+                fidl_avrcp::Notification {
+                    battery_status: Some(fidl_avrcp::BatteryStatus::Normal),
+                    ..Default::default()
+                }
+                .into(),
+                0,
+                resp_batt,
+            ),
+            Ok(None)
+        );
+
+        assert_data_tree!(inspector, root: {
+            media_sessions: contains {
+                active_session_id: 42u64,
+                sessions: {
+                    "42": contains {
+                        battery_status: "Normal",
+                    },
+                },
+                outstanding_notifications: {
+                    TrackChanged: 1u64,
+                    PlayerApplicationSettingChanged: 2u64,
+                    BattStatusChanged: 1u64,
+                },
+            }
+        });
+
+        // Updating battery status updates the session inspect property and resolves BattStatusChanged.
+        sessions.update_battery_status(fidl_avrcp::BatteryStatus::Critical);
+        assert_matches!(
+            fut_batt.await,
+            Ok(Ok(fidl_avrcp::Notification {
+                battery_status: Some(fidl_avrcp::BatteryStatus::Critical),
+                ..
+            }))
+        );
+        assert_data_tree!(inspector, root: {
+            media_sessions: contains {
+                sessions: {
+                    "42": contains {
+                        battery_status: "Critical",
+                    },
+                },
+                outstanding_notifications: {
+                    TrackChanged: 1u64,
+                    PlayerApplicationSettingChanged: 2u64,
+                },
+            }
+        });
+
+        // Clearing responders empties the outstanding_notifications node.
+        sessions.clear_notification_responders();
+        assert_data_tree!(inspector, root: {
+            media_sessions: contains {
+                outstanding_notifications: {},
+            }
+        });
     }
 }

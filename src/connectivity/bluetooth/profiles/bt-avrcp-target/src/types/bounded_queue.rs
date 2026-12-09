@@ -83,10 +83,14 @@ impl<T> BoundedQueue<T> {
     pub fn get_monotonic_count(&self) -> usize {
         self.monotonic_count
     }
-    #[cfg(test)]
-    /// Returns the number of elements in the queue
+    /// Returns the number of elements in the queue.
     pub fn len(&self) -> usize {
         self.inner.len()
+    }
+
+    /// Returns `true` if the queue contains no elements.
+    pub fn is_empty(&self) -> bool {
+        self.inner.is_empty()
     }
 }
 

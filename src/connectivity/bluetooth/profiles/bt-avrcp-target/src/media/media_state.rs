@@ -59,6 +59,10 @@ impl MediaState {
         self.session_info.clone()
     }
 
+    pub fn session_info_ref(&self) -> &SessionInfo {
+        &self.session_info
+    }
+
     /// Set requested player application settings on the MediaPlayer.
     /// Returns `RejectedInvalidParameter` if an unsupported player application setting is provided.
     pub async fn handle_set_player_application_settings(
@@ -219,6 +223,14 @@ impl SessionInfo {
 
     pub fn get_playback_rate(&self) -> &Option<PlaybackRate> {
         &self.playback_rate
+    }
+
+    pub fn player_application_settings(&self) -> &ValidPlayerApplicationSettings {
+        &self.player_application_settings
+    }
+
+    pub fn battery_status(&self) -> fidl_avrcp::BatteryStatus {
+        self.battery_status
     }
 
     /// Gets the track position, as defined by the AVRCP spec for notification of POS_CHANGED.

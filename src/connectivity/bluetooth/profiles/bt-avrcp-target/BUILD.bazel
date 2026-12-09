@@ -17,6 +17,7 @@ rustc_binary(
         "src/avrcp_handler.rs",
         "src/battery_client.rs",
         "src/main.rs",
+        "src/media/inspect.rs",
         "src/media/media_sessions.rs",
         "src/media/media_state.rs",
         "src/media/media_types.rs",
@@ -35,6 +36,8 @@ rustc_binary(
         "//sdk/fidl/fuchsia.media.sessions2:fuchsia.media.sessions2_rust",
         "//sdk/rust/zx",
         "//src/connectivity/bluetooth/lib/battery-client",
+        "//src/lib/diagnostics/inspect/contrib/rust",
+        "//src/lib/diagnostics/inspect/derive",
         "//src/lib/diagnostics/inspect/runtime/rust",
         "//src/lib/diagnostics/inspect/rust",
         "//src/lib/fidl/rust/fidl",
@@ -87,7 +90,10 @@ rustc_test(
     build_flags = ["//build/config/rust/lints:deny_unused_results"],
     crate = ":bin",
     target_compatible_with = ["@platforms//os:fuchsia"],
-    deps = ["//third_party/rust_crates/vendor:assert_matches"],
+    deps = [
+        "//src/lib/diagnostics/testing/diagnostics-assertions/rust:diagnostics-assertions",
+        "//third_party/rust_crates/vendor:assert_matches",
+    ],
 )
 
 fx_unittest_package(

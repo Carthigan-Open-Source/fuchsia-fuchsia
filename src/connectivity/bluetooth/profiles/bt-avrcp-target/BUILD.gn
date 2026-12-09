@@ -44,6 +44,7 @@ if (is_fuchsia) {
       "src/avrcp_handler.rs",
       "src/battery_client.rs",
       "src/main.rs",
+      "src/media/inspect.rs",
       "src/media/media_sessions.rs",
       "src/media/media_state.rs",
       "src/media/media_types.rs",
@@ -61,6 +62,8 @@ if (is_fuchsia) {
       "//sdk/fidl/fuchsia.media.sessions2:fuchsia.media.sessions2_rust",
       "//sdk/rust/zx",
       "//src/connectivity/bluetooth/lib/battery-client",
+      "//src/lib/diagnostics/inspect/contrib/rust",
+      "//src/lib/diagnostics/inspect/derive",
       "//src/lib/diagnostics/inspect/runtime/rust",
       "//src/lib/diagnostics/inspect/rust",
       "//src/lib/fidl/rust/fidl",
@@ -97,6 +100,7 @@ if (is_fuchsia) {
       "src/avrcp_handler.rs",
       "src/battery_client.rs",
       "src/main.rs",
+      "src/media/inspect.rs",
       "src/media/media_sessions.rs",
       "src/media/media_state.rs",
       "src/media/media_types.rs",
@@ -112,6 +116,8 @@ if (is_fuchsia) {
              "//sdk/fidl/fuchsia.media.sessions2:fuchsia.media.sessions2_rust",
              "//sdk/rust/zx",
              "//src/connectivity/bluetooth/lib/battery-client",
+             "//src/lib/diagnostics/inspect/contrib/rust",
+             "//src/lib/diagnostics/inspect/derive",
              "//src/lib/diagnostics/inspect/runtime/rust",
              "//src/lib/diagnostics/inspect/rust",
              "//src/lib/fidl/rust/fidl",
@@ -123,7 +129,10 @@ if (is_fuchsia) {
              "//third_party/rust_crates:anyhow",
              "//third_party/rust_crates:futures",
              "//third_party/rust_crates:log",
-           ] + [ "//third_party/rust_crates:assert_matches" ]
+           ] + [
+             "//src/lib/diagnostics/testing/diagnostics-assertions/rust:diagnostics-assertions",
+             "//third_party/rust_crates:assert_matches",
+           ]
     source_root = "src/main.rs"
     configs += [ "//build/config/rust/lints:deny_unused_results" ]
   }
