@@ -1245,6 +1245,15 @@ impl OverlayFile {
         std::mem::drop(upper_file);
         Ok(result)
     }
+
+    /// Returns the backing `FileHandle` to sync, or `Ok(None)` if the file has not been promoted
+    /// to the upper layer (skipping read-only lower layers, matching Linux overlayfs).
+    fn file_for_sync(&self, current_task: &CurrentTask) -> Result<Option<FileHandle>, Errno> {
+        if self.node.upper.get().is_none() {
+            return Ok(None);
+        }
+        self.backing_file(current_task).map(Some)
+    }
 }
 
 impl FileOps for OverlayFile {
@@ -1322,8 +1331,19 @@ impl FileOps for OverlayFile {
 
     fn sync(&self, _file: &FileObject, current_task: &CurrentTask) -> Result<(), Errno> {
         self.node.as_mounter(current_task, || {
-            let file = self.backing_file(current_task)?;
-            file.ops().sync(&file, current_task)
+            if let Some(backing) = self.file_for_sync(current_task)? {
+                backing.ops().sync(&backing, current_task)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn data_sync(&self, _file: &FileObject, current_task: &CurrentTask) -> Result<(), Errno> {
+        self.node.as_mounter(current_task, || {
+            if let Some(backing) = self.file_for_sync(current_task)? {
+                backing.ops().data_sync(&backing, current_task)?;
+            }
+            Ok(())
         })
     }
 
@@ -1945,7 +1965,7 @@ mod test {
     use starnix_uapi::resource_limits::Resource;
     use starnix_uapi::signals::SIGXFSZ;
     use starnix_uapi::{VFS_CAP_FLAGS_EFFECTIVE, VFS_CAP_REVISION_2, rlimit};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use storage_device::DeviceHolder;
     use storage_device::fake_device::FakeDevice;
 
@@ -2822,6 +2842,309 @@ mod test {
                 assert!(!node.entry.node.info().has_suid_or_sgid_bits());
                 assert!(node.entry.node.has_no_privileges());
             }
+        })
+        .await;
+    }
+
+    struct RecordingSyncCounts {
+        sync_count: AtomicUsize,
+        data_sync_count: AtomicUsize,
+        fail_sync: AtomicBool,
+        // Acquiring an OverlayFsStateLock inside sync/data_sync panics under LockDep if
+        // OverlayFile still holds its own OverlayFsStateLock across delegation.
+        state_lock_probe: LockDepMutex<(), OverlayFsStateLock>,
+    }
+
+    impl RecordingSyncCounts {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                sync_count: AtomicUsize::new(0),
+                data_sync_count: AtomicUsize::new(0),
+                fail_sync: AtomicBool::new(false),
+                state_lock_probe: LockDepMutex::new(()),
+            })
+        }
+
+        fn record_sync(&self, count: &AtomicUsize) -> Result<(), Errno> {
+            let _guard = self.state_lock_probe.lock();
+            count.fetch_add(1, Ordering::SeqCst);
+            if self.fail_sync.load(Ordering::SeqCst) {
+                return error!(EIO);
+            }
+            Ok(())
+        }
+    }
+
+    struct RecordingSyncFile {
+        counts: Arc<RecordingSyncCounts>,
+    }
+
+    impl FileOps for RecordingSyncFile {
+        fileops_impl_seekable!();
+
+        fn read(
+            &self,
+            _file: &FileObject,
+            _current_task: &CurrentTask,
+            _offset: usize,
+            _data: &mut dyn OutputBuffer,
+        ) -> Result<usize, Errno> {
+            Ok(0)
+        }
+
+        fn write(
+            &self,
+            _file: &FileObject,
+            _current_task: &CurrentTask,
+            _offset: usize,
+            data: &mut dyn InputBuffer,
+        ) -> Result<usize, Errno> {
+            Ok(data.drain())
+        }
+
+        fn sync(&self, _file: &FileObject, _current_task: &CurrentTask) -> Result<(), Errno> {
+            self.counts.record_sync(&self.counts.sync_count)
+        }
+
+        fn data_sync(&self, _file: &FileObject, _current_task: &CurrentTask) -> Result<(), Errno> {
+            self.counts.record_sync(&self.counts.data_sync_count)
+        }
+    }
+
+    struct RecordingSyncNode {
+        counts: Arc<RecordingSyncCounts>,
+    }
+
+    impl FsNodeOps for RecordingSyncNode {
+        fs_node_impl_not_dir!();
+
+        fn create_file_ops(
+            &self,
+            _node: &FsNode,
+            _current_task: &CurrentTask,
+            _flags: OpenFlags,
+        ) -> Result<Box<dyn FileOps>, Errno> {
+            Ok(Box::new(RecordingSyncFile { counts: self.counts.clone() }))
+        }
+    }
+
+    struct RecordingSyncFs;
+
+    impl FileSystemOps for RecordingSyncFs {
+        fn statfs(&self, _fs: &FileSystem, _current_task: &CurrentTask) -> Result<statfs, Errno> {
+            Ok(statfs::default())
+        }
+
+        fn name(&self) -> &'static FsStr {
+            "recording_sync".into()
+        }
+
+        fn rename(
+            &self,
+            _fs: &FileSystem,
+            _current_task: &CurrentTask,
+            _context: &mut RenameContext<'_>,
+            _old_name: &FsStr,
+            _new_name: &FsStr,
+        ) -> Result<(), Errno> {
+            Ok(())
+        }
+    }
+
+    struct RecordingSyncDir {
+        file_name: Option<&'static str>,
+        counts: Arc<RecordingSyncCounts>,
+    }
+
+    impl FsNodeOps for RecordingSyncDir {
+        fn create_file_ops(
+            &self,
+            _node: &FsNode,
+            _current_task: &CurrentTask,
+            _flags: OpenFlags,
+        ) -> Result<Box<dyn FileOps>, Errno> {
+            error!(ENOTSUP)
+        }
+
+        fn lookup(
+            &self,
+            entry: &DirEntry,
+            _current_task: &CurrentTask,
+            name: &FsStr,
+        ) -> Result<FsNodeHandle, Errno> {
+            if self.file_name.is_some_and(|file_name| name == file_name) {
+                let fs = entry.node.fs();
+                Ok(fs.create_node(
+                    fs.allocate_ino(),
+                    RecordingSyncNode { counts: self.counts.clone() },
+                    FsNodeInfo::new(mode!(IFREG, 0o666), FsCred::root()),
+                ))
+            } else {
+                error!(ENOENT)
+            }
+        }
+
+        fn mknod(
+            &self,
+            node: &FsNode,
+            _current_task: &CurrentTask,
+            _name: &FsStr,
+            mode: FileMode,
+            _dev: DeviceId,
+            owner: FsCred,
+        ) -> Result<FsNodeHandle, Errno> {
+            let fs = node.fs();
+            Ok(fs.create_node(
+                fs.allocate_ino(),
+                RecordingSyncNode { counts: self.counts.clone() },
+                FsNodeInfo::new(mode, owner),
+            ))
+        }
+
+        fn mkdir(
+            &self,
+            _node: &FsNode,
+            _current_task: &CurrentTask,
+            _name: &FsStr,
+            _mode: FileMode,
+            _owner: FsCred,
+        ) -> Result<FsNodeHandle, Errno> {
+            error!(EROFS)
+        }
+
+        fn create_symlink(
+            &self,
+            _node: &FsNode,
+            _current_task: &CurrentTask,
+            _name: &FsStr,
+            _target: &FsStr,
+            _owner: FsCred,
+        ) -> Result<FsNodeHandle, Errno> {
+            error!(EROFS)
+        }
+
+        fn unlink(
+            &self,
+            _node: &FsNode,
+            _current_task: &CurrentTask,
+            _name: &FsStr,
+            _child: &FsNodeHandle,
+        ) -> Result<(), Errno> {
+            Ok(())
+        }
+    }
+
+    #[::fuchsia::test]
+    async fn test_sync_and_data_sync_forward_and_skip_lower() {
+        spawn_kernel_and_run(async move |current_task| {
+            let kernel = current_task.kernel();
+            let lower_counts = RecordingSyncCounts::new();
+            let counts = RecordingSyncCounts::new();
+            let lower_fs = FileSystem::new(
+                kernel,
+                CacheMode::Uncached,
+                RecordingSyncFs,
+                FileSystemOptions::default(),
+            )
+            .expect("lower_fs");
+            let upper_fs = FileSystem::new(
+                kernel,
+                CacheMode::Uncached,
+                RecordingSyncFs,
+                FileSystemOptions::default(),
+            )
+            .expect("upper_fs");
+            let lower_node = lower_fs.create_node(
+                lower_fs.allocate_ino(),
+                RecordingSyncDir { file_name: Some("lower_file"), counts: lower_counts.clone() },
+                FsNodeInfo::new(mode!(IFDIR, 0o755), FsCred::root()),
+            );
+            let upper_node = upper_fs.create_node(
+                upper_fs.allocate_ino(),
+                RecordingSyncDir { file_name: Some("file"), counts: counts.clone() },
+                FsNodeInfo::new(mode!(IFDIR, 0o755), FsCred::root()),
+            );
+            let work_node = upper_fs.create_node(
+                upper_fs.allocate_ino(),
+                RecordingSyncDir { file_name: None, counts: counts.clone() },
+                FsNodeInfo::new(mode!(IFDIR, 0o755), FsCred::root()),
+            );
+            let lower = ActiveEntry {
+                entry: DirEntry::new(lower_node, None, "lower".into()),
+                mount: MountInfo::detached(),
+            };
+            let upper = ActiveEntry {
+                entry: DirEntry::new(upper_node, None, "upper".into()),
+                mount: MountInfo::detached(),
+            };
+            let work = ActiveEntry {
+                entry: DirEntry::new(work_node, None, "work".into()),
+                mount: MountInfo::detached(),
+            };
+
+            let overlay = OverlayStack::build_fs(
+                kernel,
+                lower,
+                upper,
+                || Ok(work),
+                current_task.current_creds().clone(),
+                FileSystemOptions::default(),
+            )
+            .expect("build_fs");
+            let root = Namespace::new(overlay).root();
+
+            // Unpromoted lower files skip syncing the lower layer even when it would fail.
+            lower_counts.fail_sync.store(true, Ordering::SeqCst);
+            let lower_entry = root
+                .lookup_child(current_task, &mut LookupContext::default(), "lower_file".into())
+                .expect("lookup lower_file");
+            let lower_file_for_sync =
+                lower_entry.open(current_task, OpenFlags::RDONLY).expect("open lower for sync");
+            let lower_file_for_data_sync = lower_entry
+                .open(current_task, OpenFlags::RDONLY)
+                .expect("open lower for data_sync");
+            lower_file_for_sync.sync(current_task).expect("sync lower");
+            lower_file_for_data_sync.data_sync(current_task).expect("data_sync lower");
+            assert_eq!(lower_counts.sync_count.load(Ordering::SeqCst), 0);
+            assert_eq!(lower_counts.data_sync_count.load(Ordering::SeqCst), 0);
+            assert_eq!(counts.sync_count.load(Ordering::SeqCst), 0);
+            assert_eq!(counts.data_sync_count.load(Ordering::SeqCst), 0);
+
+            // Opening for write triggers copy-up (which calls data_sync on the new upper file).
+            // Existing O_RDONLY handles promote on sync() and data_sync() and flush the upper file.
+            let _writer = lower_entry.open(current_task, OpenFlags::WRONLY).expect("copy up");
+            assert_eq!(counts.sync_count.load(Ordering::SeqCst), 0);
+            assert_eq!(counts.data_sync_count.load(Ordering::SeqCst), 1);
+
+            lower_file_for_sync.sync(current_task).expect("sync promoted");
+            assert_eq!(counts.sync_count.load(Ordering::SeqCst), 1);
+            assert_eq!(counts.data_sync_count.load(Ordering::SeqCst), 1);
+
+            lower_file_for_data_sync.data_sync(current_task).expect("data_sync promoted");
+            assert_eq!(counts.sync_count.load(Ordering::SeqCst), 1);
+            assert_eq!(counts.data_sync_count.load(Ordering::SeqCst), 2);
+            assert_eq!(lower_counts.sync_count.load(Ordering::SeqCst), 0);
+            assert_eq!(lower_counts.data_sync_count.load(Ordering::SeqCst), 0);
+
+            // Upper files forward sync and data_sync separately without holding OverlayFsStateLock.
+            let entry = root
+                .lookup_child(current_task, &mut LookupContext::default(), "file".into())
+                .expect("lookup_child");
+            let file = entry.open(current_task, OpenFlags::RDWR).expect("open");
+            file.sync(current_task).expect("sync");
+            assert_eq!(counts.sync_count.load(Ordering::SeqCst), 2);
+            assert_eq!(counts.data_sync_count.load(Ordering::SeqCst), 2);
+
+            file.data_sync(current_task).expect("data_sync");
+            assert_eq!(counts.sync_count.load(Ordering::SeqCst), 2);
+            assert_eq!(counts.data_sync_count.load(Ordering::SeqCst), 3);
+
+            // Verify upper sync/data_sync errors propagate back.
+            counts.fail_sync.store(true, Ordering::SeqCst);
+            assert_eq!(file.sync(current_task), error!(EIO));
+            assert_eq!(file.data_sync(current_task), error!(EIO));
+            assert_eq!(counts.sync_count.load(Ordering::SeqCst), 3);
+            assert_eq!(counts.data_sync_count.load(Ordering::SeqCst), 4);
         })
         .await;
     }
