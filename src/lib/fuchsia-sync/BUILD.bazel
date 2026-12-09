@@ -3,11 +3,20 @@
 # found in the LICENSE file.
 
 load("@fuchsia_build_info//:args.bzl", "fuchsia_sync_detect_lock_cycles")
+load("//build/bazel/rules/components:cml_shard.bzl", "cml_shard")
 load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "host_rustc_test", "wrap_host_rust_test")
 load("//build/bazel/rules/rust:defs.bzl", "rustc_library", "rustc_test")
 load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
 
 package(default_applicable_licenses = ["//:license"])
+
+# Sets RUST_BACKTRACE=1 for a component, so that the lock cycle reports of this
+# library have the stacks that acquired the locks.
+cml_shard(
+    name = "meta/enable_rust_backtrace.shard",
+    shard = "meta/enable_rust_backtrace.shard.cml",
+    visibility = ["//:__subpackages__"],
+)
 
 FUCHSIA_SYNC_SRCS = [
     "src/completion.rs",
