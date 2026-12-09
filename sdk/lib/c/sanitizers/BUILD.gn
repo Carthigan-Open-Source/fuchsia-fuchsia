@@ -46,6 +46,67 @@ if (zircon_toolchain != false) {
     }
   }
 
+  # ASan and HWASan instrumentation turns memcpy, memmove, and memset calls
+  # (both explicit calls and those the compiler generates implicitly) into
+  # calls to __asan_* or __hwasan_* functions, which the sanitizer runtime DSO
+  # defines.  As with all the stubs in *-stubs.{c,cc}, every symbol the legacy
+  # libc.so's own instrumented code refers to needs a definition in libc.so
+  # itself.  These definitions just use libc's uninstrumented implementations.
+  #
+  # Once the dynamic linker has loaded the runtime DSO (a DT_NEEDED dependency
+  # of libc.so), it moves libc.so to the end of the symbol search order and
+  # relocates libc.so again.  So the runtime DSO's definitions take precedence
+  # and libc.so's own PLT entries for these symbols get redirected there.
+  #
+  # Symbol assignments in linker scripts always define STB_GLOBAL symbols,
+  # unlike the STB_WEAK definitions of all the other stubs.  That's harmless
+  # here because libc.so is last in the dynamic linker's search order, so the
+  # first STB_GLOBAL definition it finds is the runtime DSO's.  Other modules
+  # never link against these definitions, because they link against the
+  # libc.so link stub generated from libc.ifs, which has no such symbols.
+  musl_mem_aliases = []
+  foreach(sanitizer,
+          [
+            "asan",
+            "hwasan",
+          ]) {
+    if (toolchain_variant.tags + [ sanitizer ] - [ sanitizer ] !=
+        toolchain_variant.tags) {
+      foreach(func,
+              [
+                "memcpy",
+                "memmove",
+                "memset",
+              ]) {
+        musl_mem_aliases += [ "__${sanitizer}_$func = __unsanitized_$func;" ]
+      }
+    }
+  }
+
+  if (musl_mem_aliases != []) {
+    generated_file("musl-mem-aliases.ld") {
+      visibility = [ ":musl-glue" ]
+      outputs = [ "$target_gen_dir/$target_name" ]
+      output_conversion = "list lines"
+      contents = musl_mem_aliases
+    }
+  }
+
+  # This is linked only into the legacy libc.so, which needs it because that
+  # libc.so is also the dynamic linker and so must relocate itself before the
+  # sanitizer runtime DSO has been loaded.
+  source_set("musl-glue") {
+    visibility = [ "..:libc.so" ]
+
+    # In a source_set(), libs just propagate to the linking target that depends
+    # on it.  This input linker script must not be used in the link of any
+    # other libc (or test) target.
+    if (musl_mem_aliases != []) {
+      deps = [ ":musl-mem-aliases.ld" ]
+      libs = get_target_outputs(deps[0])
+    }
+  }
+
   source_set("shadow.headers") {
     visibility = [ ":*" ]
     public = [ "shadow.h" ]
@@ -67,6 +128,7 @@ if (zircon_toolchain != false) {
     visibility = [ ":*" ]
     sources = [ "sancov-stubs.cc" ]
     configs = [ "//build/config/sanitizers:no_sanitizers" ]
+    deps = [ "//zircon/system/ulib/zircon-internal" ]
   }
 }
 

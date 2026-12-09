@@ -21,9 +21,21 @@
 
 #include <cstdint>
 
+// Declare all the entry points first, since there is no header for them.
+extern "C" {
+
+void __sanitizer_cov_trace_pc_guard_init(uint32_t*, uint32_t*);
+void __sanitizer_cov_trace_pc_guard(uint32_t*);
+
+#define SANCOV_STUB(name) void __sanitizer_cov_##name();
+SANCOV_NOOP_STUBS
+#undef SANCOV_STUB
+
+}  // extern "C"
+
 // This should never be called, because the runtime should have been
 // loaded before any module initializers get called.
-[[gnu::weak]] __EXPORT extern "C" void __sanitizer_cov_trace_pc_guard_init(uint32_t*, uint32_t*) {
+extern "C" [[gnu::weak]] __EXPORT void __sanitizer_cov_trace_pc_guard_init(uint32_t*, uint32_t*) {
   CRASH_WITH_UNIQUE_BACKTRACE();
 }
 
@@ -32,7 +44,7 @@
 // loaded that's outside dynlink.c, where _dynlink_sancov_trampoline
 // short-circuits before calling here.  Just sanity-check that we
 // aren't getting here after module initializers have run.
-[[gnu::weak]] __EXPORT extern "C" void __sanitizer_cov_trace_pc_guard(uint32_t* guard) {
+extern "C" [[gnu::weak]] __EXPORT void __sanitizer_cov_trace_pc_guard(uint32_t* guard) {
   if (*guard != 0) {
     CRASH_WITH_UNIQUE_BACKTRACE();
   }
@@ -42,7 +54,7 @@
 // just do nothing.
 
 #define SANCOV_STUB(name) \
-  [[gnu::weak]] __EXPORT extern "C" void __sanitizer_cov_##name() {}
+  extern "C" [[gnu::weak]] __EXPORT void __sanitizer_cov_##name() {}
 
 SANCOV_NOOP_STUBS
 

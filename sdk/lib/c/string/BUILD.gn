@@ -157,16 +157,9 @@ foreach(funcs,
     # TODO(https://fxbug.dev/501232406): Only unsanitized_funcs probably need
     # to be special here after the legacy musl code is gone.
     global_alias_prefixes = []
-    weak_alias_prefixes = []
     export_alias_prefixes = []
-    global_alias_prefixes = []
-    weak_alias_prefixes = []
     if (!is_kernel) {
       global_alias_prefixes = [ "__libc_" ]
-      weak_alias_prefixes = [
-        "__asan_",
-        "__hwasan_",
-      ]
     }
     is_unsanitized = [ func ] + unsanitized_funcs - unsanitized_funcs == []
     if (is_unsanitized) {
@@ -211,8 +204,7 @@ foreach(funcs,
 
         global_symbols = []
         foreach(prefix,
-                [ "" ] + global_alias_prefixes + weak_alias_prefixes +
-                    export_alias_prefixes) {
+                [ "" ] + global_alias_prefixes + export_alias_prefixes) {
           global_symbols += [ prefix + func ]
         }
       }
@@ -221,8 +213,7 @@ foreach(funcs,
         basic_abi = true
         global_symbols = []
         foreach(prefix,
-                [ "" ] + global_alias_prefixes + weak_alias_prefixes +
-                    export_alias_prefixes) {
+                [ "" ] + global_alias_prefixes + export_alias_prefixes) {
           global_symbols += [ prefix + func ]
         }
       }
@@ -276,10 +267,6 @@ foreach(funcs,
                 {
                   prefixes = global_alias_prefixes
                   suffix = ""
-                },
-                {
-                  prefixes = weak_alias_prefixes
-                  suffix = " [[gnu::weak]]"
                 },
                 {
                   prefixes = export_alias_prefixes

@@ -5,6 +5,7 @@
 import("//build/assembly/bootfs_files_for_assembly.gni")
 import("//build/config/compiler_config.gni")
 import("//build/config/linker.gni")
+import("//build/config/sanitizers/sanitizer_runtime_symbols.gni")
 import("//build/config/sysroot.gni")
 import("//build/config/zircon/standard.gni")
 import("//build/cpp/verify_public_symbols.gni")
@@ -404,16 +405,15 @@ if (toolchain_environment == "user.libc") {
 }
 
 if (current_toolchain == libc_toolchain) {
-  # libc conditionally exports weak sanitizer symbols to satisfy references to
-  # these symbols from libc. They are not meant to be exported, the actual
-  # symbols provided by the sanitizer libraries will be loaded before any user
-  # code needs them. See sanitizer/{asan,hwasan,ubsan}-stubs.cc for detailed
-  # explanations.
-  libc_ifs_exclude = [
-    "__asan*",
-    "__hwasan*",
-    "__ubsan*",
-  ]
+  # In sanitizer variants, libc exports stub definitions of the sanitizer
+  # runtime's symbols to satisfy references to these symbols from libc itself.
+  # They are not meant to be part of the ABI: the actual symbols provided by
+  # the sanitizer runtime DSOs will be loaded before any user code needs them.
+  # See sanitizers/*-stubs.{c,cc} and sanitizers:musl-mem-aliases.ld for
+  # detailed explanations.  This lists only the symbols of the sanitizers used
+  # in the current variant, so any leak into other variants is caught by
+  # verify-abi.
+  libc_ifs_exclude = sanitizer_runtime_symbols
 
   # This builds the actual shared library.  It's only used indirectly via the
   # "libc" target, see below.
@@ -452,6 +452,7 @@ if (current_toolchain == libc_toolchain) {
       ":legacy-components",
       "compiler:shared-only",
       "ld:musl-glue",
+      "sanitizers:musl-glue",
       "startup:musl-glue",
       "startup:shared-only",
       "threads:musl-glue",
