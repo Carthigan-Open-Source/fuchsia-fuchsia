@@ -169,6 +169,14 @@ class TestToolProcess {
 
 std::string ToolPath(std::string tool);
 
+// Return true if `exit_status` and `stderr_output` indicate a broken-pipe exit
+// from a zstd CLI process whose stdout pipe was closed early by the reader.
+bool IsZstdBrokenPipeExit(int exit_status, std::string_view stderr_output);
+
+// Verify that a zstd CLI process whose stdout pipe may have been closed early
+// either exited cleanly with empty stderr or exited due to a broken pipe.
+void ExpectZstdPipeExit(int exit_status, std::string_view stderr_output);
+
 }  // namespace testing
 }  // namespace zxdump
 

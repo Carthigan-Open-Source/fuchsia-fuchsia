@@ -10,7 +10,9 @@
 #include <unistd.h>
 #include <zircon/assert.h>
 
+#include <cerrno>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <string_view>
 
@@ -35,6 +37,8 @@
 #else
 #include <libgen.h>
 #include <sys/wait.h>
+
+#include <csignal>
 #endif
 
 #ifdef __APPLE__
@@ -485,6 +489,29 @@ TestToolProcess::File& TestToolProcess::File::ZstdDecompress() const {
   zstd_tool.Finish(status);
   EXPECT_EQ(status, EXIT_SUCCESS);
   return plain_file;
+}
+
+bool IsZstdBrokenPipeExit(int exit_status, std::string_view stderr_output) {
+#ifndef __Fuchsia__
+  // On POSIX hosts with default SIGPIPE disposition, TestToolProcess::Finish()
+  // encodes signal termination as -WTERMSIG(status) with empty stderr.
+  if (exit_status == -SIGPIPE) {
+    return stderr_output.empty();
+  }
+#endif
+  // On Fuchsia (no POSIX SIGPIPE) or POSIX hosts where SIGPIPE is ignored,
+  // zstd reports EPIPE on stderr and exits with a positive non-zero status.
+  return exit_status > 0 && stderr_output.contains(strerror(EPIPE));
+}
+
+void ExpectZstdPipeExit(int exit_status, std::string_view stderr_output) {
+  if (exit_status == EXIT_SUCCESS) {
+    EXPECT_EQ(stderr_output, "");
+    return;
+  }
+  EXPECT_TRUE(IsZstdBrokenPipeExit(exit_status, stderr_output))
+      << "unexpected zstd exit status " << exit_status << " with stderr: \"" << stderr_output
+      << "\"";
 }
 
 }  // namespace zxdump::testing
