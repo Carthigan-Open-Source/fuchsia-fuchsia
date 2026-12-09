@@ -240,6 +240,7 @@ async fn test_loopback() {
     )
     .await
     .unwrap();
+    assert_eq!(registered_vmo_count, LOOPBACK_POOL_DEPTH);
 
     // Await setup events: ep_out registered (1), ep_in registered (1),
     // and ep_out queued read request (1).
@@ -258,7 +259,7 @@ async fn test_loopback() {
             .unwrap()
     };
 
-    // Verify IN VMO was registered
+    // Verify IN VMO was registered and shares the exact same physical VMO (koid)
     let vmo_in = {
         let state = state_in.lock().unwrap();
         state
@@ -268,6 +269,7 @@ async fn test_loopback() {
             .duplicate_handle(zx::Rights::SAME_RIGHTS)
             .unwrap()
     };
+    assert_eq!(vmo_out.koid().unwrap(), vmo_in.koid().unwrap());
 
     // Verify read request was queued (request 0 maps to USB_ZERO_OUT_VMO_ID)
     let read_req = {
@@ -1204,9 +1206,9 @@ async fn test_loopback_cancellation() {
     let state_out =
         Arc::new(Mutex::new(MockEndpointState { requests: vec![], vmos: HashMap::new() }));
 
-    let (_comp_in_tx, comp_in_rx) = mpsc::unbounded();
+    let (comp_in_tx, comp_in_rx) = mpsc::unbounded();
     let (comp_out_tx, comp_out_rx) = mpsc::unbounded();
-    let (event_in_tx, _event_in_rx) = mpsc::unbounded();
+    let (event_in_tx, mut event_in_rx) = mpsc::unbounded();
     let (event_out_tx, mut event_out_rx) = mpsc::unbounded();
 
     let scope = Arc::new(fasync::Scope::new_with_name("test_loopback_cancellation"));
@@ -1230,7 +1232,7 @@ async fn test_loopback_cancellation() {
     let ep_out_proxy = ep_out_client.into_proxy();
 
     let mut registered_vmo_count = 0;
-    let (read_task, _write_task, _requeue_rx) = run_loopback(
+    let (loopback_task, _requeue_rx, _replenish_tx) = run_loopback(
         ep_in_proxy,
         ep_out_proxy,
         &mut registered_vmo_count,
@@ -1243,13 +1245,14 @@ async fn test_loopback_cancellation() {
 
     assert_eq!(event_out_rx.next().await, Some(MockEvent::VmoRegistered));
     assert_eq!(event_out_rx.next().await, Some(MockEvent::RequestQueued));
+    assert_eq!(event_in_rx.next().await, Some(MockEvent::VmoRegistered));
 
     // Verify cancellation in a mixed batch on OUT endpoint
     let (canceled_out_req, valid_out_req) = {
         let mut state = state_out.lock().unwrap();
         let c_req = state.requests.pop().unwrap();
         let v_req = state.requests.pop().unwrap();
-        assert_eq!(state.requests.len(), QUEUE_DEPTH - 2);
+        assert_eq!(state.requests.len(), LOOPBACK_OUT_DEPTH - 2);
         (c_req, v_req)
     };
 
@@ -1272,17 +1275,18 @@ async fn test_loopback_cancellation() {
 
     let event = event_out_rx.next().await;
     assert_eq!(event, Some(MockEvent::RequestQueued));
+    assert_eq!(event_in_rx.next().await, Some(MockEvent::RequestQueued));
     {
         let state = state_out.lock().unwrap();
         // Canceled transfer dropped; only valid transfer re-queued.
-        assert_eq!(state.requests.len(), QUEUE_DEPTH - 1);
+        assert_eq!(state.requests.len(), LOOPBACK_OUT_DEPTH - 1);
     }
 
     // Verify IO_REFUSED re-queues buffer to maintain ring depth (endpoint halt / abort)
     let io_refused_out_req = {
         let mut state = state_out.lock().unwrap();
         let req = state.requests.pop().unwrap();
-        assert_eq!(state.requests.len(), QUEUE_DEPTH - 2);
+        assert_eq!(state.requests.len(), LOOPBACK_OUT_DEPTH - 2);
         req
     };
     comp_out_tx
@@ -1299,14 +1303,75 @@ async fn test_loopback_cancellation() {
     {
         let state = state_out.lock().unwrap();
         // IO_REFUSED transfer re-queued to maintain ring depth.
-        assert_eq!(state.requests.len(), QUEUE_DEPTH - 1);
+        assert_eq!(state.requests.len(), LOOPBACK_OUT_DEPTH - 1);
     }
 
-    // Verify IO_NOT_PRESENT terminates loopback read task without re-queuing (disconnect)
+    // Drain free_slots to empty and starve ep_out by 1 slot, then verify ep_in IO_REFUSED
+    // recycles the slot back onto ep_out.
+    // Current state: target_out_depth = LOOPBACK_OUT_DEPTH - 1 (15), in_flight_out = 15,
+    // in_flight_in = 1 (ZLP from mixed batch above), free_slots = LOOPBACK_OUT_DEPTH (16).
+    let first_batch: Vec<_> = {
+        let mut state = state_out.lock().unwrap();
+        state.requests.drain(..).collect()
+    };
+    assert_eq!(first_batch.len(), LOOPBACK_OUT_DEPTH - 1);
+    comp_out_tx
+        .unbounded_send(
+            first_batch
+                .into_iter()
+                .map(|req| fusb_endpoint::Completion {
+                    request: Some(req),
+                    status: Some(zx::sys::ZX_OK),
+                    transfer_size: Some(16),
+                    ..Default::default()
+                })
+                .collect(),
+        )
+        .unwrap();
+    assert_eq!(event_in_rx.next().await, Some(MockEvent::RequestQueued));
+    assert_eq!(event_out_rx.next().await, Some(MockEvent::RequestQueued));
+
+    // 1 free slot remains; completing 2 more OUT requests consumes it and drops ep_out depth by 1.
+    let second_batch: Vec<_> = {
+        let mut state = state_out.lock().unwrap();
+        assert_eq!(state.requests.len(), LOOPBACK_OUT_DEPTH - 1);
+        vec![state.requests.pop().unwrap(), state.requests.pop().unwrap()]
+    };
+    comp_out_tx
+        .unbounded_send(
+            second_batch
+                .into_iter()
+                .map(|req| fusb_endpoint::Completion {
+                    request: Some(req),
+                    status: Some(zx::sys::ZX_OK),
+                    transfer_size: Some(16),
+                    ..Default::default()
+                })
+                .collect(),
+        )
+        .unwrap();
+    assert_eq!(event_in_rx.next().await, Some(MockEvent::RequestQueued));
+    assert_eq!(event_out_rx.next().await, Some(MockEvent::RequestQueued));
+    assert_eq!(state_out.lock().unwrap().requests.len(), LOOPBACK_OUT_DEPTH - 2);
+
+    // Complete one in-flight ep_in request with IO_REFUSED; the slot should be recycled onto ep_out.
+    let io_refused_in_req = state_in.lock().unwrap().requests.pop().unwrap();
+    comp_in_tx
+        .unbounded_send(vec![fusb_endpoint::Completion {
+            request: Some(io_refused_in_req),
+            status: Some(zx::sys::ZX_ERR_IO_REFUSED),
+            transfer_size: Some(0),
+            ..Default::default()
+        }])
+        .unwrap();
+    assert_eq!(event_out_rx.next().await, Some(MockEvent::RequestQueued));
+    assert_eq!(state_out.lock().unwrap().requests.len(), LOOPBACK_OUT_DEPTH - 1);
+
+    // Verify ep_out IO_NOT_PRESENT terminates loopback_task without re-queuing (disconnect)
     let io_not_present_out_req = {
         let mut state = state_out.lock().unwrap();
         let req = state.requests.pop().unwrap();
-        assert_eq!(state.requests.len(), QUEUE_DEPTH - 2);
+        assert_eq!(state.requests.len(), LOOPBACK_OUT_DEPTH - 2);
         req
     };
     comp_out_tx
@@ -1318,11 +1383,83 @@ async fn test_loopback_cancellation() {
         }])
         .unwrap();
 
-    read_task.await;
+    loopback_task.await;
     {
         let state = state_out.lock().unwrap();
-        assert_eq!(state.requests.len(), QUEUE_DEPTH - 2);
+        assert_eq!(state.requests.len(), LOOPBACK_OUT_DEPTH - 2);
     }
+
+    // Verify ep_in IO_NOT_PRESENT also terminates loopback_task when polling ep_in completions.
+    let (ep_in_client2, ep_in_server2) = create_endpoints::<fusb_endpoint::EndpointMarker>();
+    let (ep_out_client2, ep_out_server2) = create_endpoints::<fusb_endpoint::EndpointMarker>();
+    let state_in2 =
+        Arc::new(Mutex::new(MockEndpointState { requests: vec![], vmos: HashMap::new() }));
+    let state_out2 =
+        Arc::new(Mutex::new(MockEndpointState { requests: vec![], vmos: HashMap::new() }));
+    let (comp_in_tx2, comp_in_rx2) = mpsc::unbounded();
+    let (comp_out_tx2, comp_out_rx2) = mpsc::unbounded();
+    let (event_in_tx2, mut event_in_rx2) = mpsc::unbounded();
+    let (event_out_tx2, mut event_out_rx2) = mpsc::unbounded();
+
+    scope.spawn_local(run_mock_endpoint(
+        ep_in_server2.into_stream(),
+        state_in2.clone(),
+        comp_in_rx2,
+        event_in_tx2,
+        scope.clone(),
+    ));
+    scope.spawn_local(run_mock_endpoint(
+        ep_out_server2.into_stream(),
+        state_out2.clone(),
+        comp_out_rx2,
+        event_out_tx2,
+        scope.clone(),
+    ));
+
+    let mut registered_vmo_count2 = 0;
+    let (loopback_task2, _requeue_rx2, _replenish_tx2) = run_loopback(
+        ep_in_client2.into_proxy(),
+        ep_out_client2.into_proxy(),
+        &mut registered_vmo_count2,
+        u64::from(MaxPacketSize::HIGH_SPEED_BULK.max_packet_bytes()),
+        Rc::new(RefCell::new(ScatterGatherConfig::default())),
+        PipeType::Bulk,
+    )
+    .await
+    .unwrap();
+    assert_eq!(event_out_rx2.next().await, Some(MockEvent::VmoRegistered));
+    assert_eq!(event_out_rx2.next().await, Some(MockEvent::RequestQueued));
+    assert_eq!(event_in_rx2.next().await, Some(MockEvent::VmoRegistered));
+
+    // Drain all spare free_slots so loopback_task2 actively polls ep_in completions.
+    let out_reqs2: Vec<_> = state_out2.lock().unwrap().requests.drain(..).collect();
+    assert_eq!(out_reqs2.len(), LOOPBACK_OUT_DEPTH);
+    comp_out_tx2
+        .unbounded_send(
+            out_reqs2
+                .into_iter()
+                .map(|req| fusb_endpoint::Completion {
+                    request: Some(req),
+                    status: Some(zx::sys::ZX_OK),
+                    transfer_size: Some(16),
+                    ..Default::default()
+                })
+                .collect(),
+        )
+        .unwrap();
+    assert_eq!(event_in_rx2.next().await, Some(MockEvent::RequestQueued));
+    assert_eq!(event_out_rx2.next().await, Some(MockEvent::RequestQueued));
+
+    let io_not_present_in_req = state_in2.lock().unwrap().requests.pop().unwrap();
+    comp_in_tx2
+        .unbounded_send(vec![fusb_endpoint::Completion {
+            request: Some(io_not_present_in_req),
+            status: Some(zx::sys::ZX_ERR_IO_NOT_PRESENT),
+            transfer_size: Some(0),
+            ..Default::default()
+        }])
+        .unwrap();
+    loopback_task2.await;
 }
 
 #[fuchsia::test]
@@ -1972,7 +2109,7 @@ async fn test_loopback_scatter_gather() {
 
     let (read_req, vmo_out) = {
         let mut state = state_out.lock().unwrap();
-        assert_eq!(state.requests.len(), QUEUE_DEPTH);
+        assert_eq!(state.requests.len(), LOOPBACK_OUT_DEPTH);
         let req = state.requests.remove(0);
         let regions = req.data.as_ref().unwrap();
         assert_eq!(regions.len(), 2);
@@ -2042,7 +2179,7 @@ async fn test_loopback_scatter_gather() {
     actual_payload.extend_from_slice(&part2);
     assert_eq!(actual_payload, expected_payload);
 
-    // Wait for read_task to re-queue the completed OUT request.
+    // Wait for loopback_task to re-queue the completed OUT request.
     assert_eq!(event_out_rx.next().await, Some(MockEvent::RequestQueued));
 
     // Verify ZLP in SG mode queues an empty BufferRegion list rather than a size-0 region.
@@ -2066,6 +2203,135 @@ async fn test_loopback_scatter_gather() {
         assert_eq!(zlp_req.data.as_deref(), Some(&[][..]));
     }
 
+    // Reconfigure with overlapping OUT/IN offsets to exercise the already-mapped
+    // `SharedVmoPool::ensure_mapped()` path and in-place `scratch_buf` overlap safety:
+    // OUT: (4096, 300), (4500, 300); IN: (4200, 600) overlaps both OUT regions.
+    let mut overlap_payload = Vec::new();
+    overlap_payload.extend_from_slice(&2u16.to_le_bytes()); // num_out = 2
+    overlap_payload.extend_from_slice(&1u16.to_le_bytes()); // num_in = 1
+    for (offset, size) in [(4096u32, 300u32), (4500u32, 300u32), (4200u32, 600u32)] {
+        overlap_payload.extend_from_slice(&offset.to_le_bytes());
+        overlap_payload.extend_from_slice(&size.to_le_bytes());
+    }
+    let setup_overlap_sg = fusb_descriptor::UsbSetup {
+        bm_request_type: USB_TYPE_VENDOR_OUT.get(),
+        b_request: VendorRequest::ConfigureScatterGather as u8,
+        w_value: 0,
+        w_index: 0,
+        w_length: overlap_payload.len() as u16,
+    };
+    assert_eq!(proxy.control(&setup_overlap_sg, &overlap_payload).await.unwrap(), Ok(vec![]));
+    while state_out.lock().unwrap().requests.len() < LOOPBACK_OUT_DEPTH {
+        assert_eq!(event_out_rx.next().await, Some(MockEvent::RequestQueued));
+    }
+    while event_out_rx.try_recv().is_ok() {}
+
+    let (overlap_read_req, overlap_out_vmo_id, overlap_vmo_out) = {
+        let mut state = state_out.lock().unwrap();
+        let req = state.requests.remove(0);
+        let vmo_id = req.data.as_ref().unwrap()[0].vmo_id.unwrap();
+        let vmo =
+            state.vmos.get(&vmo_id).unwrap().duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
+        (req, vmo_id, vmo)
+    };
+    let overlap_slot = overlap_out_vmo_id - USB_ZERO_OUT_VMO_ID.get();
+    let overlap_expected: Vec<u8> = (0..600).map(|i| ((i * 11 + 5) & 0xff) as u8).collect();
+    overlap_vmo_out.write(&overlap_expected[0..300], 4096).unwrap();
+    overlap_vmo_out.write(&overlap_expected[300..600], 4500).unwrap();
+
+    comp_out_tx
+        .unbounded_send(vec![fusb_endpoint::Completion {
+            request: Some(overlap_read_req),
+            status: Some(zx::sys::ZX_OK),
+            transfer_size: Some(600),
+            ..Default::default()
+        }])
+        .unwrap();
+    assert_eq!(event_in_rx.next().await, Some(MockEvent::RequestQueued));
+    assert_eq!(event_out_rx.next().await, Some(MockEvent::RequestQueued));
+    {
+        let mut state = state_in.lock().unwrap();
+        let write_req = state.requests.pop().unwrap();
+        let in_regions = write_req.data.as_ref().unwrap();
+        assert_eq!(in_regions.len(), 1);
+        assert_eq!(in_regions[0].offset, Some(4200));
+        assert_eq!(in_regions[0].size, Some(600));
+        let in_vmo_id = in_regions[0].vmo_id.unwrap();
+        assert_eq!(in_vmo_id - USB_ZERO_IN_VMO_ID.get(), overlap_slot);
+        let mut actual = vec![0u8; 600];
+        state.vmos.get(&in_vmo_id).unwrap().read(&mut actual, 4200).unwrap();
+        assert_eq!(actual, overlap_expected);
+    }
+
+    // Switch back from asymmetric SG to symmetric zero-copy SG:
+    // OUT and IN both use (4096, 300), (12288, 300).
+    let mut sym_payload = Vec::new();
+    sym_payload.extend_from_slice(&2u16.to_le_bytes()); // num_out = 2
+    sym_payload.extend_from_slice(&2u16.to_le_bytes()); // num_in = 2
+    for (offset, size) in
+        [(4096u32, 300u32), (12288u32, 300u32), (4096u32, 300u32), (12288u32, 300u32)]
+    {
+        sym_payload.extend_from_slice(&offset.to_le_bytes());
+        sym_payload.extend_from_slice(&size.to_le_bytes());
+    }
+    let setup_sym_sg = fusb_descriptor::UsbSetup {
+        bm_request_type: USB_TYPE_VENDOR_OUT.get(),
+        b_request: VendorRequest::ConfigureScatterGather as u8,
+        w_value: 0,
+        w_index: 0,
+        w_length: sym_payload.len() as u16,
+    };
+    assert_eq!(proxy.control(&setup_sym_sg, &sym_payload).await.unwrap(), Ok(vec![]));
+    while state_out.lock().unwrap().requests.len() < LOOPBACK_OUT_DEPTH {
+        assert_eq!(event_out_rx.next().await, Some(MockEvent::RequestQueued));
+    }
+    while event_out_rx.try_recv().is_ok() {}
+
+    let (sym_read_req, sym_out_vmo_id, sym_vmo_out) = {
+        let mut state = state_out.lock().unwrap();
+        let req = state.requests.remove(0);
+        let vmo_id = req.data.as_ref().unwrap()[0].vmo_id.unwrap();
+        let vmo =
+            state.vmos.get(&vmo_id).unwrap().duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
+        (req, vmo_id, vmo)
+    };
+    let sym_slot = sym_out_vmo_id - USB_ZERO_OUT_VMO_ID.get();
+    let sym_expected: Vec<u8> = (0..600).map(|i| ((i * 13 + 9) & 0xff) as u8).collect();
+    sym_vmo_out.write(&sym_expected[0..300], 4096).unwrap();
+    sym_vmo_out.write(&sym_expected[300..600], 12288).unwrap();
+
+    comp_out_tx
+        .unbounded_send(vec![fusb_endpoint::Completion {
+            request: Some(sym_read_req),
+            status: Some(zx::sys::ZX_OK),
+            transfer_size: Some(600),
+            ..Default::default()
+        }])
+        .unwrap();
+    assert_eq!(event_in_rx.next().await, Some(MockEvent::RequestQueued));
+    assert_eq!(event_out_rx.next().await, Some(MockEvent::RequestQueued));
+    {
+        let mut state = state_in.lock().unwrap();
+        let write_req = state.requests.pop().unwrap();
+        let in_regions = write_req.data.as_ref().unwrap();
+        assert_eq!(in_regions.len(), 2);
+        assert_eq!(in_regions[0].offset, Some(4096));
+        assert_eq!(in_regions[0].size, Some(300));
+        assert_eq!(in_regions[1].offset, Some(12288));
+        assert_eq!(in_regions[1].size, Some(300));
+        let in_vmo_id = in_regions[0].vmo_id.unwrap();
+        assert_eq!(in_vmo_id - USB_ZERO_IN_VMO_ID.get(), sym_slot);
+        let mut part0 = vec![0u8; 300];
+        let mut part1 = vec![0u8; 300];
+        let vmo_in = state.vmos.get(&in_vmo_id).unwrap();
+        vmo_in.read(&mut part0, 4096).unwrap();
+        vmo_in.read(&mut part1, 12288).unwrap();
+        let mut actual = Vec::with_capacity(600);
+        actual.extend_from_slice(&part0);
+        actual.extend_from_slice(&part1);
+        assert_eq!(actual, sym_expected);
+    }
+
     // Verify overlapping regions within the same request are rejected with INVALID_ARGS.
     let mut bad_payload = Vec::new();
     bad_payload.extend_from_slice(&2u16.to_le_bytes()); // num_out = 2
@@ -2084,6 +2350,21 @@ async fn test_loopback_scatter_gather() {
     assert_eq!(
         proxy.control(&setup_bad_sg, &bad_payload).await.unwrap(),
         Err(Status::INVALID_ARGS.into_raw())
+    );
+
+    // Verify ConfigureScatterGather returns BAD_STATE if loopback_task has already exited.
+    let disconnect_req = state_out.lock().unwrap().requests.remove(0);
+    comp_out_tx
+        .unbounded_send(vec![fusb_endpoint::Completion {
+            request: Some(disconnect_req),
+            status: Some(zx::sys::ZX_ERR_IO_NOT_PRESENT),
+            transfer_size: Some(0),
+            ..Default::default()
+        }])
+        .unwrap();
+    assert_eq!(
+        proxy.control(&setup_sym_sg, &sym_payload).await.unwrap(),
+        Err(Status::BAD_STATE.into_raw())
     );
 }
 
@@ -2435,7 +2716,8 @@ async fn test_loopback_reconfigure_drains_stale_cancel_completions() {
 
     let proxy = interface_client.into_proxy();
 
-    // First configuration: wait until VMOs are registered and QUEUE_DEPTH OUT requests are queued.
+    // First configuration: wait until VMOs are registered and LOOPBACK_OUT_DEPTH OUT requests are
+    // queued.
     assert_eq!(
         proxy.set_configured(true, fusb_descriptor::UsbSpeed::High).await.expect("configure 1"),
         Ok(())
@@ -2443,9 +2725,9 @@ async fn test_loopback_reconfigure_drains_stale_cancel_completions() {
     assert_eq!(event_out_rx.next().await, Some(MockEvent::VmoRegistered));
     assert_eq!(event_in_rx.next().await, Some(MockEvent::VmoRegistered));
     assert_eq!(event_out_rx.next().await, Some(MockEvent::RequestQueued));
-    assert_eq!(state_out.lock().expect("state_out").requests.len(), QUEUE_DEPTH);
+    assert_eq!(state_out.lock().expect("state_out").requests.len(), LOOPBACK_OUT_DEPTH);
 
-    // Deconfigure: run_mock_endpoint emits 32 OnCompletion(ZX_ERR_CANCELED) events during
+    // Deconfigure: run_mock_endpoint emits OnCompletion(ZX_ERR_CANCELED) events during
     // CancelAll, which cleanup_endpoints() must drain before returning.
     assert_eq!(
         proxy.set_configured(false, fusb_descriptor::UsbSpeed::High).await.expect("deconfigure"),
@@ -2454,8 +2736,8 @@ async fn test_loopback_reconfigure_drains_stale_cancel_completions() {
     assert!(state_out.lock().expect("state_out").requests.is_empty());
 
     // Reconfigure: if stale OnCompletion(ZX_ERR_CANCELED) events were not drained, the new
-    // loopback read_task would decrement sg_config.in_flight_out from 32 down to 0, causing the
-    // subsequent ConfigureScatterGather call to cancel and permanently drop all 32 OUT requests.
+    // loopback_task would decrement sg_config.in_flight_out down to 0, causing the
+    // subsequent ConfigureScatterGather call to cancel and permanently drop all OUT requests.
     assert_eq!(
         proxy.set_configured(true, fusb_descriptor::UsbSpeed::High).await.expect("configure 2"),
         Ok(())
@@ -2463,7 +2745,7 @@ async fn test_loopback_reconfigure_drains_stale_cancel_completions() {
     assert_eq!(event_out_rx.next().await, Some(MockEvent::VmoRegistered));
     assert_eq!(event_in_rx.next().await, Some(MockEvent::VmoRegistered));
     assert_eq!(event_out_rx.next().await, Some(MockEvent::RequestQueued));
-    assert_eq!(state_out.lock().expect("state_out").requests.len(), QUEUE_DEPTH);
+    assert_eq!(state_out.lock().expect("state_out").requests.len(), LOOPBACK_OUT_DEPTH);
 
     let mut sg_payload = Vec::new();
     sg_payload.extend_from_slice(&1u16.to_le_bytes()); // num_out = 1
@@ -2481,7 +2763,7 @@ async fn test_loopback_reconfigure_drains_stale_cancel_completions() {
     };
     assert_eq!(proxy.control(&sg_setup, &sg_payload).await.expect("configure sg"), Ok(vec![]));
     while event_out_rx.try_recv().is_ok() {}
-    assert_eq!(state_out.lock().expect("state_out").requests.len(), QUEUE_DEPTH);
+    assert_eq!(state_out.lock().expect("state_out").requests.len(), LOOPBACK_OUT_DEPTH);
 
     // Verify loopback data transfer still works cleanly on the reconfigured session.
     let (read_req, vmo_out) = {
@@ -3682,4 +3964,323 @@ fn test_sg_region_clamping_boundaries() {
     // Payload smaller than first region clamps cleanly and reuses the same scratch Vec.
     compute_in_target_regions(&sg, 250, 4096, &mut scratch);
     assert_eq!(scratch, vec![ScatterGatherRegion { offset: 1024, size: 250 }]);
+}
+
+#[fuchsia::test]
+async fn test_zero_copy_shared_vmo_pipeline_and_symmetric_sg() {
+    let (ep_in_client, ep_in_server) = create_endpoints::<fusb_endpoint::EndpointMarker>();
+    let (ep_out_client, ep_out_server) = create_endpoints::<fusb_endpoint::EndpointMarker>();
+
+    let state_in = Arc::new(Mutex::new(MockEndpointState::default()));
+    let state_out = Arc::new(Mutex::new(MockEndpointState::default()));
+
+    let (comp_in_tx, comp_in_rx) = mpsc::unbounded();
+    let (comp_out_tx, comp_out_rx) = mpsc::unbounded();
+    let (event_in_tx, mut event_in_rx) = mpsc::unbounded();
+    let (event_out_tx, mut event_out_rx) = mpsc::unbounded();
+
+    let scope = Arc::new(fasync::Scope::new_with_name("test_zero_copy_pipeline"));
+    scope.spawn_local(run_mock_endpoint(
+        ep_in_server.into_stream(),
+        state_in.clone(),
+        comp_in_rx,
+        event_in_tx,
+        scope.clone(),
+    ));
+    scope.spawn_local(run_mock_endpoint(
+        ep_out_server.into_stream(),
+        state_out.clone(),
+        comp_out_rx,
+        event_out_tx,
+        scope.clone(),
+    ));
+
+    let sg_config = Rc::new(RefCell::new(ScatterGatherConfig {
+        out_regions: vec![
+            ScatterGatherRegion { offset: 4096, size: 1024 },
+            ScatterGatherRegion { offset: 12288, size: 1024 },
+        ],
+        in_regions: vec![
+            ScatterGatherRegion { offset: 4096, size: 1024 },
+            ScatterGatherRegion { offset: 12288, size: 1024 },
+        ],
+        in_short_zlp: false,
+        in_flight_out: 0,
+        requeue_on_cancel: false,
+    }));
+
+    let mut registered_vmo_count = 0;
+    let _task = run_loopback(
+        ep_in_client.into_proxy(),
+        ep_out_client.into_proxy(),
+        &mut registered_vmo_count,
+        DEFAULT_VMO_SIZE,
+        sg_config,
+        PipeType::Bulk,
+    )
+    .await
+    .expect("run_loopback");
+    assert_eq!(registered_vmo_count, LOOPBACK_POOL_DEPTH);
+
+    assert_eq!(event_out_rx.next().await, Some(MockEvent::VmoRegistered));
+    assert_eq!(event_in_rx.next().await, Some(MockEvent::VmoRegistered));
+    assert_eq!(event_out_rx.next().await, Some(MockEvent::RequestQueued));
+
+    // Verify all LOOPBACK_POOL_DEPTH (32) slots share identical kernel VMO koids across ep_out and
+    // ep_in.
+    {
+        let out_lock = state_out.lock().unwrap();
+        let in_lock = state_in.lock().unwrap();
+        assert_eq!(out_lock.vmos.len(), LOOPBACK_POOL_DEPTH);
+        assert_eq!(in_lock.vmos.len(), LOOPBACK_POOL_DEPTH);
+        for slot in 0..LOOPBACK_POOL_DEPTH as u64 {
+            let out_vmo = out_lock.vmos.get(&(USB_ZERO_OUT_VMO_ID.get() + slot)).unwrap();
+            let in_vmo = in_lock.vmos.get(&(USB_ZERO_IN_VMO_ID.get() + slot)).unwrap();
+            assert_eq!(out_vmo.koid().unwrap(), in_vmo.koid().unwrap());
+        }
+    }
+
+    // Complete all LOOPBACK_OUT_DEPTH (16) initial OUT requests in one batch while holding IN
+    // completions: slots 0..16 should transition directly onto ep_in (batched) while slots 16..32
+    // immediately replenish ep_out back to LOOPBACK_OUT_DEPTH (16).
+    let initial_out_batch: Vec<fusb_endpoint::Completion> = {
+        let mut out_lock = state_out.lock().unwrap();
+        assert_eq!(out_lock.requests.len(), LOOPBACK_OUT_DEPTH);
+        for (slot, req) in out_lock.requests.iter().enumerate() {
+            let vmo = out_lock.vmos.get(&(USB_ZERO_OUT_VMO_ID.get() + slot as u64)).unwrap();
+            vmo.write(&[slot as u8; 1024], 4096).unwrap();
+            vmo.write(&[(slot as u8).wrapping_add(0x80); 500], 12288).unwrap();
+            assert_eq!(
+                req.data.as_ref().unwrap()[0].vmo_id,
+                Some(USB_ZERO_OUT_VMO_ID.get() + slot as u64)
+            );
+        }
+        out_lock
+            .requests
+            .drain(..)
+            .map(|req| fusb_endpoint::Completion {
+                request: Some(req),
+                status: Some(zx::sys::ZX_OK),
+                transfer_size: Some(1524),
+                ..Default::default()
+            })
+            .collect()
+    };
+
+    comp_out_tx.unbounded_send(initial_out_batch).unwrap();
+    assert_eq!(event_in_rx.next().await, Some(MockEvent::RequestQueued));
+    assert_eq!(event_out_rx.next().await, Some(MockEvent::RequestQueued));
+
+    // Verify ep_in received all LOOPBACK_OUT_DEPTH (16) zero-copy multi-region requests
+    // (slots 0..16) and ep_out was immediately replenished with slots 16..32.
+    let in_completions: Vec<fusb_endpoint::Completion> = {
+        let mut in_lock = state_in.lock().unwrap();
+        assert_eq!(in_lock.requests.len(), LOOPBACK_OUT_DEPTH);
+        for (slot, req) in in_lock.requests.iter().enumerate() {
+            let regions = req.data.as_ref().unwrap();
+            assert_eq!(regions.len(), 2);
+            assert_eq!(regions[0].vmo_id, Some(USB_ZERO_IN_VMO_ID.get() + slot as u64));
+            assert_eq!(regions[0].offset, Some(4096));
+            assert_eq!(regions[0].size, Some(1024));
+            assert_eq!(regions[1].offset, Some(12288));
+            assert_eq!(regions[1].size, Some(500));
+
+            let in_vmo = in_lock.vmos.get(&(USB_ZERO_IN_VMO_ID.get() + slot as u64)).unwrap();
+            let mut buf0 = [0u8; 1024];
+            let mut buf1 = [0u8; 500];
+            in_vmo.read(&mut buf0, 4096).unwrap();
+            in_vmo.read(&mut buf1, 12288).unwrap();
+            assert_eq!(buf0, [slot as u8; 1024]);
+            assert_eq!(buf1, [(slot as u8).wrapping_add(0x80); 500]);
+        }
+        in_lock
+            .requests
+            .drain(..)
+            .map(|req| fusb_endpoint::Completion {
+                request: Some(req),
+                status: Some(zx::sys::ZX_OK),
+                transfer_size: Some(1524),
+                ..Default::default()
+            })
+            .collect()
+    };
+
+    let second_out_batch: Vec<fusb_endpoint::Completion> = {
+        let mut out_lock = state_out.lock().unwrap();
+        assert_eq!(out_lock.requests.len(), LOOPBACK_OUT_DEPTH);
+        for (i, req) in out_lock.requests.iter().enumerate() {
+            let expected_slot = (LOOPBACK_OUT_DEPTH + i) as u64;
+            assert_eq!(
+                req.data.as_ref().unwrap()[0].vmo_id,
+                Some(USB_ZERO_OUT_VMO_ID.get() + expected_slot)
+            );
+        }
+        out_lock
+            .requests
+            .drain(..)
+            .map(|req| fusb_endpoint::Completion {
+                request: Some(req),
+                status: Some(zx::sys::ZX_OK),
+                transfer_size: Some(1524),
+                ..Default::default()
+            })
+            .collect()
+    };
+
+    // Complete IN batch so slots 0..16 sit ready in ep_in's channel, then complete the second OUT
+    // batch (slots 16..32). With free_slots empty, the loopback task must burst-harvest slots
+    // 0..16 from ep_in and recycle them back onto ep_out.
+    comp_in_tx.unbounded_send(in_completions).unwrap();
+    comp_out_tx.unbounded_send(second_out_batch).unwrap();
+    assert_eq!(event_in_rx.next().await, Some(MockEvent::RequestQueued));
+    assert_eq!(event_out_rx.next().await, Some(MockEvent::RequestQueued));
+
+    {
+        let in_lock = state_in.lock().unwrap();
+        assert_eq!(in_lock.requests.len(), LOOPBACK_OUT_DEPTH);
+        for (i, req) in in_lock.requests.iter().enumerate() {
+            let expected_slot = (LOOPBACK_OUT_DEPTH + i) as u64;
+            assert_eq!(
+                req.data.as_ref().unwrap()[0].vmo_id,
+                Some(USB_ZERO_IN_VMO_ID.get() + expected_slot)
+            );
+        }
+    }
+    {
+        let out_lock = state_out.lock().unwrap();
+        assert_eq!(out_lock.requests.len(), LOOPBACK_OUT_DEPTH);
+        for (slot, req) in out_lock.requests.iter().enumerate() {
+            assert_eq!(
+                req.data.as_ref().unwrap()[0].vmo_id,
+                Some(USB_ZERO_OUT_VMO_ID.get() + slot as u64)
+            );
+        }
+    }
+}
+
+#[fuchsia::test]
+async fn test_configure_scatter_gather_under_in_backpressure() {
+    // Exercise both partial IN backpressure (26 IN / 6 OUT) and full IN backpressure
+    // (32 IN / 0 OUT) where `free_slots` is empty when ConfigureScatterGather runs.
+    for in_backpressure_count in [26usize, LOOPBACK_POOL_DEPTH] {
+        let (iface_c, iface_s) = create_endpoints::<fusb_function::UsbFunctionInterfaceMarker>();
+        let (func_c, func_s) = create_endpoints::<fusb_function::UsbFunctionMarker>();
+        let (ep_in_c, ep_in_s) = create_endpoints::<fusb_endpoint::EndpointMarker>();
+        let (ep_out_c, ep_out_s) = create_endpoints::<fusb_endpoint::EndpointMarker>();
+
+        let state_in = Arc::new(Mutex::new(MockEndpointState::default()));
+        let state_out = Arc::new(Mutex::new(MockEndpointState::default()));
+        let (_comp_in_tx, comp_in_rx) = mpsc::unbounded();
+        let (comp_out_tx, comp_out_rx) = mpsc::unbounded();
+        let (event_in_tx, mut event_in_rx) = mpsc::unbounded();
+        let (event_out_tx, mut event_out_rx) = mpsc::unbounded();
+
+        let scope = Arc::new(fasync::Scope::new_with_name("test_sg_under_in_backpressure"));
+        scope.spawn_local(run_mock_function(func_s.into_stream()));
+        scope.spawn_local(run_mock_endpoint(
+            ep_in_s.into_stream(),
+            state_in.clone(),
+            comp_in_rx,
+            event_in_tx,
+            scope.clone(),
+        ));
+        scope.spawn_local(run_mock_endpoint(
+            ep_out_s.into_stream(),
+            state_out.clone(),
+            comp_out_rx,
+            event_out_tx,
+            scope.clone(),
+        ));
+
+        let f_p = func_c.into_proxy();
+        let bulk_pair = bulk_eps(ep_in_c.into_proxy(), ep_out_c.into_proxy());
+        scope.spawn_local(async move {
+            UsbZeroFunctionDevice::new(
+                f_p,
+                bulk_pair,
+                None,
+                TEST_INTERFACE_NUM,
+                TestMode::Loopback,
+            )
+            .handle_requests(iface_s.into_stream())
+            .await;
+        });
+
+        let proxy = iface_c.into_proxy();
+        assert_eq!(
+            proxy.set_configured(true, fusb_descriptor::UsbSpeed::High).await.unwrap(),
+            Ok(())
+        );
+        assert_eq!(event_out_rx.next().await, Some(MockEvent::VmoRegistered));
+        assert_eq!(event_in_rx.next().await, Some(MockEvent::VmoRegistered));
+        assert_eq!(event_out_rx.next().await, Some(MockEvent::RequestQueued));
+
+        // Drive `in_backpressure_count` OUT completions without completing any IN requests so
+        // `free_slots` empties and `in_flight_out` drops to `LOOPBACK_POOL_DEPTH - count`.
+        let mut pushed_to_in = 0;
+        while pushed_to_in < in_backpressure_count {
+            let batch: Vec<_> = {
+                let mut out_lock = state_out.lock().unwrap();
+                let take = (in_backpressure_count - pushed_to_in).min(out_lock.requests.len());
+                assert!(take > 0);
+                out_lock
+                    .requests
+                    .drain(..take)
+                    .map(|req| fusb_endpoint::Completion {
+                        request: Some(req),
+                        status: Some(zx::sys::ZX_OK),
+                        transfer_size: Some(64),
+                        ..Default::default()
+                    })
+                    .collect()
+            };
+            pushed_to_in += batch.len();
+            comp_out_tx.unbounded_send(batch).unwrap();
+            assert_eq!(event_in_rx.next().await, Some(MockEvent::RequestQueued));
+            if pushed_to_in <= LOOPBACK_OUT_DEPTH {
+                assert_eq!(event_out_rx.next().await, Some(MockEvent::RequestQueued));
+            }
+        }
+
+        assert_eq!(state_in.lock().unwrap().requests.len(), in_backpressure_count);
+        assert_eq!(
+            state_out.lock().unwrap().requests.len(),
+            LOOPBACK_POOL_DEPTH - in_backpressure_count
+        );
+
+        // Configure a new scatter-gather layout while ep_in holds `in_backpressure_count` slots.
+        let mut sg_payload = Vec::new();
+        sg_payload.extend_from_slice(&1u16.to_le_bytes()); // num_out = 1
+        sg_payload.extend_from_slice(&1u16.to_le_bytes()); // num_in = 1
+        for (offset, size) in [(4096u32, 1024u32), (4096u32, 1024u32)] {
+            sg_payload.extend_from_slice(&offset.to_le_bytes());
+            sg_payload.extend_from_slice(&size.to_le_bytes());
+        }
+        let sg_setup = fusb_descriptor::UsbSetup {
+            bm_request_type: USB_TYPE_VENDOR_OUT.get(),
+            b_request: VendorRequest::ConfigureScatterGather as u8,
+            w_value: 0,
+            w_index: 0,
+            w_length: sg_payload.len() as u16,
+        };
+        assert_eq!(proxy.control(&sg_setup, &sg_payload).await.unwrap(), Ok(vec![]));
+
+        // Before ConfigureScatterGather returns, ep_in must be drained and ep_out must be
+        // restored to full LOOPBACK_OUT_DEPTH with the new scatter-gather regions.
+        assert!(state_in.lock().unwrap().requests.is_empty());
+        {
+            let out_lock = state_out.lock().unwrap();
+            assert_eq!(
+                out_lock.requests.len(),
+                LOOPBACK_OUT_DEPTH,
+                "case in_backpressure_count={in_backpressure_count}"
+            );
+            for req in &out_lock.requests {
+                let regions = req.data.as_ref().unwrap();
+                assert_eq!(regions.len(), 1);
+                assert_eq!(regions[0].offset, Some(4096));
+                assert_eq!(regions[0].size, Some(1024));
+            }
+        }
+    }
 }
