@@ -67,6 +67,7 @@ fuchsia_cc_driver("fake-ot-radio-driver-driver") {
     "//zircon/system/ulib/zx",
   ]
   legacy = true
+  public = []
 }
 
 fuchsia_driver_component("fake-ot-radio-driver") {

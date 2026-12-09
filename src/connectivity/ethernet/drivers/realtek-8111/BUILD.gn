@@ -78,6 +78,7 @@ if (current_cpu == "x64") {
       "//zircon/system/ulib/zircon-internal",
     ]
     legacy = true
+    public = []
   }
 }
 if (current_cpu == "x64") {

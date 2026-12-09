@@ -70,6 +70,7 @@ fuchsia_cc_driver("realtek-8211f-driver") {
     "//zircon/system/ulib/zx",
   ]
   legacy = true
+  public = []
 }
 
 fuchsia_driver_component("realtek-8211f") {
