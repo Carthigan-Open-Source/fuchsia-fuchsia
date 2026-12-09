@@ -990,11 +990,11 @@ group("humansize-2.1.3") {
 }
 
 group("hyper") {
-  public_deps = [ ":hyper-v1_12_0" ]
+  public_deps = [ ":hyper-v1_13_0" ]
 }
 
-group("hyper-1.12.0") {
-  public_deps = [ ":hyper-v1_12_0" ]
+group("hyper-1.13.0") {
+  public_deps = [ ":hyper-v1_13_0" ]
 }
 
 if (!(current_os == "fuchsia")) {
@@ -11601,15 +11601,15 @@ rustc_library("hybrid-array-v0_4_15") {
   applicable_licenses = [ ":hybrid-array-v0_4_15.license" ]
 }
 
-license("hyper-v1_12_0.license") {
+license("hyper-v1_13_0.license") {
   public_package_name = "hyper"
-  license_files = [ "//third_party/rust_crates/vendor/hyper-1.12.0/LICENSE" ]
+  license_files = [ "//third_party/rust_crates/vendor/hyper-1.13.0/LICENSE" ]
 }
 
-rustc_library("hyper-v1_12_0") {
+rustc_library("hyper-v1_13_0") {
   crate_name = "hyper"
-  source_root = "//third_party/rust_crates/vendor/hyper-1.12.0/src/lib.rs"
-  output_name = "hyper-2a5e3825d8e7a069"
+  source_root = "//third_party/rust_crates/vendor/hyper-1.13.0/src/lib.rs"
+  output_name = "hyper-1dd23b0dad2e5ee2"
   edition = "2021"
   disable_clippy = true
   enforce_source_listing = false
@@ -11633,8 +11633,8 @@ rustc_library("hyper-v1_12_0") {
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=2a5e3825d8e7a069",
-    "-Cextra-filename=-2a5e3825d8e7a069",
+    "-Cmetadata=1dd23b0dad2e5ee2",
+    "-Cextra-filename=-1dd23b0dad2e5ee2",
     "--cfg=feature=\"client\"",
     "--cfg=feature=\"default\"",
     "--cfg=feature=\"http1\"",
@@ -11643,7 +11643,7 @@ rustc_library("hyper-v1_12_0") {
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":hyper-v1_12_0.license" ]
+  applicable_licenses = [ ":hyper-v1_13_0.license" ]
 }
 
 license("hyper-rustls-v0_27_10.license") {
@@ -11669,7 +11669,7 @@ rustc_library("hyper-rustls-v0_27_10") {
   deps = []
   deps += [ ":http-v1_5_0" ]
   deps += [ ":hyper-util-v0_1_21" ]
-  deps += [ ":hyper-v1_12_0" ]
+  deps += [ ":hyper-v1_13_0" ]
   deps += [ ":rustls-v0_23_46" ]
   deps += [ ":tokio-rustls-v0_26_6" ]
   deps += [ ":tokio-v1_54_1" ]
@@ -11720,7 +11720,7 @@ rustc_library("hyper-util-v0_1_21") {
   deps += [ ":http-body-v1_1_0" ]
   deps += [ ":http-v1_5_0" ]
   deps += [ ":httparse-v1_10_1" ]
-  deps += [ ":hyper-v1_12_0" ]
+  deps += [ ":hyper-v1_13_0" ]
   deps += [ ":pin-project-lite-v0_2_17" ]
   deps += [ ":socket2-v0_6_5" ]
   deps += [ ":tokio-v1_54_1" ]
@@ -13640,7 +13640,7 @@ rustc_binary("mock-omaha-server.mock-omaha-server-v0_5_0") {
   deps += [ ":hex-v0_4_3" ]
   deps += [ ":http-body-v1_1_0" ]
   deps += [ ":hyper-util-v0_1_21" ]
-  deps += [ ":hyper-v1_12_0" ]
+  deps += [ ":hyper-v1_13_0" ]
   deps += [ ":log-v0_4_35" ]
   deps += [ ":mock-omaha-server-v0_5_0" ]
   deps += [ ":omaha_client-v0_4_1" ]
@@ -13697,7 +13697,7 @@ rustc_test("mock-omaha-server.mock-omaha-server-v0_5_0.test") {
   deps += [ ":hex-v0_4_3" ]
   deps += [ ":http-body-v1_1_0" ]
   deps += [ ":hyper-util-v0_1_21" ]
-  deps += [ ":hyper-v1_12_0" ]
+  deps += [ ":hyper-v1_13_0" ]
   deps += [ ":log-v0_4_35" ]
   deps += [ ":mock-omaha-server-v0_5_0" ]
   deps += [ ":omaha_client-v0_4_1" ]
@@ -13755,7 +13755,7 @@ rustc_library("mock-omaha-server-v0_5_0") {
   deps += [ ":hex-v0_4_3" ]
   deps += [ ":http-body-v1_1_0" ]
   deps += [ ":hyper-util-v0_1_21" ]
-  deps += [ ":hyper-v1_12_0" ]
+  deps += [ ":hyper-v1_13_0" ]
   deps += [ ":log-v0_4_35" ]
   deps += [ ":omaha_client-v0_4_1" ]
   deps += [ ":p256-v0_14_0" ]
@@ -13816,7 +13816,7 @@ rustc_test("mock-omaha-server-v0_5_0.test") {
   deps += [ ":hex-v0_4_3" ]
   deps += [ ":http-body-v1_1_0" ]
   deps += [ ":hyper-util-v0_1_21" ]
-  deps += [ ":hyper-v1_12_0" ]
+  deps += [ ":hyper-v1_13_0" ]
   deps += [ ":log-v0_4_35" ]
   deps += [ ":omaha_client-v0_4_1" ]
   deps += [ ":p256-v0_14_0" ]
@@ -14829,7 +14829,7 @@ rustc_library("omaha_client-v0_4_1") {
   deps += [ ":http-body-v1_1_0" ]
   deps += [ ":http-v1_5_0" ]
   deps += [ ":hyper-util-v0_1_21" ]
-  deps += [ ":hyper-v1_12_0" ]
+  deps += [ ":hyper-v1_13_0" ]
   deps += [ ":itertools-v0_14_0" ]
   deps += [ ":log-v0_4_35" ]
   deps += [ ":p256-v0_14_0" ]
@@ -24025,7 +24025,7 @@ rustc_library("tuf-v0_3_0-beta14") {
   deps += [ ":http-body-util-v0_1_5" ]
   deps += [ ":http-v1_5_0" ]
   deps += [ ":hyper-util-v0_1_21" ]
-  deps += [ ":hyper-v1_12_0" ]
+  deps += [ ":hyper-v1_13_0" ]
   deps += [ ":itoa-v1_0_19" ]
   deps += [ ":log-v0_4_35" ]
   deps += [ ":percent-encoding-v2_3_2" ]
@@ -24079,7 +24079,7 @@ rustc_test("tuf-v0_3_0-beta14.test") {
   deps += [ ":http-body-util-v0_1_5" ]
   deps += [ ":http-v1_5_0" ]
   deps += [ ":hyper-util-v0_1_21" ]
-  deps += [ ":hyper-v1_12_0" ]
+  deps += [ ":hyper-v1_13_0" ]
   deps += [ ":itoa-v1_0_19" ]
   deps += [ ":log-v0_4_35" ]
   deps += [ ":maplit-v1_0_2" ]
