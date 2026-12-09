@@ -379,11 +379,11 @@ mod tests {
     use async_utils::PollExt;
     use bt_rfcomm::frame::{FrameData, UIHData, UserData};
     use diagnostics_assertions::assert_data_tree;
-    use fuchsia_inspect as inspect;
     use futures::StreamExt;
 
     use crate::rfcomm::inspect::CREDIT_FLOW_CONTROL;
     use crate::rfcomm::session::channel::Credits;
+    use crate::rfcomm::test_util::inspect;
 
     #[test_case(ConnectionBackendType::Socket; "socket")]
     #[test_case(ConnectionBackendType::FidlClient; "fidl")]

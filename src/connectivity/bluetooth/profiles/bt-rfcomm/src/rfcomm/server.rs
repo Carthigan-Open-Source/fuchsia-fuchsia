@@ -387,13 +387,12 @@ mod tests {
     use fidl::endpoints::{create_proxy, create_proxy_and_stream};
     use fidl_fuchsia_bluetooth_bredr::ConnectionReceiver2Marker;
     use fuchsia_async as fasync;
-    use fuchsia_inspect as inspect;
     use futures::task::Poll;
     use futures::{SinkExt, StreamExt};
     use std::pin::pin;
     use test_case::test_case;
 
-    use crate::rfcomm::test_util::{expect_frame_received_by_peer, send_peer_frame};
+    use crate::rfcomm::test_util::{expect_frame_received_by_peer, inspect, send_peer_frame};
 
     fn setup_rfcomm_manager() -> (fasync::TestExecutor, RfcommServer<()>) {
         let exec = fasync::TestExecutor::new();

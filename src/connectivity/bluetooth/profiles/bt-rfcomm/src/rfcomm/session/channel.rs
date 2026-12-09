@@ -712,7 +712,6 @@ mod tests {
     use diagnostics_assertions::assert_data_tree;
     use fuchsia_async as fasync;
     use fuchsia_async::DurationExt;
-    use fuchsia_inspect as inspect;
     use fuchsia_sync::Mutex;
     use futures::future::FusedFuture;
     use std::pin::Pin;
@@ -722,7 +721,7 @@ mod tests {
 
     use crate::rfcomm::inspect::FLOW_CONTROLLER;
     use crate::rfcomm::test_util::{
-        assert_user_data_frame, expect_frame, expect_user_data_frame, poll_stream,
+        assert_user_data_frame, expect_frame, expect_user_data_frame, inspect, poll_stream,
     };
 
     fn establish_channel<D: Diagnostics>(

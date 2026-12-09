@@ -359,7 +359,8 @@ mod tests {
     use super::*;
 
     use diagnostics_assertions::assert_data_tree;
-    use fuchsia_inspect as inspect;
+
+    use crate::rfcomm::test_util::inspect;
 
     #[fuchsia::test]
     async fn session_inspect_tree() {

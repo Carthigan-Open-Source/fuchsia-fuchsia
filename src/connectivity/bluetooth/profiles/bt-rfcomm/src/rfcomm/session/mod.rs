@@ -1218,7 +1218,6 @@ mod tests {
     };
     use diagnostics_assertions::assert_data_tree;
     use fuchsia_async as fasync;
-    use fuchsia_inspect as inspect;
     use futures::channel::oneshot;
     use futures::task::Poll;
     use futures::{Future, SinkExt};
