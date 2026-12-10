@@ -5,6 +5,7 @@
 
 import socket
 import time
+import typing
 import unittest
 from collections.abc import Mapping, Sequence
 from typing import Any
@@ -20,7 +21,7 @@ from parameterized import parameterized
 def _configure_socket_mock(mock_socket: mock.Mock) -> mock.Mock:
     mock_socket.timeout = socket.timeout
     mock_socket.error = socket.error
-    socket_instance = mock_socket.socket.return_value
+    socket_instance = typing.cast(mock.Mock, mock_socket.socket.return_value)
     socket_instance.__enter__.return_value = socket_instance
     return socket_instance
 
