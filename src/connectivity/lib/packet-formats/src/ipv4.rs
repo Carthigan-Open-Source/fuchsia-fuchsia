@@ -30,7 +30,6 @@ use zerocopy::{
     FromBytes, Immutable, IntoBytes, KnownLayout, Ref, SplitByteSlice, SplitByteSliceMut, Unaligned,
 };
 
-use crate::TRANSPORT_HEADER_MAX_SIZE;
 use crate::error::ParseError;
 use crate::ip::{
     DscpAndEcn, FragmentOffset, IpEnvelope, IpExt, IpPacketBuilder, IpProto,
@@ -38,6 +37,7 @@ use crate::ip::{
 };
 use crate::ipv6::Ipv6PacketBuilder;
 use crate::tcp::{TcpParseArgs, TcpSegment};
+use crate::transport::TRANSPORT_HEADER_MAX_SIZE;
 use crate::udp::{UdpPacket, UdpParseArgs};
 
 pub(crate) use self::inner::IPV4_MIN_HDR_LEN;

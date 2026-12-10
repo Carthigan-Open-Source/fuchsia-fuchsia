@@ -603,7 +603,7 @@ pub mod mld_router_query {
     #![allow(missing_docs)]
 
     // from: https://www.cloudshark.org/captures/696d02f3316e
-    use crate::Ipv6Addr;
+    use net_types::ip::Ipv6Addr;
 
     #[rustfmt::skip]
     pub const QUERY: &[u8] = &[
@@ -697,7 +697,7 @@ pub mod mld_router_query {
 pub mod mld_router_report {
     #![allow(missing_docs)]
 
-    use crate::Ipv6Addr;
+    use net_types::ip::Ipv6Addr;
     pub const REPORT: &[u8] = &[
         0x60, 0x00, 0x00, 0x00, 0x00, 0x20, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0x02, 0x00, 0x00, 0x00, 0x00,
@@ -719,7 +719,7 @@ pub mod mld_router_report {
 pub mod mld_router_done {
     #![allow(missing_docs)]
 
-    use crate::Ipv6Addr;
+    use net_types::ip::Ipv6Addr;
     pub const DONE: &[u8] = &[
         0x60, 0x00, 0x00, 0x00, 0x00, 0x20, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0x02, 0x00, 0x00, 0x00, 0x00,
@@ -741,8 +741,8 @@ pub mod mld_router_done {
 pub mod mld_router_report_v2 {
     #![allow(missing_docs)]
 
-    use crate::Ipv6Addr;
     use crate::icmp::mld::Mldv2MulticastRecordType;
+    use net_types::ip::Ipv6Addr;
     #[rustfmt::skip]
     pub const REPORT: &[u8] = &[
         // IPv6 Header - Start

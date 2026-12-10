@@ -23,7 +23,6 @@ use packet::{
     ParseBuffer, PartialSerializeResult, PartialSerializer, SerializationContext, SerializeError,
     Serializer, SliceBufViewMut, TruncatingSerializer,
 };
-use packet_formats::TRANSPORT_HEADER_MAX_SIZE;
 use packet_formats::icmp::mld::{
     MulticastListenerDone, MulticastListenerQuery, MulticastListenerQueryV2,
     MulticastListenerReport, MulticastListenerReportV2,
@@ -46,6 +45,7 @@ use packet_formats::ipv4::{Ipv4Header, Ipv4Packet, Ipv4PacketRaw};
 use packet_formats::ipv6::{Ipv6Header, Ipv6Packet, Ipv6PacketRaw};
 use packet_formats::tcp::options::TcpOptionsBuilder;
 use packet_formats::tcp::{TcpSegmentBuilderWithOptions, TcpSegmentRaw};
+use packet_formats::transport::TRANSPORT_HEADER_MAX_SIZE;
 use packet_formats::udp::{UdpPacketBuilder, UdpPacketRaw};
 use zerocopy::{SplitByteSlice, SplitByteSliceMut};
 

@@ -31,7 +31,7 @@ use zerocopy::{
 
 use crate::error::{ParseError, ParseResult};
 use crate::ip::IpProto;
-use crate::{
+use crate::transport::{
     TransportChecksumAction, compute_transport_checksum_parts,
     compute_transport_checksum_serialize, compute_transport_pseudo_header_partial_checksum,
     remove_transport_pseudo_header_checksum,
@@ -1908,7 +1908,7 @@ mod tests {
         OPTION_LEN_TIMESTAMP, TcpOptions, TcpSackBlock, TimestampOption,
     };
     use crate::testutil::*;
-    use crate::{add_transport_pseudo_header_checksum, compute_transport_checksum};
+    use crate::transport::add_transport_pseudo_header_checksum;
 
     const TEST_SRC_IPV4: Ipv4Addr = Ipv4Addr::new([1, 2, 3, 4]);
     const TEST_DST_IPV4: Ipv4Addr = Ipv4Addr::new([5, 6, 7, 8]);

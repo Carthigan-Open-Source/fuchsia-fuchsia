@@ -20,7 +20,6 @@ use packet::{
     FromRaw as _, InnerPacketBuilder as _, NestablePacketBuilder as _, ParsablePacket as _,
     Serializer as _,
 };
-use packet_formats::TransportChecksumAction;
 use packet_formats::ethernet::EthernetFrameLengthCheck;
 use packet_formats::ip::{IpExt, IpProto};
 use packet_formats::tcp::{
@@ -29,6 +28,7 @@ use packet_formats::tcp::{
 use packet_formats::testutil::{
     ForceChecksumAction, ForceSkipChecksumValidation, parse_ip_packet_in_ethernet_frame,
 };
+use packet_formats::transport::TransportChecksumAction;
 use packet_formats::udp::{
     CHECKSUM_OFFSET as UDP_CHECKSUM_OFFSET, UdpPacket, UdpPacketRaw, UdpParseArgs,
 };

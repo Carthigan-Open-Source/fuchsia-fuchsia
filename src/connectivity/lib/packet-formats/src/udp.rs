@@ -28,7 +28,7 @@ use zerocopy::{
 
 use crate::error::{ParseError, ParseResult};
 use crate::ip::IpProto;
-use crate::{
+use crate::transport::{
     TransportChecksumAction, compute_transport_checksum_parts,
     compute_transport_checksum_serialize, compute_transport_pseudo_header_partial_checksum,
 };
@@ -765,11 +765,11 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
-    use crate::add_transport_pseudo_header_checksum;
     use crate::ethernet::{EthernetFrame, EthernetFrameLengthCheck};
     use crate::ipv4::{Ipv4Header, Ipv4Packet};
     use crate::ipv6::{Ipv6Header, Ipv6Packet};
     use crate::testutil::*;
+    use crate::transport::add_transport_pseudo_header_checksum;
     use packet::NoOpSerializationContext;
 
     const TEST_SRC_IPV4: Ipv4Addr = Ipv4Addr::new([1, 2, 3, 4]);
