@@ -486,71 +486,81 @@ async fn test_misaligned_allocation() {
     assert_matches!(test.errors()[..], [FsckIssue::Error(FsckError::MisalignedAllocation(..))]);
 }
 
+async fn inject_allocator_item(
+    test: &mut FsckTest,
+    device_range: std::ops::Range<u64>,
+    count: u64,
+) {
+    let fs = test.filesystem();
+    let root_store = fs.root_store();
+    let device = fs.device();
+    // Manually insert the record into the allocator's LSM tree directly, since the allocator
+    // code checks range validity.
+    let mut transaction = fs
+        .root_store()
+        .new_transaction(lock_keys![], Options::default())
+        .await
+        .expect("new_transaction failed");
+    let layer_handle =
+        ObjectStore::create_object(&root_store, &mut transaction, HandleOptions::default(), None)
+            .await
+            .expect("create_object failed");
+    transaction.commit().await.expect("commit failed");
+
+    {
+        let mut writer =
+            PersistentLayerWriter::<_, AllocatorKey, AllocatorValue>::new_with_version(
+                Writer::new(&layer_handle).await,
+                None,
+                fs.block_size(),
+                OLD_KEY_SERIALIZATION_VERSION,
+            )
+            .await
+            .expect("writer new");
+        let item = Item::new(
+            AllocatorKey { device_range: device_range.into() },
+            AllocatorValue::Abs { count, owner_object_id: 9 },
+        );
+        writer.write(item.as_item_ref()).await.expect("write failed");
+        writer.complete().await.expect("flush failed");
+    }
+    let mut allocator_info = fs.allocator().info();
+    allocator_info.layers.push(layer_handle.object_id());
+    let mut allocator_info_vec = vec![];
+    allocator_info.serialize_with_version(&mut allocator_info_vec).expect("serialize failed");
+    let mut buf = device.allocate_buffer(allocator_info_vec.len()).await;
+    buf.copy_from_slice(&allocator_info_vec[..]);
+
+    let handle =
+        ObjectStore::open_object(&root_store, fs.allocator().object_id(), HandleOptions::default())
+            .await
+            .expect("open allocator handle failed");
+    let mut transaction = handle.new_transaction().await.expect("new_transaction failed");
+    handle.txn_write(&mut transaction, 0, buf.as_ref()).await.expect("txn_write failed");
+    transaction.commit().await.expect("commit failed");
+}
+
 #[fuchsia::test]
 async fn test_malformed_allocation() {
     let mut test = FsckTest::new().await;
+    let end =
+        test.filesystem().block_size().align_down(TEST_DEVICE_BLOCK_SIZE * TEST_DEVICE_BLOCK_COUNT);
+    inject_allocator_item(&mut test, end..end, 2).await;
 
-    {
-        let fs = test.filesystem();
-        let root_store = fs.root_store();
-        let device = fs.device();
-        // We need to manually insert the record into the allocator's LSM tree directly, since the
-        // allocator code checks range validity.
-
-        let mut transaction = fs
-            .root_store()
-            .new_transaction(lock_keys![], Options::default())
-            .await
-            .expect("new_transaction failed");
-        let layer_handle = ObjectStore::create_object(
-            &root_store,
-            &mut transaction,
-            HandleOptions::default(),
-            None,
-        )
+    test.remount().await.expect("Remount failed");
+    test.run(TestOptions { halt_on_error: true, ..Default::default() })
         .await
-        .expect("create_object failed");
-        transaction.commit().await.expect("commit failed");
+        .expect_err("Fsck should fail");
+    assert_matches!(test.errors()[..], [FsckIssue::Error(FsckError::MalformedAllocation(..))]);
+}
 
-        {
-            let mut writer =
-                PersistentLayerWriter::<_, AllocatorKey, AllocatorValue>::new_with_version(
-                    Writer::new(&layer_handle).await,
-                    None,
-                    fs.block_size(),
-                    OLD_KEY_SERIALIZATION_VERSION,
-                )
-                .await
-                .expect("writer new");
-            // We also need a discontiguous allocation, and some blocks will have been used up by
-            // other things, so allocate the very last block.  Note that changing our allocation
-            // strategy might break this test.
-            let end = fs.block_size().align_down(TEST_DEVICE_BLOCK_SIZE * TEST_DEVICE_BLOCK_COUNT);
-            let item = Item::new(
-                AllocatorKey { device_range: (end..end).into() },
-                AllocatorValue::Abs { count: 2, owner_object_id: 9 },
-            );
-            writer.write(item.as_item_ref()).await.expect("write failed");
-            writer.complete().await.expect("flush failed");
-        }
-        let mut allocator_info = fs.allocator().info();
-        allocator_info.layers.push(layer_handle.object_id());
-        let mut allocator_info_vec = vec![];
-        allocator_info.serialize_with_version(&mut allocator_info_vec).expect("serialize failed");
-        let mut buf = device.allocate_buffer(allocator_info_vec.len()).await;
-        buf.copy_from_slice(&allocator_info_vec[..]);
-
-        let handle = ObjectStore::open_object(
-            &root_store,
-            fs.allocator().object_id(),
-            HandleOptions::default(),
-        )
-        .await
-        .expect("open allocator handle failed");
-        let mut transaction = handle.new_transaction().await.expect("new_transaction failed");
-        handle.txn_write(&mut transaction, 0, buf.as_ref()).await.expect("txn_write failed");
-        transaction.commit().await.expect("commit failed");
-    }
+#[fuchsia::test]
+async fn test_allocation_exceeds_device_size() {
+    let mut test = FsckTest::new().await;
+    let bs = test.filesystem().block_size();
+    let end = bs.align_down(TEST_DEVICE_BLOCK_SIZE * TEST_DEVICE_BLOCK_COUNT);
+    // Block-aligned with start < end; the only defect is end > device_size.
+    inject_allocator_item(&mut test, end..end + bs, 1).await;
 
     test.remount().await.expect("Remount failed");
     test.run(TestOptions { halt_on_error: true, ..Default::default() })

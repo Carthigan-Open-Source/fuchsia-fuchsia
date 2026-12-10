@@ -715,12 +715,13 @@ impl<'a> Fsck<'a> {
         let mut observed_owner_allocated_bytes = BTreeMap::new();
         let mut extra_allocations: Vec<errors::Allocation> = vec![];
         let bs = filesystem.block_size();
+        let device_size = filesystem.device().size();
         let mut previous_allocation_end = 0;
         while let Some(allocation) = stored_allocations.get() {
             let r = &allocation.key.device_range;
             if !bs.is_aligned(r) {
                 self.error(FsckError::MisalignedAllocation(allocation.into()))?;
-            } else if r.start >= r.end {
+            } else if r.start >= r.end || r.end > device_size {
                 self.error(FsckError::MalformedAllocation(allocation.into()))?;
             }
             let owner_object_id = match allocation.value {
@@ -777,8 +778,6 @@ impl<'a> Fsck<'a> {
             }
             try_join!(stored_allocations.advance(), observed_allocations.advance())?;
         }
-        let device_size =
-            filesystem.device().block_count() * filesystem.device().block_size() as u64;
         if previous_allocation_end < device_size {
             let size = device_size - previous_allocation_end;
             result.fragmentation.free_space
