@@ -18,12 +18,6 @@ generated `third_party/` directories). These conventions distill the [Fuchsia
 Bazel style guide][bazel-style] ([common][bazel-common], [BUILD.bazel
 files][bazel-build], and [tests and test suites][bazel-tests]).
 
-> [!IMPORTANT]
-> **`vendor/google/` new-files-only scope (temporary):** For files under
-> `vendor/google/`, apply these guidelines only to **new** `BUILD.bazel` and
-> `*.bzl` files. Do **not** flag or enforce these conventions when editing
-> pre-existing `vendor/google/` files.
-
 - When authoring or reviewing `.bzl` files, also apply
   [fuchsia-bzl-file-guidelines](/build/bazel/.agents/skills/fuchsia-bzl-file-guidelines/SKILL.md),
   and apply
@@ -222,8 +216,7 @@ hand-maintained `test_suite()` rollups:
 
 When reviewing changes against these guidelines, distinguish **`blocking`**
 defects (Gerrit Checks `WARNING`) from **`suggestion`** / hygiene notes (Gerrit
-Checks `INFO`), respecting the temporary `vendor/google/` new-files-only scope
-and documented SHAC exemptions:
+Checks `INFO`), respecting documented SHAC exemptions:
 
 - **`blocking` (Gerrit Checks `WARNING`):**
   - SHAC-enforced errors (for non-exempt platform files): missing

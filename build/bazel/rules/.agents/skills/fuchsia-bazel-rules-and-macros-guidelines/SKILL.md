@@ -26,12 +26,6 @@ rules, and complements
 and
 [fuchsia-bzl-file-guidelines](/build/bazel/.agents/skills/fuchsia-bzl-file-guidelines/SKILL.md).
 
-> [!IMPORTANT]
-> **`vendor/google/` new-files-only scope (temporary):** For files under
-> `vendor/google/`, apply these guidelines only to **new** `*.bzl` files. Do
-> **not** flag or enforce these conventions when editing pre-existing
-> `vendor/google/` files.
-
 - Files under `//build/bazel_sdk/` (outside `fuchsia_rules_common/`) follow
   separate SDK conventions covered by
   [fuchsia-bazel-sdk-guidelines](/build/bazel_sdk/.agents/skills/fuchsia-bazel-sdk-guidelines/SKILL.md).

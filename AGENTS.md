@@ -153,9 +153,6 @@ files outside `//build/bazel_sdk/`, follow the
 skill and the
 [Bazel style guide](docs/development/languages/bazel/style/README.md).
 
-*   **`vendor/google` transition**: For `vendor/google/`, apply these Bazel
-    guidelines and skills only to **new** `BUILD.bazel` and `*.bzl` files (do
-    not enforce them when editing pre-existing `vendor/google/` files).
 *   **`.bzl` files, rules, and macros**: When authoring or modifying `.bzl`
     files, also read and follow
     [`fuchsia-bzl-file-guidelines`](build/bazel/.agents/skills/fuchsia-bzl-file-guidelines/SKILL.md),
