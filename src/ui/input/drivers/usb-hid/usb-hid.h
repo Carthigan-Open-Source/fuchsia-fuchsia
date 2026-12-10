@@ -11,8 +11,15 @@
 #include <fuchsia/hardware/usb/cpp/banjo.h>
 #include <lib/driver/component/cpp/driver_base2.h>
 #include <lib/driver/component/cpp/driver_export2.h>
+#include <lib/fit/function.h>
 #include <lib/stdcompat/span.h>
 #include <lib/sync/completion.h>
+#include <lib/zx/result.h>
+
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <string_view>
 
 #include <fbl/condition_variable.h>
 #include <fbl/mutex.h>
@@ -71,6 +78,24 @@ class UsbHidbus : public fdf::DriverBase2,
                               const usb_endpoint_descriptor_t** endptin,
                               const usb_endpoint_descriptor_t** endptout);
   static bool IsFidoAllianceReportDescriptor(cpp20::span<const uint8_t> report_desc);
+
+  // Per USB 2.0 Sections 9.5 and 9.6.7, a string-descriptor reference of 0
+  // indicates no string is provided; returns std::nullopt without querying the
+  // device. For non-zero IDs, `usb` must be valid; returns ZX_ERR_UNAVAILABLE
+  // for an empty string, ZX_ERR_IO if actual_size exceeds kMaxNameLength, or
+  // any underlying USB transport error.
+  static zx::result<std::optional<std::string>> GetUsbStringDescriptor(
+      const ddk::UsbProtocolClient& usb, uint8_t descriptor_id);
+
+  // Populates optional manufacturer, product, and serial-number strings from
+  // |device_desc| into |info_builder| (backed by |arena|, which must outlive
+  // the built HidInfo), skipping absent (index 0) references and invoking the
+  // non-null |on_error| callback only when fetching a declared string fails.
+  static void PopulateOptionalStringDescriptors(
+      const ddk::UsbProtocolClient& usb, const usb_device_descriptor_t& device_desc,
+      fidl::AnyArena& arena,
+      fidl::WireTableBuilder<fuchsia_hardware_hidbus::wire::HidInfo>& info_builder,
+      fit::function<void(std::string_view, zx_status_t)> on_error);
 
  private:
   void StopHidbus();
