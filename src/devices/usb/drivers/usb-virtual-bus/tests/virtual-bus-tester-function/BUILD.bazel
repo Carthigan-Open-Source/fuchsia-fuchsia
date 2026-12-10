@@ -1,0 +1,72 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "virtual-bus-tester-function-dml",
+    testonly = True,
+    dml = "meta/virtual-bus-tester-function.dml",
+    driver_name = "virtual-bus-tester-function",
+)
+
+driver_bind_bytecode(
+    name = "usb-virtual-bus-tester-function-bind",
+    testonly = True,
+    dml = ":virtual-bus-tester-function-dml",
+    deps = [
+        "//src/devices/bind/fuchsia.usb",
+        "//src/devices/usb/drivers/usb-virtual-bus/tests:fuchsia.usb.test",
+    ],
+)
+
+fx_cc_library(
+    name = "virtual-bus-tester-function-common",
+    testonly = True,
+    srcs = ["peripheral.cc"],
+    hdrs = ["peripheral.h"],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_cpp",
+        "//sdk/lib/driver/compat/cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//src/devices/usb/drivers/usb-virtual-bus/tests:fuchsia.hardware.usb.virtualbustest_cpp",
+        "//src/devices/usb/lib/usb:usb-dfv2-compat-logging",
+    ],
+    alwayslink = True,
+)
+
+cc_driver(
+    name = "virtual-bus-tester-function-driver",
+    testonly = True,
+    srcs = [
+        "peripheral-fidl.cc",
+        "peripheral-fidl.h",
+    ],
+    output_name = "virtual-bus-tester-function",
+    deps = [
+        ":virtual-bus-tester-function-common",
+        "//sdk/fidl/fuchsia.hardware.usb.function:fuchsia.hardware.usb.function_cpp",
+        "//src/devices/usb/lib/usb-endpoint:usb-endpoint-client-dfv2-compat-logging",
+    ],
+)
+
+driver_component(
+    name = "virtual-bus-tester-function",
+    testonly = True,
+    dml = ":virtual-bus-tester-function-dml",
+    visibility = [
+        "//src/devices/usb:__subpackages__",
+        "//src/starnix/modules/usbfs:__pkg__",
+    ],
+    deps = [
+        ":usb-virtual-bus-tester-function-bind",
+        ":virtual-bus-tester-function-driver",
+    ],
+)
