@@ -295,65 +295,42 @@ fidl::ClientEnd<fuchsia_driver_token::Debug> DriverRunnerTestBase::ConnectToDebu
 }
 
 FakeDriverIndex DriverRunnerTestBase::CreateDriverIndex() {
-  return FakeDriverIndex(dispatcher(), [](auto args) -> zx::result<FakeDriverIndex::MatchResult> {
-    if (args.name().get() == "second") {
-      return zx::ok(FakeDriverIndex::MatchResult{
-          .url = second_driver_url,
+  FakeDriverIndex driver_index(dispatcher(),
+                               [](auto args) -> zx::result<FakeDriverIndex::MatchResult> {
+                                 if (args.name().get() == "second") {
+                                   return zx::ok(FakeDriverIndex::MatchResult{
+                                       .url = second_driver_url,
+                                   });
+                                 }
+
+                                 return zx::error(ZX_ERR_NOT_FOUND);
+                               });
+  driver_index.set_match_composite_spec_callback(
+      [](fidl::AnyArena& arena, fuchsia_driver_index::wire::MatchCompositeNodeSpecArgs args)
+          -> zx::result<fuchsia_driver_framework::wire::CompositeDriverMatch> {
+        if (args.has_name() && args.name().get() == "test-group") {
+          auto driver_info = fuchsia_driver_framework::wire::DriverInfo::Builder(arena)
+                                 .url(arena, "fuchsia-boot:///#meta/composite-driver.cm")
+                                 .colocate(true)
+                                 .package_type(fdfw::DriverPackageType::kBoot)
+                                 .Build();
+          auto composite_driver =
+              fuchsia_driver_framework::wire::CompositeDriverInfo::Builder(arena)
+                  .composite_name(arena, "test-composite")
+                  .driver_info(driver_info)
+                  .Build();
+          auto parent_names = fidl::VectorView<fidl::StringView>(arena, 2);
+          parent_names[0] = fidl::StringView(arena, "node-0");
+          parent_names[1] = fidl::StringView(arena, "node-1");
+          return zx::ok(fuchsia_driver_framework::wire::CompositeDriverMatch::Builder(arena)
+                            .composite_driver(composite_driver)
+                            .parent_names(parent_names)
+                            .primary_parent_index(1)
+                            .Build());
+        }
+        return zx::error(ZX_ERR_NOT_FOUND);
       });
-    }
-
-    if (args.name().get() == "dev-group-0") {
-      return zx::ok(FakeDriverIndex::MatchResult{
-          .spec = fdfw::CompositeParent({
-              .composite = fdfw::CompositeInfo{{
-                  .spec = fdfw::CompositeNodeSpec{{
-                      .name = "test-group",
-                      .parents2 = std::vector<fdfw::ParentSpec2>(2),
-                  }},
-                  .matched_driver = fdfw::CompositeDriverMatch{{
-                      .composite_driver = fdfw::CompositeDriverInfo{{
-                          .composite_name = "test-composite",
-                          .driver_info = fdfw::DriverInfo{{
-                              .url = "fuchsia-boot:///#meta/composite-driver.cm",
-                              .colocate = true,
-                              .package_type = fdfw::DriverPackageType::kBoot,
-                          }},
-                      }},
-                      .parent_names = {{"node-0", "node-1"}},
-                      .primary_parent_index = 1,
-                  }},
-              }},
-              .index = 0,
-          })});
-    }
-
-    if (args.name().get() == "dev-group-1") {
-      return zx::ok(FakeDriverIndex::MatchResult{
-          .spec = fdfw::CompositeParent({
-              .composite = fdfw::CompositeInfo{{
-                  .spec = fdfw::CompositeNodeSpec{{
-                      .name = "test-group",
-                      .parents2 = std::vector<fdfw::ParentSpec2>(2),
-                  }},
-                  .matched_driver = fdfw::CompositeDriverMatch{{
-                      .composite_driver = fdfw::CompositeDriverInfo{{
-                          .composite_name = "test-composite",
-                          .driver_info = fdfw::DriverInfo{{
-                              .url = "fuchsia-boot:///#meta/composite-driver.cm",
-                              .colocate = true,
-                              .package_type = fdfw::DriverPackageType::kBoot,
-                          }},
-                      }},
-                      .parent_names = {{"node-0", "node-1"}},
-                      .primary_parent_index = 1,
-                  }},
-              }},
-              .index = 1,
-          })});
-    }
-
-    return zx::error(ZX_ERR_NOT_FOUND);
-  });
+  return driver_index;
 }
 void DriverRunnerTestBase::SetupDriverRunner(FakeDriverIndex driver_index) {
   driver_index_.emplace(std::move(driver_index));

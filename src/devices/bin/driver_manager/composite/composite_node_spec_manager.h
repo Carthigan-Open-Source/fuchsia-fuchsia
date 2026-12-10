@@ -7,10 +7,12 @@
 
 #include <fidl/fuchsia.driver.framework/cpp/wire.h>
 #include <lib/inspect/cpp/inspector.h>
+#include <lib/stdcompat/span.h>
 #include <lib/zx/result.h>
 
 #include <optional>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "src/devices/bin/driver_manager/composite/composite_manager_bridge.h"
 
@@ -35,9 +37,9 @@ class CompositeNodeSpecManager {
 
   explicit CompositeNodeSpecManager(CompositeManagerBridge* bridge);
 
-  // Adds a composite node spec to the driver index. If it's successfully added, then the
-  // CompositeNodeSpecManager stores the composite node spec in a map and sends a call to
-  // CompositeManagerBridge to bind all unbound devices.
+  // Matches a composite node spec against drivers in the driver index and stores it in |specs_|.
+  // If matched to a driver, notifies CompositeManagerBridge to attempt binding unbound resources
+  // for the spec's parent specs.
   //
   // If a spec with the same name already exists and has an identical definition, succeeds as a
   // no-op while preserving the existing spec and its bound parents. If an existing spec with the
@@ -62,6 +64,18 @@ class CompositeNodeSpecManager {
   std::vector<fuchsia_driver_development::wire::CompositeNodeInfo> GetCompositeInfo(
       fidl::AnyArena& arena) const;
 
+  std::vector<fuchsia_driver_framework::wire::CompositeInfo> GetCompositeSpecsInfo(
+      fidl::AnyArena& arena, std::optional<std::string_view> name_filter = std::nullopt) const;
+
+  fidl::VectorView<fuchsia_driver_framework::wire::CompositeParent> MatchParentSpecs(
+      fidl::AnyArena& arena,
+      cpp20::span<const fuchsia_driver_framework::NodeProperty2> node_properties) const;
+
+  void MatchUnmatchedSpecs(fit::callback<void()> complete_callback);
+
+  void RebindCompositesWithDriver(std::string driver_url,
+                                  fit::callback<void(size_t)> complete_callback);
+
   void RecordInspect(inspect::Inspector& inspector) const;
 
   // Exposed for testing only.
@@ -71,11 +85,22 @@ class CompositeNodeSpecManager {
   std::optional<fit::result<fuchsia_driver_framework::CompositeNodeSpecError>> CheckExistingSpec(
       const CompositeNodeSpec& spec) const;
 
-  void OnRequestRebindComplete(std::string spec_name,
-                               fit::callback<void(zx::result<>)> rebind_spec_completer);
+  void OnRequestRebindComplete(
+      std::string spec_name,
+      std::optional<fuchsia_driver_framework::CompositeDriverMatch> matched_driver,
+      fit::callback<void(zx::result<>)> rebind_spec_completer);
+
+  bool IsSpecRebinding(const std::string& spec_name) const {
+    return rebinding_spec_counts_.contains(spec_name);
+  }
+  void DecrementRebindingSpec(const std::string& spec_name);
 
   // Contains all composite node specs. This maps the name to a CompositeNodeSpec object.
   CompositeNodeSpecMap specs_;
+  // Tracks specs currently undergoing Rebind (MatchCompositeNodeSpec through Remove completion)
+  // so MatchUnmatchedSpecs / RebindCompositesWithDriver do not re-match them while
+  // CompositeNodeSpec::Remove has temporarily cleared matched_driver_.
+  std::unordered_map<std::string, size_t> rebinding_spec_counts_;
 
   // The owner of CompositeNodeSpecManager. CompositeManagerBridge must outlive
   // CompositeNodeSpecManager.

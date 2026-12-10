@@ -84,10 +84,15 @@ void TestDriverIndex::VerifyRequestCount(uint32_t id, size_t expected_count) {
   ASSERT_EQ(expected_count, completers_[id].size());
 }
 
-void TestBindManagerBridge::AddSpecToDriverIndex(
-    fuchsia_driver_framework::wire::CompositeNodeSpec spec,
-    driver_manager::AddToIndexCallback callback) {
-  callback(zx::ok());
+void TestBindManagerBridge::MatchCompositeNodeSpec(
+    std::string name, cpp20::span<const fuchsia_driver_framework::ParentSpec2> parents,
+    std::optional<std::string> driver_url_suffix,
+    driver_manager::MatchCompositeSpecCallback callback) {
+  if (auto it = specs_.find(name); it != specs_.end()) {
+    callback(zx::ok(it->second.fidl_info.matched_driver()));
+    return;
+  }
+  callback(zx::ok(std::nullopt));
 }
 
 void TestBindManagerBridge::AddCompositeNodeSpec(
@@ -323,24 +328,6 @@ void BindManagerTestBase::DriverIndexReplyWithDriver(std::string node) {
   auto driver_info = fdf::DriverInfo{{.url = "fuchsia-boot:///#meta/test.cm"}};
   driver_index_->ReplyWithMatch(instance_ids_[node],
                                 zx::ok(fdi::MatchDriverResult::WithDriver(driver_info)));
-  RunLoopUntilIdle();
-}
-
-void BindManagerTestBase::DriverIndexReplyWithComposite(
-    std::string node, std::vector<std::pair<std::string, size_t>> matched_specs) {
-  std::vector<fdf::CompositeParent> parents;
-  parents.reserve(matched_specs.size());
-  for (auto& [name, index] : matched_specs) {
-    auto match_info = bridge_->specs().at(name).fidl_info;
-    parents.push_back(fdf::CompositeParent{{
-        .composite = match_info,
-        .index = index,
-    }});
-  }
-
-  driver_index_->ReplyWithMatch(
-      instance_ids_[node],
-      zx::ok(fdi::MatchDriverResult::WithCompositeParents(std::move(parents))));
   RunLoopUntilIdle();
 }
 

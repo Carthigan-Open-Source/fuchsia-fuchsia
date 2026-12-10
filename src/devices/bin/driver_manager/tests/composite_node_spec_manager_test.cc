@@ -11,7 +11,6 @@
 #include <lib/fit/defer.h>
 #include <lib/inspect/cpp/reader.h>
 
-#include <deque>
 #include <memory>
 #include <utility>
 
@@ -100,12 +99,24 @@ class FakeCompositeNodeSpec : public driver_manager::CompositeNodeSpec {
 
   fuchsia_driver_development::wire::CompositeNodeInfo GetCompositeInfo(
       fidl::AnyArena& arena) const override {
-    return fuchsia_driver_development::wire::CompositeNodeInfo::Builder(arena).Build();
+    return driver_manager::CompositeNodeSpec::GetCompositeInfo(arena);
   }
 
   void Remove(driver_manager::RemoveCompositeNodeCallback callback) override {
     remove_invoked_ = true;
+    SetMatchedDriver(std::nullopt);
+    if (defer_remove_) {
+      pending_remove_callback_ = std::move(callback);
+      return;
+    }
     callback(zx::ok());
+  }
+
+  void set_defer_remove(bool defer_remove) { defer_remove_ = defer_remove; }
+  void CompleteRemove(zx::result<> result = zx::ok()) {
+    ZX_ASSERT(pending_remove_callback_);
+    auto callback = std::move(pending_remove_callback_);
+    callback(result);
   }
 
   const std::vector<std::optional<driver_manager::ResourceWkPtr>>& GetParentResources()
@@ -132,49 +143,78 @@ class FakeCompositeNodeSpec : public driver_manager::CompositeNodeSpec {
 
  private:
   bool remove_invoked_ = false;
+  bool defer_remove_ = false;
+  driver_manager::RemoveCompositeNodeCallback pending_remove_callback_;
   std::vector<std::optional<std::weak_ptr<driver_manager::Resource>>> parent_resources_;
 };
 
 class FakeDeviceManagerBridge : public driver_manager::CompositeManagerBridge {
  public:
   // CompositeManagerBridge:
-  void BindNodesForCompositeNodeSpec() override {}
-  void AddSpecToDriverIndex(fdf::wire::CompositeNodeSpec spec,
-                            driver_manager::AddToIndexCallback callback) override {
-    ++add_spec_to_driver_index_count_;
-    if (defer_add_spec_) {
-      pending_add_spec_callbacks_.push_back(std::move(callback));
+  void BindNodesForCompositeNodeSpec() override { ++bind_nodes_call_count_; }
+  void PreCreateColocatedDriverHost(std::string_view driver_host_name) override {
+    if (!driver_host_name.empty()) {
+      ++precreate_driver_host_call_count_;
+    }
+  }
+  void MatchCompositeNodeSpec(std::string name, cpp20::span<const fdf::ParentSpec2> parents,
+                              std::optional<std::string> driver_url_suffix,
+                              driver_manager::MatchCompositeSpecCallback callback) override {
+    match_call_count_++;
+    last_driver_url_suffix_ = driver_url_suffix;
+    if (defer_match_) {
+      pending_match_callbacks_.push_back(std::move(callback));
+      return;
+    }
+    if (match_callback_) {
+      callback(match_callback_(name, parents, driver_url_suffix));
       return;
     }
     if (add_spec_status_ == ZX_OK) {
-      callback(zx::ok());
+      callback(zx::ok(matched_driver_));
     } else {
       callback(zx::error(add_spec_status_));
     }
   }
 
-  void RequestRebindFromDriverIndex(std::string spec, std::optional<std::string> driver_url_suffix,
-                                    fit::callback<void(zx::result<>)> callback) override {
-    callback(zx::ok());
+  void set_defer_match(bool defer_match) { defer_match_ = defer_match; }
+  size_t pending_match_count() const { return pending_match_callbacks_.size(); }
+  void CompleteNextPendingMatch(zx::result<std::optional<fdf::CompositeDriverMatch>> result) {
+    ZX_ASSERT(!pending_match_callbacks_.empty());
+    auto callback = std::move(pending_match_callbacks_.front());
+    pending_match_callbacks_.erase(pending_match_callbacks_.begin());
+    callback(std::move(result));
   }
 
   void set_add_spec_status(zx_status_t status) { add_spec_status_ = status; }
-  void set_defer_add_spec(bool defer) { defer_add_spec_ = defer; }
-  size_t add_spec_to_driver_index_count() const { return add_spec_to_driver_index_count_; }
-  size_t pending_add_spec_count() const { return pending_add_spec_callbacks_.size(); }
-
-  void CompleteNextAddSpec(zx::result<> result) {
-    ZX_ASSERT(!pending_add_spec_callbacks_.empty());
-    auto callback = std::move(pending_add_spec_callbacks_.front());
-    pending_add_spec_callbacks_.pop_front();
-    callback(result);
+  void set_matched_driver(std::optional<fdf::CompositeDriverMatch> matched_driver) {
+    matched_driver_ = std::move(matched_driver);
+  }
+  void set_match_callback(
+      fit::function<zx::result<std::optional<fdf::CompositeDriverMatch>>(
+          std::string_view, cpp20::span<const fdf::ParentSpec2>, std::optional<std::string>)>
+          callback) {
+    match_callback_ = std::move(callback);
+  }
+  size_t match_call_count() const { return match_call_count_; }
+  size_t bind_nodes_call_count() const { return bind_nodes_call_count_; }
+  size_t precreate_driver_host_call_count() const { return precreate_driver_host_call_count_; }
+  const std::optional<std::string>& last_driver_url_suffix() const {
+    return last_driver_url_suffix_;
   }
 
  private:
   zx_status_t add_spec_status_ = ZX_OK;
-  bool defer_add_spec_ = false;
-  size_t add_spec_to_driver_index_count_ = 0;
-  std::deque<driver_manager::AddToIndexCallback> pending_add_spec_callbacks_;
+  std::optional<fdf::CompositeDriverMatch> matched_driver_;
+  fit::function<zx::result<std::optional<fdf::CompositeDriverMatch>>(
+      std::string_view, cpp20::span<const fdf::ParentSpec2>, std::optional<std::string>)>
+      match_callback_;
+  size_t match_call_count_ = 0;
+  size_t bind_nodes_call_count_ = 0;
+  size_t precreate_driver_host_call_count_ = 0;
+  bool defer_match_ = false;
+  std::vector<driver_manager::MatchCompositeSpecCallback> pending_match_callbacks_;
+  std::optional<std::string> last_driver_url_suffix_;
 };
 
 class CompositeNodeSpecManagerTest : public gtest::TestLoopFixture {
@@ -502,25 +542,27 @@ TEST_F(CompositeNodeSpecManagerTest, TestAddDuplicate) {
   ASSERT_TRUE(AddSpec(allocator, kSpecName, parent_specs).is_ok());
   const driver_manager::CompositeNodeSpec* original_spec =
       composite_node_spec_manager_->specs().at(kSpecName).get();
-  EXPECT_EQ(1u, bridge_.add_spec_to_driver_index_count());
+  EXPECT_EQ(1u, bridge_.match_call_count());
 
   // Re-adding an identical spec succeeds as a no-op.
   ASSERT_TRUE(AddSpec(allocator, kSpecName, parent_specs).is_ok());
   EXPECT_EQ(original_spec, composite_node_spec_manager_->specs().at(kSpecName).get());
-  EXPECT_EQ(1u, bridge_.add_spec_to_driver_index_count());
+  EXPECT_EQ(1u, bridge_.match_call_count());
 
   // Re-adding an identical spec with a non-empty driver_host succeeds without re-calling
-  // DriverIndex.
+  // DriverIndex or re-creating the colocated driver host.
   constexpr char kColocatedSpecName[] = "test_name_colocated";
   ASSERT_TRUE(AddSpec(allocator, kColocatedSpecName, parent_specs, "host-a").is_ok());
   const driver_manager::CompositeNodeSpec* original_colocated_spec =
       composite_node_spec_manager_->specs().at(kColocatedSpecName).get();
-  EXPECT_EQ(2u, bridge_.add_spec_to_driver_index_count());
+  EXPECT_EQ(2u, bridge_.match_call_count());
+  EXPECT_EQ(1u, bridge_.precreate_driver_host_call_count());
 
   ASSERT_TRUE(AddSpec(allocator, kColocatedSpecName, parent_specs, "host-a").is_ok());
   EXPECT_EQ(original_colocated_spec,
             composite_node_spec_manager_->specs().at(kColocatedSpecName).get());
-  EXPECT_EQ(2u, bridge_.add_spec_to_driver_index_count());
+  EXPECT_EQ(2u, bridge_.match_call_count());
+  EXPECT_EQ(1u, bridge_.precreate_driver_host_call_count());
 }
 
 TEST_F(CompositeNodeSpecManagerTest, TestDuplicateSpecsWithMatch) {
@@ -530,12 +572,23 @@ TEST_F(CompositeNodeSpecManagerTest, TestDuplicateSpecsWithMatch) {
       MakeParentSpec({fdf::MakeAcceptBindRule("b", 1u)}, {fdf::MakeProperty2("e", 10u)}),
   };
 
+  bridge_.set_matched_driver(fdf::CompositeDriverMatch{{
+      .composite_driver = fdf::CompositeDriverInfo{{
+          .composite_name = "test_composite",
+          .driver_info = fdf::DriverInfo{{.url = "fuchsia-boot:///#meta/test.cm"}},
+      }},
+      .parent_names = std::vector<std::string>{"node-0", "node-1"},
+      .primary_parent_index = 0,
+  }});
+
   constexpr char kSpecName[] = "test_name";
   ASSERT_TRUE(AddSpec(allocator, kSpecName, parent_specs).is_ok());
   const driver_manager::CompositeNodeSpec* original_spec =
       composite_node_spec_manager_->specs().at(kSpecName).get();
   ASSERT_EQ(2u, original_spec->GetParentResources().size());
-  EXPECT_EQ(1u, bridge_.add_spec_to_driver_index_count());
+  EXPECT_EQ("fuchsia-boot:///#meta/test.cm", original_spec->MatchedDriverUrl());
+  EXPECT_EQ(1u, bridge_.match_call_count());
+  bridge_.set_matched_driver(std::nullopt);
 
   // Bind parent 0 before re-adding the identical spec.
   std::shared_ptr<driver_manager::Node> node = CreateNode("node");
@@ -551,12 +604,13 @@ TEST_F(CompositeNodeSpecManagerTest, TestDuplicateSpecsWithMatch) {
   ASSERT_TRUE(original_spec->GetParentResources()[0].has_value());
   ASSERT_FALSE(original_spec->GetParentResources()[1].has_value());
 
-  // Re-adding the identical spec preserves the existing spec and its bound parent.
+  // Re-adding the identical spec preserves the existing spec, matched driver, and bound parent.
   ASSERT_TRUE(AddSpec(allocator, kSpecName, std::move(parent_specs)).is_ok());
   ASSERT_EQ(original_spec, composite_node_spec_manager_->specs().at(kSpecName).get());
+  EXPECT_EQ("fuchsia-boot:///#meta/test.cm", original_spec->MatchedDriverUrl());
   EXPECT_TRUE(original_spec->GetParentResources()[0].has_value());
   EXPECT_FALSE(original_spec->GetParentResources()[1].has_value());
-  EXPECT_EQ(1u, bridge_.add_spec_to_driver_index_count());
+  EXPECT_EQ(1u, bridge_.match_call_count());
 }
 
 namespace {
@@ -569,19 +623,21 @@ TEST_F(CompositeNodeSpecManagerTest, TestAddDuplicateWithDifferentSpec) {
 
   constexpr char kSpecName[] = "test_name";
   ASSERT_TRUE(AddSpec(allocator, kSpecName, base_parents).is_ok());
-  ASSERT_EQ(1u, bridge_.add_spec_to_driver_index_count());
+  ASSERT_EQ(1u, bridge_.match_call_count());
 
   auto expect_already_exists = [&](const std::string& name, std::vector<fdf::ParentSpec2> parents,
                                    std::string driver_host = "") {
     const driver_manager::CompositeNodeSpec* before_spec =
         composite_node_spec_manager_->specs().at(name).get();
-    const size_t before_calls = bridge_.add_spec_to_driver_index_count();
+    const size_t before_calls = bridge_.match_call_count();
+    const size_t before_host_calls = bridge_.precreate_driver_host_call_count();
 
     auto result = AddSpec(allocator, name, std::move(parents), std::move(driver_host));
     ASSERT_TRUE(result.is_error());
     EXPECT_EQ(fdf::CompositeNodeSpecError::kAlreadyExists, result.error_value());
     EXPECT_EQ(before_spec, composite_node_spec_manager_->specs().at(name).get());
-    EXPECT_EQ(before_calls, bridge_.add_spec_to_driver_index_count());
+    EXPECT_EQ(before_calls, bridge_.match_call_count());
+    EXPECT_EQ(before_host_calls, bridge_.precreate_driver_host_call_count());
   };
 
   // Different parent count.
@@ -622,7 +678,7 @@ TEST_F(CompositeNodeSpecManagerTest, TestAddDuplicateWithDifferentSpec) {
   // Different driver_host for a spec created with a non-empty driver_host.
   constexpr char kColocatedSpecName[] = "test_name_colocated";
   ASSERT_TRUE(AddSpec(allocator, kColocatedSpecName, base_parents, "host-a").is_ok());
-  ASSERT_EQ(2u, bridge_.add_spec_to_driver_index_count());
+  ASSERT_EQ(2u, bridge_.match_call_count());
 
   expect_already_exists(kColocatedSpecName, base_parents, "");
   expect_already_exists(kColocatedSpecName, base_parents, "host-b");
@@ -630,39 +686,40 @@ TEST_F(CompositeNodeSpecManagerTest, TestAddDuplicateWithDifferentSpec) {
 
 TEST_F(CompositeNodeSpecManagerTest, TestOverlappingAddSpec) {
   fidl::Arena allocator;
-  bridge_.set_defer_add_spec(true);
+  bridge_.set_defer_match(true);
 
   const std::vector<fdf::ParentSpec2> base_parents{
       MakeParentSpec({fdf::MakeAcceptBindRule("a", 10u)}, {fdf::MakeProperty2("a", 1u)}),
   };
 
-  // Two overlapping identical AddSpec calls: first succeeds with ZX_OK, second gets
-  // ZX_ERR_ALREADY_EXISTS from DriverIndex -> both succeed and keep the first spec.
+  // Two overlapping identical AddSpec calls: both succeed and keep the first spec without
+  // pre-creating a second driver host.
   {
     constexpr char kSpecName[] = "overlapping_identical";
     std::optional<fit::result<fdf::CompositeNodeSpecError>> result1;
     std::optional<fit::result<fdf::CompositeNodeSpecError>> result2;
-    StartAddSpec(allocator, kSpecName, base_parents, "",
+    StartAddSpec(allocator, kSpecName, base_parents, "host-a",
                  [&result1](auto result) { result1 = result; });
-    StartAddSpec(allocator, kSpecName, base_parents, "",
+    StartAddSpec(allocator, kSpecName, base_parents, "host-a",
                  [&result2](auto result) { result2 = result; });
-    ASSERT_EQ(2u, bridge_.pending_add_spec_count());
+    ASSERT_EQ(2u, bridge_.pending_match_count());
 
-    bridge_.CompleteNextAddSpec(zx::ok());
+    bridge_.CompleteNextPendingMatch(zx::ok(std::nullopt));
     ASSERT_TRUE(result1.has_value());
     EXPECT_TRUE(result1->is_ok());
+    EXPECT_EQ(1u, bridge_.precreate_driver_host_call_count());
     const driver_manager::CompositeNodeSpec* first_spec =
         composite_node_spec_manager_->specs().at(kSpecName).get();
 
-    bridge_.CompleteNextAddSpec(zx::error(ZX_ERR_ALREADY_EXISTS));
+    bridge_.CompleteNextPendingMatch(zx::ok(std::nullopt));
     ASSERT_TRUE(result2.has_value());
     EXPECT_TRUE(result2->is_ok());
+    EXPECT_EQ(1u, bridge_.precreate_driver_host_call_count());
     EXPECT_EQ(first_spec, composite_node_spec_manager_->specs().at(kSpecName).get());
   }
 
-  // Two overlapping conflicting AddSpec calls: first succeeds with ZX_OK, second gets
-  // ZX_ERR_ALREADY_EXISTS from DriverIndex -> second returns kAlreadyExists (not
-  // kDriverIndexFailure) and preserves the first spec.
+  // Two overlapping conflicting AddSpec calls: first succeeds, second returns kAlreadyExists
+  // and preserves the first spec without pre-creating the conflicting driver host.
   {
     constexpr char kSpecName[] = "overlapping_conflicting";
     const std::vector<fdf::ParentSpec2> different_parents{
@@ -672,20 +729,21 @@ TEST_F(CompositeNodeSpecManagerTest, TestOverlappingAddSpec) {
     std::optional<fit::result<fdf::CompositeNodeSpecError>> result2;
     StartAddSpec(allocator, kSpecName, base_parents, "",
                  [&result1](auto result) { result1 = result; });
-    StartAddSpec(allocator, kSpecName, different_parents, "",
+    StartAddSpec(allocator, kSpecName, different_parents, "host-b",
                  [&result2](auto result) { result2 = result; });
-    ASSERT_EQ(2u, bridge_.pending_add_spec_count());
+    ASSERT_EQ(2u, bridge_.pending_match_count());
 
-    bridge_.CompleteNextAddSpec(zx::ok());
+    bridge_.CompleteNextPendingMatch(zx::ok(std::nullopt));
     ASSERT_TRUE(result1.has_value());
     EXPECT_TRUE(result1->is_ok());
     const driver_manager::CompositeNodeSpec* first_spec =
         composite_node_spec_manager_->specs().at(kSpecName).get();
 
-    bridge_.CompleteNextAddSpec(zx::error(ZX_ERR_ALREADY_EXISTS));
+    bridge_.CompleteNextPendingMatch(zx::ok(std::nullopt));
     ASSERT_TRUE(result2.has_value());
     ASSERT_TRUE(result2->is_error());
     EXPECT_EQ(fdf::CompositeNodeSpecError::kAlreadyExists, result2->error_value());
+    EXPECT_EQ(1u, bridge_.precreate_driver_host_call_count());
     EXPECT_EQ(first_spec, composite_node_spec_manager_->specs().at(kSpecName).get());
   }
 }
@@ -777,4 +835,361 @@ TEST_F(CompositeNodeSpecManagerTest, TestRecordInspect) {
   EXPECT_EQ(1ul, hierarchy.children()[0].children()[0].children().size());
   EXPECT_EQ("parents", hierarchy.children()[0].children()[0].children()[0].node().name());
   EXPECT_EQ(2ul, hierarchy.children()[0].children()[0].children()[0].children().size());
+}
+
+TEST_F(CompositeNodeSpecManagerTest, TestAddSpecDuplicateBindRuleKeys) {
+  fidl::Arena allocator;
+  std::vector<fdf::ParentSpec2> parents{
+      MakeParentSpec(
+          {
+              fdf::MakeAcceptBindRule("dup_key", 1u),
+              fdf::MakeAcceptBindRule("dup_key", 2u),
+          },
+          {fdf::MakeProperty2("a", 1u)}),
+  };
+
+  auto result = AddSpec(allocator, "dup_spec", std::move(parents));
+  ASSERT_TRUE(result.is_error());
+  EXPECT_EQ(0u, bridge_.match_call_count());
+}
+
+TEST_F(CompositeNodeSpecManagerTest, TestMatchParentSpecsRulesAndMatchedState) {
+  fidl::Arena allocator;
+  constexpr const char* kFlagProp = "test.optional_flag";
+  constexpr const char* kRoleProp = "test.role";
+  constexpr const char* kProtocolKey = "fuchsia.BIND_PROTOCOL";
+
+  // Spec 1: unmatched (no matched driver) - must not match in MatchParentSpecs.
+  std::vector<fdf::ParentSpec2> unmatched_parents{
+      MakeParentSpec({fdf::MakeAcceptBindRule("a", 1u)}, {fdf::MakeProperty2("a", 1u)}),
+  };
+  ASSERT_TRUE(AddSpec(allocator, "unmatched_spec", unmatched_parents).is_ok());
+
+  // Spec 2: matched, tests Accept(false) + Reject + duplicate BIND_PROTOCOL last-wins.
+  bridge_.set_matched_driver(fdf::CompositeDriverMatch{{
+      .composite_driver = fdf::CompositeDriverInfo{{
+          .composite_name = "test_composite",
+          .driver_info = fdf::DriverInfo{{.url = "fuchsia-boot:///#meta/comp.cm"}},
+      }},
+      .parent_names = std::vector<std::string>{"p0", "p1"},
+      .primary_parent_index = 0,
+  }});
+  std::vector<fdf::ParentSpec2> matched_parents{
+      MakeParentSpec(
+          {
+              fdf::MakeAcceptBindRule(kFlagProp, false),
+              fdf::MakeRejectBindRule(kRoleProp, std::string("excluded")),
+              fdf::MakeAcceptBindRule(kProtocolKey, 20u),
+          },
+          {fdf::MakeProperty2(kFlagProp, false)}),
+      MakeParentSpec({fdf::MakeAcceptBindRule("other", 1u)}, {fdf::MakeProperty2("other", 1u)}),
+  };
+  ASSERT_TRUE(AddSpec(allocator, "matched_spec", matched_parents).is_ok());
+
+  // Node missing kFlagProp, with duplicate BIND_PROTOCOL where last value is 20u -> matches p0.
+  std::vector<fdf::NodeProperty2> node_props_match{
+      fdf::MakeProperty2("a", 1u),
+      fdf::MakeProperty2(kProtocolKey, 10u),
+      fdf::MakeProperty2(kProtocolKey, 20u),
+  };
+  auto matched = composite_node_spec_manager_->MatchParentSpecs(allocator, node_props_match);
+  ASSERT_EQ(1u, matched.size());
+  EXPECT_EQ("matched_spec", matched[0].composite().spec().name().get());
+  EXPECT_EQ(0u, matched[0].index());
+
+  // Node with kFlagProp == true -> Accept(false) must NOT match.
+  std::vector<fdf::NodeProperty2> node_props_true_flag{
+      fdf::MakeProperty2(kFlagProp, true),
+      fdf::MakeProperty2(kProtocolKey, 20u),
+  };
+  EXPECT_TRUE(
+      composite_node_spec_manager_->MatchParentSpecs(allocator, node_props_true_flag).empty());
+
+  // Identical duplicate non-protocol properties match; conflicting values fail.
+  std::vector<fdf::NodeProperty2> node_props_ident_non_proto{
+      fdf::MakeProperty2("other", 1u),
+      fdf::MakeProperty2("other", 1u),
+  };
+  auto ident_matched =
+      composite_node_spec_manager_->MatchParentSpecs(allocator, node_props_ident_non_proto);
+  ASSERT_EQ(1u, ident_matched.size());
+  EXPECT_EQ("matched_spec", ident_matched[0].composite().spec().name().get());
+  EXPECT_EQ(1u, ident_matched[0].index());
+
+  std::vector<fdf::NodeProperty2> node_props_dup_non_proto{
+      fdf::MakeProperty2("other", 1u),
+      fdf::MakeProperty2("other", 2u),
+  };
+  EXPECT_TRUE(
+      composite_node_spec_manager_->MatchParentSpecs(allocator, node_props_dup_non_proto).empty());
+
+  // Reject(false) matches when the property is absent or true, and rejects false.
+  ASSERT_TRUE(AddSpec(allocator, "reject_spec",
+                      {MakeParentSpec({fdf::MakeRejectBindRule(kFlagProp, false)},
+                                      {fdf::MakeProperty2("r", 1u)})})
+                  .is_ok());
+  EXPECT_FALSE(
+      composite_node_spec_manager_->MatchParentSpecs(allocator, node_props_true_flag).empty());
+  std::vector<fdf::NodeProperty2> node_props_absent_flag{fdf::MakeProperty2("unrelated", 1u)};
+  auto absent_reject_match =
+      composite_node_spec_manager_->MatchParentSpecs(allocator, node_props_absent_flag);
+  ASSERT_EQ(1u, absent_reject_match.size());
+  EXPECT_EQ("reject_spec", absent_reject_match[0].composite().spec().name().get());
+  std::vector<fdf::NodeProperty2> node_props_false_flag{fdf::MakeProperty2(kFlagProp, false)};
+  EXPECT_TRUE(
+      composite_node_spec_manager_->MatchParentSpecs(allocator, node_props_false_flag).empty());
+
+  // Verify GetCompositeSpecsInfo includes all specs and their matched_driver state.
+  auto infos = composite_node_spec_manager_->GetCompositeSpecsInfo(allocator);
+  ASSERT_EQ(3u, infos.size());
+  for (const auto& info : infos) {
+    ASSERT_TRUE(info.has_spec());
+    if (info.spec().name().get() == "matched_spec" || info.spec().name().get() == "reject_spec") {
+      EXPECT_TRUE(info.has_matched_driver());
+      EXPECT_EQ("fuchsia-boot:///#meta/comp.cm",
+                info.matched_driver().composite_driver().driver_info().url().get());
+    } else {
+      EXPECT_EQ("unmatched_spec", info.spec().name().get());
+      EXPECT_FALSE(info.has_matched_driver());
+    }
+  }
+}
+
+TEST_F(CompositeNodeSpecManagerTest, TestMatchUnmatchedSpecsAndRebindCompositesWithDriver) {
+  fidl::Arena allocator;
+  auto make_match = [](std::string url) {
+    return fdf::CompositeDriverMatch{{
+        .composite_driver = fdf::CompositeDriverInfo{{
+            .composite_name = "comp",
+            .driver_info = fdf::DriverInfo{{.url = std::move(url)}},
+        }},
+        .parent_names = std::vector<std::string>{"p0"},
+        .primary_parent_index = 0,
+    }};
+  };
+
+  // Add spec_a (matched to drv_a), spec_b (matched to drv_b), spec_u (unmatched).
+  bridge_.set_matched_driver(make_match("fuchsia-boot:///#meta/drv_a.cm"));
+  ASSERT_TRUE(
+      AddSpec(allocator, "spec_a",
+              {MakeParentSpec({fdf::MakeAcceptBindRule("a", 1u)}, {fdf::MakeProperty2("a", 1u)})})
+          .is_ok());
+
+  bridge_.set_matched_driver(make_match("fuchsia-boot:///#meta/drv_b.cm"));
+  ASSERT_TRUE(
+      AddSpec(allocator, "spec_b",
+              {MakeParentSpec({fdf::MakeAcceptBindRule("b", 1u)}, {fdf::MakeProperty2("b", 1u)})})
+          .is_ok());
+
+  bridge_.set_matched_driver(std::nullopt);
+  ASSERT_TRUE(
+      AddSpec(allocator, "spec_u",
+              {MakeParentSpec({fdf::MakeAcceptBindRule("u", 1u)}, {fdf::MakeProperty2("u", 1u)})})
+          .is_ok());
+
+  // Now drv_u becomes available; MatchUnmatchedSpecs should only call driver_index for spec_u.
+  size_t calls_before = bridge_.match_call_count();
+  bridge_.set_matched_driver(make_match("fuchsia-boot:///#meta/drv_u.cm"));
+  bool rematch_done = false;
+  composite_node_spec_manager_->MatchUnmatchedSpecs([&rematch_done]() { rematch_done = true; });
+  ASSERT_TRUE(rematch_done);
+  EXPECT_EQ(calls_before + 1, bridge_.match_call_count());
+
+  std::vector<fdf::NodeProperty2> u_props{fdf::MakeProperty2("u", 1u)};
+  auto u_match = composite_node_spec_manager_->MatchParentSpecs(allocator, u_props);
+  ASSERT_EQ(1u, u_match.size());
+  EXPECT_EQ("spec_u", u_match[0].composite().spec().name().get());
+
+  // RebindCompositesWithDriver("drv_a.cm") when drv_a is disabled (no match) should rebind
+  // spec_a to nullopt and trigger BindNodesForCompositeNodeSpec for released parents.
+  bridge_.set_matched_driver(std::nullopt);
+  const size_t bind_calls_before = bridge_.bind_nodes_call_count();
+  std::optional<size_t> rebind_count;
+  composite_node_spec_manager_->RebindCompositesWithDriver(
+      "fuchsia-boot:///#meta/drv_a.cm", [&rebind_count](size_t count) { rebind_count = count; });
+  ASSERT_TRUE(rebind_count.has_value());
+  EXPECT_EQ(1u, *rebind_count);
+  EXPECT_GT(bridge_.bind_nodes_call_count(), bind_calls_before);
+  VerifyRemoveInvokedForSpec(true, "spec_a");
+  VerifyRemoveInvokedForSpec(false, "spec_b");
+  VerifyRemoveInvokedForSpec(false, "spec_u");
+  EXPECT_FALSE(composite_node_spec_manager_->specs().at("spec_a")->matched_driver().has_value());
+
+  // Failing Rebind should not increment rebound_count.
+  bridge_.set_add_spec_status(ZX_ERR_INTERNAL);
+  rebind_count.reset();
+  composite_node_spec_manager_->RebindCompositesWithDriver(
+      "fuchsia-boot:///#meta/drv_b.cm", [&rebind_count](size_t count) { rebind_count = count; });
+  ASSERT_TRUE(rebind_count.has_value());
+  EXPECT_EQ(0u, *rebind_count);
+}
+
+TEST_F(CompositeNodeSpecManagerTest, TestAddSpecValidationErrors) {
+  fidl::Arena allocator;
+  auto valid_parents = std::vector{
+      MakeParentSpec({fdf::MakeAcceptBindRule("k", 1u)}, {fdf::MakeProperty2("k", 1u)}),
+  };
+  ASSERT_TRUE(AddSpec(allocator, "existing_spec", valid_parents).is_ok());
+  const size_t calls_after_valid = bridge_.match_call_count();
+
+  // Empty name -> kMissingArgs.
+  auto res = AddSpec(allocator, "", valid_parents);
+  ASSERT_TRUE(res.is_error());
+  EXPECT_EQ(fdf::CompositeNodeSpecError::kMissingArgs, res.error_value());
+
+  // Duplicate existing spec checked before invalid bind rules -> kAlreadyExists.
+  res = AddSpec(allocator, "existing_spec", {MakeParentSpec({}, {})});
+  ASSERT_TRUE(res.is_error());
+  EXPECT_EQ(fdf::CompositeNodeSpecError::kAlreadyExists, res.error_value());
+
+  // Invalid spec name characters -> kDriverIndexFailure.
+  res = AddSpec(allocator, "invalid/name", valid_parents);
+  ASSERT_TRUE(res.is_error());
+  EXPECT_EQ(fdf::CompositeNodeSpecError::kDriverIndexFailure, res.error_value());
+
+  // Empty bind_rules -> kDriverIndexFailure.
+  res = AddSpec(allocator, "empty_rules", {MakeParentSpec({}, {})});
+  ASSERT_TRUE(res.is_error());
+  EXPECT_EQ(fdf::CompositeNodeSpecError::kDriverIndexFailure, res.error_value());
+
+  // Empty values -> kDriverIndexFailure.
+  res = AddSpec(allocator, "empty_values",
+                {MakeParentSpec({fdf::BindRule2{{
+                                    .key = "k",
+                                    .condition = fdf::Condition::kAccept,
+                                    .values = {},
+                                }}},
+                                {})});
+  ASSERT_TRUE(res.is_error());
+  EXPECT_EQ(fdf::CompositeNodeSpecError::kDriverIndexFailure, res.error_value());
+
+  // Mixed value types -> kDriverIndexFailure.
+  res = AddSpec(allocator, "mixed_types",
+                {MakeParentSpec({fdf::BindRule2{{
+                                    .key = "k",
+                                    .condition = fdf::Condition::kAccept,
+                                    .values = {fdf::NodePropertyValue::WithIntValue(1u),
+                                               fdf::NodePropertyValue::WithStringValue("s")},
+                                }}},
+                                {})});
+  ASSERT_TRUE(res.is_error());
+  EXPECT_EQ(fdf::CompositeNodeSpecError::kDriverIndexFailure, res.error_value());
+
+  // Condition::kUnknown -> kDriverIndexFailure.
+  res = AddSpec(allocator, "unknown_condition",
+                {MakeParentSpec({fdf::BindRule2{{
+                                    .key = "k",
+                                    .condition = fdf::Condition::kUnknown,
+                                    .values = {fdf::NodePropertyValue::WithIntValue(1u)},
+                                }}},
+                                {})});
+  ASSERT_TRUE(res.is_error());
+  EXPECT_EQ(fdf::CompositeNodeSpecError::kDriverIndexFailure, res.error_value());
+
+  // Duplicate bind rule key in same parent -> kDriverIndexFailure.
+  res = AddSpec(
+      allocator, "dup_rule_key",
+      {MakeParentSpec({fdf::MakeAcceptBindRule("k", 1u), fdf::MakeRejectBindRule("k", 2u)}, {})});
+  ASSERT_TRUE(res.is_error());
+  EXPECT_EQ(fdf::CompositeNodeSpecError::kDriverIndexFailure, res.error_value());
+
+  EXPECT_EQ(calls_after_valid, bridge_.match_call_count());
+}
+
+TEST_F(CompositeNodeSpecManagerTest, TestMatchUnmatchedSpecsSkipsRebindingSpec) {
+  fidl::Arena allocator;
+  auto make_match = [](std::string url) {
+    return fdf::CompositeDriverMatch{{
+        .composite_driver = fdf::CompositeDriverInfo{{
+            .composite_name = "comp",
+            .driver_info = fdf::DriverInfo{{.url = std::move(url)}},
+        }},
+        .parent_names = std::vector<std::string>{"p0"},
+        .primary_parent_index = 0,
+    }};
+  };
+
+  auto parents = std::vector{
+      MakeParentSpec({fdf::MakeAcceptBindRule("k", 1u)}, {fdf::MakeProperty2("k", 1u)}),
+  };
+
+  bridge_.set_matched_driver(make_match("fuchsia-boot:///#meta/drv_a.cm"));
+  ASSERT_TRUE(AddSpec(allocator, "spec_a", parents).is_ok());
+
+  bridge_.set_matched_driver(std::nullopt);
+  ASSERT_TRUE(AddSpec(allocator, "spec_b", parents).is_ok());
+
+  // Defer Remove for spec_a so we can observe the mid-Remove state where matched_driver_ is
+  // cleared.
+  specs_["spec_a"]->set_defer_remove(true);
+  bridge_.set_match_callback([&](std::string_view name, cpp20::span<const fdf::ParentSpec2>,
+                                 std::optional<std::string> driver_url_suffix)
+                                 -> zx::result<std::optional<fdf::CompositeDriverMatch>> {
+    if (name == "spec_a" && driver_url_suffix == std::optional<std::string>("drv_b.cm")) {
+      return zx::ok(make_match("fuchsia-boot:///#meta/drv_b.cm"));
+    }
+    return zx::ok(make_match("fuchsia-boot:///#meta/fallback.cm"));
+  });
+
+  std::optional<zx::result<>> rebind_a_result;
+  composite_node_spec_manager_->Rebind("spec_a", "drv_b.cm",
+                                       [&](zx::result<> result) { rebind_a_result = result; });
+  ASSERT_TRUE(specs_["spec_a"]->remove_invoked());
+  EXPECT_FALSE(specs_["spec_a"]->matched_driver().has_value());
+  EXPECT_FALSE(rebind_a_result.has_value());
+
+  // While spec_a is mid-Remove, MatchUnmatchedSpecs must match spec_b only and skip spec_a.
+  const size_t calls_before_match = bridge_.match_call_count();
+  bool match_done = false;
+  composite_node_spec_manager_->MatchUnmatchedSpecs([&match_done]() { match_done = true; });
+  EXPECT_TRUE(match_done);
+  EXPECT_EQ(calls_before_match + 1, bridge_.match_call_count());
+  EXPECT_EQ("fuchsia-boot:///#meta/fallback.cm", specs_["spec_b"]->MatchedDriverUrl());
+  EXPECT_FALSE(specs_["spec_a"]->matched_driver().has_value());
+
+  // RebindCompositesWithDriver must also skip spec_a while it is mid-Remove.
+  const size_t calls_before_rebind_all = bridge_.match_call_count();
+  std::optional<size_t> rebind_other_count;
+  composite_node_spec_manager_->RebindCompositesWithDriver(
+      "fuchsia-boot:///#meta/other.cm", [&](size_t count) { rebind_other_count = count; });
+  ASSERT_TRUE(rebind_other_count.has_value());
+  EXPECT_EQ(0u, *rebind_other_count);
+  EXPECT_EQ(calls_before_rebind_all, bridge_.match_call_count());
+  EXPECT_FALSE(specs_["spec_a"]->matched_driver().has_value());
+
+  // Finish spec_a Remove and verify Rebind's matched driver (drv_b.cm) is applied.
+  specs_["spec_a"]->CompleteRemove();
+  ASSERT_TRUE(rebind_a_result.has_value());
+  EXPECT_TRUE(rebind_a_result->is_ok());
+  EXPECT_EQ("fuchsia-boot:///#meta/drv_b.cm", specs_["spec_a"]->MatchedDriverUrl());
+
+  // Also cover an in-flight MatchUnmatchedSpecs callback resolving after Rebind starts for spec_c.
+  ASSERT_TRUE(AddSpec(allocator, "spec_c", parents).is_ok());  // Reset spec_c after next line.
+  specs_["spec_c"]->SetMatchedDriver(std::nullopt);
+  bridge_.set_defer_match(true);
+  bool match_c_done = false;
+  composite_node_spec_manager_->MatchUnmatchedSpecs([&match_c_done]() { match_c_done = true; });
+  EXPECT_EQ(1u, bridge_.pending_match_count());
+
+  std::optional<zx::result<>> rebind_c_result;
+  composite_node_spec_manager_->Rebind("spec_c", "drv_c.cm",
+                                       [&](zx::result<> result) { rebind_c_result = result; });
+  EXPECT_EQ(2u, bridge_.pending_match_count());
+
+  // Resolving MatchUnmatchedSpecs while spec_c's Rebind is in flight must be ignored.
+  bridge_.CompleteNextPendingMatch(zx::ok(make_match("fuchsia-boot:///#meta/fallback.cm")));
+  EXPECT_TRUE(match_c_done);
+  EXPECT_FALSE(specs_["spec_c"]->matched_driver().has_value());
+
+  // Completing spec_c's Rebind with std::nullopt leaves it unmatched and re-eligible afterward.
+  bridge_.CompleteNextPendingMatch(zx::ok(std::nullopt));
+  bridge_.set_defer_match(false);
+  ASSERT_TRUE(rebind_c_result.has_value());
+  EXPECT_TRUE(rebind_c_result->is_ok());
+  EXPECT_FALSE(specs_["spec_c"]->matched_driver().has_value());
+
+  bool rematch_c_done = false;
+  composite_node_spec_manager_->MatchUnmatchedSpecs([&rematch_c_done]() { rematch_c_done = true; });
+  EXPECT_TRUE(rematch_c_done);
+  EXPECT_EQ("fuchsia-boot:///#meta/fallback.cm", specs_["spec_c"]->MatchedDriverUrl());
 }

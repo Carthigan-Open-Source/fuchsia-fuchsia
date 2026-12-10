@@ -70,6 +70,10 @@ class BindManagerBridge {
                                                       std::weak_ptr<Resource> resource,
                                                       bool enable_multibind) = 0;
 
+  virtual CompositeParents MatchParentSpecs(
+      fidl::AnyArena& arena,
+      cpp20::span<const fuchsia_driver_framework::NodeProperty2> props) const = 0;
+
   virtual zx::result<std::string> StartDriver(
       Node& node, fuchsia_driver_framework::wire::DriverInfo driver_info) = 0;
 
@@ -156,18 +160,14 @@ class BindManager {
       BindMatchCompleteCallback match_complete_callback);
 
   // Binds |node|'s self-resource to |result|.
-  // Result contains a vector of composite spec info that the resource bound to if it matched
-  // composite spec parents, or it will have a string with the driver URL if it matched directly to
-  // a driver.
+  // Result will have a string with the driver URL if it matched directly to a driver.
   BindResult BindNodeToResult(
-      Node& node, bool composite_only,
-      fidl::WireUnownedResult<fuchsia_driver_index::DriverIndex::MatchDriver>& result,
+      Node& node, fidl::WireUnownedResult<fuchsia_driver_index::DriverIndex::MatchDriver>& result,
       bool has_tracker);
 
-  BindResult BindResourceToResult(
-      Resource& resource,
-      fidl::WireUnownedResult<fuchsia_driver_index::DriverIndex::MatchDriver>& result,
-      bool has_tracker);
+  void CompleteBindAttempt(BindRequest& request, const std::shared_ptr<Resource>& resource,
+                           Node* node, BindResult bind_result,
+                           BindMatchCompleteCallback& match_complete_callback);
 
   zx::result<CompositeParents> BindNodeToSpec(fidl::AnyArena& arena, Node& node,
                                               CompositeParents composite_parents);

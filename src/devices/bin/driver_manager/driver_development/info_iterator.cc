@@ -13,19 +13,22 @@ namespace {
 constexpr size_t kMaxEntries = 7;
 constexpr size_t kMaxDriverHostEntries = 4;
 
-}  // namespace
-
-void DeviceInfoIterator::GetNext(GetNextCompleter::Sync& completer) {
-  if (offset_ >= list_.size()) {
-    completer.Reply(fidl::VectorView<fdd::wire::NodeInfo>{});
+template <typename T, typename Completer>
+void ReplyNextBatch(size_t& offset, std::vector<T>& list, Completer& completer) {
+  if (offset >= list.size()) {
+    completer.Reply(fidl::VectorView<T>{});
     return;
   }
 
-  auto result = cpp20::span(&list_[offset_], std::min(kMaxEntries, list_.size() - offset_));
-  offset_ += result.size();
+  auto result = cpp20::span(&list[offset], std::min(kMaxEntries, list.size() - offset));
+  offset += result.size();
+  completer.Reply(fidl::VectorView<T>::FromExternal(result.data(), result.size()));
+}
 
-  completer.Reply(
-      fidl::VectorView<fdd::wire::NodeInfo>::FromExternal(result.data(), result.size()));
+}  // namespace
+
+void DeviceInfoIterator::GetNext(GetNextCompleter::Sync& completer) {
+  ReplyNextBatch(offset_, list_, completer);
 }
 
 void DriverHostInfoIterator::GetNext(GetNextCompleter::Sync& completer) {
@@ -37,15 +40,11 @@ void DriverHostInfoIterator::GetNext(GetNextCompleter::Sync& completer) {
 }
 
 void CompositeInfoIterator::GetNext(GetNextCompleter::Sync& completer) {
-  if (offset_ >= list_.size()) {
-    completer.Reply(fidl::VectorView<fdd::wire::CompositeNodeInfo>{});
-    return;
-  }
+  ReplyNextBatch(offset_, list_, completer);
+}
 
-  auto result = cpp20::span(&list_[offset_], std::min(kMaxEntries, list_.size() - offset_));
-  offset_ += result.size();
-  completer.Reply(
-      fidl::VectorView<fdd::wire::CompositeNodeInfo>::FromExternal(result.data(), result.size()));
+void CompositeNodeSpecIterator::GetNext(GetNextCompleter::Sync& completer) {
+  ReplyNextBatch(offset_, list_, completer);
 }
 
 }  // namespace driver_development

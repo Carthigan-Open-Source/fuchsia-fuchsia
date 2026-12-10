@@ -212,15 +212,14 @@ TEST_F(BindManagerTest, PendingBindShareSameNode) {
 TEST_F(BindManagerTest, AddCompositeNodeSpecThenBind) {
   AddCompositeNodeSpec("composite-a", {"node-a", "node-b"});
 
-  // Add and bind node-a.
+  // Add and bind node-a. Composite parent matching happens locally without calling DriverIndex.
   AddAndBindNode("node-a");
-  VerifyBindOngoingWithRequests({{"node-a", 1}});
-  DriverIndexReplyWithComposite("node-a", {{"composite-a", 0}});
+  EXPECT_EQ(0u, CurrentBindManagerData().driver_index_request_count);
+  VerifyNoOngoingBind();
 
   // Add and bind node-b.
   AddAndBindNode("node-b");
-  VerifyBindOngoingWithRequests({{"node-b", 1}});
-  DriverIndexReplyWithComposite("node-b", {{"composite-a", 1}});
+  EXPECT_EQ(0u, CurrentBindManagerData().driver_index_request_count);
 
   VerifyCompositeNodeExists(true, "composite-a");
   VerifyNoOngoingBind();
@@ -230,19 +229,17 @@ TEST_F(BindManagerTest, AddNodesBetweenAddingSpec) {
   AddAndOrphanNode("node-a");
   VerifyNoOngoingBind();
 
-  // Add the spec. It should kickstart the bind process.
+  // Add the spec. It should synchronously match node-a locally and kickstart bind without calling
+  // DriverIndex.
   AddCompositeNodeSpec("composite-a", {"node-a", "node-b"});
-  VerifyBindOngoingWithRequests({{"node-a", 1}});
-
-  DriverIndexReplyWithComposite("node-a", {{"composite-a", 0}});
+  EXPECT_EQ(0u, CurrentBindManagerData().driver_index_request_count);
   VerifyOrphanedNodes({});
   VerifyNoOngoingBind();
 
   // Add the remaining node for the spec.
   AddAndBindNode("node-b");
-  VerifyBindOngoingWithRequests({{"node-b", 1}});
+  EXPECT_EQ(0u, CurrentBindManagerData().driver_index_request_count);
 
-  DriverIndexReplyWithComposite("node-b", {{"composite-a", 1}});
   VerifyCompositeNodeExists(true, "composite-a");
   VerifyOrphanedNodes({});
   VerifyNoOngoingBind();
@@ -254,10 +251,7 @@ TEST_F(BindManagerTest, AddNodesThenSpec) {
   VerifyNoOngoingBind();
 
   AddCompositeNodeSpec("composite-a", {"node-a", "node-b"});
-  VerifyBindOngoingWithRequests({{"node-a", 1}, {"node-b", 1}});
-
-  DriverIndexReplyWithComposite("node-a", {{"composite-a", 0}});
-  DriverIndexReplyWithComposite("node-b", {{"composite-a", 1}});
+  EXPECT_EQ(0u, CurrentBindManagerData().driver_index_request_count);
   VerifyCompositeNodeExists(true, "composite-a");
 
   VerifyOrphanedNodes({});
@@ -421,6 +415,72 @@ TEST_F(BindManagerTest, TryBindForParentSpecsCoalescesDuringOngoingBindAndYields
   DriverIndexReplyWithDriver("node-b");
   VerifyNoOngoingBind();
   VerifyOrphanedNodes({});
+}
+
+TEST_F(BindManagerTest, BindWithDriverUrlSuffixSkipsCompositeMatch) {
+  auto node_y = DriverManagerTestBase::CreateNode("node-y");
+  node_y->InitializeSelfResource(
+      {fdf::MakeProperty2(bind_fuchsia::ID, GetOrAddInstanceId("node-y"))});
+  AddCompositeNodeSpec("composite-y", {"node-y", "node-z"});
+  auto tracker = std::make_shared<driver_manager::BindResultTracker>(
+      1, [](fidl::VectorView<fuchsia_driver_development::wire::NodeBindingInfo>) {});
+  auto y_res = node_y->GetSelfResource();
+  ASSERT_TRUE(y_res.has_value());
+  bind_manager()->Bind(*y_res.value(), "#meta/forced.cm", tracker);
+  RunLoopUntilIdle();
+
+  VerifyBindOngoingWithRequests({{"node-y", 1}});
+  DriverIndexReplyWithDriver("node-y");
+  VerifyNoOngoingBind();
+}
+
+TEST_F(BindManagerTest, CompositeAlreadyBoundDoesNotFallbackToDriverIndex) {
+  AddCompositeNodeSpec("composite-a", {"node-a", "node-b"});
+  AddAndBindNode("node-a", /*enable_multibind=*/false);
+  EXPECT_EQ(0u, CurrentBindManagerData().driver_index_request_count);
+  VerifyNoOngoingBind();
+
+  // Attempting to bind node-a again (still matching composite-a parent 0, which is ALREADY_BOUND)
+  // must NOT fall through to DriverIndex::MatchDriver.
+  InvokeBind("node-a");
+  EXPECT_EQ(0u, CurrentBindManagerData().driver_index_request_count);
+  VerifyNoOngoingBind();
+}
+
+TEST_F(BindManagerTest, NonSelfResourceSkipsDriverIndexWhenUnmatched) {
+  AddAndOrphanNode("node-parent");
+  auto non_self_resource = CreateResource(nodes()["node-parent"], "extra-resource");
+  auto tracker = std::make_shared<driver_manager::BindResultTracker>(
+      1, [](fidl::VectorView<fuchsia_driver_development::wire::NodeBindingInfo>) {});
+  bind_manager()->Bind(*non_self_resource, "", tracker);
+  RunLoopUntilIdle();
+
+  EXPECT_EQ(0u, CurrentBindManagerData().driver_index_request_count);
+  VerifyNoOngoingBind();
+}
+
+TEST_F(BindManagerTest, ProcessPendingRequestsSynchronousReentrancy) {
+  AddCompositeNodeSpec("composite-a", {"node-a", "node-b"});
+
+  // Start an async MatchDriver request for node-blocker so subsequent binds are queued.
+  AddAndBindNode_EXPECT_BIND_START("node-blocker");
+  VerifyBindOngoingWithRequests({{"node-blocker", 1}});
+
+  // Queue two nodes that resolve synchronously against composite-a, plus an unmatched node-c.
+  AddAndBindNode_EXPECT_QUEUED("node-a");
+  AddAndBindNode_EXPECT_QUEUED("node-b");
+  AddAndBindNode_EXPECT_QUEUED("node-c");
+
+  // Completing node-blocker triggers ProcessPendingBindRequests().
+  DriverIndexReplyWithNoMatch("node-blocker");
+
+  // node-a and node-b must have bound synchronously without dropping node-c's MatchDriver request.
+  VerifyCompositeNodeExists(true, "composite-a");
+  VerifyBindOngoingWithRequests({{"node-c", 1}});
+
+  DriverIndexReplyWithNoMatch("node-c");
+  VerifyNoOngoingBind();
+  VerifyOrphanedNodes({"node-blocker", "node-c"});
 }
 
 TEST_F(BindManagerTest, TryBindForParentSpecsInspectsPostWaveOrphansAndSkipsPendingBindOverlap) {

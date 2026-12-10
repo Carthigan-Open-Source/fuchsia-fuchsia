@@ -4,14 +4,78 @@
 
 #include "src/devices/bin/driver_manager/composite/composite_node_spec_manager.h"
 
+#include <algorithm>
+#include <memory>
+#include <unordered_set>
 #include <utility>
 
+#include "src/devices/bin/driver_manager/composite/composite_node_spec.h"
 #include "src/devices/bin/driver_manager/resource.h"
 #include "src/devices/lib/log/log.h"
 
 namespace driver_manager {
 namespace fdd = fuchsia_driver_development;
 namespace fdfw = fuchsia_driver_framework;
+
+namespace {
+
+bool IsSpecNameValid(std::string_view name) {
+  return std::ranges::all_of(name, [](unsigned char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' ||
+           c == '_';
+  });
+}
+
+bool IsValidPropertyValueTag(fdfw::NodePropertyValue::Tag tag) {
+  switch (tag) {
+    case fdfw::NodePropertyValue::Tag::kIntValue:
+    case fdfw::NodePropertyValue::Tag::kStringValue:
+    case fdfw::NodePropertyValue::Tag::kBoolValue:
+    case fdfw::NodePropertyValue::Tag::kEnumValue:
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool ValidateBindRules(cpp20::span<const fdfw::ParentSpec2> parents) {
+  for (const auto& parent : parents) {
+    if (parent.bind_rules().empty()) {
+      fdf_log::error("Parent spec bind rules cannot be empty.");
+      return false;
+    }
+    std::unordered_set<std::string_view> seen_keys;
+    for (const auto& rule : parent.bind_rules()) {
+      if (!seen_keys.insert(rule.key()).second) {
+        fdf_log::error("Duplicate bind rule key '{}' in parent spec.", rule.key());
+        return false;
+      }
+      if (rule.condition() != fdfw::Condition::kAccept &&
+          rule.condition() != fdfw::Condition::kReject) {
+        fdf_log::error("Invalid bind rule condition in parent spec for key '{}'.", rule.key());
+        return false;
+      }
+      if (rule.values().empty()) {
+        fdf_log::error("Bind rule '{}' values cannot be empty.", rule.key());
+        return false;
+      }
+      const auto expected_tag = rule.values()[0].Which();
+      if (!IsValidPropertyValueTag(expected_tag)) {
+        fdf_log::error("Invalid bind rule value type for key '{}'.", rule.key());
+        return false;
+      }
+      for (const auto& val : rule.values()) {
+        if (val.Which() != expected_tag) {
+          fdf_log::error("Bind rule '{}' values must all have the same type.", rule.key());
+          return false;
+        }
+      }
+    }
+  }
+  return true;
+}
+
+}  // namespace
 
 CompositeNodeSpecManager::CompositeNodeSpecManager(CompositeManagerBridge* bridge)
     : bridge_(bridge) {}
@@ -38,38 +102,60 @@ void CompositeNodeSpecManager::AddSpec(
   ZX_ASSERT(fidl_spec.has_name() && fidl_spec.has_parents2() && !fidl_spec.parents2().empty());
   ZX_ASSERT(spec->name() == fidl_spec.name().get());
 
+  auto name = std::string(fidl_spec.name().get());
+  if (name.empty()) {
+    fdf_log::error("Composite node spec name cannot be empty.");
+    return callback(fit::error(fdfw::CompositeNodeSpecError::kMissingArgs));
+  }
+
   if (auto existing = CheckExistingSpec(*spec); existing.has_value()) {
     callback(*existing);
     return;
   }
 
-  AddToIndexCallback index_callback = [this, spec_impl = std::move(spec),
-                                       callback =
-                                           std::move(callback)](zx::result<> result) mutable {
-    if (result.is_ok() || result.status_value() == ZX_ERR_ALREADY_EXISTS) {
-      if (auto existing = CheckExistingSpec(*spec_impl); existing.has_value()) {
-        callback(*existing);
-        return;
-      }
-    }
-    if (!result.is_ok()) {
-      fdf_log::error("CompositeNodeSpecManager::AddCompositeNodeSpec failed: {}",
-                     result.status_value());
-      callback(fit::error(fdfw::CompositeNodeSpecError::kDriverIndexFailure));
-      return;
-    }
+  if (!IsSpecNameValid(name)) {
+    fdf_log::error("Invalid spec name '{}'. Name can only contain [A-Za-z0-9-_] characters.", name);
+    return callback(fit::error(fdfw::CompositeNodeSpecError::kDriverIndexFailure));
+  }
 
-    const auto& parent_specs = spec_impl->parent_specs();
-    std::string name = spec_impl->name();
-    specs_[std::move(name)] = std::move(spec_impl);
+  if (!ValidateBindRules(spec->parent_specs())) {
+    return callback(fit::error(fdfw::CompositeNodeSpecError::kDriverIndexFailure));
+  }
 
-    // Now that there is a new composite node spec, attempt binds only for resources whose
-    // properties can match at least one parent spec of the newly added composite node spec.
-    bridge_->BindNodesForCompositeNodeSpec(parent_specs);
-    callback(fit::ok());
-  };
+  auto* spec_ptr = spec.get();
+  MatchCompositeSpecCallback index_callback =
+      [this, spec_impl = std::move(spec), callback = std::move(callback),
+       name](zx::result<std::optional<fdfw::CompositeDriverMatch>> result) mutable {
+        if (result.is_ok() || result.status_value() == ZX_ERR_ALREADY_EXISTS) {
+          if (auto existing = CheckExistingSpec(*spec_impl); existing.has_value()) {
+            callback(*existing);
+            return;
+          }
+        }
+        if (!result.is_ok()) {
+          fdf_log::error("CompositeNodeSpecManager::AddSpec failed: {}", result.status_value());
+          callback(fit::error(fdfw::CompositeNodeSpecError::kDriverIndexFailure));
+          return;
+        }
 
-  bridge_->AddSpecToDriverIndex(fidl_spec, std::move(index_callback));
+        bridge_->PreCreateColocatedDriverHost(spec_impl->driver_host_name_for_colocation());
+
+        std::optional<fdfw::CompositeDriverMatch> matched_driver = std::move(result.value());
+        const bool has_match = matched_driver.has_value();
+        spec_impl->SetMatchedDriver(std::move(matched_driver));
+
+        auto [it, inserted] = specs_.emplace(name, std::move(spec_impl));
+        ZX_ASSERT(inserted);
+        if (has_match) {
+          // Now that there is a matched composite node spec, attempt binds only for resources
+          // whose properties match at least one parent spec of the newly added spec.
+          bridge_->BindNodesForCompositeNodeSpec(it->second->parent_specs());
+        }
+        callback(fit::ok());
+      };
+
+  bridge_->MatchCompositeNodeSpec(name, spec_ptr->parent_specs(), std::nullopt,
+                                  std::move(index_callback));
 }
 
 zx::result<BindSpecResult> CompositeNodeSpecManager::BindParentSpec(
@@ -121,19 +207,12 @@ zx::result<BindSpecResult> CompositeNodeSpecManager::BindParentSpec(
       continue;
     }
 
-    auto check_parents = [&](auto parents) {
-      if (index >= parents.size()) {
-        fdf_log::warn("CompositeParent index is out of bounds.");
-        return true;
-      }
-      if (matched_driver.parent_names().size() != parents.size()) {
-        fdf_log::warn("Parent names count does not match the spec parent count.");
-        return true;
-      }
-      return false;
-    };
-
-    if (check_parents(spec_info.parents2())) {
+    if (index >= spec_info.parents2().size()) {
+      fdf_log::warn("CompositeParent index is out of bounds.");
+      continue;
+    }
+    if (matched_driver.parent_names().size() != spec_info.parents2().size()) {
+      fdf_log::warn("Parent names count does not match the spec parent count.");
       continue;
     }
 
@@ -189,23 +268,27 @@ zx::result<BindSpecResult> CompositeNodeSpecManager::BindParentSpec(
 void CompositeNodeSpecManager::Rebind(std::string spec_name,
                                       std::optional<std::string> restart_driver_url_suffix,
                                       fit::callback<void(zx::result<>)> rebind_spec_completer) {
-  if (specs_.find(spec_name) == specs_.end()) {
+  auto it = specs_.find(spec_name);
+  if (it == specs_.end() || !it->second) {
     fdf_log::warn("Spec {} is not available for rebind", spec_name);
     rebind_spec_completer(zx::error(ZX_ERR_NOT_FOUND));
     return;
   }
 
+  ++rebinding_spec_counts_[spec_name];
   auto rebind_request_callback =
-      [this, spec_name,
-       rebind_spec_completer = std::move(rebind_spec_completer)](zx::result<> result) mutable {
+      [this, spec_name, rebind_spec_completer = std::move(rebind_spec_completer)](
+          zx::result<std::optional<fdfw::CompositeDriverMatch>> result) mutable {
         if (!result.is_ok()) {
+          DecrementRebindingSpec(spec_name);
           rebind_spec_completer(result.take_error());
           return;
         }
-        OnRequestRebindComplete(spec_name, std::move(rebind_spec_completer));
+        OnRequestRebindComplete(spec_name, std::move(result.value()),
+                                std::move(rebind_spec_completer));
       };
-  bridge_->RequestRebindFromDriverIndex(spec_name, restart_driver_url_suffix,
-                                        std::move(rebind_request_callback));
+  bridge_->MatchCompositeNodeSpec(spec_name, it->second->parent_specs(), restart_driver_url_suffix,
+                                  std::move(rebind_request_callback));
 }
 
 std::vector<fdd::wire::CompositeNodeInfo> CompositeNodeSpecManager::GetCompositeInfo(
@@ -217,6 +300,163 @@ std::vector<fdd::wire::CompositeNodeInfo> CompositeNodeSpecManager::GetComposite
     }
   }
   return composites;
+}
+
+std::vector<fdfw::wire::CompositeInfo> CompositeNodeSpecManager::GetCompositeSpecsInfo(
+    fidl::AnyArena& arena, std::optional<std::string_view> name_filter) const {
+  std::vector<fdfw::wire::CompositeInfo> specs;
+  if (name_filter.has_value()) {
+    if (auto it = specs_.find(std::string(*name_filter)); it != specs_.end() && it->second) {
+      specs.push_back(fidl::ToWire(arena, it->second->GetCompositeSpecInfo()));
+    }
+    return specs;
+  }
+
+  specs.reserve(specs_.size());
+  for (const auto& [name, spec] : specs_) {
+    if (spec) {
+      specs.push_back(fidl::ToWire(arena, spec->GetCompositeSpecInfo()));
+    }
+  }
+  return specs;
+}
+
+fidl::VectorView<fdfw::wire::CompositeParent> CompositeNodeSpecManager::MatchParentSpecs(
+    fidl::AnyArena& arena, cpp20::span<const fdfw::NodeProperty2> node_properties) const {
+  auto prop_map = BuildNodePropertyMap(node_properties);
+  if (!prop_map.has_value()) {
+    return {};
+  }
+
+  std::vector<fdfw::wire::CompositeParent> matched_parents;
+  for (const auto& [name, spec] : specs_) {
+    if (!spec) {
+      continue;
+    }
+    auto indices = spec->MatchParentSpecs(*prop_map);
+    if (indices.empty()) {
+      continue;
+    }
+    auto wire_composite = fidl::ToWire(arena, spec->GetStrippedCompositeSpecInfo());
+    for (uint32_t idx : indices) {
+      matched_parents.push_back(
+          fdfw::wire::CompositeParent::Builder(arena).composite(wire_composite).index(idx).Build());
+    }
+  }
+
+  fidl::VectorView<fdfw::wire::CompositeParent> result(arena, matched_parents.size());
+  for (size_t i = 0; i < matched_parents.size(); ++i) {
+    result[i] = matched_parents[i];
+  }
+  return result;
+}
+
+void CompositeNodeSpecManager::MatchUnmatchedSpecs(fit::callback<void()> complete_callback) {
+  std::vector<std::string> unmatched_names;
+  for (const auto& [name, spec] : specs_) {
+    if (spec && !spec->matched_driver().has_value() && !IsSpecRebinding(name)) {
+      unmatched_names.push_back(name);
+    }
+  }
+
+  if (unmatched_names.empty()) {
+    complete_callback();
+    return;
+  }
+
+  struct MatchState {
+    size_t remaining;
+    fit::callback<void()> complete_callback;
+  };
+  auto state = std::make_shared<MatchState>(MatchState{
+      .remaining = unmatched_names.size(),
+      .complete_callback = std::move(complete_callback),
+  });
+
+  for (const auto& name : unmatched_names) {
+    auto it = specs_.find(name);
+    bridge_->MatchCompositeNodeSpec(
+        name, it->second->parent_specs(), std::nullopt,
+        [this, name, state](zx::result<std::optional<fdfw::CompositeDriverMatch>> result) mutable {
+          if (result.is_ok() && result.value().has_value()) {
+            if (auto it = specs_.find(name); it != specs_.end() && it->second &&
+                                             !it->second->matched_driver().has_value() &&
+                                             !IsSpecRebinding(name)) {
+              it->second->SetMatchedDriver(std::move(result.value()));
+            }
+          }
+          if (--state->remaining == 0) {
+            state->complete_callback();
+          }
+        });
+  }
+}
+
+void CompositeNodeSpecManager::RebindCompositesWithDriver(
+    std::string driver_url, fit::callback<void(size_t)> complete_callback) {
+  std::vector<std::string> specs_to_rebind;
+  std::vector<std::string> unmatched_specs;
+  for (const auto& [name, spec] : specs_) {
+    if (!spec) {
+      continue;
+    }
+    if (spec->MatchedDriverUrl() == driver_url) {
+      specs_to_rebind.push_back(name);
+    } else if (!spec->matched_driver().has_value() && !IsSpecRebinding(name)) {
+      unmatched_specs.push_back(name);
+    }
+  }
+
+  const size_t total = specs_to_rebind.size() + unmatched_specs.size();
+  if (total == 0) {
+    complete_callback(0);
+    return;
+  }
+
+  struct RebindState {
+    size_t remaining;
+    size_t rebound_count;
+    fit::callback<void(size_t)> complete_callback;
+  };
+  auto state = std::make_shared<RebindState>(RebindState{
+      .remaining = total,
+      .rebound_count = 0,
+      .complete_callback = std::move(complete_callback),
+  });
+
+  for (const auto& name : specs_to_rebind) {
+    Rebind(name, std::nullopt, [state](zx::result<> result) mutable {
+      if (result.is_ok()) {
+        ++state->rebound_count;
+      }
+      if (--state->remaining == 0) {
+        state->complete_callback(state->rebound_count);
+      }
+    });
+  }
+
+  for (const auto& name : unmatched_specs) {
+    auto it = specs_.find(name);
+    bridge_->MatchCompositeNodeSpec(
+        name, it->second->parent_specs(), std::nullopt,
+        [this, name, driver_url,
+         state](zx::result<std::optional<fdfw::CompositeDriverMatch>> result) mutable {
+          if (result.is_ok() && result.value().has_value()) {
+            if (auto it = specs_.find(name); it != specs_.end() && it->second &&
+                                             !it->second->matched_driver().has_value() &&
+                                             !IsSpecRebinding(name)) {
+              it->second->SetMatchedDriver(std::move(result.value()));
+              if (it->second->MatchedDriverUrl() == driver_url) {
+                ++state->rebound_count;
+              }
+              bridge_->BindNodesForCompositeNodeSpec(it->second->parent_specs());
+            }
+          }
+          if (--state->remaining == 0) {
+            state->complete_callback(state->rebound_count);
+          }
+        });
+  }
 }
 
 void CompositeNodeSpecManager::RecordInspect(inspect::Inspector& inspector) const {
@@ -232,16 +472,38 @@ void CompositeNodeSpecManager::RecordInspect(inspect::Inspector& inspector) cons
 }
 
 void CompositeNodeSpecManager::OnRequestRebindComplete(
-    std::string spec_name, fit::callback<void(zx::result<>)> rebind_spec_completer) {
-  specs_[spec_name]->Remove(
-      [this, completer = std::move(rebind_spec_completer)](zx::result<> result) mutable {
-        if (!result.is_ok()) {
-          completer(result.take_error());
-          return;
-        }
+    std::string spec_name, std::optional<fdfw::CompositeDriverMatch> matched_driver,
+    fit::callback<void(zx::result<>)> rebind_spec_completer) {
+  auto it = specs_.find(spec_name);
+  if (it == specs_.end() || !it->second) {
+    DecrementRebindingSpec(spec_name);
+    rebind_spec_completer(zx::error(ZX_ERR_NOT_FOUND));
+    return;
+  }
 
-        bridge_->BindNodesForCompositeNodeSpec();
-        completer(zx::ok());
-      });
+  it->second->Remove([this, spec_name, matched_driver = std::move(matched_driver),
+                      completer = std::move(rebind_spec_completer)](zx::result<> result) mutable {
+    DecrementRebindingSpec(spec_name);
+    if (!result.is_ok()) {
+      completer(result.take_error());
+      return;
+    }
+
+    if (auto it = specs_.find(spec_name); it != specs_.end() && it->second) {
+      it->second->SetMatchedDriver(std::move(matched_driver));
+    }
+    bridge_->BindNodesForCompositeNodeSpec();
+    completer(zx::ok());
+  });
+}
+
+void CompositeNodeSpecManager::DecrementRebindingSpec(const std::string& spec_name) {
+  auto it = rebinding_spec_counts_.find(spec_name);
+  if (it == rebinding_spec_counts_.end()) {
+    return;
+  }
+  if (--it->second == 0) {
+    rebinding_spec_counts_.erase(it);
+  }
 }
 }  // namespace driver_manager
