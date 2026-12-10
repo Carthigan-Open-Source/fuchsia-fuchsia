@@ -3236,6 +3236,98 @@ class BazelTestPatternTest(unittest.TestCase):
                 ["//src/foo:t", "//vendor/google/foo:v"],
             )
 
+    def test_build_only_scope_readme_test_name_updates(self) -> None:
+        checks_dir = os.path.dirname(os.path.abspath(__file__))
+        scope_sh = os.path.join(checks_dir, "build_only_scope.sh")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+
+            def git(*args: str) -> None:
+                subprocess.run(
+                    ["git", "-C", tmpdir, *args],
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+
+            def write(rel: str, content: str) -> None:
+                path = os.path.join(tmpdir, rel)
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write(content)
+
+            git("init", "-q")
+            git("config", "user.email", "test-user")
+            git("config", "user.name", "Test")
+            write(
+                "src/ffx/emu/BUILD.gn",
+                'ffx_plugin("ffx_emu_input") {\n'
+                "  args_with_unit_tests = true\n"
+                "}\n",
+            )
+            write(
+                "src/ffx/emu/README.md",
+                "Run unit tests with `fx test ffx_emu_input_args_lib_test`.\n",
+            )
+            git("add", ".")
+            git("commit", "-q", "-m", "base")
+
+            write(
+                "src/ffx/emu/BUILD.bazel",
+                'load("//build/bazel/rules/rust:defs.bzl", "rustc_test")\n'
+                'rustc_test(name = "ffx_emu_input_args_test", srcs = ["src/args.rs"])\n',
+            )
+            env = {
+                k: v
+                for k, v in os.environ.items()
+                if not k.startswith("PLANTER_")
+            }
+            env.update(
+                {
+                    "PLANTER_WORKDIR": tmpdir,
+                    "PLANTER_TARGET_DIR": "src/ffx/emu",
+                    "PLANTER_TARGET_DIRS": "src/ffx/emu",
+                    "PLANTER_CHANGE_BASE": "HEAD",
+                    "PLANTER_RESOLVED_CHANGE_BASE": "HEAD",
+                }
+            )
+
+            # Stale retired implicit GN test name in README.md is flagged.
+            stale_out = json.loads(
+                subprocess.check_output([scope_sh], env=env, text=True)
+            )
+            stale_cats = [f["category"] for f in stale_out]
+            self.assertIn("stale_readme_test_name", stale_cats, stale_out)
+
+            # Replacing the retired test name with the migrated Bazel test name is allowed.
+            write(
+                "src/ffx/emu/README.md",
+                "Run unit tests with `fx test ffx_emu_input_args_test`.\n",
+            )
+            ok_out = json.loads(
+                subprocess.check_output([scope_sh], env=env, text=True)
+            )
+            self.assertEqual(
+                [f for f in ok_out if f.get("severity") == "error"],
+                [],
+                ok_out,
+            )
+
+            # Unrelated prose edits in README.md are still rejected.
+            write(
+                "src/ffx/emu/README.md",
+                "Run unit tests with `fx test ffx_emu_input_args_test`.\n"
+                "Also added unrelated documentation prose.\n",
+            )
+            bad_out = json.loads(
+                subprocess.check_output([scope_sh], env=env, text=True)
+            )
+            self.assertIn(
+                "non_build_file_modified",
+                [f["category"] for f in bad_out],
+                bad_out,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

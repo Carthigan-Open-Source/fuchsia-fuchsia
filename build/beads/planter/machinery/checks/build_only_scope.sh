@@ -57,6 +57,7 @@ TARGET_DIRS="${PLANTER_TARGET_DIRS:-$TARGET_DIR}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 python3 - "$WORKDIR" "$TARGET_DIRS" "$SCRIPT_DIR" <<'PYEOF'
+import ast
 import json
 import os
 import re
@@ -715,8 +716,158 @@ def check_allowed_host_test_data_path_edit(path: str):
     )
 
 
+# Extract pre-migration GN targets/implicit unit-test binary names and active
+# migrated targets for a package README.md check.
+_README_CACHE: dict[str, tuple[set[str], set[str], set[str], set[str]]] = {}
+
+
+def _kw_str(node) -> str:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    return ""
+
+
+def _kw_bool(node) -> bool:
+    if isinstance(node, ast.Constant) and node.value is True:
+        return True
+    if isinstance(node, ast.Name) and node.id in ("True", "true"):
+        return True
+    return False
+
+
+def _package_readme_target_info(
+    pkg: str,
+) -> tuple[set[str], set[str], set[str], set[str]]:
+    if pkg in _README_CACHE:
+        return _README_CACHE[pkg]
+    cur_bz_txt = ""
+    cur_gn_txt = ""
+    bz_abs = os.path.join(workdir, pkg, "BUILD.bazel")
+    gn_abs = os.path.join(workdir, pkg, "BUILD.gn")
+    if os.path.isfile(bz_abs):
+        try:
+            with open(bz_abs, encoding="utf-8", errors="replace") as bf:
+                cur_bz_txt = bf.read()
+        except OSError:
+            pass
+    if os.path.isfile(gn_abs):
+        try:
+            with open(gn_abs, encoding="utf-8", errors="replace") as gf:
+                cur_gn_txt = gf.read()
+        except OSError:
+            pass
+
+    active_names: set[str] = set()
+    active_test_names: set[str] = set()
+    for bt in pcl.extract_bazel_targets(cur_bz_txt, bz_abs):
+        tname = bt["name"]
+        rule = bt["rule"]
+        kw = bt.get("keywords", {})
+        active_names.add(tname)
+        is_test_target = (
+            "test" in rule
+            or _kw_bool(kw.get("with_unit_tests"))
+            or _kw_bool(kw.get("with_host_unit_tests"))
+        )
+        if is_test_target:
+            active_test_names.add(tname)
+        for attr in ("output_name", "package_name", "crate_name"):
+            val = _kw_str(kw.get(attr))
+            if val:
+                active_names.add(val)
+                if is_test_target:
+                    active_test_names.add(val)
+        if rule in ("rustc_library", "rustc_cdylib", "rustc_proc_macro", "rustc_macro") and _kw_bool(kw.get("with_unit_tests")):
+            crate = (_kw_str(kw.get("crate_name")) or tname).replace("-", "_")
+            active_names.update({f"{crate}_lib_test", f"{tname}_test"})
+            active_test_names.update({f"{crate}_lib_test", f"{tname}_test"})
+        elif rule == "rustc_binary" and _kw_bool(kw.get("with_unit_tests")):
+            crate = (_kw_str(kw.get("crate_name")) or _kw_str(kw.get("output_name")) or tname).replace("-", "_")
+            active_names.update({f"{crate}_bin_test", f"{tname}_test"})
+            active_test_names.update({f"{crate}_bin_test", f"{tname}_test"})
+
+    for gt in pcl.extract_gn_targets(cur_gn_txt):
+        gname = gt["name"]
+        tmpl = gt["tmpl"]
+        cbody = gt["clean_body"]
+        active_names.add(gname)
+        is_test_gn = "test" in tmpl or re.search(r"\b(?:with_unit_tests|args_with_unit_tests)\s*=\s*true\b", cbody) is not None
+        if is_test_gn:
+            active_test_names.add(gname)
+        for attr in ("output_name", "package_name", "name"):
+            m = re.search(rf'\b{attr}\s*=\s*"([^"]+)"', cbody)
+            if m:
+                active_names.add(m.group(1))
+                if is_test_gn:
+                    active_test_names.add(m.group(1))
+
+    base_gn_raw = git_blob_bytes(change_base, f"{pkg}/BUILD.gn")
+    base_gn_txt = (
+        base_gn_raw.decode("utf-8", errors="replace") if base_gn_raw is not None else ""
+    )
+    base_names: set[str] = set()
+    base_implicit_tests: set[str] = set()
+    for gt in pcl.extract_gn_targets(base_gn_txt):
+        gname = gt["name"]
+        tmpl = gt["tmpl"]
+        cbody = gt["clean_body"]
+        base_names.add(gname)
+        name_m = re.search(r'\bname\s*=\s*"([^"]+)"', cbody)
+        out_m = re.search(r'\boutput_name\s*=\s*"([^"]+)"', cbody)
+        crate_bases = {gname.replace("-", "_")}
+        if name_m:
+            crate_bases.add(name_m.group(1).replace("-", "_"))
+            base_names.add(name_m.group(1))
+        if out_m:
+            crate_bases.add(out_m.group(1).replace("-", "_"))
+            base_names.add(out_m.group(1))
+        pkg_m = re.search(r'\bpackage_name\s*=\s*"([^"]+)"', cbody)
+        if pkg_m:
+            base_names.add(pkg_m.group(1))
+        has_unit_tests = re.search(r"\bwith_unit_tests\s*=\s*true\b", cbody) is not None
+        has_args_tests = re.search(r"\bargs_with_unit_tests\s*=\s*true\b", cbody) is not None
+        if has_unit_tests and tmpl in (
+            "rustc_library",
+            "rustc_cdylib",
+            "rustc_proc_macro",
+            "rustc_macro",
+            "ffx_plugin",
+            "ffx_tool",
+        ):
+            for cb in crate_bases:
+                base_implicit_tests.add(f"{cb}_lib_test")
+        if has_unit_tests and tmpl in ("rustc_binary", "ffx_tool"):
+            for cb in crate_bases:
+                base_implicit_tests.add(f"{cb}_bin_test")
+        if has_args_tests and tmpl == "ffx_plugin":
+            for cb in crate_bases:
+                base_implicit_tests.add(f"{cb}_args_lib_test")
+
+    retired_implicit = base_implicit_tests - active_names
+    retired_all = retired_implicit | (base_names - active_names)
+    res = (retired_implicit, retired_all, active_names, active_test_names)
+    _README_CACHE[pkg] = res
+    return res
+
+
+def _normalize_readme_target_line(
+    line_text: str, pkg: str, cand_names: set[str]
+) -> tuple[str, bool]:
+    alts = [rf"//{re.escape(pkg)}(?::[A-Za-z0-9_.-]+)?"]
+    for tok in sorted(cand_names, key=len, reverse=True):
+        if tok:
+            alts.append(re.escape(tok))
+    pat = re.compile(
+        r"(?<![A-Za-z0-9_./-])(?:" + "|".join(alts) + r")(?![A-Za-z0-9_.-])"
+    )
+    replaced, count = pat.subn("\x00TARGET\x00", line_text)
+    return replaced, count > 0
+
+
 # Check whether an existing README.md inside a migrated package directory only updates
-# target label references (`//<pkg>...`) to match the migrated BUILD.gn/BUILD.bazel targets.
+# target label references (`//<pkg>...`) or substitutes pre-migration target / retired
+# implicit GN unit-test binary names (`_lib_test`, `_args_lib_test`, `_bin_test`) with
+# migrated targets from BUILD.bazel or BUILD.gn.
 def is_package_readme_label_update(path: str) -> bool:
     if path in added or os.path.basename(path) != "README.md":
         return False
@@ -727,12 +878,119 @@ def is_package_readme_label_update(path: str) -> bool:
         return False
     diff_lines = git_lines(["diff", "-U0", change_base, "--", path])
     mod_lines = [
-        l[1:].strip()
-        for l in diff_lines
-        if (l.startswith("+") and not l.startswith("+++"))
-        or (l.startswith("-") and not l.startswith("---"))
+        line[1:].strip()
+        for line in diff_lines
+        if (line.startswith("+") and not line.startswith("+++"))
+        or (line.startswith("-") and not line.startswith("---"))
     ]
-    return bool(mod_lines) and all(f"//{pkg}" in l for l in mod_lines)
+    if not mod_lines:
+        return False
+    if all(f"//{pkg}" in line for line in mod_lines):
+        return True
+
+    _retired_impl, retired_all, active_names, _active_tests = (
+        _package_readme_target_info(pkg)
+    )
+    if not retired_all and not active_names:
+        return False
+
+    hunks: list[tuple[list[str], list[str]]] = []
+    cur_old: list[str] = []
+    cur_new: list[str] = []
+    in_hunk = False
+    for line in diff_lines:
+        if line.startswith("@@"):
+            if in_hunk:
+                hunks.append((cur_old, cur_new))
+                cur_old, cur_new = [], []
+            in_hunk = True
+        elif not in_hunk or line.startswith(("+++", "---")):
+            continue
+        elif line.startswith("-"):
+            cur_old.append(line[1:])
+        elif line.startswith("+"):
+            cur_new.append(line[1:])
+    if in_hunk:
+        hunks.append((cur_old, cur_new))
+
+    if not hunks:
+        return False
+    for old_h, new_h in hunks:
+        if not old_h or len(old_h) != len(new_h):
+            return False
+        for old_line, new_line in zip(old_h, new_h):
+            if f"//{pkg}" in old_line and f"//{pkg}" in new_line:
+                continue
+            norm_old, old_hit = _normalize_readme_target_line(
+                old_line, pkg, retired_all | active_names
+            )
+            norm_new, new_hit = _normalize_readme_target_line(
+                new_line, pkg, active_names
+            )
+            if not (old_hit and new_hit and norm_old == norm_new):
+                return False
+    return True
+
+
+def check_stale_package_readme_test_names() -> list[dict]:
+    out_findings: list[dict] = []
+    pkg_cands = set(check_dirs) | {
+        os.path.dirname(p).strip("/")
+        for p in changed
+        if os.path.basename(p) in ("BUILD.bazel", "BUILD.gn")
+    }
+    for pkg in sorted(p for p in pkg_cands if p):
+        if f"{pkg}/BUILD.bazel" not in changed and f"{pkg}/BUILD.gn" not in changed:
+            continue
+        if not os.path.isfile(os.path.join(workdir, pkg, "BUILD.bazel")):
+            continue
+        readme_rel = f"{pkg}/README.md"
+        readme_abs = os.path.join(workdir, readme_rel)
+        if not os.path.isfile(readme_abs):
+            continue
+        retired_implicit, _retired_all, active_names, active_test_names = (
+            _package_readme_target_info(pkg)
+        )
+        if not retired_implicit:
+            continue
+        try:
+            with open(readme_abs, encoding="utf-8", errors="replace") as rf:
+                readme_lines = rf.read().splitlines()
+        except OSError:
+            continue
+        suggestions = sorted(active_test_names or active_names)
+        example_targets = ", ".join(suggestions[:4]) if suggestions else f"//{pkg}:*"
+        seen_names: set[str] = set()
+        for lineno, rline in enumerate(readme_lines, 1):
+            for stale_name in sorted(retired_implicit):
+                if stale_name in seen_names:
+                    continue
+                if re.search(
+                    r"(?<![A-Za-z0-9_./-])"
+                    + re.escape(stale_name)
+                    + r"(?![A-Za-z0-9_.-])",
+                    rline,
+                ):
+                    seen_names.add(stale_name)
+                    out_findings.append({
+                        "source": "build_only_scope",
+                        "category": "stale_readme_test_name",
+                        "severity": "error",
+                        "file": readme_rel,
+                        "line": lineno,
+                        "message": (
+                            f"'{readme_rel}' still references retired implicit GN "
+                            f"unit-test binary name '{stale_name}', which was removed "
+                            f"when decomposing `with_unit_tests` / `args_with_unit_tests` "
+                            f"in '//{pkg}'."
+                        ),
+                        "remediation": (
+                            f"Replace '{stale_name}' in '{readme_rel}' with the "
+                            f"migrated test target name from '{pkg}/BUILD.bazel' "
+                            f"(for example: {example_targets})."
+                        ),
+                    })
+    return out_findings
 
 
 # Check whether a modified C/C++ file only normalizes checkout-root-relative
@@ -1361,6 +1619,9 @@ for path in sorted(changed):
         "message": msg_text,
         "remediation": rem_text,
     })
+
+if unfinished_op_finding is None:
+    findings.extend(check_stale_package_readme_test_names())
 
 print(json.dumps(findings, indent=2))
 PYEOF
