@@ -500,7 +500,7 @@
     <!-- SHAC static analysis tooling -->
     <package name="fuchsia/shac/${platform}"
              path="prebuilt/tools/shac"
-             version="git_revision:8b79518979fb8ef9691ec817cd9ca0deddbef109"
+             version="git_revision:ae6bc5700b70613f2574b9c35327a61804709fae"
              platforms="linux-amd64,linux-arm64"/>
 
     <!-- keep-sorted tool -->
