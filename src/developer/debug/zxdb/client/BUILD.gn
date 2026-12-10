@@ -55,6 +55,7 @@ source_set("tests") {
     "download_manager_unittest.cc",
     "elf_memory_region_unittest.cc",
     "fdf_dispatcher_task_provider_unittest.cc",
+    "file_memory_region_unittest.cc",
     "filter_unittest.cc",
     "finish_physical_frame_thread_controller_unittest.cc",
     "finish_thread_controller_unittest.cc",

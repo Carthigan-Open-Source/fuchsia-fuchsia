@@ -45,7 +45,7 @@ class MinidumpMemory {
 
   // For testing.
   explicit MinidumpMemory(
-      std::vector<std::tuple<uint64_t, uint64_t, std::shared_ptr<Region>>> regions)
+      std::vector<std::tuple<uint64_t, uint64_t, std::unique_ptr<Region>>> regions)
       : regions_(std::move(regions)) {}
 
   // Similar to |debug_agent::ProcessHandle::ReadMemoryBlocks|.
@@ -57,9 +57,8 @@ class MinidumpMemory {
   std::vector<unwinder::Module> GetUnwinderModules();
 
  private:
-  // regions_ include the stacks and the modules. Using shared_ptr here because multiple regions
-  // could be provided with the same module.
-  std::vector<std::tuple<uint64_t, uint64_t, std::shared_ptr<Region>>> regions_;
+  // regions_ include the stacks and the read-only module segments.
+  std::vector<std::tuple<uint64_t, uint64_t, std::unique_ptr<Region>>> regions_;
 
   // debug_modules_ are used to provide the unwinder modules for the unwinder.
   struct Entry {
