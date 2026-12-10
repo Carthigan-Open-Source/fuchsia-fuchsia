@@ -1965,7 +1965,7 @@ pub mod test_utils {
 mod tests {
     use assert_matches::assert_matches;
 
-    use fidl_ieee80211::WlanBand::TwoGhz;
+    use fidl_ieee80211::WlanBand::{FiveGhz, TwoGhz};
     use std::pin::pin;
 
     use super::test_utils::{FAKE_IFACE_CAPABILITIES, FAKE_IFACE_RESPONSE};
@@ -3619,6 +3619,31 @@ mod tests {
         )),
         Bssid::from([1, 2, 3, 4, 5, 6]);
         "recent_connect_failure"
+    )]
+    #[test_case(
+        vec![
+            fake_fidl_bss_description!(Open,
+                ssid: Ssid::try_from("foo").unwrap(),
+                bssid: [1, 2, 3, 4, 5, 6],
+                channel: Channel::new(44, Bandwidth::Cbw40, FiveGhz),
+                rssi_dbm: -45,
+            ),
+            fake_fidl_bss_description!(Open,
+                ssid: Ssid::try_from("foo").unwrap(),
+                bssid: [2, 3, 4, 5, 6, 7],
+                channel: Channel::new(1, Bandwidth::Cbw20, TwoGhz),
+                rssi_dbm: -30,
+            ),
+            fake_fidl_bss_description!(Open,
+                ssid: Ssid::try_from("foo").unwrap(),
+                bssid: [3, 4, 5, 6, 7, 8],
+                channel: Channel::new(1, Bandwidth::Cbw20, TwoGhz),
+                rssi_dbm: -50,
+            ),
+        ],
+        None,
+        Bssid::from([1, 2, 3, 4, 5, 6]);
+        "5ghz_bonus"
     )]
     #[fuchsia::test(add_test_attr = false)]
     fn test_connect_to_network_bss_selection(

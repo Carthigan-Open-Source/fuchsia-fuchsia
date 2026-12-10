@@ -2,13 +2,21 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+use fidl_fuchsia_wlan_ieee80211 as fidl_ieee80211;
 use fidl_fuchsia_wlan_sme as fidl_sme;
 use fuchsia_async as fasync;
 use fuchsia_sync::Mutex;
 use ieee80211::Bssid;
+use std::cmp::max;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use wlan_common::bss::BssDescription;
+
+/// 5GHz score bonus constants
+const LOWER_RSSI_BOUND_FOR_5G_BONUS: i16 = -64; // Bonus tapers below this RSSI
+const UPPER_RSSI_BOUND_FOR_5G_BONUS: i16 = -25; // Bonus tapers above this RSSI
+const MAX_5G_PREFERENCE_BOOST: i16 = 20;
+const TAPER_AMOUNT_FOR_5G_BONUS_PER_DBM_OUTSIDE_RANGE: i16 = 2;
 
 /// Only connect failures that were RECENT_CONNECT_FAILURE_WINDOW from now would
 /// contribute to score penalty.
@@ -114,6 +122,9 @@ impl BssScorerInner {
 
     pub fn score_bss(&mut self, bss_description: &BssDescription) -> i16 {
         let mut score = bss_description.rssi_dbm as i16;
+        if bss_description.channel.band == fidl_ieee80211::WlanBand::FiveGhz {
+            score = score.saturating_add(calculate_5g_bonus(score));
+        }
         score = score.saturating_sub(self.compute_connect_failure_penalty(bss_description.bssid));
         score = score.saturating_sub(self.compute_short_disconnect_penalty(bss_description.bssid));
         score
@@ -163,11 +174,21 @@ impl BssScorerInner {
     }
 }
 
+fn calculate_5g_bonus(rssi: i16) -> i16 {
+    // Determine "distance" (in dBm) the RSSI falls outside of the bonus range.
+    let taper_rate = max(
+        max(LOWER_RSSI_BOUND_FOR_5G_BONUS - rssi, 0),
+        max(rssi - UPPER_RSSI_BOUND_FOR_5G_BONUS, 0),
+    );
+    // For each dBm outside bonus range, reduce bonus by the taper amount, down to a minimum of 0.
+    max(0, MAX_5G_PREFERENCE_BOOST - (taper_rate * TAPER_AMOUNT_FOR_5G_BONUS_PER_DBM_OUTSIDE_RANGE))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fidl_fuchsia_wlan_ieee80211 as fidl_ieee80211;
     use test_case::test_case;
+    use wlan_common::channel::{Bandwidth, Channel};
     use wlan_common::fake_bss_description;
 
     const BSSID: [u8; 6] = [1, 3, 3, 7, 4, 2];
@@ -188,6 +209,15 @@ mod tests {
 
     fn fake_bss(rssi_dbm: i8) -> BssDescription {
         fake_bss_description!(Open, bssid: BSSID, rssi_dbm: rssi_dbm)
+    }
+
+    fn fake_5ghz_bss(rssi_dbm: i8) -> BssDescription {
+        fake_bss_description!(
+            Open,
+            bssid: BSSID,
+            channel: Channel::new(44, Bandwidth::Cbw40, fidl_ieee80211::WlanBand::FiveGhz),
+            rssi_dbm: rssi_dbm,
+        )
     }
 
     #[fuchsia::test]
@@ -432,5 +462,57 @@ mod tests {
             zx::BootDuration::from_seconds(10),
         );
         assert_eq!(bss_scorer.score_bss(&fake_bss(-50)), -75);
+    }
+
+    #[test_case(LOWER_RSSI_BOUND_FOR_5G_BONUS, MAX_5G_PREFERENCE_BOOST; "at lower bound")]
+    #[test_case(LOWER_RSSI_BOUND_FOR_5G_BONUS + 1, MAX_5G_PREFERENCE_BOOST; "above lower bound")]
+    #[test_case(UPPER_RSSI_BOUND_FOR_5G_BONUS - 1, MAX_5G_PREFERENCE_BOOST; "below upper bound")]
+    #[test_case(UPPER_RSSI_BOUND_FOR_5G_BONUS, MAX_5G_PREFERENCE_BOOST; "at upper bound")]
+    #[test_case(
+        LOWER_RSSI_BOUND_FOR_5G_BONUS - 1,
+        MAX_5G_PREFERENCE_BOOST - TAPER_AMOUNT_FOR_5G_BONUS_PER_DBM_OUTSIDE_RANGE;
+        "1 dbm below lower bound"
+    )]
+    #[test_case(
+        LOWER_RSSI_BOUND_FOR_5G_BONUS - 2,
+        MAX_5G_PREFERENCE_BOOST - (2 * TAPER_AMOUNT_FOR_5G_BONUS_PER_DBM_OUTSIDE_RANGE);
+        "2 dbm below lower bound"
+    )]
+    #[test_case(LOWER_RSSI_BOUND_FOR_5G_BONUS - 10, 0; "tapered to zero below lower bound")]
+    #[test_case(LOWER_RSSI_BOUND_FOR_5G_BONUS - 20, 0; "clamped at zero far below lower bound")]
+    #[test_case(
+        UPPER_RSSI_BOUND_FOR_5G_BONUS + 1,
+        MAX_5G_PREFERENCE_BOOST - TAPER_AMOUNT_FOR_5G_BONUS_PER_DBM_OUTSIDE_RANGE;
+        "1 dbm above upper bound"
+    )]
+    #[test_case(
+        UPPER_RSSI_BOUND_FOR_5G_BONUS + 2,
+        MAX_5G_PREFERENCE_BOOST - (2 * TAPER_AMOUNT_FOR_5G_BONUS_PER_DBM_OUTSIDE_RANGE);
+        "2 dbm above upper bound"
+    )]
+    #[test_case(UPPER_RSSI_BOUND_FOR_5G_BONUS + 10, 0; "tapered to zero above upper bound")]
+    #[test_case(UPPER_RSSI_BOUND_FOR_5G_BONUS + 20, 0; "clamped at zero far above upper bound")]
+    #[fuchsia::test(add_test_attr = false)]
+    fn test_calculate_5g_bonus(rssi: i16, expected_bonus: i16) {
+        assert_eq!(calculate_5g_bonus(rssi), expected_bonus);
+    }
+
+    #[fuchsia::test]
+    fn test_score_prefers_strong_5ghz_over_2ghz() {
+        let (_exec, bss_scorer) = setup_test();
+        assert_eq!(bss_scorer.score_bss(&fake_5ghz_bss(-50)), -30);
+        assert_eq!(bss_scorer.score_bss(&fake_bss(-40)), -40);
+    }
+
+    #[fuchsia::test]
+    fn test_score_5ghz_with_short_disconnect_penalty() {
+        let (_exec, bss_scorer) = setup_test();
+        bss_scorer.report_disconnect(
+            Bssid::from(BSSID),
+            &ap_disconnect(),
+            zx::BootDuration::from_seconds(10),
+        );
+        // -50 RSSI + 20 5GHz bonus - 20 short disconnect penalty = -50
+        assert_eq!(bss_scorer.score_bss(&fake_5ghz_bss(-50)), -50);
     }
 }
