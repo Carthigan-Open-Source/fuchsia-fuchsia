@@ -93,6 +93,8 @@ class DebugAgent : public RemoteAPI,  // NOLINT(misc-multiple-inheritance)
 
   void InjectProcessForTest(std::unique_ptr<DebuggedProcess> process);
 
+  bool IsRootJob(zx_koid_t job_koid) const;
+
   DebuggedJob* GetDebuggedJob(zx_koid_t koid);
   DebuggedProcess* GetDebuggedProcess(zx_koid_t koid);
   DebuggedThread* GetDebuggedThread(const debug_ipc::ProcessThreadId& id);
@@ -176,6 +178,7 @@ class DebugAgent : public RemoteAPI,  // NOLINT(misc-multiple-inheritance)
                             const debug::AddressRange& range) override;
 
  private:
+  friend class MockDebugAgentHarness;
   FRIEND_TEST(DebugAgentTests, Kill);
   FRIEND_TEST(DebugAgentTests, MonitorRootJobOption);
 

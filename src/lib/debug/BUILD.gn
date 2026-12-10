@@ -53,6 +53,7 @@ source_set("backtrace-request") {
     ":*",
     "//src/bringup/bin/critical-services/storage-watchdog:*",
     "//src/connectivity/network/drivers/network-device/device:*",
+    "//src/developer/debug/debug_agent:*",
     "//src/developer/debug/debug_agent/test_data:*",
     "//src/graphics/drivers/msd-arm-mali/src:*",
     "//src/lib/debug/rust:*",
@@ -77,6 +78,7 @@ static_library("backtrace-request-utils") {
   visibility = [
     ":*",
     "//src/bringup/bin/critical-services/crashsvc:*",
+    "//src/developer/debug/debug_agent:*",
     "//src/lib/debug/test:*",
     "//zircon/system/ulib/inspector:*",
   ]

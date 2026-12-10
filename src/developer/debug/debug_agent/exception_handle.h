@@ -67,6 +67,16 @@ class ExceptionHandle {
   // Returns the kernel object id of the low level exception object, or ZX_KOID_INVALID if
   // unavailable.
   virtual uint64_t GetKoid() const = 0;
+
+  // Checks whether this exception is a Zircon backtrace request rather than a debugger fault. When
+  // |consume| is true and the exception is a backtrace request, advances past the request
+  // instruction and marks the exception kHandled so resuming the thread continues normal
+  // execution. If marking the exception handled fails, restores the thread's original general
+  // registers so downstream handlers see the unmodified request. Returns true if the exception is a
+  // backtrace request, false otherwise, or an error if cleanup or marking handled failed.
+  virtual fit::result<debug::Status, bool> HandleBacktraceRequest(bool consume) {
+    return fit::ok(false);
+  }
 };
 
 }  // namespace debug_agent

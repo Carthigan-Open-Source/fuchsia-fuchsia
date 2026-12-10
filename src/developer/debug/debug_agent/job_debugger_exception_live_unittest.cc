@@ -14,12 +14,15 @@
 #include <lib/zx/time.h>
 #include <lib/zx/vmar.h>
 #include <lib/zx/vmo.h>
+#include <zircon/rights.h>
 #include <zircon/status.h>
 #include <zircon/syscalls.h>
+#include <zircon/syscalls/debug.h>
 #include <zircon/syscalls/exception.h>
 #include <zircon/syscalls/object.h>
 
 #include <cstdint>
+#include <cstring>
 #include <iterator>
 #include <map>
 #include <memory>
@@ -45,6 +48,7 @@
 #include "src/developer/debug/debug_agent/mock_stream_backend.h"
 #include "src/developer/debug/debug_agent/system_interface.h"
 #include "src/developer/debug/debug_agent/test_utils.h"
+#include "src/developer/debug/debug_agent/zircon_exception_handle.h"
 #include "src/developer/debug/debug_agent/zircon_job_handle.h"
 #include "src/developer/debug/debug_agent/zircon_utils.h"
 #include "src/developer/debug/ipc/protocol.h"
@@ -52,6 +56,7 @@
 #include "src/developer/debug/shared/logging/logging.h"
 #include "src/developer/debug/shared/message_loop_fuchsia.h"
 #include "src/developer/debug/shared/test_with_loop.h"
+#include "src/lib/debug/backtrace-request.h"
 #include "src/lib/fxl/macros.h"
 
 namespace debug_agent {
@@ -235,14 +240,14 @@ class ScopedZxJob {
 // Sets up a live DebugAgent rooted at a test-owned zx::job so child jobs attach in agent->jobs_.
 class LiveTestHarness {
  public:
-  explicit LiveTestHarness(bool connected = true) {
+  explicit LiveTestHarness(bool connected = true, DebugAgentOptions options = {}) {
     EXPECT_ZX_EQ(test_root_job_.Init(*zx::job::default_job()), ZX_OK);
     zx::job root_dup;
     if (test_root_job_.get().is_valid()) {
       EXPECT_ZX_EQ(test_root_job_.get().duplicate(kSameRights, &root_dup), ZX_OK);
     }
     agent_ = std::make_unique<DebugAgent>(
-        std::make_unique<ChildJobSystemInterface>(std::move(root_dup)));
+        std::make_unique<ChildJobSystemInterface>(std::move(root_dup)), options);
     if (connected) {
       auto stream_backend = std::make_unique<MockStreamBackend>();
       stream_backend_ = stream_backend.get();
@@ -268,21 +273,27 @@ class LiveTestHarness {
   MockStreamBackend* stream_backend() { return stream_backend_; }
   const zx::job& root_zx_job() const { return test_root_job_.get(); }
 
+  DebuggedJob* AttachJob(zx_koid_t job_koid, debug_ipc::AttachConfig::Priority priority =
+                                                 debug_ipc::AttachConfig::Priority::kWeak) {
+    debug_ipc::AttachRequest request;
+    request.koid = job_koid;
+    request.config.target = debug_ipc::TaskType::kJob;
+    request.config.priority = priority;
+    debug_ipc::AttachReply reply;
+    agent_->OnAttach(request, &reply);
+    EXPECT_TRUE(reply.status.ok()) << reply.status.message();
+    DebuggedJob* job = agent_->GetDebuggedJob(job_koid);
+    EXPECT_NE(job, nullptr);
+    return reply.status.ok() ? job : nullptr;
+  }
+
   zx_status_t CreateAndAttachJob(
       ScopedZxJob* out_job,
       debug_ipc::AttachConfig::Priority priority = debug_ipc::AttachConfig::Priority::kStrong) {
     if (zx_status_t status = out_job->Init(test_root_job_.get()); status != ZX_OK) {
       return status;
     }
-    debug_ipc::AttachRequest request;
-    request.koid = out_job->koid();
-    request.config.target = debug_ipc::TaskType::kJob;
-    request.config.priority = priority;
-    debug_ipc::AttachReply reply;
-    agent_->OnAttach(request, &reply);
-    EXPECT_TRUE(reply.status.ok()) << reply.status.message();
-    EXPECT_NE(agent_->GetDebuggedJob(out_job->koid()), nullptr);
-    return reply.status.ok() ? ZX_OK : ZX_ERR_INTERNAL;
+    return AttachJob(out_job->koid(), priority) ? ZX_OK : ZX_ERR_INTERNAL;
   }
 
   void Resume(debug_ipc::ResumeRequest::How how, zx_koid_t process_koid, zx_koid_t thread_koid) {
@@ -499,6 +510,12 @@ TEST(JobDebuggerExceptionChildHelper, DISABLED_InProcessPageFaultHandler) {
   worker.join();
   EXPECT_EQ(*VaddrToPtr<uint32_t>(fault_addr), 0x12345678u);
 }
+
+TEST(JobDebuggerExceptionChildHelper, DISABLED_BacktraceRequest) {
+  backtrace_request_current_thread();
+}
+
+TEST(JobDebuggerExceptionChildHelper, DISABLED_SoftwareBreakpoint) { __builtin_debugtrap(); }
 
 TEST_F(JobDebuggerExceptionLiveTest, LiveDirectChildFaultInteractive) {
   LiveTestHarness harness;
@@ -862,6 +879,255 @@ TEST_F(JobDebuggerExceptionLiveTest,
   EXPECT_EQ(return_code, ZX_TASK_RETCODE_SYSCALL_KILL);
   EXPECT_EQ(fallback.exception_count(), 0u);
   EXPECT_EQ(observer.exceptions().size(), 1u);
+}
+
+TEST_F(JobDebuggerExceptionLiveTest, LiveZirconExceptionHandleBacktraceRequest) {
+  constexpr zx_signals_t kChannelReadySignal = ZX_USER_SIGNAL_0;
+  constexpr zx_signals_t kReturnedSignal = ZX_USER_SIGNAL_1;
+  constexpr zx_signals_t kChannelReadable = ZX_CHANNEL_READABLE;
+
+  zx::event event;
+  ASSERT_ZX_EQ(zx::event::create(0, &event), ZX_OK);
+
+  zx::channel exc_channel;
+  std::thread worker([&] {
+    ASSERT_ZX_EQ(zx::thread::self()->create_exception_channel(0, &exc_channel), ZX_OK);
+    ASSERT_ZX_EQ(event.signal(0, kChannelReadySignal), ZX_OK);
+    backtrace_request_current_thread();
+    ASSERT_ZX_EQ(event.signal(0, kReturnedSignal), ZX_OK);
+  });
+  auto join_worker = fit::defer([&worker] {
+    if (worker.joinable()) {
+      worker.join();
+    }
+  });
+
+  ASSERT_ZX_EQ(event.wait_one(kChannelReadySignal, zx::deadline_after(zx::sec(10)), nullptr),
+               ZX_OK);
+  // Close the exception channel before joining worker so any early assertion failure cannot leave
+  // worker blocked on an unread exception.
+  auto close_channel = fit::defer([&exc_channel] { exc_channel.reset(); });
+  ASSERT_ZX_EQ(exc_channel.wait_one(kChannelReadable, zx::deadline_after(zx::sec(10)), nullptr),
+               ZX_OK);
+
+  zx_exception_info_t info = {};
+  zx::exception exception;
+  ASSERT_ZX_EQ(exc_channel.read(0, &info, exception.reset_and_get_address(), sizeof(info), 1,
+                                nullptr, nullptr),
+               ZX_OK);
+
+  {
+    ZirconExceptionHandle handle(std::move(exception), info, std::nullopt);
+    auto backtrace_result = handle.HandleBacktraceRequest(/*consume=*/true);
+    EXPECT_TRUE(backtrace_result.is_ok() && backtrace_result.value());
+    auto resolution = handle.GetResolution();
+    EXPECT_TRUE(resolution.is_ok());
+    if (resolution.is_ok()) {
+      EXPECT_EQ(resolution.value(), ExceptionHandle::Resolution::kHandled);
+    }
+  }
+
+  EXPECT_ZX_EQ(event.wait_one(kReturnedSignal, zx::deadline_after(zx::sec(10)), nullptr), ZX_OK);
+}
+
+TEST_F(JobDebuggerExceptionLiveTest,
+       LiveZirconExceptionHandleSoftwareBreakpointIsNotBacktraceRequest) {
+  constexpr zx_signals_t kChannelReadable = ZX_CHANNEL_READABLE;
+
+  zx::job child_job;
+  ASSERT_ZX_EQ(zx::job::create(*zx::job::default_job(), 0, &child_job), ZX_OK);
+  zx::channel exc_channel;
+  ASSERT_ZX_EQ(child_job.create_exception_channel(0, &exc_channel), ZX_OK);
+  auto kill_job = fit::defer([&child_job] {
+    if (child_job.is_valid()) {
+      child_job.kill();
+    }
+  });
+
+  zx::process child_proc;
+  zx_koid_t child_koid = ZX_KOID_INVALID;
+  ASSERT_EQ(
+      SpawnChildHelper(child_job, "live-sw-bp",
+                       "--gtest_filter=JobDebuggerExceptionChildHelper.DISABLED_SoftwareBreakpoint",
+                       &child_proc, &child_koid),
+      ZX_OK);
+
+  ASSERT_ZX_EQ(exc_channel.wait_one(kChannelReadable, zx::deadline_after(zx::sec(10)), nullptr),
+               ZX_OK);
+
+  zx_exception_info_t info = {};
+  zx::exception exception;
+  ASSERT_ZX_EQ(exc_channel.read(0, &info, exception.reset_and_get_address(), sizeof(info), 1,
+                                nullptr, nullptr),
+               ZX_OK);
+  ASSERT_EQ(info.pid, child_koid);
+  ASSERT_EQ(info.type, static_cast<uint32_t>(ZX_EXCP_SW_BREAKPOINT));
+
+  {
+    ZirconExceptionHandle handle(std::move(exception), info, std::nullopt);
+    auto backtrace_result = handle.HandleBacktraceRequest(/*consume=*/true);
+    EXPECT_TRUE(backtrace_result.is_ok() && !backtrace_result.value());
+    auto resolution = handle.GetResolution();
+    EXPECT_TRUE(resolution.is_ok());
+    if (resolution.is_ok()) {
+      EXPECT_EQ(resolution.value(), ExceptionHandle::Resolution::kTryNext);
+    }
+    EXPECT_ZX_EQ(child_proc.kill(), ZX_OK);
+    EXPECT_TRUE(handle.SetResolution(ExceptionHandle::Resolution::kHandled).ok());
+  }
+
+  int64_t return_code = 0;
+  ASSERT_NO_FATAL_FAILURE(WaitForProcessExit(loop(), child_proc, &return_code));
+  EXPECT_EQ(return_code, ZX_TASK_RETCODE_SYSCALL_KILL);
+}
+
+TEST_F(JobDebuggerExceptionLiveTest,
+       LiveZirconExceptionHandleBacktraceRequestRollsBackOnSetResolutionFailure) {
+  constexpr zx_signals_t kChannelReadable = ZX_CHANNEL_READABLE;
+
+  ScopedZxJob child_job;
+  ASSERT_ZX_EQ(child_job.Init(*zx::job::default_job()), ZX_OK);
+
+  zx::channel debugger_channel;
+  ASSERT_ZX_EQ(
+      child_job.get().create_exception_channel(ZX_EXCEPTION_CHANNEL_DEBUGGER, &debugger_channel),
+      ZX_OK);
+  zx::channel fallback_channel;
+  ASSERT_ZX_EQ(child_job.get().create_exception_channel(0, &fallback_channel), ZX_OK);
+
+  zx::process child_proc;
+  zx_koid_t child_koid = ZX_KOID_INVALID;
+  ASSERT_EQ(
+      SpawnChildHelper(child_job.get(), "live-backtrace-rollback",
+                       "--gtest_filter=JobDebuggerExceptionChildHelper.DISABLED_BacktraceRequest",
+                       &child_proc, &child_koid),
+      ZX_OK);
+
+  // Release ZX_EXCP_PROCESS_STARTING so the child executes its backtrace request.
+  ASSERT_ZX_EQ(
+      debugger_channel.wait_one(kChannelReadable, zx::deadline_after(zx::sec(10)), nullptr), ZX_OK);
+  zx_exception_info_t start_info = {};
+  zx::exception start_exception;
+  ASSERT_ZX_EQ(debugger_channel.read(0, &start_info, start_exception.reset_and_get_address(),
+                                     sizeof(start_info), 1, nullptr, nullptr),
+               ZX_OK);
+  ASSERT_EQ(start_info.pid, child_koid);
+  ASSERT_EQ(start_info.type, static_cast<uint32_t>(ZX_EXCP_PROCESS_STARTING));
+  start_exception.reset();
+
+  ASSERT_ZX_EQ(
+      debugger_channel.wait_one(kChannelReadable, zx::deadline_after(zx::sec(10)), nullptr), ZX_OK);
+  zx_exception_info_t info = {};
+  zx::exception exception;
+  ASSERT_ZX_EQ(debugger_channel.read(0, &info, exception.reset_and_get_address(), sizeof(info), 1,
+                                     nullptr, nullptr),
+               ZX_OK);
+  ASSERT_EQ(info.pid, child_koid);
+  ASSERT_EQ(info.type, static_cast<uint32_t>(ZX_EXCP_SW_BREAKPOINT));
+
+  zx::thread thread;
+  ASSERT_ZX_EQ(exception.get_thread(&thread), ZX_OK);
+  zx_thread_state_general_regs_t expected_regs = {};
+  ASSERT_ZX_EQ(
+      thread.read_state(ZX_THREAD_STATE_GENERAL_REGS, &expected_regs, sizeof(expected_regs)),
+      ZX_OK);
+
+  zx::exception restricted_exception;
+  ASSERT_ZX_EQ(exception.replace(ZX_DEFAULT_EXCEPTION_RIGHTS & ~ZX_RIGHT_SET_PROPERTY,
+                                 &restricted_exception),
+               ZX_OK);
+
+  {
+    ZirconExceptionHandle restricted_handle(std::move(restricted_exception), info, std::nullopt);
+    auto backtrace_result = restricted_handle.HandleBacktraceRequest(/*consume=*/true);
+    ASSERT_TRUE(backtrace_result.is_error());
+    EXPECT_EQ(backtrace_result.error_value().type(), debug::Status::kPlatformError);
+    EXPECT_EQ(backtrace_result.error_value().platform_error(), ZX_ERR_ACCESS_DENIED);
+
+    auto resolution = restricted_handle.GetResolution();
+    ASSERT_TRUE(resolution.is_ok());
+    EXPECT_EQ(resolution.value(), ExceptionHandle::Resolution::kTryNext);
+
+    zx_thread_state_general_regs_t actual_regs = {};
+    ASSERT_ZX_EQ(thread.read_state(ZX_THREAD_STATE_GENERAL_REGS, &actual_regs, sizeof(actual_regs)),
+                 ZX_OK);
+    EXPECT_EQ(std::memcmp(&actual_regs, &expected_regs, sizeof(expected_regs)), 0);
+  }
+
+  ASSERT_ZX_EQ(
+      fallback_channel.wait_one(kChannelReadable, zx::deadline_after(zx::sec(10)), nullptr), ZX_OK);
+  zx_exception_info_t fallback_info = {};
+  zx::exception fallback_exception;
+  ASSERT_ZX_EQ(fallback_channel.read(0, &fallback_info, fallback_exception.reset_and_get_address(),
+                                     sizeof(fallback_info), 1, nullptr, nullptr),
+               ZX_OK);
+  ASSERT_EQ(fallback_info.pid, child_koid);
+  ASSERT_EQ(fallback_info.type, static_cast<uint32_t>(ZX_EXCP_SW_BREAKPOINT));
+
+  {
+    ZirconExceptionHandle fallback_handle(std::move(fallback_exception), fallback_info,
+                                          std::nullopt);
+    auto backtrace_result = fallback_handle.HandleBacktraceRequest(/*consume=*/true);
+    ASSERT_TRUE(backtrace_result.is_ok());
+    EXPECT_TRUE(backtrace_result.value());
+    auto resolution = fallback_handle.GetResolution();
+    ASSERT_TRUE(resolution.is_ok());
+    EXPECT_EQ(resolution.value(), ExceptionHandle::Resolution::kHandled);
+  }
+
+  int64_t return_code = -1;
+  ASSERT_NO_FATAL_FAILURE(WaitForProcessExit(loop(), child_proc, &return_code));
+  EXPECT_EQ(return_code, 0);
+}
+
+TEST_F(JobDebuggerExceptionLiveTest, LiveBacktraceRequestForwardedFromClientJobToRootJob) {
+  LiveTestHarness harness(/*connected=*/true, DebugAgentOptions{.monitor_root_job = false});
+  RecordingNotificationObserver observer(harness.debug_agent());
+
+  zx::process child_proc;
+  zx_koid_t child_koid = ZX_KOID_INVALID;
+  ScopedJobExceptionFallback root_sentinel;
+  ScopedJobExceptionFallback child_sentinel;
+  ScopedZxJob child_job;
+
+  // Attach child_job first, then test_root_job_ (matching DebugAgent::IsRootJob) so child_job
+  // stays active alongside the catching root job.
+  ASSERT_ZX_EQ(harness.CreateAndAttachJob(&child_job), ZX_OK);
+  ASSERT_NE(harness.AttachJob(zircon::KoidForObject(harness.root_zx_job())), nullptr);
+
+  // Bind a kException sentinel on test_root_job_ to prove it consumes the backtrace request before
+  // it can escape to crashsvc.
+  ASSERT_NO_FATAL_FAILURE(InitFailOnEscapeFallback(
+      &root_sentinel, harness.root_zx_job(), &child_proc, "Unexpected exception escaped root job"));
+
+  // Bind a kException sentinel on child_job (leaving TRY_NEXT) to verify child_job forwarded the
+  // backtrace request untouched without consuming or cleaning it up.
+  ASSERT_ZX_EQ(child_sentinel.Init(
+                   child_job.get(),
+                   [&](std::unique_ptr<ExceptionHandle> exception) {
+                     EXPECT_EQ(exception->GetPid(), child_koid);
+                     auto backtrace_result = exception->HandleBacktraceRequest(/*consume=*/false);
+                     EXPECT_TRUE(backtrace_result.is_ok() && backtrace_result.value());
+                     // Leave at default TRY_NEXT so it propagates to root.
+                   }),
+               ZX_OK);
+
+  ASSERT_EQ(
+      SpawnChildHelper(child_job.get(), "live-backtrace-req",
+                       "--gtest_filter=JobDebuggerExceptionChildHelper.DISABLED_BacktraceRequest",
+                       &child_proc, &child_koid),
+      ZX_OK);
+
+  int64_t return_code = -1;
+  ASSERT_NO_FATAL_FAILURE(WaitForProcessExit(loop(), child_proc, &return_code));
+  loop().RunUntilNoTasks();
+
+  EXPECT_EQ(return_code, 0);
+  EXPECT_EQ(child_sentinel.exception_count(), 1u);
+  EXPECT_EQ(root_sentinel.exception_count(), 0u);
+  EXPECT_TRUE(observer.process_starts().empty());
+  EXPECT_TRUE(observer.exceptions().empty());
+  EXPECT_EQ(harness.debug_agent()->GetDebuggedProcess(child_koid), nullptr);
 }
 
 }  // namespace

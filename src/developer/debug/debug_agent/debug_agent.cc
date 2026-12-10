@@ -689,6 +689,10 @@ void DebugAgent::OnSaveMinidump(const debug_ipc::SaveMinidumpRequest& request,
   proc->OnSaveMinidump(request, reply);
 }
 
+bool DebugAgent::IsRootJob(zx_koid_t job_koid) const {
+  return root_job_ && job_koid == root_job_->koid();
+}
+
 DebuggedJob* DebugAgent::GetDebuggedJob(zx_koid_t koid) {
   auto found = jobs_.find(koid);
   if (found == jobs_.end()) {

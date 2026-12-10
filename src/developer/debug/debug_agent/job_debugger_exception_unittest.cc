@@ -6,6 +6,7 @@
 
 #include <array>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <string>
 #include <utility>
@@ -14,6 +15,7 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include "src/developer/debug/debug_agent/arch.h"
 #include "src/developer/debug/debug_agent/debug_agent.h"
 #include "src/developer/debug/debug_agent/debugged_job.h"
 #include "src/developer/debug/debug_agent/debugged_process.h"
@@ -46,6 +48,7 @@ struct ExceptionTracker {
   debug_ipc::ExceptionStrategy strategy = debug_ipc::ExceptionStrategy::kFirstChance;
   bool strategy_set = false;
   bool destroyed = false;
+  bool cleanup_called = false;
 };
 
 class TrackingMockExceptionHandle final : public MockExceptionHandle {
@@ -62,10 +65,11 @@ class TrackingMockExceptionHandle final : public MockExceptionHandle {
   }
 
   debug::Status SetResolution(Resolution resolution) override {
-    if (tracker_) {
+    debug::Status status = MockExceptionHandle::SetResolution(resolution);
+    if (status.ok() && tracker_) {
       tracker_->resolution = resolution;
     }
-    return MockExceptionHandle::SetResolution(resolution);
+    return status;
   }
 
   debug::Status SetStrategy(debug_ipc::ExceptionStrategy strategy) override {
@@ -75,6 +79,14 @@ class TrackingMockExceptionHandle final : public MockExceptionHandle {
       tracker_->strategy_set = true;
     }
     return status;
+  }
+
+  fit::result<debug::Status, bool> HandleBacktraceRequest(bool consume) override {
+    auto result = MockExceptionHandle::HandleBacktraceRequest(consume);
+    if (consume && (result.is_error() || result.value()) && tracker_) {
+      tracker_->cleanup_called = true;
+    }
+    return result;
   }
 
  private:
@@ -93,6 +105,18 @@ MakeTrackedException(
   exc->set_koid(exception_koid);
   // Seed the mock strategy directly without triggering tracker->strategy_set.
   exc->MockExceptionHandle::SetStrategy(initial_strategy);
+  return {std::move(exc), std::move(tracker)};
+}
+
+std::pair<std::unique_ptr<TrackingMockExceptionHandle>, std::shared_ptr<ExceptionTracker>>
+MakeTrackedBacktraceException(zx_koid_t process_koid, zx_koid_t thread_koid,
+                              debug::Status cleanup_status = debug::Status(),
+                              uint64_t exception_koid = ZX_KOID_INVALID) {
+  auto [exc, tracker] =
+      MakeTrackedException(process_koid, thread_koid, debug_ipc::ExceptionType::kSoftwareBreakpoint,
+                           debug_ipc::ExceptionStrategy::kFirstChance, exception_koid);
+  exc->set_is_backtrace_request(true);
+  exc->set_cleanup_backtrace_request_status(std::move(cleanup_status));
   return {std::move(exc), std::move(tracker)};
 }
 
@@ -578,16 +602,36 @@ TEST_F(JobDebuggerExceptionTest, ExplicitRootJobAttachBlocksRepeatAndDescendantJ
   EXPECT_EQ(harness.debug_agent()->GetDebuggedJob(kJob11Koid), nullptr);
 }
 
+void SeedSoftwareBreakpointInstruction(DebuggedProcess* proc, zx_koid_t thread_koid) {
+  constexpr uint64_t kBreakpointAddress = 0x2000;
+  std::vector<uint8_t> break_bytes(arch::kBreakInstructionSize);
+  std::memcpy(break_bytes.data(), &arch::kBreakInstruction, arch::kBreakInstructionSize);
+  static_cast<MockProcessHandle&>(proc->process_handle())
+      .mock_memory()
+      .AddMemory(kBreakpointAddress, break_bytes);
+  DebuggedThread* thread = proc->GetThread(thread_koid);
+  ASSERT_NE(thread, nullptr);
+  GeneralRegisters regs;
+  regs.set_ip(kBreakpointAddress + arch::kExceptionOffsetForSoftwareBreakpoint);
+  static_cast<MockThreadHandle&>(thread->thread_handle()).SetGeneralRegisters(regs);
+}
+
 void AttachDeliverAndDetach(MockDebugAgentHarness& harness, debug::MessageLoop* loop,
-                            zx_koid_t process_koid, zx_koid_t thread_koid,
-                            uint64_t exception_koid) {
+                            zx_koid_t process_koid, zx_koid_t thread_koid, uint64_t exception_koid,
+                            bool backtrace_request = false) {
   DebuggedProcess* proc = AttachProcess(harness.debug_agent(), loop, process_koid);
   ASSERT_NE(proc, nullptr);
+  if (backtrace_request) {
+    ASSERT_NO_FATAL_FAILURE(SeedSoftwareBreakpointInstruction(proc, thread_koid));
+  }
 
   const size_t prior_exceptions = harness.stream_backend()->exceptions().size();
   auto [proc_exc, proc_tracker] =
-      MakeTrackedException(process_koid, thread_koid, debug_ipc::ExceptionType::kPageFault,
-                           debug_ipc::ExceptionStrategy::kFirstChance, exception_koid);
+      backtrace_request
+          ? MakeTrackedBacktraceException(process_koid, thread_koid, debug::Status(),
+                                          exception_koid)
+          : MakeTrackedException(process_koid, thread_koid, debug_ipc::ExceptionType::kPageFault,
+                                 debug_ipc::ExceptionStrategy::kFirstChance, exception_koid);
   proc->OnException(std::move(proc_exc));
   ASSERT_EQ(harness.stream_backend()->exceptions().size(), prior_exceptions + 1);
   ASSERT_NE(proc->GetThread(thread_koid), nullptr);
@@ -651,6 +695,162 @@ TEST_F(JobDebuggerExceptionTest, NonRootParentJobYieldsToClientAttachedChildJob)
   // Parent job1 still catches faults for its own direct child process outside job11.
   DeliverAndExpectCaught(harness, parent_job_handle, kDirectProcKoid, kDirectThreadKoid,
                          ZX_KOID_INVALID, {"process_starting", "thread_starting", "exception"});
+}
+
+// -------------------------------------------------------------------------------------------------
+// Section B: backtrace_request Handling
+// -------------------------------------------------------------------------------------------------
+
+void DeliverBacktraceAndExpect(MockDebugAgentHarness& harness, MockJobHandle* job_handle,
+                               zx_koid_t process_koid, zx_koid_t thread_koid,
+                               ExceptionHandle::Resolution expected_resolution,
+                               bool expected_cleanup_called,
+                               debug::Status cleanup_status = debug::Status(),
+                               uint64_t exception_koid = ZX_KOID_INVALID,
+                               debug::Status set_resolution_status = debug::Status()) {
+  RecordingNotificationObserver observer(harness.debug_agent());
+  const size_t prior_process_starts = harness.stream_backend()->process_starts().size();
+  const size_t prior_thread_starts = harness.stream_backend()->thread_starts().size();
+  const size_t prior_exceptions = harness.stream_backend()->exceptions().size();
+
+  auto [exc, tracker] = MakeTrackedBacktraceException(process_koid, thread_koid,
+                                                      std::move(cleanup_status), exception_koid);
+  if (set_resolution_status.has_error()) {
+    exc->set_set_resolution_status(std::move(set_resolution_status));
+  }
+  job_handle->OnException(std::move(exc), MockJobExceptionInfo::kException);
+
+  EXPECT_TRUE(tracker->destroyed);
+  EXPECT_EQ(tracker->cleanup_called, expected_cleanup_called);
+  EXPECT_EQ(tracker->resolution, expected_resolution);
+  EXPECT_EQ(harness.debug_agent()->GetDebuggedProcess(process_koid), nullptr);
+  EXPECT_EQ(harness.stream_backend()->process_starts().size(), prior_process_starts);
+  EXPECT_EQ(harness.stream_backend()->thread_starts().size(), prior_thread_starts);
+  EXPECT_EQ(harness.stream_backend()->exceptions().size(), prior_exceptions);
+  EXPECT_TRUE(observer.events().empty());
+}
+
+TEST_F(JobDebuggerExceptionTest, ClientJobIgnoresBacktraceRequest) {
+  constexpr zx_koid_t kJobKoid = 8;
+  constexpr zx_koid_t kProcessKoid = 9;
+  constexpr zx_koid_t kThreadKoid = 10;
+
+  MockDebugAgentHarness harness;
+  MockJobHandle* job_handle = AttachClientJob(harness.debug_agent(), kJobKoid);
+  ASSERT_NE(job_handle, nullptr);
+
+  DebuggedJob* client_job = harness.debug_agent()->GetDebuggedJob(kJobKoid);
+  ASSERT_NE(client_job, nullptr);
+  EXPECT_NE(client_job, harness.root_job());
+  EXPECT_TRUE(client_job->catches_exceptions());
+
+  DeliverBacktraceAndExpect(harness, job_handle, kProcessKoid, kThreadKoid,
+                            ExceptionHandle::Resolution::kTryNext,
+                            /*expected_cleanup_called=*/false);
+}
+
+TEST_F(JobDebuggerExceptionTest, RootJobBacktraceCleanupFailureLeavesTryNext) {
+  constexpr zx_koid_t kRootJobKoid = 1;
+  constexpr zx_koid_t kProcessKoid = 2;
+  constexpr zx_koid_t kThreadKoid = 3;
+
+  MockDebugAgentHarness harness;
+  MockJobHandle* root_job_handle = AttachClientJob(harness.debug_agent(), kRootJobKoid);
+  ASSERT_NE(root_job_handle, nullptr);
+
+  DeliverBacktraceAndExpect(harness, root_job_handle, kProcessKoid, kThreadKoid,
+                            ExceptionHandle::Resolution::kTryNext,
+                            /*expected_cleanup_called=*/true, debug::Status("cleanup failed"));
+}
+
+TEST_F(JobDebuggerExceptionTest, RootJobBacktraceSetResolutionFailureLeavesTryNext) {
+  constexpr zx_koid_t kRootJobKoid = 1;
+  constexpr zx_koid_t kProcessKoid = 2;
+  constexpr zx_koid_t kThreadKoid = 3;
+
+  MockDebugAgentHarness harness;
+  MockJobHandle* root_job_handle = AttachClientJob(harness.debug_agent(), kRootJobKoid);
+  ASSERT_NE(root_job_handle, nullptr);
+
+  DeliverBacktraceAndExpect(harness, root_job_handle, kProcessKoid, kThreadKoid,
+                            ExceptionHandle::Resolution::kTryNext,
+                            /*expected_cleanup_called=*/true, debug::Status(), ZX_KOID_INVALID,
+                            debug::Status("set resolution failed"));
+}
+
+TEST_F(JobDebuggerExceptionTest, ExplicitRootJobAttachConsumesBacktraceRequest) {
+  constexpr zx_koid_t kRootJobKoid = 1;
+  constexpr zx_koid_t kProcessKoid = 9;
+  constexpr zx_koid_t kThreadKoid = 10;
+
+  MockDebugAgentHarness harness;
+  MockJobHandle* root_job_handle = AttachClientJob(harness.debug_agent(), kRootJobKoid);
+  ASSERT_NE(root_job_handle, nullptr);
+
+  DeliverBacktraceAndExpect(harness, root_job_handle, kProcessKoid, kThreadKoid,
+                            ExceptionHandle::Resolution::kHandled,
+                            /*expected_cleanup_called=*/true);
+}
+
+TEST_F(JobDebuggerExceptionTest, DetachedBacktraceRequestOnCatchingRootJobReleasesTryNext) {
+  constexpr zx_koid_t kRootJobKoid = 1;
+  constexpr zx_koid_t kProcessKoid = 9;
+  constexpr zx_koid_t kThreadKoid = 10;
+  constexpr zx_koid_t kFirstExceptionKoid = 1001;
+  constexpr zx_koid_t kSecondExceptionKoid = 1002;
+
+  MockDebugAgentHarness harness;
+  MockJobHandle* root_job_handle = AttachClientJob(harness.debug_agent(), kRootJobKoid);
+  ASSERT_NE(root_job_handle, nullptr);
+
+  ASSERT_NO_FATAL_FAILURE(AttachDeliverAndDetach(harness, &loop(), kProcessKoid, kThreadKoid,
+                                                 kFirstExceptionKoid, /*backtrace_request=*/true));
+
+  // The detached backtrace request propagating to the catching root job matches
+  // detached_pending_exceptions_ and releases at TRY_NEXT without cleaning up or handling.
+  DeliverBacktraceAndExpect(
+      harness, root_job_handle, kProcessKoid, kThreadKoid, ExceptionHandle::Resolution::kTryNext,
+      /*expected_cleanup_called=*/false, debug::Status(), kFirstExceptionKoid);
+
+  // Re-delivering a subsequent backtrace request with a new koid is consumed by the root job.
+  DeliverBacktraceAndExpect(
+      harness, root_job_handle, kProcessKoid, kThreadKoid, ExceptionHandle::Resolution::kHandled,
+      /*expected_cleanup_called=*/true, debug::Status(), kSecondExceptionKoid);
+}
+
+TEST_F(JobDebuggerExceptionTest, MultiJobDetachedBacktraceRequestPassesThroughChildJobToRootJob) {
+  constexpr zx_koid_t kRootJobKoid = 1;
+  constexpr zx_koid_t kChildJobKoid = 8;
+  constexpr zx_koid_t kProcessKoid = 9;
+  constexpr zx_koid_t kThreadKoid = 10;
+  constexpr zx_koid_t kFirstExceptionKoid = 1001;
+  constexpr zx_koid_t kSecondExceptionKoid = 1002;
+
+  MockDebugAgentHarness harness;
+  MockJobHandle* child_job_handle = AttachClientJob(harness.debug_agent(), kChildJobKoid);
+  ASSERT_NE(child_job_handle, nullptr);
+  MockJobHandle* root_job_handle = AttachClientJob(harness.debug_agent(), kRootJobKoid);
+  ASSERT_NE(root_job_handle, nullptr);
+
+  ASSERT_NO_FATAL_FAILURE(AttachDeliverAndDetach(harness, &loop(), kProcessKoid, kThreadKoid,
+                                                 kFirstExceptionKoid, /*backtrace_request=*/true));
+
+  // Read-only lookup preserves the detached KOID in detached_pending_exceptions_, so both the
+  // child job and the catching root job release the detached backtrace request at TRY_NEXT.
+  DeliverBacktraceAndExpect(
+      harness, child_job_handle, kProcessKoid, kThreadKoid, ExceptionHandle::Resolution::kTryNext,
+      /*expected_cleanup_called=*/false, debug::Status(), kFirstExceptionKoid);
+  DeliverBacktraceAndExpect(
+      harness, root_job_handle, kProcessKoid, kThreadKoid, ExceptionHandle::Resolution::kTryNext,
+      /*expected_cleanup_called=*/false, debug::Status(), kFirstExceptionKoid);
+
+  // A subsequent backtrace request is ignored by the child job and consumed by the root job.
+  DeliverBacktraceAndExpect(
+      harness, child_job_handle, kProcessKoid, kThreadKoid, ExceptionHandle::Resolution::kTryNext,
+      /*expected_cleanup_called=*/false, debug::Status(), kSecondExceptionKoid);
+  DeliverBacktraceAndExpect(
+      harness, root_job_handle, kProcessKoid, kThreadKoid, ExceptionHandle::Resolution::kHandled,
+      /*expected_cleanup_called=*/true, debug::Status(), kSecondExceptionKoid);
 }
 
 TEST_F(JobDebuggerExceptionTest, DetachFromProcessDoesNotRecatchNonDebuggerExceptionOnParentJob) {

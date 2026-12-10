@@ -132,16 +132,25 @@ Callers and implementations must preserve these invariants:
 - `DebuggedJob::OnUnhandledException` ignores exceptions from `debug_agent`'s
   own process, processes already attached via `DebuggedProcess::IsAttached()`,
   exceptions owned by an attached descendant catching job, and in-flight
-  non-debugger-owned exceptions recorded in `detached_pending_exceptions_`. It
-  defers first-chance exceptions on direct-parent `kDebugger` jobs to second
-  chance when no `debug_ipc` client is connected (falling through to notify if
-  `SetStrategy` fails), and lazily tracks unattached processes via
-  `TrackProcess` before forwarding to `DebuggedProcess::OnException`. Child-job
-  processes caught via a direct or ancestor `JOB_DEBUGGER` stay minimally
-  tracked (`!IsAttached()`) and require an explicit in-place `attach <pid>`
-  (`TaskType::kProcess`) for `PROCESS_DEBUGGER` precedence (for example, to
-  single-step or intercept software breakpoints ahead of in-process exception
-  handlers).
+  non-debugger-owned exceptions recorded in `detached_pending_exceptions_`
+  (checked before backtrace-request handling so detached backtrace requests also
+  release at `TRY_NEXT`), handles Zircon backtrace requests before
+  `DebuggedThread::UpdateForSoftwareBreakpoint` can rewind x64 RIP (non-root
+  jobs forward them untouched at `TRY_NEXT` to `crashsvc`, whereas catching
+  `DebuggedJob` instances matching `DebugAgent::IsRootJob(koid())` (including
+  an explicit `AttachToExistingJob` on `root_job_->koid()`) silently consume
+  them with `HandleBacktraceRequest(true)` and `kHandled` so watchdogs like
+  `storage_watchdog` don't hit `crashsvc` and reboot the device while
+  `DebugAgent::AttachToRootJob()` keeps `catch_exceptions` false on
+  `root_job_`, per https://fxbug.dev/589545046), defers first-chance
+  exceptions on direct-parent `kDebugger` jobs to second chance when no
+  `debug_ipc` client is connected (falling through to notify if `SetStrategy`
+  fails), and lazily tracks unattached processes via `TrackProcess` before
+  forwarding to `DebuggedProcess::OnException`. Child-job processes caught via
+  a direct or ancestor `JOB_DEBUGGER` stay minimally tracked (`!IsAttached()`)
+  and require an explicit in-place `attach <pid>` (`TaskType::kProcess`) for
+  `PROCESS_DEBUGGER` precedence (for example, to single-step or intercept
+  software breakpoints ahead of in-process exception handlers).
 - `DebuggedProcess::DetachFromProcess()` calls
   `DebuggedThread::OnProcessDetaching()` on each thread so threads stopped on
   non-debug exceptions or hardcoded software breakpoints release their exception

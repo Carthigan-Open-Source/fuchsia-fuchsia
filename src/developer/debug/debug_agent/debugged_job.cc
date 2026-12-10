@@ -83,6 +83,31 @@ void DebuggedJob::OnUnhandledException(std::unique_ptr<ExceptionHandle> exceptio
     return;
   }
 
+  // Let exceptions released with TRY_NEXT by DebugAgent::OnDetach or failed OnKill pass through
+  // untouched instead of consuming a detached backtrace request or re-tracking the detached
+  // process.
+  if (debug_agent_->IsDetachedPendingException(exception_handle->GetKoid())) {
+    return;
+  }
+
+  // Handle Zircon backtrace requests before DebuggedThread::UpdateForSoftwareBreakpoint can rewind
+  // x64 RIP. Non-root jobs always forward backtrace requests untouched at TRY_NEXT to crashsvc.
+  // DebugAgent's default root_job_ sets catch_exceptions = false and never invokes
+  // OnUnhandledException, whereas a catching DebuggedJob matching DebugAgent::IsRootJob(koid())
+  // (such as an explicit client attach to root_job_->koid()) silently consumes backtrace requests
+  // with HandleBacktraceRequest(true) and kHandled so watchdogs like storage_watchdog don't reach
+  // crashsvc and reboot the device (https://fxbug.dev/589545046).
+  const bool is_root_job = debug_agent_->IsRootJob(koid());
+  auto backtrace_result = exception_handle->HandleBacktraceRequest(is_root_job);
+  if (backtrace_result.is_error()) {
+    LOGS(Warn) << "Failed to handle backtrace request for pid " << pid << ": "
+               << backtrace_result.error_value().message();
+    return;
+  }
+  if (backtrace_result.value()) {
+    return;
+  }
+
   std::unique_ptr<ProcessHandle> process_handle;
   if (!process) {
     process_handle = exception_handle->GetProcessHandle();
@@ -101,12 +126,6 @@ void DebuggedJob::OnUnhandledException(std::unique_ptr<ExceptionHandle> exceptio
   // Yield to any attached descendant job that already catches exceptions so neither the root job
   // nor an ancestor job reports or holds an exception owned by a narrower job attachment.
   if (debug_agent_->IsAttachedToDescendantJobOf(koid(), process_job_koid)) {
-    return;
-  }
-
-  // Let exceptions released with TRY_NEXT by DebugAgent::OnDetach or failed OnKill pass through
-  // untouched instead of re-tracking the detached process.
-  if (debug_agent_->IsDetachedPendingException(exception_handle->GetKoid())) {
     return;
   }
 

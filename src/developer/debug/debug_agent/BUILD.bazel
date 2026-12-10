@@ -203,6 +203,7 @@ fx_cc_library(
         "@platforms//os:fuchsia": [
             "//sdk/lib/component/incoming/cpp",
             "//sdk/lib/stdcompat",
+            "//src/lib/debug:backtrace-request-utils",
             "//src/lib/diagnostics/fidl_log_message_parser",
             "//src/lib/zxdump",
             "//third_party/zstd",
@@ -532,6 +533,7 @@ fx_cc_test_binary(
             "//src/developer/debug/shared:test_support",
             "//src/developer/debug/shared:tests",
             "//src/developer/debug/shared/logging",
+            "//src/lib/debug:backtrace-request",
             "//src/lib/fsl",
             "//src/lib/fxl",
             "//src/lib/unwinder:headers",

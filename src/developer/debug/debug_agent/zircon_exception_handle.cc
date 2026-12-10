@@ -3,10 +3,18 @@
 
 #include "src/developer/debug/debug_agent/zircon_exception_handle.h"
 
+#include <lib/zx/thread.h>
+#include <zircon/status.h>
+#include <zircon/syscalls/debug.h>
+#include <zircon/syscalls/exception.h>
+
 #include "src/developer/debug/debug_agent/zircon_arch.h"
 #include "src/developer/debug/debug_agent/zircon_process_handle.h"
 #include "src/developer/debug/debug_agent/zircon_thread_handle.h"
 #include "src/developer/debug/debug_agent/zircon_utils.h"
+#include "src/developer/debug/shared/logging/logging.h"
+#include "src/developer/debug/shared/status.h"
+#include "src/lib/debug/backtrace-request-utils.h"
 
 namespace debug_agent {
 
@@ -94,5 +102,41 @@ uint64_t ZirconExceptionHandle::GetPid() const { return info_.pid; }
 uint64_t ZirconExceptionHandle::GetTid() const { return info_.tid; }
 
 uint64_t ZirconExceptionHandle::GetKoid() const { return zircon::KoidForObject(exception_); }
+
+fit::result<debug::Status, bool> ZirconExceptionHandle::HandleBacktraceRequest(bool consume) {
+  if (info_.type != ZX_EXCP_SW_BREAKPOINT) {
+    return fit::ok(false);
+  }
+
+  zx::thread thread;
+  if (zx_status_t status = exception_.get_thread(&thread); status != ZX_OK) {
+    return fit::ok(false);
+  }
+  zx_thread_state_general_regs_t regs = {};
+  if (zx_status_t status = thread.read_state(ZX_THREAD_STATE_GENERAL_REGS, &regs, sizeof(regs));
+      status != ZX_OK) {
+    return fit::ok(false);
+  }
+  if (!is_backtrace_request(info_.type, &regs)) {
+    return fit::ok(false);
+  }
+  if (!consume) {
+    return fit::ok(true);
+  }
+  const zx_thread_state_general_regs_t original_regs = regs;
+  if (zx_status_t status = cleanup_backtrace_request(thread.get(), &regs); status != ZX_OK) {
+    return fit::error(debug::ZxStatus(status));
+  }
+  if (debug::Status status = SetResolution(Resolution::kHandled); status.has_error()) {
+    if (zx_status_t write_status =
+            thread.write_state(ZX_THREAD_STATE_GENERAL_REGS, &original_regs, sizeof(original_regs));
+        write_status != ZX_OK) {
+      LOGS(Warn) << "Failed to restore thread registers after SetResolution failure: "
+                 << zx_status_get_string(write_status);
+    }
+    return fit::error(std::move(status));
+  }
+  return fit::ok(true);
+}
 
 }  // namespace debug_agent

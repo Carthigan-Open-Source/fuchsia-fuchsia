@@ -259,6 +259,7 @@ static_library("lib") {
     deps += [
       "//sdk/lib/component/incoming/cpp",
       "//sdk/lib/stdcompat",
+      "//src/lib/debug:backtrace-request-utils",
       "//src/lib/diagnostics/fidl_log_message_parser",
       "//src/lib/zxdump",
       "//third_party/zstd",
@@ -528,6 +529,7 @@ cc_test_executable("unit_tests") {
       "//src/developer/debug/shared:test_support",
       "//src/developer/debug/shared:tests",
       "//src/developer/debug/shared/logging",
+      "//src/lib/debug:backtrace-request",
       "//src/lib/fsl",
       "//src/lib/fxl",
       "//src/lib/unwinder:headers",

@@ -35,6 +35,8 @@ class MockDebugAgentHarness {
 
   DebugAgent* debug_agent() { return &agent_; }
 
+  DebuggedJob* root_job() { return agent_.root_job_.get(); }
+
   MockSystemInterface* system_interface() { return system_interface_; }
 
   MockStreamBackend* stream_backend() { return stream_backend_; }
