@@ -55,6 +55,7 @@
 #include "src/graphics/display/drivers/amlogic-display/rdma.h"
 #include "src/graphics/display/drivers/amlogic-display/structured_config.h"
 #include "src/graphics/display/drivers/amlogic-display/vout-dsi.h"
+#include "src/graphics/display/drivers/amlogic-display/vpp-regs.h"
 #include "src/graphics/display/drivers/amlogic-display/vpu.h"
 #include "src/graphics/display/lib/api-protocols/cpp/display-engine-events-fidl.h"
 #include "src/graphics/display/lib/api-types/cpp/color-conversion.h"
@@ -432,6 +433,8 @@ class FakeCanvas : public fidl::WireServer<fuchsia_hardware_amlogiccanvas::Devic
     in_use_[request->canvas_idx] = false;
     completer.ReplySuccess();
   }
+
+  bool IsInUse(uint8_t canvas_idx) const { return in_use_[canvas_idx]; }
 
   void CheckThatNoEntriesInUse() {
     for (uint32_t i = 0; i < std::size(in_use_); i++) {
@@ -1131,12 +1134,19 @@ class AfbcAndCaptureEngineTest : public FakeSysmemTest {
         [this](uint64_t value) { afbc_rdma_auto3_ = value; });
   }
 
-  void TearDown() override {
+  void ShutdownRdmaDispatcher() {
     if (rdma_dispatcher_->get() != nullptr) {
       fdf_dispatcher_shutdown_async(rdma_dispatcher_->get());
       driver_test_.runtime().RunUntil([this]() { return rdma_dispatcher_shutdown_.signaled(); });
+      rdma_dispatcher_ = fdf::UnownedSynchronizedDispatcher{};
     }
+  }
+
+  void TearDown() override {
+    ShutdownRdmaDispatcher();
     display_engine_.reset();
+    driver_test_.RunInEnvironmentTypeContext(
+        [](AmlogicDisplayTestEnvironment& env) { env.canvas().CheckThatNoEntriesInUse(); });
     hhi_loop_.Shutdown();
     vpu_mmio_[VPU_RDMA_ACCESS_AUTO3].SetWriteCallback([](uint64_t) {});
     FakeSysmemTest::TearDown();
@@ -1196,6 +1206,24 @@ class AfbcAndCaptureEngineTest : public FakeSysmemTest {
             .bytes = std::initializer_list<uint8_t>{0, 0, 0, 0, 0, 0, 0, 0},
         }),
     })};
+  }
+
+  void SimulateRdmaCompletionAndVsync(display::DriverConfigStamp stamp) {
+    vpu_mmio_[VPU_RDMA_STATUS].SetReadCallback(
+        []() { return RdmaStatusReg::Get().FromValue(0).set_done(1 << kRdmaChannel).reg_value(); });
+    vpu_mmio_[VPP_DUMMY_DATA1].SetReadCallback(
+        [stamp]() { return static_cast<uint32_t>(stamp.value() >> 32); });
+    vpu_mmio_[VPP_OSD_SC_DUMMY_DATA].SetReadCallback(
+        [stamp]() { return static_cast<uint32_t>(stamp.value() & 0xFFFFFFFF); });
+    display_engine_->OnVsyncForTesting(zx::time_monotonic(0));
+    vpu_mmio_[VPU_RDMA_STATUS].SetReadCallback([]() { return 0; });
+  }
+
+  bool IsCanvasInUse(uint8_t canvas_idx) {
+    return driver_test_.RunInEnvironmentTypeContext<bool>(
+        [canvas_idx](AmlogicDisplayTestEnvironment& env) {
+          return env.canvas().IsInUse(canvas_idx);
+        });
   }
 
   void ReleaseAfbcAndCaptureImages() {
@@ -1493,6 +1521,208 @@ TEST_F(FakeSysmemTest, ImportAfbcImagePageAlignedOffset) {
   });
 
   EXPECT_OK(display_engine_->ReleaseBufferCollection(kBufferCollectionId));
+}
+
+TEST_F(AfbcAndCaptureEngineTest, ReleaseImageDeferredWhilePendingAndActive) {
+  ASSERT_NO_FATAL_FAILURE(ImportAfbcAndCaptureImages());
+
+  const ImageInfo* linear_info = display_engine_->FindImportedImageForTesting(linear_image_id_);
+  ASSERT_NE(linear_info, nullptr);
+  const uint8_t linear_canvas_idx = linear_info->canvas_idx;
+  EXPECT_TRUE(IsCanvasInUse(linear_canvas_idx));
+
+  // Schedule linear_image_id_ on RDMA (pending; no VSync has latched it yet).
+  display_engine_->SubmitConfiguration(kPanelDisplayId, kAstroModeId,
+                                       display::ColorConversion::kIdentity, linear_layers_,
+                                       display::DriverConfigStamp(1));
+
+  // Releasing while pending in RDMA must invalidate the ID immediately so it
+  // cannot be submitted again, while deferring canvas/PMT cleanup.
+  display_engine_->ReleaseImage(linear_image_id_);
+  EXPECT_EQ(display_engine_->FindImportedImageForTesting(linear_image_id_), nullptr);
+  EXPECT_EQ(display_engine_->CheckConfiguration(
+                kPanelDisplayId, kAstroModeId, display::ColorConversion::kIdentity, linear_layers_),
+            display::ConfigCheckResult::kInvalidConfig);
+  EXPECT_EQ(display_engine_->PendingReleaseImageCountForTesting(), 1u);
+  EXPECT_TRUE(IsCanvasInUse(linear_canvas_idx));
+
+  // Latching stamp 1 means linear_image_id_ is now actively scanning out, so
+  // it must still remain pinned.
+  SimulateRdmaCompletionAndVsync(display::DriverConfigStamp(1));
+  EXPECT_EQ(display_engine_->PendingReleaseImageCountForTesting(), 1u);
+  EXPECT_TRUE(IsCanvasInUse(linear_canvas_idx));
+
+  // Switching to afbc_image_id_ (stamp 2) and latching it supersedes stamp 1,
+  // draining the deferred release and freeing the linear image's canvas.
+  display_engine_->SubmitConfiguration(kPanelDisplayId, kAstroModeId,
+                                       display::ColorConversion::kIdentity, afbc_layers_,
+                                       display::DriverConfigStamp(2));
+  SimulateRdmaCompletionAndVsync(display::DriverConfigStamp(2));
+  EXPECT_EQ(display_engine_->PendingReleaseImageCountForTesting(), 0u);
+  EXPECT_FALSE(IsCanvasInUse(linear_canvas_idx));
+
+  // Releasing afbc_image_id_ while stamp 2 is actively scanning out defers its
+  // destruction until Deinitialize() stops hardware scanout.
+  display_engine_->ReleaseImage(afbc_image_id_);
+  EXPECT_EQ(display_engine_->PendingReleaseImageCountForTesting(), 1u);
+
+  EXPECT_OK(display_engine_->ReleaseCapture(capture_image_id_));
+  ShutdownRdmaDispatcher();
+  display_engine_->Deinitialize();
+  EXPECT_EQ(display_engine_->PendingReleaseImageCountForTesting(), 0u);
+}
+
+TEST_F(AfbcAndCaptureEngineTest, ReleaseImageImmediateWhenAlreadySuperseded) {
+  ASSERT_NO_FATAL_FAILURE(ImportAfbcAndCaptureImages());
+
+  const ImageInfo* linear_info = display_engine_->FindImportedImageForTesting(linear_image_id_);
+  ASSERT_NE(linear_info, nullptr);
+  const uint8_t linear_canvas_idx = linear_info->canvas_idx;
+
+  display_engine_->SubmitConfiguration(kPanelDisplayId, kAstroModeId,
+                                       display::ColorConversion::kIdentity, linear_layers_,
+                                       display::DriverConfigStamp(1));
+  SimulateRdmaCompletionAndVsync(display::DriverConfigStamp(1));
+
+  display_engine_->SubmitConfiguration(kPanelDisplayId, kAstroModeId,
+                                       display::ColorConversion::kIdentity, afbc_layers_,
+                                       display::DriverConfigStamp(2));
+  SimulateRdmaCompletionAndVsync(display::DriverConfigStamp(2));
+
+  // Stamp 1 is strictly older than the applied stamp 2, so ReleaseImage frees
+  // linear_image_id_ immediately without deferring.
+  display_engine_->ReleaseImage(linear_image_id_);
+  EXPECT_EQ(display_engine_->PendingReleaseImageCountForTesting(), 0u);
+  EXPECT_FALSE(IsCanvasInUse(linear_canvas_idx));
+
+  EXPECT_OK(display_engine_->ReleaseCapture(capture_image_id_));
+  display_engine_->ReleaseImage(afbc_image_id_);
+  EXPECT_EQ(display_engine_->PendingReleaseImageCountForTesting(), 1u);
+}
+
+TEST_F(AfbcAndCaptureEngineTest, ReleaseImageImmediateWhenNeverSubmitted) {
+  ASSERT_NO_FATAL_FAILURE(ImportAfbcAndCaptureImages());
+
+  const ImageInfo* linear_info = display_engine_->FindImportedImageForTesting(linear_image_id_);
+  ASSERT_NE(linear_info, nullptr);
+  const uint8_t linear_canvas_idx = linear_info->canvas_idx;
+
+  display_engine_->ReleaseImage(linear_image_id_);
+  EXPECT_EQ(display_engine_->PendingReleaseImageCountForTesting(), 0u);
+  EXPECT_FALSE(IsCanvasInUse(linear_canvas_idx));
+
+  EXPECT_OK(display_engine_->ReleaseCapture(capture_image_id_));
+  display_engine_->ReleaseImage(afbc_image_id_);
+  EXPECT_EQ(display_engine_->PendingReleaseImageCountForTesting(), 0u);
+}
+
+TEST_F(AfbcAndCaptureEngineTest, ReleaseImageDeferredAcrossResubmissionAndPendingRdma) {
+  ASSERT_NO_FATAL_FAILURE(ImportAfbcAndCaptureImages());
+
+  const ImageInfo* linear_info = display_engine_->FindImportedImageForTesting(linear_image_id_);
+  ASSERT_NE(linear_info, nullptr);
+  const uint8_t linear_canvas_idx = linear_info->canvas_idx;
+
+  // Submit linear_image_id_ at stamp 1 and latch it.
+  display_engine_->SubmitConfiguration(kPanelDisplayId, kAstroModeId,
+                                       display::ColorConversion::kIdentity, linear_layers_,
+                                       display::DriverConfigStamp(1));
+  SimulateRdmaCompletionAndVsync(display::DriverConfigStamp(1));
+
+  // Resubmit the same image at stamp 2, then release it while stamp 2 is pending.
+  display_engine_->SubmitConfiguration(kPanelDisplayId, kAstroModeId,
+                                       display::ColorConversion::kIdentity, linear_layers_,
+                                       display::DriverConfigStamp(2));
+  display_engine_->ReleaseImage(linear_image_id_);
+  EXPECT_EQ(display_engine_->PendingReleaseImageCountForTesting(), 1u);
+  EXPECT_TRUE(IsCanvasInUse(linear_canvas_idx));
+
+  // A VSync while RDMA is still pending (!ChannelDone) must not drain stamp 2.
+  vpu_mmio_[VPU_RDMA_STATUS].SetReadCallback([]() { return 0; });
+  display_engine_->OnVsyncForTesting(zx::time_monotonic(0));
+  EXPECT_EQ(display_engine_->PendingReleaseImageCountForTesting(), 1u);
+  EXPECT_TRUE(IsCanvasInUse(linear_canvas_idx));
+
+  // Latching stamp 2 still keeps linear_image_id_ pinned because stamp 2 is active.
+  SimulateRdmaCompletionAndVsync(display::DriverConfigStamp(2));
+  EXPECT_EQ(display_engine_->PendingReleaseImageCountForTesting(), 1u);
+  EXPECT_TRUE(IsCanvasInUse(linear_canvas_idx));
+
+  // Submitting and latching stamp 3 with afbc_image_id_ drains linear_image_id_.
+  display_engine_->SubmitConfiguration(kPanelDisplayId, kAstroModeId,
+                                       display::ColorConversion::kIdentity, afbc_layers_,
+                                       display::DriverConfigStamp(3));
+  SimulateRdmaCompletionAndVsync(display::DriverConfigStamp(3));
+  EXPECT_EQ(display_engine_->PendingReleaseImageCountForTesting(), 0u);
+  EXPECT_FALSE(IsCanvasInUse(linear_canvas_idx));
+
+  EXPECT_OK(display_engine_->ReleaseCapture(capture_image_id_));
+  display_engine_->ReleaseImage(afbc_image_id_);
+}
+
+TEST_F(AfbcAndCaptureEngineTest, SelectiveDrainOfMultiplePendingReleaseImages) {
+  ASSERT_NO_FATAL_FAILURE(ImportAfbcAndCaptureImages());
+
+  const ImageInfo* linear_info = display_engine_->FindImportedImageForTesting(linear_image_id_);
+  ASSERT_NE(linear_info, nullptr);
+  const uint8_t linear_canvas_idx = linear_info->canvas_idx;
+
+  // Queue stamp 1 (linear) and stamp 2 (AFBC), and release both before VSync.
+  display_engine_->SubmitConfiguration(kPanelDisplayId, kAstroModeId,
+                                       display::ColorConversion::kIdentity, linear_layers_,
+                                       display::DriverConfigStamp(1));
+  display_engine_->ReleaseImage(linear_image_id_);
+
+  display_engine_->SubmitConfiguration(kPanelDisplayId, kAstroModeId,
+                                       display::ColorConversion::kIdentity, afbc_layers_,
+                                       display::DriverConfigStamp(2));
+  display_engine_->ReleaseImage(afbc_image_id_);
+  EXPECT_EQ(display_engine_->PendingReleaseImageCountForTesting(), 2u);
+  EXPECT_TRUE(IsCanvasInUse(linear_canvas_idx));
+
+  // Latching stamp 2 must drain only stamp 1 (linear) while keeping stamp 2 (AFBC).
+  SimulateRdmaCompletionAndVsync(display::DriverConfigStamp(2));
+  EXPECT_EQ(display_engine_->PendingReleaseImageCountForTesting(), 1u);
+  EXPECT_FALSE(IsCanvasInUse(linear_canvas_idx));
+
+  EXPECT_OK(display_engine_->ReleaseCapture(capture_image_id_));
+}
+
+TEST_F(AfbcAndCaptureEngineTest, InvalidOrNonMonotonicConfigStampCannotBypassDeferredRelease) {
+  ASSERT_NO_FATAL_FAILURE(ImportAfbcAndCaptureImages());
+
+  const ImageInfo* linear_info = display_engine_->FindImportedImageForTesting(linear_image_id_);
+  ASSERT_NE(linear_info, nullptr);
+  const uint8_t linear_canvas_idx = linear_info->canvas_idx;
+
+  // Submit and latch a valid configuration at stamp 10.
+  display_engine_->SubmitConfiguration(kPanelDisplayId, kAstroModeId,
+                                       display::ColorConversion::kIdentity, linear_layers_,
+                                       display::DriverConfigStamp(10));
+  SimulateRdmaCompletionAndVsync(display::DriverConfigStamp(10));
+
+  // Invalid, equal, decreasing, and RDMA-sentinel stamps must all be rejected
+  // and must not overwrite linear_image_id_'s last_submitted_config_stamp.
+  display_engine_->SubmitConfiguration(kPanelDisplayId, kAstroModeId,
+                                       display::ColorConversion::kIdentity, linear_layers_,
+                                       display::kInvalidDriverConfigStamp);
+  display_engine_->SubmitConfiguration(kPanelDisplayId, kAstroModeId,
+                                       display::ColorConversion::kIdentity, linear_layers_,
+                                       display::DriverConfigStamp(5));
+  display_engine_->SubmitConfiguration(kPanelDisplayId, kAstroModeId,
+                                       display::ColorConversion::kIdentity, linear_layers_,
+                                       display::DriverConfigStamp(10));
+  display_engine_->SubmitConfiguration(kPanelDisplayId, kAstroModeId,
+                                       display::ColorConversion::kIdentity, linear_layers_,
+                                       display::DriverConfigStamp(kRdmaTableReserved));
+
+  // Releasing linear_image_id_ must still defer destruction because stamp 10 is active.
+  display_engine_->ReleaseImage(linear_image_id_);
+  EXPECT_EQ(display_engine_->PendingReleaseImageCountForTesting(), 1u);
+  EXPECT_TRUE(IsCanvasInUse(linear_canvas_idx));
+
+  EXPECT_OK(display_engine_->ReleaseCapture(capture_image_id_));
+  display_engine_->ReleaseImage(afbc_image_id_);
 }
 
 }  // namespace

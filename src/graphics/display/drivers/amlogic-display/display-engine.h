@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <memory>
 #include <span>
+#include <vector>
 
 #include <fbl/auto_lock.h>
 #include <fbl/mutex.h>
@@ -159,11 +160,16 @@ class DisplayEngine final : public display::DisplayEngineInterface {
   void SetFullyInitializedForTesting() { set_fully_initialized(); }
 
   void OnCaptureCompleteForTesting() { OnCaptureComplete(); }
+  void OnVsyncForTesting(zx::time_monotonic timestamp) { OnVsync(timestamp); }
 
   const zx::bti& bti_for_testing() const { return bti_; }
 
   // Returns nullptr if not found.
   const ImageInfo* FindImportedImageForTesting(display::DriverImageId image_id);
+
+  // Returns the number of images released by the coordinator whose destruction
+  // is deferred until hardware scanout moves to a newer configuration.
+  size_t PendingReleaseImageCountForTesting();
 
  private:
   void PopulatePanelType() __TA_REQUIRES(display_mutex_);
@@ -171,6 +177,20 @@ class DisplayEngine final : public display::DisplayEngineInterface {
   void OnHotPlugStateChange(HotPlugDetectionState current_state);
   void OnVsync(zx::time_monotonic timestamp);
   void OnCaptureComplete();
+
+  // Records `latched_stamp` as the latest latched config stamp and moves all
+  // pending-release images submitted strictly before `latched_stamp` out of
+  // `pending_release_images_`. The caller must destroy the returned vector
+  // outside both `image_mutex_` and `display_mutex_`.
+  std::vector<std::unique_ptr<ImageInfo>> DrainPendingReleaseImagesSubmittedBefore(
+      display::DriverConfigStamp latched_stamp) __TA_EXCLUDES(image_mutex_);
+
+  // Moves all pending-release images out of `pending_release_images_` and
+  // clears `last_submitted_config_stamp` on all imported images after hardware
+  // scanout has been stopped. The caller must destroy the returned vector
+  // outside both `image_mutex_` and `display_mutex_`.
+  std::vector<std::unique_ptr<ImageInfo>> ResetSubmittedImagesAndDrainPendingRelease()
+      __TA_EXCLUDES(image_mutex_);
 
   // TODO(https://fxbug.dev/42082357): Currently, DisplayEngine has a multi-step
   // initialization procedure when the device manager binds the driver to the
@@ -270,6 +290,13 @@ class DisplayEngine final : public display::DisplayEngineInterface {
 
   // Imported Images
   ImageInfo::HashTable imported_images_ __TA_GUARDED(image_mutex_);
+  // Images released by the coordinator while still actively scanning out or
+  // pending in RDMA. Destruction (unpinning / canvas Free) is deferred until a
+  // strictly newer config stamp is latched on VSync, scanout fully stops, or
+  // the engine is deinitialized.
+  std::vector<std::unique_ptr<ImageInfo>> pending_release_images_ __TA_GUARDED(image_mutex_);
+  display::DriverConfigStamp last_latched_config_stamp_ __TA_GUARDED(image_mutex_) =
+      display::kInvalidDriverConfigStamp;
   display::DriverImageId next_imported_image_id_ __TA_GUARDED(image_mutex_) =
       display::DriverImageId(1);
 
@@ -292,6 +319,8 @@ class DisplayEngine final : public display::DisplayEngineInterface {
 
   display::DisplayId display_id_ __TA_GUARDED(display_mutex_) = kPanelDisplayId;
   bool display_attached_ __TA_GUARDED(display_mutex_) = false;
+  display::DriverConfigStamp last_submitted_config_stamp_ __TA_GUARDED(display_mutex_) =
+      display::kInvalidDriverConfigStamp;
 
   std::unique_ptr<HotPlugDetection> hot_plug_detection_;
   std::unique_ptr<Capture> capture_;

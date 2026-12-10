@@ -63,10 +63,10 @@ class VideoInputUnit {
   void EnableLayer();
 
   // Schedules the given |config| to be applied by the RDMA engine when the next VSYNC interrupt
-  // occurs.
+  // occurs. Returns true if the flip was scheduled, or false if no RDMA table was available.
   //
   // `image_info` must correspond to the image specified in `layer`.
-  void FlipOnVsync(const display::DriverLayer& layer, const ImageInfo& image_info,
+  bool FlipOnVsync(const display::DriverLayer& layer, const ImageInfo& image_info,
                    const display::Mode& display_mode,
                    const display::ColorConversion& color_conversion,
                    display::DriverConfigStamp config_stamp);
