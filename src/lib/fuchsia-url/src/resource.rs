@@ -117,13 +117,13 @@ pub enum ResourcePathError {
     #[error("object names cannot be '..'")]
     NameIsDotDot,
 
-    #[error("object paths cannot start with '/'")]
+    #[error("resource paths cannot start with '/'")]
     PathStartsWithSlash,
 
-    #[error("object paths cannot end with '/'")]
+    #[error("resource paths cannot end with '/'")]
     PathEndsWithSlash,
 
-    #[error("object paths must be at least 1 byte")]
+    #[error("resource paths cannot be empty")]
     PathIsEmpty,
 
     // TODO(https://fxbug.dev/42096516) allow newline once meta/contents supports it in blob paths
@@ -151,6 +151,19 @@ mod test {
     #[test]
     fn test_empty_string() {
         assert_eq!(Resource::validate_str(""), Err(ResourcePathError::PathIsEmpty));
+    }
+
+    #[test]
+    fn test_path_error_messages() {
+        assert_eq!(ResourcePathError::PathIsEmpty.to_string(), "resource paths cannot be empty");
+        assert_eq!(
+            ResourcePathError::PathStartsWithSlash.to_string(),
+            "resource paths cannot start with '/'"
+        );
+        assert_eq!(
+            ResourcePathError::PathEndsWithSlash.to_string(),
+            "resource paths cannot end with '/'"
+        );
     }
 
     proptest! {
