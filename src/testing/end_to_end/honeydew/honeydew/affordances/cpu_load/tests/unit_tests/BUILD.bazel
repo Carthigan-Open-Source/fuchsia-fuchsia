@@ -11,9 +11,6 @@ host_py_test(
     name = "cpu_load_test",
     testonly = True,
     srcs = ["cpu_load_test.py"],
-    # TODO(https://fxbug.dev/575968075): Fix Pyrefly errors in cpu_load_test.py
-    # and remove "no-pyrefly".
-    tags = ["no-pyrefly"],
     test_args = ["-v"],
     deps = ["//src/testing/end_to_end/honeydew"],
 )

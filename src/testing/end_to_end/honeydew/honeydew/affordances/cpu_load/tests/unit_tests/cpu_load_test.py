@@ -6,6 +6,7 @@
 import io
 import json
 import subprocess
+import typing
 import unittest
 from typing import Any
 from unittest import mock
@@ -49,7 +50,10 @@ class CpuLoadTests(unittest.IsolatedAsyncioTestCase):
         early_rc: int | None = None,
         returncode: int = 0,
     ) -> mock.MagicMock:
-        proc = mock.create_autospec(subprocess.Popen, instance=True)
+        proc = typing.cast(
+            mock.MagicMock,
+            mock.create_autospec(subprocess.Popen, instance=True),
+        )
         proc.stdin = mock.create_autospec(
             io.BufferedWriter, instance=True, spec_set=True
         )
