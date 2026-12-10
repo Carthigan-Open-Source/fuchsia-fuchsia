@@ -24,20 +24,18 @@ The USB subsystem components are summarized as:
 
 - Class-specific hardware driver(s)
 - USB hub driver (special case of a class-specific driver)
-- Bus driver
+- Bus driver (host) or peripheral driver (device)
 - Host or device controller interface driver
 
 ## Host role
 
-When operating as a USB host, Zircon acts as the authoritative bus arbiter. The
-tree of attached USB devices is rooted at a root USB hub. The presence of this
-root hub is required regardless of whether any actual hub hardware exists. For
-systems that contain a host-capable controller, but no actual hub hardware, this
-root hub must be emulated in software.
+When operating as a USB host, Zircon acts as the authoritative bus arbiter.
+There is no separate root hub driver; instead, the HCI driver manages root ports
+internally (using virtual hub IDs) and reports attached devices directly to the
+bus driver.
 
 To facilitate bus arbitration, Zircon operates the following drivers:
 
-- USB root hub driver
 - Bus driver
 - Host controller interface (HCI) driver
 
@@ -48,8 +46,8 @@ lifetime of the attached devices.
 
 When operating as a USB device, Zircon transports USB packet data between the
 bus and the class-specific driver (or hierarchy of drivers). In this role, the
-bus driver facilitates communication between the DCI driver and the upper layers
-of the class-specific driver(s).
+peripheral driver (`usb-peripheral`) facilitates communication between the DCI
+driver and the upper layers of the class-specific driver(s).
 
 ## Class-specific driver
 
