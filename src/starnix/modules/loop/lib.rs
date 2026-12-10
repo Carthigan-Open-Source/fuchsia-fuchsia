@@ -9,7 +9,9 @@ use starnix_core::device::DeviceMode;
 use starnix_core::device::kobject::{Device, DeviceMetadata};
 use starnix_core::fs::sysfs::{BlockDeviceInfo, build_block_device_directory, get_sysfs};
 use starnix_core::mm::memory::MemoryObject;
-use starnix_core::mm::{MemoryAccessorExt, PAGE_SIZE, ProtectionFlags};
+use starnix_core::mm::{
+    MemoryAccessorExt, MemoryManager, PAGE_SIZE, ProtectionFlags, VMEX_RESOURCE,
+};
 use starnix_core::task::dynamic_thread_spawner::SpawnRequestBuilder;
 use starnix_core::task::{CurrentTask, Kernel};
 use starnix_core::vfs::buffers::{InputBuffer, OutputBuffer};
@@ -397,30 +399,35 @@ impl FileOps for LoopDeviceFile {
     }
 
     fn supports_shared_mmap_write_upgrade(&self) -> bool {
-        self.device.backing_file().is_some_and(|f| f.ops().supports_shared_mmap_write_upgrade())
+        self.device.backing_file().is_some_and(|f| f.supports_shared_mmap_write_upgrade())
     }
 
     fn get_memory(
         &self,
-        _file: &FileObject,
+        file: &FileObject,
         current_task: &CurrentTask,
         requested_length: Option<usize>,
         prot: ProtectionFlags,
     ) -> Result<Arc<MemoryObject>, Errno> {
-        let backing_file = self.device.backing_file().ok_or_else(|| errno!(EBADF))?;
-
-        let state = self.device.state.lock();
-        let configured_offset = state.offset;
-        let configured_size_limit = match state.size_limit {
-            // If the size limit is 0, use all available bytes from the backing file.
-            0 => None,
-            n => Some(n),
+        let (backing_file, configured_offset, configured_size_limit) = {
+            let state = self.device.state.lock();
+            let backing_file = state.backing_file.clone().ok_or_else(|| errno!(EBADF))?;
+            let configured_size_limit = match state.size_limit {
+                // If the size limit is 0, use all available bytes from the backing file.
+                0 => None,
+                n => Some(n),
+            };
+            (backing_file, state.offset, configured_size_limit)
         };
 
+        // Both `VmoChildOptions::SNAPSHOT_AT_LEAST_ON_WRITE` and `VmoChildOptions::SLICE` require
+        // `zx::Rights::READ` on the parent handle in `zx_vmo_create_child`, so always request
+        // `READ` from the backing file and strip it below when omitted by `prot` and
+        // `!file.can_read()` (matching `FileObject::get_memory()`).
         let backing_memory = backing_file.get_memory(
             current_task,
-            requested_length.map(|l| l + configured_offset as usize),
-            prot,
+            requested_length.map(|l| l.saturating_add(configured_offset as usize)),
+            prot | ProtectionFlags::READ,
         )?;
         let backing_memory_size = backing_memory.get_size();
 
@@ -430,7 +437,7 @@ impl FileOps for LoopDeviceFile {
 
         let backing_content_size = backing_memory.get_content_size();
 
-        let mem = if backing_content_size < clone_len {
+        let mut mem = if backing_content_size < clone_len {
             // If we need to set a content size then the backing memory must not be writable since
             // we are going to create a snapshot clone, which will prevent any writes from becoming
             // visible in the backing memory.
@@ -441,7 +448,7 @@ impl FileOps for LoopDeviceFile {
                 );
                 return error!(EINVAL);
             }
-            let memory_clone = backing_memory
+            let mut memory_clone = backing_memory
                 .create_child(
                     VmoChildOptions::SNAPSHOT_AT_LEAST_ON_WRITE,
                     configured_offset,
@@ -450,12 +457,39 @@ impl FileOps for LoopDeviceFile {
                 .map_err(|e| errno!(EINVAL, e))?;
             let new_content_size = backing_content_size.saturating_sub(configured_offset);
             memory_clone.set_content_size(new_content_size).map_err(|e| errno!(EINVAL, e))?;
+            // `SNAPSHOT_AT_LEAST_ON_WRITE` grants `zx::Rights::WRITE` (needed for
+            // `set_content_size()`) and omits `zx::Rights::EXECUTE`; restore `EXECUTE` when
+            // requested (verified by `backing_file.get_memory()`). Unrequested rights are stripped
+            // below.
+            if prot.contains(ProtectionFlags::EXEC) {
+                memory_clone = memory_clone
+                    .replace_as_executable(&VMEX_RESOURCE)
+                    .map_err(MemoryManager::get_errno_for_map_err)?;
+            }
             memory_clone
         } else {
             backing_memory
                 .create_child(VmoChildOptions::SLICE, configured_offset, clone_len)
                 .map_err(|e| errno!(EINVAL, e))?
         };
+        let mut rights_to_remove = zx::Rights::empty();
+        if !prot.contains(ProtectionFlags::READ) && !file.can_read() {
+            rights_to_remove |= zx::Rights::READ;
+        }
+        if !prot.contains(ProtectionFlags::WRITE) {
+            rights_to_remove |= zx::Rights::WRITE | zx::Rights::RESIZE;
+        }
+        if !prot.contains(ProtectionFlags::EXEC) {
+            rights_to_remove |= zx::Rights::EXECUTE;
+        }
+        if !rights_to_remove.is_empty() {
+            let rights = mem.get_rights();
+            if rights.intersects(rights_to_remove) {
+                mem = mem
+                    .duplicate_handle(rights - rights_to_remove)
+                    .map_err(MemoryManager::get_errno_for_map_err)?;
+            }
+        }
         Ok(Arc::new(mem))
     }
 
@@ -825,10 +859,14 @@ mod tests {
     use fidl::endpoints::Proxy;
     use fidl_fuchsia_io as fio;
     use starnix_core::fs::fuchsia::new_remote_file;
+    use starnix_core::mm::syscalls::do_mmap;
     use starnix_core::testing::*;
     use starnix_core::vfs::buffers::*;
     use starnix_core::vfs::pseudo::dynamic_file::{DynamicFile, DynamicFileBuf, DynamicFileSource};
-    use starnix_core::vfs::{FdFlags, FsNodeOps};
+    use starnix_core::vfs::{FdFlags, FdNumber, FsNodeOps, MemoryRegularFile, new_memfd};
+    use starnix_uapi::seal_flags::SealFlags;
+    use starnix_uapi::user_address::UserAddress;
+    use starnix_uapi::{MAP_SHARED, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE};
 
     #[derive(Clone)]
     struct PassthroughTestFile(Vec<u8>);
@@ -874,6 +912,44 @@ mod tests {
         loop_file.ioctl(&current_task, LOOP_CONFIGURE, config_addr.into()).unwrap();
 
         loop_file
+    }
+
+    fn mmap_page(
+        current_task: &CurrentTask,
+        fd: FdNumber,
+        prot: u32,
+        flags: u32,
+    ) -> Result<UserAddress, Errno> {
+        do_mmap(current_task, UserAddress::default(), *PAGE_SIZE as usize, prot, flags, fd, 0)
+    }
+
+    fn protect_page(
+        current_task: &CurrentTask,
+        addr: UserAddress,
+        prot: ProtectionFlags,
+    ) -> Result<(), Errno> {
+        current_task.mm().unwrap().protect(current_task, addr, *PAGE_SIZE as usize, prot)
+    }
+
+    fn unmap_page(current_task: &CurrentTask, addr: UserAddress) {
+        current_task.mm().unwrap().unmap(addr, *PAGE_SIZE as usize).unwrap();
+    }
+
+    struct SubPageBackingOps(Arc<MemoryObject>);
+    impl FileOps for SubPageBackingOps {
+        fileops_impl_dataless!();
+        fileops_impl_seekable!();
+        fileops_impl_noop_sync!();
+
+        fn get_memory(
+            &self,
+            _file: &FileObject,
+            _current_task: &CurrentTask,
+            _length: Option<usize>,
+            _prot: ProtectionFlags,
+        ) -> Result<Arc<MemoryObject>, Errno> {
+            Ok(Arc::clone(&self.0))
+        }
     }
 
     #[::fuchsia::test]
@@ -938,9 +1014,467 @@ mod tests {
             let loop_file = bind_simple_loop_device(current_task, backing_file, OpenFlags::RDONLY);
 
             let memory = loop_file.get_memory(current_task, None, ProtectionFlags::READ).unwrap();
+            assert!(!memory.get_rights().intersects(zx::Rights::WRITE | zx::Rights::RESIZE));
             let size = memory.get_content_size();
             let memory_contents = memory.read_to_vec(0, size).unwrap();
             assert_eq!(memory_contents, expected_contents);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn rdwr_loop_over_rdonly_backing_clears_write_mapping_and_rejects_mprotect_write() {
+        let test_data_path = "/pkg/data/testfile.txt";
+        let txt_channel: zx::Channel =
+            fuchsia_fs::file::open_in_namespace(test_data_path, fio::PERM_READABLE)
+                .unwrap()
+                .into_channel()
+                .unwrap()
+                .into();
+
+        spawn_kernel_and_run(async move |current_task| {
+            let backing_file =
+                new_remote_file(current_task, txt_channel.into(), OpenFlags::RDONLY).unwrap();
+            let loop_file = bind_simple_loop_device(current_task, backing_file, OpenFlags::RDWR);
+            assert!(!loop_file.supports_shared_mmap_write_upgrade());
+
+            // Confirm the `backing_content_size < clone_len` snapshot-clone path ran and stripped
+            // `WRITE | RESIZE`.
+            let memory = loop_file.get_memory(current_task, None, ProtectionFlags::READ).unwrap();
+            assert!(memory.get_content_size() < memory.get_size());
+            assert!(!memory.get_rights().intersects(zx::Rights::WRITE | zx::Rights::RESIZE));
+
+            loop_file.node().write_guard_state.lock().enable_sealing(SealFlags::empty());
+            let loop_fd = current_task.add_file(loop_file.clone(), FdFlags::empty()).unwrap();
+            assert_eq!(
+                mmap_page(current_task, loop_fd, PROT_READ | PROT_WRITE, MAP_SHARED),
+                error!(EACCES)
+            );
+
+            let addr = mmap_page(current_task, loop_fd, PROT_READ, MAP_SHARED).unwrap();
+            assert_eq!(
+                protect_page(current_task, addr, ProtectionFlags::READ | ProtectionFlags::WRITE),
+                error!(EACCES)
+            );
+            assert_eq!(
+                loop_file.node().write_guard_state.lock().try_add_seal(SealFlags::WRITE),
+                Ok(())
+            );
+            unmap_page(current_task, addr);
+
+            // Verify `LoopDeviceFile::supports_shared_mmap_write_upgrade()` checks the backing
+            // `FileObject` (honoring `O_RDONLY` and `O_WRONLY`) rather than only `FileOps`.
+            struct UpgradableBackingOps;
+            impl FileOps for UpgradableBackingOps {
+                fileops_impl_dataless!();
+                fileops_impl_seekable!();
+                fileops_impl_noop_sync!();
+
+                fn supports_shared_mmap_write_upgrade(&self) -> bool {
+                    true
+                }
+            }
+            let upgradable_ro_backing =
+                anon_test_file(current_task, Box::new(UpgradableBackingOps), OpenFlags::RDONLY);
+            assert!(upgradable_ro_backing.ops().supports_shared_mmap_write_upgrade());
+            assert!(!upgradable_ro_backing.supports_shared_mmap_write_upgrade());
+            let loop_over_upgradable_ro =
+                bind_simple_loop_device(current_task, upgradable_ro_backing, OpenFlags::RDWR);
+            assert!(!loop_over_upgradable_ro.supports_shared_mmap_write_upgrade());
+
+            let upgradable_wo_backing =
+                anon_test_file(current_task, Box::new(UpgradableBackingOps), OpenFlags::WRONLY);
+            assert!(upgradable_wo_backing.ops().supports_shared_mmap_write_upgrade());
+            assert!(!upgradable_wo_backing.supports_shared_mmap_write_upgrade());
+            let loop_over_upgradable_wo =
+                bind_simple_loop_device(current_task, upgradable_wo_backing, OpenFlags::RDWR);
+            assert!(!loop_over_upgradable_wo.supports_shared_mmap_write_upgrade());
+
+            let upgradable_rw_backing =
+                anon_test_file(current_task, Box::new(UpgradableBackingOps), OpenFlags::RDWR);
+            assert!(upgradable_rw_backing.supports_shared_mmap_write_upgrade());
+            let loop_over_upgradable_rw =
+                bind_simple_loop_device(current_task, upgradable_rw_backing, OpenFlags::RDWR);
+            assert!(loop_over_upgradable_rw.supports_shared_mmap_write_upgrade());
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn get_memory_without_read_and_wronly_backing() {
+        struct StrictProtBackingOps(Arc<MemoryObject>);
+        impl FileOps for StrictProtBackingOps {
+            fileops_impl_dataless!();
+            fileops_impl_seekable!();
+            fileops_impl_noop_sync!();
+
+            fn get_memory(
+                &self,
+                _file: &FileObject,
+                _current_task: &CurrentTask,
+                _length: Option<usize>,
+                prot: ProtectionFlags,
+            ) -> Result<Arc<MemoryObject>, Errno> {
+                let mut rights = self.0.get_rights();
+                if !prot.contains(ProtectionFlags::READ) {
+                    rights.remove(zx::Rights::READ);
+                }
+                if !prot.contains(ProtectionFlags::WRITE) {
+                    rights.remove(zx::Rights::WRITE | zx::Rights::RESIZE);
+                }
+                if !prot.contains(ProtectionFlags::EXEC) {
+                    rights.remove(zx::Rights::EXECUTE);
+                }
+                Ok(Arc::new(self.0.duplicate_handle(rights).unwrap()))
+            }
+        }
+
+        spawn_kernel_and_run(async move |current_task| {
+            let page_size = *PAGE_SIZE as usize;
+
+            // 1. An `O_RDWR` loop device backed by an `O_WRONLY` `memfd` must fail both
+            // `MAP_SHARED` (`PROT_NONE`, `PROT_READ`, `PROT_WRITE`, `PROT_EXEC`) and direct
+            // `get_memory()` omitting `READ` with `EACCES` rather than `EINVAL` or `EPERM`.
+            let rw_memfd =
+                new_memfd(current_task, "loop_wo".into(), SealFlags::empty(), OpenFlags::RDWR)
+                    .unwrap();
+            rw_memfd.ftruncate(current_task, page_size as u64).unwrap();
+            let wo_memfd = rw_memfd.name.open(current_task, OpenFlags::WRONLY).unwrap();
+            let loop_over_wo_memfd =
+                bind_simple_loop_device(current_task, wo_memfd, OpenFlags::RDWR);
+            assert!(!loop_over_wo_memfd.supports_shared_mmap_write_upgrade());
+            for prot in [ProtectionFlags::empty(), ProtectionFlags::WRITE, ProtectionFlags::EXEC] {
+                assert_eq!(
+                    loop_over_wo_memfd.get_memory(current_task, None, prot).unwrap_err(),
+                    errno!(EACCES),
+                    "expected get_memory({prot:?}) over O_WRONLY memfd to fail with EACCES"
+                );
+            }
+            let loop_over_wo_fd =
+                current_task.add_file(loop_over_wo_memfd, FdFlags::empty()).unwrap();
+            for prot in [PROT_NONE, PROT_READ, PROT_WRITE, PROT_EXEC] {
+                assert_eq!(
+                    mmap_page(current_task, loop_over_wo_fd, prot, MAP_SHARED),
+                    error!(EACCES),
+                    "expected MAP_SHARED prot={prot:#x} over O_WRONLY memfd to fail with EACCES"
+                );
+            }
+
+            // 2. Direct `get_memory()` omitting `READ` (`empty` / `WRITE` / `EXEC`) must request
+            // `READ` from the backing file so `zx_vmo_create_child` succeeds across both `SLICE`
+            // and `SNAPSHOT_AT_LEAST_ON_WRITE`. Readable loop devices retain `zx::Rights::READ`
+            // (matching `FileObject::get_memory()` so `file_server.rs`'s `PRIVATE_CLONE` can
+            // clone the returned VMO) while stripping unrequested `WRITE | RESIZE` and `EXECUTE`.
+            let page_vmo = zx::Vmo::create(page_size as u64)
+                .unwrap()
+                .replace_as_executable(&VMEX_RESOURCE)
+                .unwrap();
+            page_vmo.set_content_size(&(page_size as u64)).unwrap();
+            let strict_rw_backing = anon_test_file(
+                current_task,
+                Box::new(StrictProtBackingOps(Arc::new(MemoryObject::from(page_vmo)))),
+                OpenFlags::RDWR,
+            );
+            let strict_loop =
+                bind_simple_loop_device(current_task, strict_rw_backing.clone(), OpenFlags::RDWR);
+
+            let empty_mem =
+                strict_loop.get_memory(current_task, None, ProtectionFlags::empty()).unwrap();
+            assert!(empty_mem.get_rights().contains(zx::Rights::READ));
+            assert!(
+                !empty_mem
+                    .get_rights()
+                    .intersects(zx::Rights::WRITE | zx::Rights::RESIZE | zx::Rights::EXECUTE)
+            );
+
+            let write_only_mem =
+                strict_loop.get_memory(current_task, None, ProtectionFlags::WRITE).unwrap();
+            assert!(write_only_mem.get_rights().contains(zx::Rights::READ | zx::Rights::WRITE));
+            assert!(!write_only_mem.get_rights().contains(zx::Rights::EXECUTE));
+
+            let exec_only_mem =
+                strict_loop.get_memory(current_task, None, ProtectionFlags::EXEC).unwrap();
+            assert!(exec_only_mem.get_rights().contains(zx::Rights::READ | zx::Rights::EXECUTE));
+            assert!(!exec_only_mem.get_rights().intersects(zx::Rights::WRITE | zx::Rights::RESIZE));
+
+            let subpage_vmo = zx::Vmo::create(page_size as u64)
+                .unwrap()
+                .replace_as_executable(&VMEX_RESOURCE)
+                .unwrap();
+            subpage_vmo.set_content_size(&46u64).unwrap();
+            let strict_subpage_backing = anon_test_file(
+                current_task,
+                Box::new(StrictProtBackingOps(Arc::new(MemoryObject::from(subpage_vmo)))),
+                OpenFlags::RDONLY,
+            );
+            let strict_subpage_loop =
+                bind_simple_loop_device(current_task, strict_subpage_backing, OpenFlags::RDONLY);
+            let subpage_exec_only =
+                strict_subpage_loop.get_memory(current_task, None, ProtectionFlags::EXEC).unwrap();
+            assert!(
+                subpage_exec_only.get_rights().contains(zx::Rights::READ | zx::Rights::EXECUTE)
+            );
+            assert!(
+                !subpage_exec_only.get_rights().intersects(zx::Rights::WRITE | zx::Rights::RESIZE)
+            );
+
+            // 3. An `O_WRONLY` loop device over an `O_RDWR` backing file must not leak
+            // `zx::Rights::READ` through `get_memory(WRITE)`.
+            let wo_loop_over_rw =
+                bind_simple_loop_device(current_task, strict_rw_backing, OpenFlags::WRONLY);
+            assert_eq!(
+                wo_loop_over_rw.get_memory(current_task, None, ProtectionFlags::READ).unwrap_err(),
+                errno!(EACCES)
+            );
+            for mem in [
+                wo_loop_over_rw.get_memory(current_task, None, ProtectionFlags::WRITE).unwrap(),
+                wo_loop_over_rw
+                    .ops()
+                    .get_memory(&wo_loop_over_rw, current_task, None, ProtectionFlags::WRITE)
+                    .unwrap(),
+            ] {
+                assert!(mem.get_rights().contains(zx::Rights::WRITE));
+                assert!(!mem.get_rights().intersects(zx::Rights::READ | zx::Rights::EXECUTE));
+            }
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn sub_page_get_memory_restores_execute_right() {
+        spawn_kernel_and_run(async move |current_task| {
+            let page_size = *PAGE_SIZE as usize;
+            let content_size = 46u64;
+
+            for exec_content_size in [content_size, page_size as u64] {
+                let exec_vmo = zx::Vmo::create(page_size as u64).unwrap();
+                exec_vmo.set_content_size(&exec_content_size).unwrap();
+                let exec_memory = Arc::new(MemoryObject::from(
+                    exec_vmo.replace_as_executable(&VMEX_RESOURCE).unwrap(),
+                ));
+                assert!(exec_memory.get_rights().contains(zx::Rights::WRITE | zx::Rights::EXECUTE));
+                let exec_backing = anon_test_file(
+                    current_task,
+                    Box::new(SubPageBackingOps(exec_memory)),
+                    OpenFlags::RDONLY,
+                );
+                let exec_loop =
+                    bind_simple_loop_device(current_task, exec_backing, OpenFlags::RDONLY);
+
+                // Assert directly against `FileOps::get_memory()` (bypassing
+                // `FileObject::get_memory()`) so `LoopDeviceFile::get_memory()`'s own rights
+                // stripping is directly verified on the `SNAPSHOT_AT_LEAST_ON_WRITE` branch
+                // (which grants `WRITE` for `set_content_size()`); on `SLICE`, `backing_file`
+                // already strips unrequested `WRITE | RESIZE` and `EXECUTE` via
+                // `FileObject::get_memory()`, while `LoopDeviceFile`'s `READ` stripping on `SLICE`
+                // is verified in `get_memory_without_read_and_wronly_backing`.
+                let ops_exec_mem = exec_loop
+                    .ops()
+                    .get_memory(
+                        &exec_loop,
+                        current_task,
+                        None,
+                        ProtectionFlags::READ | ProtectionFlags::EXEC,
+                    )
+                    .unwrap();
+                assert_eq!(ops_exec_mem.get_content_size(), exec_content_size);
+                assert!(ops_exec_mem.get_rights().contains(zx::Rights::EXECUTE));
+                assert!(
+                    !ops_exec_mem.get_rights().intersects(zx::Rights::WRITE | zx::Rights::RESIZE)
+                );
+
+                let ops_ro_mem = exec_loop
+                    .ops()
+                    .get_memory(&exec_loop, current_task, None, ProtectionFlags::READ)
+                    .unwrap();
+                assert!(
+                    !ops_ro_mem
+                        .get_rights()
+                        .intersects(zx::Rights::WRITE | zx::Rights::RESIZE | zx::Rights::EXECUTE)
+                );
+
+                let exec_mem = exec_loop
+                    .get_memory(current_task, None, ProtectionFlags::READ | ProtectionFlags::EXEC)
+                    .unwrap();
+                assert_eq!(exec_mem.get_content_size(), exec_content_size);
+                assert_eq!(
+                    exec_mem.get_content_size() < exec_mem.get_size(),
+                    exec_content_size < page_size as u64
+                );
+                assert!(exec_mem.get_rights().contains(zx::Rights::EXECUTE));
+                assert!(!exec_mem.get_rights().intersects(zx::Rights::WRITE | zx::Rights::RESIZE));
+
+                let ro_mem =
+                    exec_loop.get_memory(current_task, None, ProtectionFlags::READ).unwrap();
+                assert!(
+                    !ro_mem
+                        .get_rights()
+                        .intersects(zx::Rights::WRITE | zx::Rights::RESIZE | zx::Rights::EXECUTE)
+                );
+
+                let exec_loop_fd = current_task.add_file(exec_loop, FdFlags::empty()).unwrap();
+                let addr = mmap_page(current_task, exec_loop_fd, PROT_READ | PROT_EXEC, MAP_SHARED)
+                    .unwrap();
+                let (mapped_mem, _) = current_task
+                    .mm()
+                    .unwrap()
+                    .get_mapping_memory(addr, ProtectionFlags::READ | ProtectionFlags::EXEC)
+                    .unwrap();
+                assert!(mapped_mem.get_rights().contains(zx::Rights::EXECUTE));
+                assert!(
+                    !mapped_mem.get_rights().intersects(zx::Rights::WRITE | zx::Rights::RESIZE)
+                );
+                unmap_page(current_task, addr);
+            }
+
+            // A backing memory object lacking `EXECUTE` must fail `EXEC` requests with `EPERM`
+            // across both the sub-page snapshot-clone branch and the page-aligned slice branch,
+            // and must not allow a later `mprotect(PROT_READ | PROT_EXEC)` upgrade.
+            for non_exec_content_size in [content_size, page_size as u64] {
+                let non_exec_vmo = zx::Vmo::create(page_size as u64).unwrap();
+                non_exec_vmo.set_content_size(&non_exec_content_size).unwrap();
+                let non_exec_backing = anon_test_file(
+                    current_task,
+                    Box::new(SubPageBackingOps(Arc::new(MemoryObject::from(non_exec_vmo)))),
+                    OpenFlags::RDONLY,
+                );
+                let non_exec_loop =
+                    bind_simple_loop_device(current_task, non_exec_backing, OpenFlags::RDONLY);
+                assert_eq!(
+                    non_exec_loop
+                        .get_memory(
+                            current_task,
+                            None,
+                            ProtectionFlags::READ | ProtectionFlags::EXEC
+                        )
+                        .unwrap_err(),
+                    errno!(EPERM)
+                );
+                let non_exec_ro =
+                    non_exec_loop.get_memory(current_task, None, ProtectionFlags::READ).unwrap();
+                assert!(
+                    !non_exec_ro
+                        .get_rights()
+                        .intersects(zx::Rights::WRITE | zx::Rights::RESIZE | zx::Rights::EXECUTE)
+                );
+
+                let non_exec_loop_fd =
+                    current_task.add_file(non_exec_loop, FdFlags::empty()).unwrap();
+                assert_eq!(
+                    mmap_page(current_task, non_exec_loop_fd, PROT_READ | PROT_EXEC, MAP_SHARED),
+                    error!(EPERM)
+                );
+                let ro_addr =
+                    mmap_page(current_task, non_exec_loop_fd, PROT_READ, MAP_SHARED).unwrap();
+                assert_eq!(
+                    protect_page(
+                        current_task,
+                        ro_addr,
+                        ProtectionFlags::READ | ProtectionFlags::EXEC
+                    ),
+                    error!(EACCES)
+                );
+                unmap_page(current_task, ro_addr);
+            }
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn nested_loop_get_memory_does_not_deadlock() {
+        spawn_kernel_and_run(async move |current_task| {
+            let page_size = *PAGE_SIZE as usize;
+            let content_size = 46u64;
+
+            // Nested loop devices must not hold `LoopDeviceStateLock` across
+            // `backing_file.get_memory()` on either the sub-page snapshot or slice paths.
+            for exec_content_size in [content_size, page_size as u64] {
+                let vmo = zx::Vmo::create(page_size as u64).unwrap();
+                vmo.set_content_size(&exec_content_size).unwrap();
+                let memory = Arc::new(MemoryObject::from(
+                    vmo.replace_as_executable(&VMEX_RESOURCE).unwrap(),
+                ));
+                let backing = anon_test_file(
+                    current_task,
+                    Box::new(SubPageBackingOps(memory)),
+                    OpenFlags::RDONLY,
+                );
+                let inner_loop = bind_simple_loop_device(current_task, backing, OpenFlags::RDONLY);
+                let nested_loop =
+                    bind_simple_loop_device(current_task, inner_loop, OpenFlags::RDONLY);
+                let nested_mem =
+                    nested_loop.get_memory(current_task, None, ProtectionFlags::READ).unwrap();
+                assert_eq!(nested_mem.get_content_size(), exec_content_size);
+                assert!(
+                    !nested_mem
+                        .get_rights()
+                        .intersects(zx::Rights::WRITE | zx::Rights::RESIZE | zx::Rights::EXECUTE)
+                );
+            }
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn rdwr_loop_over_memory_regular_holds_write_mapping_and_upgrades() {
+        spawn_kernel_and_run(async move |current_task| {
+            let page_size = *PAGE_SIZE as usize;
+
+            // An `O_RDWR` loop device over an `O_RDWR` `MemoryRegularFile` (using a non-resizable
+            // VMO so `VmoChildOptions::SLICE` succeeds) strips unrequested `WRITE | RESIZE |
+            // EXECUTE` rights, holds `WriteMapping` on `MAP_SHARED | PROT_READ`, and upgrades via
+            // `mprotect(PROT_READ | PROT_WRITE)`.
+            let rw_vmo = zx::Vmo::create(page_size as u64).unwrap();
+            let rw_memory =
+                Arc::new(MemoryObject::from(rw_vmo.replace_as_executable(&VMEX_RESOURCE).unwrap()));
+            let rw_backing = MemoryRegularFile::new_private_file(
+                current_task,
+                rw_memory,
+                OpenFlags::RDWR,
+                "rw_loop_backing",
+            );
+            let rw_loop = bind_simple_loop_device(current_task, rw_backing, OpenFlags::RDWR);
+            assert!(rw_loop.supports_shared_mmap_write_upgrade());
+            let ops_rw_mem = rw_loop
+                .ops()
+                .get_memory(
+                    &rw_loop,
+                    current_task,
+                    None,
+                    ProtectionFlags::READ | ProtectionFlags::WRITE,
+                )
+                .unwrap();
+            assert!(ops_rw_mem.get_rights().contains(zx::Rights::WRITE));
+            assert!(!ops_rw_mem.get_rights().contains(zx::Rights::EXECUTE));
+            let ops_rw_ro_mem = rw_loop
+                .ops()
+                .get_memory(&rw_loop, current_task, None, ProtectionFlags::READ)
+                .unwrap();
+            assert!(
+                !ops_rw_ro_mem
+                    .get_rights()
+                    .intersects(zx::Rights::WRITE | zx::Rights::RESIZE | zx::Rights::EXECUTE)
+            );
+            let rw_mem = rw_loop
+                .get_memory(current_task, None, ProtectionFlags::READ | ProtectionFlags::WRITE)
+                .unwrap();
+            assert!(rw_mem.get_rights().contains(zx::Rights::WRITE));
+            assert!(!rw_mem.get_rights().contains(zx::Rights::EXECUTE));
+
+            rw_loop.node().write_guard_state.lock().enable_sealing(SealFlags::empty());
+            let rw_loop_fd = current_task.add_file(rw_loop.clone(), FdFlags::empty()).unwrap();
+            let rw_ro_addr = mmap_page(current_task, rw_loop_fd, PROT_READ, MAP_SHARED).unwrap();
+            assert_eq!(
+                rw_loop.node().write_guard_state.lock().try_add_seal(SealFlags::WRITE),
+                error!(EBUSY)
+            );
+            protect_page(current_task, rw_ro_addr, ProtectionFlags::READ | ProtectionFlags::WRITE)
+                .unwrap();
+            unmap_page(current_task, rw_ro_addr);
+            assert_eq!(
+                rw_loop.node().write_guard_state.lock().try_add_seal(SealFlags::WRITE),
+                Ok(())
+            );
         })
         .await;
     }
@@ -984,6 +1518,39 @@ mod tests {
             let size = memory.get_content_size();
             let memory_contents = memory.read_to_vec(0, size).unwrap();
             assert_eq!(memory_contents, expected_contents);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn get_memory_large_offset_does_not_overflow() {
+        let test_data_path = "/pkg/data/testfile.txt";
+        let txt_channel: zx::Channel =
+            fuchsia_fs::file::open_in_namespace(test_data_path, fio::PERM_READABLE)
+                .unwrap()
+                .into_channel()
+                .unwrap()
+                .into();
+
+        spawn_kernel_and_run(async move |current_task| {
+            let backing_file =
+                new_remote_file(current_task, txt_channel.into(), OpenFlags::RDONLY).unwrap();
+            let loop_file = bind_simple_loop_device(current_task, backing_file, OpenFlags::RDONLY);
+
+            for lo_offset in [u64::MAX, u64::MAX - (*PAGE_SIZE - 1)] {
+                let info_addr = map_object_anywhere(
+                    current_task,
+                    &uapi::loop_info64 { lo_offset, ..Default::default() },
+                );
+                loop_file.ioctl(current_task, LOOP_SET_STATUS64, info_addr.into()).unwrap();
+
+                assert_eq!(
+                    loop_file
+                        .get_memory(current_task, Some(*PAGE_SIZE as usize), ProtectionFlags::READ)
+                        .unwrap_err(),
+                    errno!(EINVAL)
+                );
+            }
         })
         .await;
     }
