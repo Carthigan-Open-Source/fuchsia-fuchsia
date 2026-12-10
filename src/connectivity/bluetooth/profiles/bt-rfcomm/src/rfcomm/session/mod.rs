@@ -36,11 +36,15 @@ use crate::rfcomm::transport::BrEdrChannel;
 use crate::rfcomm::types::Error;
 
 /// A function used to relay an opened inbound RFCOMM channel to a local client.
-pub type ChannelOpenedFn<C> =
+pub(super) type ChannelOpenedFn<C> =
     Box<dyn Fn(ServerChannel, C) -> BoxFuture<'static, Result<(), anyhow::Error>> + Send + Sync>;
 
-/// Represents the callback for a pending open channel request initiated by a local client.
-pub type ChannelRequestFn<C> =
+/// Callback invoked with the result of an outbound RFCOMM channel request initiated by a local
+/// client.
+///
+/// Returning `Err` closes the local DLC. The callback runs synchronously while holding the session
+/// lock, so implementations must not block or call back into `RfcommServer` or `Session`.
+pub type OutboundChannelFn<C> =
     Box<dyn FnOnce(Result<C, ErrorCode>) -> Result<(), anyhow::Error> + Send + Sync>;
 
 /// Maintains the set of outstanding frames that have been sent to the remote peer.
@@ -148,7 +152,7 @@ struct SessionInner<C: BrEdrChannel, D: Diagnostics> {
     outstanding_frames: OutstandingFrames,
     /// Open channel requests that are waiting for either multiplexer startup, parameter
     /// negotiation, or channel establishment to complete.
-    pending_channels: HashMap<ServerChannel, ChannelRequestFn<C>>,
+    pending_channels: HashMap<ServerChannel, OutboundChannelFn<C>>,
     /// Sender used to relay outgoing frames to be sent to the remote peer.
     outgoing_frame_sender: mpsc::Sender<Frame>,
     /// The channel opened callback that is called anytime a new RFCOMM channel is opened. The
@@ -395,7 +399,7 @@ impl<C: BrEdrChannel, D: Diagnostics> SessionInner<C, D> {
     pub async fn open_remote_channel(
         &mut self,
         server_channel: ServerChannel,
-        channel_request_fn: ChannelRequestFn<C>,
+        channel_request_fn: OutboundChannelFn<C>,
     ) -> Result<(), Error> {
         // Fail immediately if the session runner has finished or been dropped so we don't park the
         // callback in `pending_channels` with no active runner to send frames or cancel it.
@@ -1178,7 +1182,7 @@ impl<C: BrEdrChannel, D: Diagnostics> Session<C, D> {
     pub async fn open_rfcomm_channel(
         &self,
         server_channel: ServerChannel,
-        channel_request_cb: ChannelRequestFn<C>,
+        channel_request_cb: OutboundChannelFn<C>,
     ) {
         let mut w_inner = self.inner.lock().await;
         if let Err(e) = w_inner.open_remote_channel(server_channel, channel_request_cb).await {
@@ -1318,10 +1322,10 @@ mod tests {
         (f, channel_receiver)
     }
 
-    /// Creates a ChannelRequestFn that relays outbound RFCOMM channels using the `channel_sender`.
+    /// Creates a OutboundChannelFn that relays outbound RFCOMM channels using the `channel_sender`.
     /// Tests should use the returned Receiver to assert on delivery of outbound channels.
     fn create_outbound_relay()
-    -> (ChannelRequestFn<Channel>, mpsc::Receiver<Result<Channel, ErrorCode>>) {
+    -> (OutboundChannelFn<Channel>, mpsc::Receiver<Result<Channel, ErrorCode>>) {
         let (channel_sender, channel_receiver) = mpsc::channel(0);
         let f = Box::new(move |channel: Result<Channel, ErrorCode>| {
             let mut sender = channel_sender.clone();

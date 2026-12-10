@@ -6,7 +6,6 @@ use anyhow::{Error, format_err};
 use bt_rfcomm::ServerChannel;
 use detachable_map::{DetachableMap, DetachableWeak};
 use fidl_fuchsia_bluetooth::ErrorCode;
-use fidl_fuchsia_bluetooth_bredr as bredr;
 use fidl_fuchsia_bluetooth_rfcomm_test::RfcommTestRequest;
 use fuchsia_bluetooth::profile::{SecurityRequirements, security_requirements_satisfied};
 use fuchsia_bluetooth::types::PeerId;
@@ -15,7 +14,6 @@ use futures::future::FusedFuture;
 use futures::lock::Mutex;
 use log::{debug, info, trace, warn};
 use std::collections::{HashMap, HashSet};
-use std::fmt::Debug;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -23,7 +21,7 @@ use std::task::{Context, Poll};
 
 use crate::rfcomm::diagnostics::Diagnostics;
 use crate::rfcomm::inspect::{ChannelRegistrationInspect, ClientsInspect, RfcommServerInspect};
-use crate::rfcomm::session::{Session, SessionRunner};
+use crate::rfcomm::session::{OutboundChannelFn, Session, SessionRunner};
 use crate::rfcomm::transport::BrEdrChannel;
 use crate::rfcomm::types::status_to_rls_error;
 
@@ -269,38 +267,26 @@ impl<C: BrEdrChannel, D: Diagnostics> RfcommServer<C, D> {
         self.clients.new_client(inbound_channel_fn, security_requirements).await
     }
 
-    /// Opens an RFCOMM channel specified by `server_channel` with the remote peer.
+    /// Opens an RFCOMM channel specified by `server_channel` with the remote peer, delivering
+    /// the result to `channel_request_fn`.
     ///
     /// Returns an error if there is no session established with the peer.
     pub async fn open_rfcomm_channel(
         &mut self,
         peer_id: PeerId,
         server_channel: ServerChannel,
-        responder: bredr::ProfileConnectResponder,
-    ) -> Result<(), Error>
-    where
-        bredr::Channel: TryFrom<C>,
-        <bredr::Channel as TryFrom<C>>::Error: Debug,
-    {
+        channel_request_fn: OutboundChannelFn<C>,
+    ) -> Result<(), Error> {
         trace!(peer_id:%, server_channel:%; "Opening RFCOMM channel");
 
         match self.sessions.get(&peer_id).and_then(|s| s.upgrade()) {
             None => {
                 // Peer either disconnected or doesn't exist.
-                let _ = responder.send(Err(ErrorCode::Failed));
+                let _ = channel_request_fn(Err(ErrorCode::Failed));
                 Err(format_err!("Invalid peer ID {peer_id}"))
             }
             Some(session) => {
-                let channel_opened_callback = Box::new(move |channel: Result<C, ErrorCode>| {
-                    let channel = channel.and_then(|c| {
-                        bredr::Channel::try_from(c).map_err(|e| {
-                            warn!("Failed to convert RFCOMM channel to FIDL: {e:?}");
-                            ErrorCode::Failed
-                        })
-                    });
-                    responder.send(channel).map_err(|e| format_err!("{e:?}"))
-                });
-                session.open_rfcomm_channel(server_channel, channel_opened_callback).await;
+                session.open_rfcomm_channel(server_channel, channel_request_fn).await;
                 Ok(())
             }
         }
@@ -392,10 +378,9 @@ mod tests {
     use bt_rfcomm::frame::*;
     use bt_rfcomm::{DLCI, Role};
     use diagnostics_assertions::assert_data_tree;
-    use fidl::endpoints::create_proxy_and_stream;
     use fuchsia_async as fasync;
     use fuchsia_bluetooth::types::Channel;
-    use futures::channel::mpsc;
+    use futures::channel::{mpsc, oneshot};
     use futures::task::Poll;
     use futures::{SinkExt, StreamExt};
     use std::pin::pin;
@@ -642,27 +627,13 @@ mod tests {
         });
     }
 
-    /// Makes a client Profile::Connect() request and returns the responder for the request
-    /// and a Future associated with the request.
-    #[track_caller]
-    fn make_client_connect_request(
-        exec: &mut fasync::TestExecutor,
-        id: PeerId,
-    ) -> (
-        bredr::ProfileConnectResponder,
-        fidl::client::QueryResponseFut<Result<bredr::Channel, ErrorCode>>,
-    ) {
-        let (profile, mut profile_server) = create_proxy_and_stream::<bredr::ProfileMarker>();
-        let mut profile_stream = Box::pin(profile_server.next());
-        let connect_request = profile.connect(
-            &id.into(),
-            &bredr::ConnectParameters::L2cap(bredr::L2capParameters::default()),
-        );
-        let responder = match exec.run_until_stalled(&mut profile_stream) {
-            Poll::Ready(Some(Ok(bredr::ProfileRequest::Connect { responder, .. }))) => responder,
-            x => panic!("Expected ready connect request but got: {:?}", x),
-        };
-        (responder, connect_request)
+    /// Returns a `OutboundChannelFn` and a `oneshot::Receiver` that resolves with the requested
+    /// channel or error.
+    fn make_channel_request()
+    -> (OutboundChannelFn<Channel>, oneshot::Receiver<Result<Channel, ErrorCode>>) {
+        let (tx, rx) = oneshot::channel();
+        let f = Box::new(move |res| tx.send(res).map_err(|e| format_err!("{e:?}")));
+        (f, rx)
     }
 
     #[test_case(Transport::Socket ; "socket")]
@@ -673,21 +644,21 @@ mod tests {
 
         // Start up a session with remote peer.
         let id = PeerId(1);
-        let local_max_packet_size = 700;
+        let local_max_packet_size: usize = 700;
         let (local, mut remote) =
-            create_test_channels_with_max_tx(transport, local_max_packet_size as usize);
+            create_test_channels_with_max_tx(transport, local_max_packet_size);
         let mut session_fut =
             rfcomm.new_l2cap_connection(id, local, None).expect("new connection should succeed");
         exec.run_until_stalled(&mut session_fut).expect_pending("session active");
 
         // Simulate a client connect request.
-        let (responder, connect_request_fut) = make_client_connect_request(&mut exec, id);
-        let mut connect_request_fut = pin!(connect_request_fut);
+        let (channel_request_fn, mut connect_request_fut) = make_channel_request();
         exec.run_until_stalled(&mut connect_request_fut).expect_pending("waiting for channel");
         // We expect the open channel request to be OK - still awaiting the channel.
         let server_channel = ServerChannel::try_from(9).unwrap();
         let expected_dlci = server_channel.to_dlci(Role::Responder).unwrap();
-        let mut outbound_fut = Box::pin(rfcomm.open_rfcomm_channel(id, server_channel, responder));
+        let mut outbound_fut =
+            Box::pin(rfcomm.open_rfcomm_channel(id, server_channel, channel_request_fn));
         assert_matches!(exec.run_until_stalled(&mut outbound_fut), Poll::Ready(Ok(_)));
         exec.run_until_stalled(&mut session_fut).expect_pending("session active");
         exec.run_until_stalled(&mut connect_request_fut).expect_pending("waiting for channel");
@@ -731,7 +702,7 @@ mod tests {
         // The reported max TX should be our preferred max TX since ours is smaller. Less 6 bytes
         // for the RFCOMM header.
         let expected_rfcomm_max_tx = local_max_packet_size - 6;
-        assert_eq!(channel_held_by_client.max_tx_sdu_size, Some(expected_rfcomm_max_tx));
+        assert_eq!(channel_held_by_client.max_tx_packet_size(), expected_rfcomm_max_tx);
     }
 
     #[fuchsia::test]
@@ -740,14 +711,13 @@ mod tests {
 
         // Simulate a client connect request.
         let random_id = PeerId(41);
-        let (responder, connect_request_fut) = make_client_connect_request(&mut exec, random_id);
-        let mut connect_request_fut = pin!(connect_request_fut);
+        let (channel_request_fn, mut connect_request_fut) = make_channel_request();
         exec.run_until_stalled(&mut connect_request_fut).expect_pending("waiting for channel");
 
         // We expect the open channel request to fail.
         let server_channel = ServerChannel::try_from(8).unwrap();
         let mut outbound_fut =
-            Box::pin(rfcomm.open_rfcomm_channel(random_id, server_channel, responder));
+            Box::pin(rfcomm.open_rfcomm_channel(random_id, server_channel, channel_request_fn));
         assert_matches!(exec.run_until_stalled(&mut outbound_fut), Poll::Ready(Err(_)));
         // Responder should be notified of failure.
         assert_matches!(exec.run_until_stalled(&mut connect_request_fut), Poll::Ready(Ok(Err(_))));
