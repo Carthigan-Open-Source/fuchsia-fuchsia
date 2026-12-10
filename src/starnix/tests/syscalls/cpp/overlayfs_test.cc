@@ -2598,4 +2598,106 @@ TEST_F(OverlayFsTest, CopyUpPreservesOmittedLowerTimestamps) {
     }
   }
 }
+
+// Verify that `read()` on an upper-backed overlay file updates `atime` and preserves it across
+// `statx(..., AT_STATX_DONT_SYNC)`, `fallocate()`, syncing `stat()`, and close, while reading a
+// lower-only file leaves `atime` unchanged across refresh and copy-up until a post-copy-up
+// `pread()` on the already-open FD updates `atime` on both overlay and `upper`.
+TEST_F(OverlayFsTest, ReadAtimePreservedAcrossStatxDontSyncAndRefresh) {
+  constexpr struct timespec kOldAtime = {.tv_sec = 1, .tv_nsec = 0};
+  constexpr struct timespec kOldMtime = {.tv_sec = 2, .tv_nsec = 0};
+  const struct timespec kOldTimes[2] = {kOldAtime, kOldMtime};
+  auto atime_tuple = [](const auto& ts) {
+    return std::pair<int64_t, int64_t>(ts.tv_sec, ts.tv_nsec);
+  };
+
+  ASSERT_TRUE(files::WriteFile(upper_ + "/upper_file", "hello"));
+  ASSERT_TRUE(files::WriteFile(lower_ + "/lower_file", "world"));
+  ASSERT_THAT(utimensat(AT_FDCWD, (lower_ + "/lower_file").c_str(), kOldTimes, 0),
+              SyscallSucceeds());
+
+  ASSERT_NO_FATAL_FAILURE(Mount());
+
+  // 1. Upper-backed overlay file: `read()` updates `atime`, preserved across `AT_STATX_DONT_SYNC`,
+  // `fallocate()`, and syncing `stat()` on both the overlay and upper layers.
+  std::string upper_overlay_path = overlay_ + "/upper_file";
+  ASSERT_THAT(utimensat(AT_FDCWD, upper_overlay_path.c_str(), kOldTimes, 0), SyscallSucceeds());
+  {
+    fbl::unique_fd fd(open(upper_overlay_path.c_str(), O_RDWR));
+    ASSERT_TRUE(fd.is_valid()) << strerror(errno);
+    char buf[16] = {};
+    ASSERT_THAT(read(fd.get(), buf, sizeof(buf)), SyscallSucceedsWithValue(5));
+
+    struct statx stx_dont_sync = {};
+    ASSERT_THAT(syscall(SYS_statx, AT_FDCWD, upper_overlay_path.c_str(), AT_STATX_DONT_SYNC,
+                        STATX_BASIC_STATS, &stx_dont_sync),
+                SyscallSucceeds());
+    EXPECT_GT(atime_tuple(stx_dont_sync.stx_atime), atime_tuple(kOldAtime));
+
+    ASSERT_THAT(fallocate(fd.get(), 0, 0, 4096), SyscallSucceeds());
+
+    struct stat after_sync{};
+    struct stat upper_after{};
+    ASSERT_THAT(stat(upper_overlay_path.c_str(), &after_sync), SyscallSucceeds());
+    ASSERT_THAT(stat((upper_ + "/upper_file").c_str(), &upper_after), SyscallSucceeds());
+    EXPECT_EQ(after_sync.st_size, 4096);
+    EXPECT_EQ(atime_tuple(after_sync.st_atim), atime_tuple(stx_dont_sync.stx_atime));
+    EXPECT_EQ(atime_tuple(upper_after.st_atim), atime_tuple(after_sync.st_atim));
+  }
+
+  // Closing the only open FD after `read()` (without an intervening `stat()`) leaves the
+  // read-updated `atime` visible on `upper`.
+  ASSERT_THAT(utimensat(AT_FDCWD, upper_overlay_path.c_str(), kOldTimes, 0), SyscallSucceeds());
+  {
+    fbl::unique_fd fd(open(upper_overlay_path.c_str(), O_RDONLY));
+    ASSERT_TRUE(fd.is_valid()) << strerror(errno);
+    char buf[16] = {};
+    ASSERT_THAT(read(fd.get(), buf, sizeof(buf)),
+                SyscallSucceedsWithValue(static_cast<ssize_t>(sizeof(buf))));
+  }
+  struct stat upper_after_close{};
+  ASSERT_THAT(stat((upper_ + "/upper_file").c_str(), &upper_after_close), SyscallSucceeds());
+  EXPECT_GT(atime_tuple(upper_after_close.st_atim), atime_tuple(kOldAtime));
+
+  // 2. Lower-only overlay file: matching Linux overlayfs, `read()` leaves `atime` unchanged across
+  // `AT_STATX_DONT_SYNC`, syncing `stat()`, and `chmod()` copy-up without copying up on read.
+  // Once copied up, a subsequent `pread(..., 0)` on the same already-open `O_RDONLY` fd advances
+  // `atime` on both the overlay and `upper`.
+  std::string lower_overlay_path = overlay_ + "/lower_file";
+  {
+    fbl::unique_fd fd(open(lower_overlay_path.c_str(), O_RDONLY));
+    ASSERT_TRUE(fd.is_valid()) << strerror(errno);
+    char buf[16] = {};
+    ASSERT_THAT(read(fd.get(), buf, sizeof(buf)), SyscallSucceedsWithValue(5));
+
+    struct statx lower_stx_dont_sync = {};
+    ASSERT_THAT(syscall(SYS_statx, AT_FDCWD, lower_overlay_path.c_str(), AT_STATX_DONT_SYNC,
+                        STATX_BASIC_STATS, &lower_stx_dont_sync),
+                SyscallSucceeds());
+    EXPECT_EQ(atime_tuple(lower_stx_dont_sync.stx_atime), atime_tuple(kOldAtime));
+
+    struct stat lower_after_sync{};
+    ASSERT_THAT(stat(lower_overlay_path.c_str(), &lower_after_sync), SyscallSucceeds());
+    EXPECT_EQ(atime_tuple(lower_after_sync.st_atim), atime_tuple(kOldAtime));
+    struct stat missing_upper{};
+    EXPECT_THAT(stat((upper_ + "/lower_file").c_str(), &missing_upper),
+                SyscallFailsWithErrno(ENOENT));
+
+    ASSERT_THAT(chmod(lower_overlay_path.c_str(), 0600), SyscallSucceeds());
+    for (const std::string& path : {lower_overlay_path, upper_ + "/lower_file"}) {
+      SCOPED_TRACE(path + " after copy-up");
+      struct stat st{};
+      ASSERT_THAT(stat(path.c_str(), &st), SyscallSucceeds());
+      EXPECT_EQ(atime_tuple(st.st_atim), atime_tuple(kOldAtime));
+    }
+
+    ASSERT_THAT(pread(fd.get(), buf, sizeof(buf), 0), SyscallSucceedsWithValue(5));
+    struct stat overlay_after_pread{};
+    struct stat upper_after_pread{};
+    ASSERT_THAT(stat(lower_overlay_path.c_str(), &overlay_after_pread), SyscallSucceeds());
+    ASSERT_THAT(stat((upper_ + "/lower_file").c_str(), &upper_after_pread), SyscallSucceeds());
+    EXPECT_GT(atime_tuple(overlay_after_pread.st_atim), atime_tuple(kOldAtime));
+    EXPECT_EQ(atime_tuple(upper_after_pread.st_atim), atime_tuple(overlay_after_pread.st_atim));
+  }
+}
 }  // namespace
