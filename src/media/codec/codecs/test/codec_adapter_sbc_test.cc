@@ -3,9 +3,12 @@
 // found in the LICENSE file.
 
 #include <fidl/fuchsia.media/cpp/fidl.h>
+#include <oi_codec_sbc.h>
 
+#include <array>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <utility>
@@ -270,8 +273,8 @@ TEST(CodecAdapterSbcDecoderTest, MsbcEmptyStreamEndOfStreamDecodeAndPostStopOutp
   decoder.CoreCodecStopStream();
 }
 
-TEST(CodecAdapterSbcDecoderTest, MsbcDecodeKeepsBytesLeftInSyncAcrossPaddedAndUnpaddedFrames) {
-  std::vector<uint8_t> msbc_frame = EncodeSingleMsbcFrame();
+TEST(CodecAdapterSbcDecoderTest, MsbcDecodeRequiresPaddingAndKeepsBytesLeftInSync) {
+  const std::vector<uint8_t> msbc_frame = EncodeSingleMsbcFrame();
   ASSERT_EQ(msbc_frame.size(), kUnpaddedMsbcFrameBytes);
   ASSERT_EQ(msbc_frame[0], kMsbcSyncword);
 
@@ -283,13 +286,14 @@ TEST(CodecAdapterSbcDecoderTest, MsbcDecodeKeepsBytesLeftInSyncAcrossPaddedAndUn
   decoder.CoreCodecInit(std::make_shared<const fuchsia_media::FormatDetails>(format_details));
   ASSERT_EQ(events.fail_codec_count(), 0u);
 
-  auto output_buffers = Buffers({512, 512, 512});
-  auto output_packets = Packets(3);
-  for (size_t i = 0; i < 3; ++i) {
-    decoder.CoreCodecAddBuffer(kOutputPort, output_buffers.ptr(i));
-    output_packets.ptr(i)->SetIsNew(false);
-    decoder.CoreCodecRecycleOutputPacket(output_packets.ptr(i));
-  }
+  // Supply exactly 1 free output buffer/packet (matching the 480-byte packet produced by input
+  // packet 1) so any extra CurrentOutputBlock() call on the trailing 57-byte unpadded packet would
+  // stall before EndOfStream completes.
+  TestBuffers output_buffers = Buffers({512});
+  TestPackets output_packets = Packets(1);
+  decoder.CoreCodecAddBuffer(kOutputPort, output_buffers.ptr(0));
+  output_packets.ptr(0)->SetIsNew(false);
+  decoder.CoreCodecRecycleOutputPacket(output_packets.ptr(0));
 
   decoder.CoreCodecStartStream();
   decoder.CoreCodecQueueInputFormatDetails(
@@ -298,65 +302,93 @@ TEST(CodecAdapterSbcDecoderTest, MsbcDecodeKeepsBytesLeftInSyncAcrossPaddedAndUn
   decoder.CoreCodecMidStreamOutputBufferReConfigFinish();
   EXPECT_EQ(events.fail_codec_count(), 0u);
 
-  auto input_buffers = Buffers({
-      2 * kUnpaddedMsbcFrameBytes,
+  TestBuffers input_buffers = Buffers({
       kUnpaddedMsbcFrameBytes,
       2 * kScoPaddedMsbcFrameBytes,
+      kUnpaddedMsbcFrameBytes,
   });
 
-  // Input packet 0: two back-to-back unpadded 57-byte mSBC frames (114 bytes). Without
-  // recomputing `bytes_left`, `OI_CODEC_SBC_DecodeFrame()` subtracts 58 after the first frame,
-  // leaving `bytes_left == 56 < 57` and dropping the second frame cleanly without an OOB read.
-  for (size_t i = 0; i < 2; ++i) {
-    std::memcpy(input_buffers.ptr(0)->base() + (i * kUnpaddedMsbcFrameBytes), msbc_frame.data(),
-                msbc_frame.size());
-  }
+  // Input packet 0: single unpadded 57-byte mSBC frame (missing trailing 1-byte SCO padding).
+  // DecodeInput must skip it before calling OI_CODEC_SBC_DecodeFrame, leaving the stream healthy
+  // and the free output packet available for packet 1.
+  std::memcpy(input_buffers.ptr(0)->base(), msbc_frame.data(), msbc_frame.size());
 
-  // Input packet 1: single unpadded 57-byte mSBC frame. Without recomputing `bytes_left`,
-  // `bytes_left` underflows from 0 to `UINT32_MAX`.
-  std::memcpy(input_buffers.ptr(1)->base(), msbc_frame.data(), msbc_frame.size());
-
-  // Input packet 2: two 58-byte SCO-padded mSBC frames in one packet (116 bytes).
-  for (size_t i = 0; i < 2; ++i) {
-    uint8_t* dst = input_buffers.ptr(2)->base() + (i * kScoPaddedMsbcFrameBytes);
+  // Input packet 1: two 58-byte SCO-padded mSBC frames (116 bytes -> one 480-byte output packet).
+  static constexpr std::array<uint8_t, 2> kPadBytes = {0x00, 0xFF};
+  for (size_t i = 0; i < kPadBytes.size(); ++i) {
+    uint8_t* dst = input_buffers.ptr(1)->base() + (i * kScoPaddedMsbcFrameBytes);
     std::memcpy(dst, msbc_frame.data(), msbc_frame.size());
-    // 1-byte SCO padding.
-    dst[msbc_frame.size()] = 0;
+    dst[msbc_frame.size()] = kPadBytes[i];
   }
 
-  auto input_packets = Packets(3);
-  CodecPacket* input_packet_0 = input_packets.ptr(0);
-  input_packet_0->SetBuffer(input_buffers.ptr(0));
-  input_packet_0->SetStartOffset(0);
-  input_packet_0->SetValidLengthBytes(2 * kUnpaddedMsbcFrameBytes);
+  // Input packet 2: 57-byte unpadded mSBC frame (kScoPaddedMsbcFrameBytes - 1) queued when zero
+  // free output packets remain; DecodeInput must ignore it without blocking in
+  // CurrentOutputBlock().
+  std::memcpy(input_buffers.ptr(2)->base(), msbc_frame.data(), msbc_frame.size());
 
-  CodecPacket* input_packet_1 = input_packets.ptr(1);
-  input_packet_1->SetBuffer(input_buffers.ptr(1));
-  input_packet_1->SetStartOffset(0);
-  input_packet_1->SetValidLengthBytes(kUnpaddedMsbcFrameBytes);
-
-  CodecPacket* input_packet_2 = input_packets.ptr(2);
-  input_packet_2->SetBuffer(input_buffers.ptr(2));
-  input_packet_2->SetStartOffset(0);
-  input_packet_2->SetValidLengthBytes(2 * kScoPaddedMsbcFrameBytes);
-
-  decoder.CoreCodecQueueInputPacket(input_packet_0);
-  decoder.CoreCodecQueueInputPacket(input_packet_1);
-  decoder.CoreCodecQueueInputPacket(input_packet_2);
+  TestPackets input_packets = Packets(3);
+  const std::array<uint32_t, 3> packet_sizes = {
+      kUnpaddedMsbcFrameBytes,
+      2 * kScoPaddedMsbcFrameBytes,
+      kUnpaddedMsbcFrameBytes,
+  };
+  for (size_t i = 0; i < packet_sizes.size(); ++i) {
+    CodecPacket* pkt = input_packets.ptr(i);
+    pkt->SetBuffer(input_buffers.ptr(i));
+    pkt->SetStartOffset(0);
+    pkt->SetValidLengthBytes(packet_sizes[i]);
+    decoder.CoreCodecQueueInputPacket(pkt);
+  }
   decoder.CoreCodecQueueInputEndOfStream();
   events.WaitForOutputEosCount(1);
   EXPECT_EQ(events.fail_codec_count(), 0u);
-  ASSERT_EQ(events.output_packet_count(), 3u);
-  // Input packet 0 (2 unpadded frames): 2 * 240 = 480 bytes.
+  ASSERT_EQ(events.output_packet_count(), 1u);
   EXPECT_EQ(output_packets.ptr(0)->valid_length_bytes(), 2 * kMsbcPcmBatchBytes);
-  // Input packet 1 (1 unpadded frame): 15 blocks * 8 subbands * 1 channel * 2 bytes/sample = 240.
-  EXPECT_EQ(output_packets.ptr(1)->valid_length_bytes(), kMsbcPcmBatchBytes);
-  // Input packet 2 (2 SCO-padded frames): 2 * 240 = 480 bytes.
-  EXPECT_EQ(output_packets.ptr(2)->valid_length_bytes(), 2 * kMsbcPcmBatchBytes);
 
-  for (size_t i = 0; i < 3; ++i) {
-    decoder.CoreCodecRecycleOutputPacket(output_packets.ptr(i));
-  }
+  decoder.CoreCodecRecycleOutputPacket(output_packets.ptr(0));
+  decoder.CoreCodecStopStream();
+}
+
+TEST(CodecAdapterSbcDecoderTest, SbcTrailingBytesSmallerThanHeaderDoNotBlock) {
+  std::mutex lock;
+  FakeCodecAdapterEvents events;
+  CodecAdapterSbcDecoder decoder(lock, &events);
+
+  fuchsia_media::FormatDetails format_details = MakeValidSbcDecoderFormatDetails();
+  decoder.CoreCodecInit(std::make_shared<const fuchsia_media::FormatDetails>(format_details));
+  ASSERT_EQ(events.fail_codec_count(), 0u);
+
+  // Supply zero free output buffers/packets so any CurrentOutputBlock() call on a packet shorter
+  // than SBC_HEADER_LEN would stall before EndOfStream completes.
+  decoder.CoreCodecStartStream();
+  decoder.CoreCodecQueueInputFormatDetails(
+      std::make_shared<const fuchsia_media::FormatDetails>(format_details));
+  events.WaitForOutputConstraintsChangeCount(1);
+  decoder.CoreCodecMidStreamOutputBufferReConfigFinish();
+  EXPECT_EQ(events.fail_codec_count(), 0u);
+
+  static constexpr std::array<uint8_t, SBC_HEADER_LEN - 1> kShortSbcPayload = {
+      OI_SBC_SYNCWORD,
+      0x00,
+      0x00,
+  };
+  TestBuffers input_buffers = Buffers({kShortSbcPayload.size()});
+  std::memcpy(input_buffers.ptr(0)->base(), kShortSbcPayload.data(), kShortSbcPayload.size());
+
+  TestPackets input_packets = Packets(1);
+  CodecPacket* input_packet = input_packets.ptr(0);
+  input_packet->SetBuffer(input_buffers.ptr(0));
+  input_packet->SetStartOffset(0);
+  input_packet->SetValidLengthBytes(static_cast<uint32_t>(kShortSbcPayload.size()));
+
+  decoder.CoreCodecQueueInputPacket(input_packet);
+  decoder.CoreCodecQueueInputEndOfStream();
+  events.WaitForOutputEosCount(1);
+  EXPECT_EQ(events.fail_codec_count(), 0u);
+  EXPECT_EQ(events.input_packet_done_count(), 1u);
+  EXPECT_EQ(events.output_packet_count(), 0u);
+  EXPECT_EQ(events.output_eos_count(), 1u);
+
   decoder.CoreCodecStopStream();
 }
 

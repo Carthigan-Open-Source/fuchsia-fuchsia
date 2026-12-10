@@ -24,6 +24,8 @@ constexpr char kMsbcMimeType[] = "audio/msbc";
 constexpr char kPcmMimeType[] = "audio/pcm";
 constexpr uint8_t kPcmBitsPerSample = 16;
 constexpr size_t kMaxInputFrames = 64;
+// 57-byte fixed mSBC frame plus 1-byte HFP SCO trailing padding.
+constexpr uint32_t kScoPaddedMsbcFrameBytes = 58;
 
 bool FormatDetailsAreEqualForOutputBuffers(const fuchsia_media::FormatDetails& lhs,
                                            const fuchsia_media::FormatDetails& rhs) {
@@ -292,10 +294,13 @@ CodecAdapterSbcDecoder::InputLoopStatus CodecAdapterSbcDecoder::DecodeInput(
 
   uint32_t bytes_left = input_packet->valid_length_bytes();
   const uint8_t* input_data = input_packet->buffer()->base() + input_packet->start_offset();
-  const uint8_t* const input_start = input_data;
   const uint8_t* const input_end = input_data + bytes_left;
 
-  while (bytes_left > 0) {
+  const uint32_t min_frame_bytes = context_->context.mSbcEnabled
+                                       ? kScoPaddedMsbcFrameBytes
+                                       : static_cast<uint32_t>(SBC_HEADER_LEN);
+  bool decode_failed = false;
+  while (bytes_left >= min_frame_bytes) {
     uint8_t* output = CurrentOutputBlock();
 
     if (output == nullptr) {
@@ -313,6 +318,7 @@ CodecAdapterSbcDecoder::InputLoopStatus CodecAdapterSbcDecoder::DecodeInput(
 
     uint32_t output_bytes = static_cast<uint32_t>(output_buffer_->size() - output_offset_);
 
+    const uint8_t* const prev_input_data = input_data;
     OI_STATUS status = OI_CODEC_SBC_DecodeFrame(&context_->context, &input_data, &bytes_left,
                                                 reinterpret_cast<int16_t*>(output), &output_bytes);
     // TODO(https://fxbug.dev/521639788): Fix the underlying mSBC `*frameBytes` decrement in
@@ -324,18 +330,18 @@ CodecAdapterSbcDecoder::InputLoopStatus CodecAdapterSbcDecoder::DecodeInput(
     // `input_data`. Recompute `bytes_left` from `input_end - input_data` to prevent
     // `0 -> UINT32_MAX` underflow on unpadded 57-byte frames, keep `input_data` and `bytes_left`
     // synchronized across multi-frame packets, and log exact `bytes_left` on decode failure.
-    ZX_ASSERT(input_data >= input_start && input_data <= input_end);
+    ZX_ASSERT(input_data >= prev_input_data && input_data <= input_end);
     bytes_left = static_cast<uint32_t>(input_end - input_data);
     if (!OI_SUCCESS(status)) {
       FX_LOGS(WARNING) << "decode failure " << status << " bytes left " << bytes_left;
+      decode_failed = true;
       break;
     }
+    ZX_ASSERT(input_data > prev_input_data);
 
     // While `FindSyncword()` skips non-syncword bytes between frames on the next iteration,
     // consuming a trailing SCO padding byte here brings `bytes_left` to 0 when a packet ends on
-    // the padding byte. Otherwise, the loop would run an extra iteration that may block in
-    // `CurrentOutputBlock()` waiting for a free output packet before failing with
-    // `OI_CODEC_SBC_NO_SYNCWORD` and logging a warning.
+    // the padding byte so the loop exits cleanly without logging the trailing-bytes warning below.
     if (context_->context.mSbcEnabled && bytes_left > 0 && *input_data != OI_SBC_MSBC_SYNCWORD) {
       ++input_data;
       --bytes_left;
@@ -344,6 +350,12 @@ CodecAdapterSbcDecoder::InputLoopStatus CodecAdapterSbcDecoder::DecodeInput(
     // Must be called for each frame to send when output_buffer is low
     // output_bytes is the same on every call for a given stream (set from DecodeFrame)
     QueueAndSend(output_bytes);
+  }
+
+  if (!decode_failed && bytes_left > 0 && bytes_left < min_frame_bytes) {
+    FX_LOGS(WARNING) << "ignoring " << bytes_left << " trailing bytes smaller than minimum "
+                     << (context_->context.mSbcEnabled ? "mSBC frame" : "SBC header") << " ("
+                     << min_frame_bytes << " bytes)";
   }
 
   SendQueuedOutput();
