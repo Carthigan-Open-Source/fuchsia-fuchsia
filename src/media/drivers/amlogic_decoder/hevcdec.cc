@@ -5,11 +5,15 @@
 #include "hevcdec.h"
 
 #include <lib/ddk/io-buffer.h>
+#include <lib/fit/defer.h>
 #include <lib/memory_barriers/memory_barriers.h>
 #include <lib/trace/event.h>
 #include <zircon/assert.h>
 
 #include <algorithm>
+#include <tuple>
+
+#include <soc/aml-common/aml-registers.h>
 
 #include "macros.h"
 #include "util.h"
@@ -17,16 +21,36 @@
 
 namespace amlogic_decoder {
 
-static constexpr uint32_t kFirmwareSize = 4 * 4096;
+namespace {
+
+constexpr uint32_t kFirmwareSize = 4 * 4096;
+
+zx::result<> DisableHevcClock(const registers::Registers& hiubus) {
+  HiuRegisterIo hiu(hiubus);
+  HhiHevcClkCntl::Get()
+      .FromValue(0)
+      .set_vdec_en(false)
+      .set_vdec_sel(HhiHevcClkCntl::kG12xFclkDiv5)
+      .set_front_enable(false)
+      .set_front_sel(HhiHevcClkCntl::kG12xFclkDiv5)
+      .WriteTo(&hiu);
+  zx::result<> hiu_status = hiu.status();
+  if (hiu_status.is_error()) {
+    DECODE_ERROR("Failed to disable HEVC clock: %s", hiu_status.status_string());
+  }
+  return hiu_status;
+}
+
+}  // namespace
 
 uint32_t HevcDec::hevc_sleep_bits() {
   switch (owner_->device_type()) {
     case DeviceType::kG12A:
     case DeviceType::kG12B:
     case DeviceType::kGXM:
-      return 0xc0;
+      return aml_registers::VDEC_AO_RTI_HEVC_SLEEP_G12_MASK;
     case DeviceType::kSM1:
-      return 0x4;
+      return aml_registers::VDEC_AO_RTI_HEVC_SM1_MASK;
   }
 }
 
@@ -35,9 +59,9 @@ uint32_t HevcDec::hevc_iso_bits() {
     case DeviceType::kG12A:
     case DeviceType::kG12B:
     case DeviceType::kGXM:
-      return 0xc00;
+      return aml_registers::VDEC_AO_RTI_HEVC_ISO_G12_MASK;
     case DeviceType::kSM1:
-      return 0x4;
+      return aml_registers::VDEC_AO_RTI_HEVC_SM1_MASK;
   }
 }
 
@@ -106,12 +130,21 @@ zx_status_t HevcDec::PowerOn() {
     DECODE_ERROR("Failed to ungate clocks: %s", zx_status_get_string(status));
     return status;
   }
+  auto gate_clocks = fit::defer([this] { owner_->GateClocks(); });
 
-  {
-    auto temp = AoRtiGenPwrSleep0::Get().ReadFrom(mmio()->aobus);
-    temp.set_reg_value(temp.reg_value() & ~hevc_sleep_bits());
-    temp.WriteTo(mmio()->aobus);
+  if (zx::result ao_status =
+          UpdateAoRegisterBits<AoRtiGenPwrSleep0>(*mmio()->aobus, hevc_sleep_bits(), /*set=*/false);
+      ao_status.is_error()) {
+    DECODE_ERROR("Failed to clear HEVC power sleep: %s", ao_status.status_string());
+    return ao_status.status_value();
   }
+  auto restore_sleep = fit::defer([this] {
+    if (zx::result ao_status = UpdateAoRegisterBits<AoRtiGenPwrSleep0>(
+            *mmio()->aobus, hevc_sleep_bits(), /*set=*/true);
+        ao_status.is_error()) {
+      DECODE_ERROR("Failed to restore HEVC power sleep: %s", ao_status.status_string());
+    }
+  });
   zx_nanosleep(zx_deadline_after(ZX_USEC(10)));
 
   DosSwReset3::Get().FromValue(0xffffffff).WriteTo(mmio()->dosbus);
@@ -179,22 +212,22 @@ zx_status_t HevcDec::PowerOn() {
   }
   HiuRegisterIo hiu(*mmio()->hiubus);
   clock_cntl.WriteTo(&hiu);
-  if (zx::result status = hiu.status(); status.is_error()) {
-    DECODE_ERROR("Failed to enable HEVC clock: %s", status.status_string());
-    {
-      auto temp = AoRtiGenPwrSleep0::Get().ReadFrom(mmio()->aobus);
-      temp.set_reg_value(temp.reg_value() | hevc_sleep_bits());
-      temp.WriteTo(mmio()->aobus);
-    }
-    owner_->GateClocks();
-    return status.status_value();
+  if (zx::result hiu_status = hiu.status(); hiu_status.is_error()) {
+    DECODE_ERROR("Failed to enable HEVC clock: %s", hiu_status.status_string());
+    return hiu_status.status_value();
   }
+  auto disable_clock = fit::defer([this] { std::ignore = DisableHevcClock(*mmio()->hiubus); });
+
   DosGclkEn3::Get().FromValue(0xffffffff).WriteTo(mmio()->dosbus);
   DosMemPdHevc::Get().FromValue(0).WriteTo(mmio()->dosbus);
-  {
-    auto temp = AoRtiGenPwrIso0::Get().ReadFrom(mmio()->aobus);
-    temp.set_reg_value(temp.reg_value() & ~hevc_iso_bits());
-    temp.WriteTo(mmio()->aobus);
+  auto power_down_mem_pd =
+      fit::defer([this] { DosMemPdHevc::Get().FromValue(0xffffffffu).WriteTo(mmio()->dosbus); });
+
+  if (zx::result ao_status =
+          UpdateAoRegisterBits<AoRtiGenPwrIso0>(*mmio()->aobus, hevc_iso_bits(), /*set=*/false);
+      ao_status.is_error()) {
+    DECODE_ERROR("Failed to clear HEVC power isolation: %s", ao_status.status_string());
+    return ao_status.status_value();
   }
 
   DosSwReset3::Get().FromValue(0xffffffff).WriteTo(mmio()->dosbus);
@@ -202,47 +235,49 @@ zx_status_t HevcDec::PowerOn() {
   DosSwReset3::Get().FromValue(0).WriteTo(mmio()->dosbus);
   powered_on_ = true;
 
+  power_down_mem_pd.cancel();
+  disable_clock.cancel();
+  restore_sleep.cancel();
+  gate_clocks.cancel();
   return ZX_OK;
 }
 
 zx_status_t HevcDec::PowerOff() {
   ZX_DEBUG_ASSERT(powered_on_);
   powered_on_ = false;
-  {
-    auto temp = AoRtiGenPwrIso0::Get().ReadFrom(mmio()->aobus);
-    temp.set_reg_value(temp.reg_value() | hevc_iso_bits());
-    temp.WriteTo(mmio()->aobus);
+  zx::result<> iso_status =
+      UpdateAoRegisterBits<AoRtiGenPwrIso0>(*mmio()->aobus, hevc_iso_bits(), /*set=*/true);
+  if (iso_status.is_error()) {
+    DECODE_ERROR("Failed to set HEVC power isolation: %s", iso_status.status_string());
   }
   // Power down internal memory
   DosMemPdHevc::Get().FromValue(0xffffffffu).WriteTo(mmio()->dosbus);
 
   // Disable clocks
-  HiuRegisterIo hiu(*mmio()->hiubus);
-  HhiHevcClkCntl::Get()
-      .FromValue(0)
-      .set_vdec_en(false)
-      .set_vdec_sel(HhiHevcClkCntl::kG12xFclkDiv5)
-      .set_front_enable(false)
-      .set_front_sel(HhiHevcClkCntl::kG12xFclkDiv5)
-      .WriteTo(&hiu);
-  zx::result hiu_status = hiu.status();
-  if (hiu_status.is_error()) {
-    DECODE_ERROR("Failed to disable HEVC clock: %s", hiu_status.status_string());
-  }
+  zx::result<> hiu_status = DisableHevcClock(*mmio()->hiubus);
+
   // Turn off power gates
-  {
-    auto temp = AoRtiGenPwrSleep0::Get().ReadFrom(mmio()->aobus);
-    temp.set_reg_value(temp.reg_value() | hevc_sleep_bits());
-    temp.WriteTo(mmio()->aobus);
+  zx::result<> sleep_status =
+      UpdateAoRegisterBits<AoRtiGenPwrSleep0>(*mmio()->aobus, hevc_sleep_bits(), /*set=*/true);
+  if (sleep_status.is_error()) {
+    DECODE_ERROR("Failed to set HEVC power sleep: %s", sleep_status.status_string());
   }
 
   zx_status_t status = owner_->GateClocks();
   if (status != ZX_OK) {
     DECODE_ERROR("Failed to gate clocks: %s", zx_status_get_string(status));
-    return status;
   }
 
-  return hiu_status.status_value();
+  if (iso_status.is_error()) {
+    return iso_status.status_value();
+  }
+  if (hiu_status.is_error()) {
+    return hiu_status.status_value();
+  }
+  if (sleep_status.is_error()) {
+    return sleep_status.status_value();
+  }
+  return status;
 }
 
 void HevcDec::StartDecoding() {

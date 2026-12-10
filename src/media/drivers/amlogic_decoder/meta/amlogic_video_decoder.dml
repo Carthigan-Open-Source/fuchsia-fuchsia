@@ -52,5 +52,9 @@
             name: "vdec-hiu",
             service: "fuchsia.hardware.registers.Service",
         },
+        {
+            name: "vdec-ao-rti",
+            service: "fuchsia.hardware.registers.Service",
+        },
     ],
 }

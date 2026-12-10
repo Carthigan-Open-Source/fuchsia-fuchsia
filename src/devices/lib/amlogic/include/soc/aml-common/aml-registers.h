@@ -24,6 +24,7 @@ inline constexpr char REGISTER_VDEC_HIU[] = "vdec_hiu";
 inline constexpr char REGISTER_DISPLAY_HIU[] = "display_hiu";
 inline constexpr char REGISTER_NNA_AO_RTI[] = "nna_ao_rti";
 inline constexpr char REGISTER_USB_PHY_AO_RTI[] = "usb_phy_ao_rti";
+inline constexpr char REGISTER_VDEC_AO_RTI[] = "vdec_ao_rti";
 
 struct MaskEntry32 {
   uint32_t value;
@@ -100,6 +101,19 @@ constexpr uint32_t HHI_HEVC_CLK_CNTL_OFFSET = 0x79u << 2u;
 constexpr uint32_t VDEC_GCLK_MPEG1_MASK = 0x0200'3fd4;
 constexpr uint32_t VDEC_GCLK_MPEG2_MASK = 0x0200'0000;
 constexpr uint32_t VDEC_HEVC_CLK_CNTL_MASK = 0x0f7f'0f7f;
+
+// REGISTER_VDEC_AO_RTI constants
+constexpr uint32_t VDEC_AO_RTI_VDEC1_SLEEP_G12_MASK = 0xc;
+constexpr uint32_t VDEC_AO_RTI_HEVC_SLEEP_G12_MASK = 0xc0;
+constexpr uint32_t VDEC_AO_RTI_SLEEP_G12_MASK =
+    VDEC_AO_RTI_VDEC1_SLEEP_G12_MASK | VDEC_AO_RTI_HEVC_SLEEP_G12_MASK;
+constexpr uint32_t VDEC_AO_RTI_VDEC1_ISO_G12_MASK = 0xc0;
+constexpr uint32_t VDEC_AO_RTI_HEVC_ISO_G12_MASK = 0xc00;
+constexpr uint32_t VDEC_AO_RTI_ISO_G12_MASK =
+    VDEC_AO_RTI_VDEC1_ISO_G12_MASK | VDEC_AO_RTI_HEVC_ISO_G12_MASK;
+constexpr uint32_t VDEC_AO_RTI_VDEC1_SM1_MASK = 0x2;
+constexpr uint32_t VDEC_AO_RTI_HEVC_SM1_MASK = 0x4;
+constexpr uint32_t VDEC_AO_RTI_SM1_MASK = VDEC_AO_RTI_VDEC1_SM1_MASK | VDEC_AO_RTI_HEVC_SM1_MASK;
 
 // REGISTER_DISPLAY_HIU constants
 constexpr uint32_t HHI_MIPI_CNTL0_OFFSET = 0x00u << 2u;

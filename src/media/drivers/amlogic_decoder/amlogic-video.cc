@@ -72,8 +72,7 @@ enum MmioRegion {
   kCbusDemux = 1,
   kCbusParser = 2,
   kDosbus = 3,
-  kAobus = 4,
-  kDmc = 5,
+  kDmc = 4,
 };
 
 enum Interrupt {
@@ -82,6 +81,21 @@ enum Interrupt {
   kDosMbox0Irq,
   kDosMbox1Irq,
 };
+
+zx::result<registers::Registers> ConnectRegisters(zx_device_t* parent, const char* fragment_name) {
+  zx::result client = ddk::Device<void>::DdkConnectFragmentFidlProtocol<
+      fuchsia_hardware_registers::Service::Device>(parent, fragment_name);
+  if (client.is_error()) {
+    DECODE_ERROR("Failed to connect to %s registers: %s", fragment_name, client.status_string());
+    return client.take_error();
+  }
+  zx::result regs = registers::Registers::Create(std::move(client.value()));
+  if (regs.is_error()) {
+    DECODE_ERROR("Failed to initialize %s registers: %s", fragment_name, regs.status_string());
+    return regs.take_error();
+  }
+  return regs;
+}
 
 }  // namespace
 
@@ -1085,24 +1099,15 @@ zx_status_t AmlogicVideo::InitRegisters(zx_device_t* parent) {
   }
   dosbus_.emplace(std::move(dosbus_mmio.value()));
 
-  zx::result hiu_regs_client = ddk::Device<void>::DdkConnectFragmentFidlProtocol<
-      fuchsia_hardware_registers::Service::Device>(parent, "vdec-hiu");
-  if (hiu_regs_client.is_error()) {
-    DECODE_ERROR("Failed to connect to vdec-hiu registers: %s", hiu_regs_client.status_string());
-    return hiu_regs_client.status_value();
-  }
-  zx::result hiu_io = registers::Registers::Create(std::move(hiu_regs_client.value()));
+  zx::result hiu_io = ConnectRegisters(parent, "vdec-hiu");
   if (hiu_io.is_error()) {
-    DECODE_ERROR("Failed to initialize vdec-hiu registers: %s", hiu_io.status_string());
     return hiu_io.status_value();
   }
 
-  zx::result aobus_mmio = pdev.MapMmio(kAobus);
-  if (aobus_mmio.is_error()) {
-    DECODE_ERROR("Failed to map aobus mmio: %s", aobus_mmio.status_string());
-    return aobus_mmio.status_value();
+  zx::result ao_rti_io = ConnectRegisters(parent, "vdec-ao-rti");
+  if (ao_rti_io.is_error()) {
+    return ao_rti_io.status_value();
   }
-  aobus_.emplace(std::move(aobus_mmio.value()));
 
   zx::result dmc_mmio = pdev.MapMmio(kDmc);
   if (dmc_mmio.is_error()) {
@@ -1145,6 +1150,7 @@ zx_status_t AmlogicVideo::InitRegisters(zx_device_t* parent) {
   {
     std::lock_guard<std::mutex> lock(video_decoder_lock_);
     hiubus_.emplace(std::move(hiu_io.value()));
+    aobus_.emplace(std::move(ao_rti_io.value()));
     registers_ = std::unique_ptr<MmioRegisters>(new MmioRegisters{
         &*dosbus_, &*aobus_, &*dmc_, &*hiubus_, &*reset_, &*parser_regs_, &*demux_});
   }
