@@ -8,10 +8,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-import cl_utils
-import dlwrap
-import remote_action
-import remotetool
+from build.rbe import cl_utils, dlwrap, remote_action, remotetool
 
 
 class MainArgParserTests(unittest.TestCase):

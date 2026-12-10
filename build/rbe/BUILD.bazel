@@ -50,9 +50,6 @@ host_py_test(
 py_library(
     name = "output_leak_scanner",
     srcs = ["output_leak_scanner.py"],
-    # TODO(https://fxbug.dev/584035303): Remove once migrated to
-    # `from build.rbe import ...` (see cxx_link_remote_wrapper).
-    imports = ["."],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     deps = [
         ":cl_utils",
@@ -329,9 +326,6 @@ host_py_test(
 py_library(
     name = "remote_action",
     srcs = ["remote_action.py"],
-    # TODO(https://fxbug.dev/584035303): Remove once migrated to
-    # `from build.rbe import ...` (see cxx_link_remote_wrapper).
-    imports = ["."],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     deps = [
         ":casfs",
@@ -358,9 +352,6 @@ host_py_test(
 py_library(
     name = "dlwrap",
     srcs = ["dlwrap.py"],
-    # TODO(https://fxbug.dev/584035303): Remove once migrated to
-    # `from build.rbe import ...` (see cxx_link_remote_wrapper).
-    imports = ["."],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     deps = [
         ":cl_utils",
@@ -398,12 +389,6 @@ host_py_test(
 py_library(
     name = "cxx_link_remote_wrapper",
     srcs = ["cxx_link_remote_wrapper.py"],
-    # TODO(https://fxbug.dev/584035303): Remove `imports = ["."]` once this
-    # wrapper (and the `sys.modules["remote_action"]` lookup in
-    # //build/scripts/python_forkserver/worker.py) migrates from bare sibling
-    # imports to `from build.rbe import ...`. Keep this target package-private
-    # so `build/rbe` does not leak onto external `sys.path`s.
-    imports = ["."],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     deps = [
         ":casfs",
@@ -431,9 +416,6 @@ host_py_test(
 py_library(
     name = "cxx_remote_wrapper",
     srcs = ["cxx_remote_wrapper.py"],
-    # TODO(https://fxbug.dev/584035303): Remove once migrated to
-    # `from build.rbe import ...` (see cxx_link_remote_wrapper).
-    imports = ["."],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     deps = [
         ":casfs",
@@ -476,9 +458,6 @@ host_py_test(
 py_library(
     name = "rustc_remote_wrapper",
     srcs = ["rustc_remote_wrapper.py"],
-    # TODO(https://fxbug.dev/584035303): Remove once migrated to
-    # `from build.rbe import ...` (see cxx_link_remote_wrapper).
-    imports = ["."],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     deps = [
         ":casfs",
@@ -506,9 +485,6 @@ host_py_test(
 py_library(
     name = "prebuilt_tool_remote_wrapper",
     srcs = ["prebuilt_tool_remote_wrapper.py"],
-    # TODO(https://fxbug.dev/584035303): Remove once migrated to
-    # `from build.rbe import ...` (see cxx_link_remote_wrapper).
-    imports = ["."],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     deps = [
         ":casfs",

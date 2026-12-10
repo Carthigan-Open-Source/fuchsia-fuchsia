@@ -28,8 +28,14 @@ import sys
 from collections.abc import Iterable, Sequence
 from pathlib import Path
 
-import cl_utils
-import fuchsia
+# BUILDCONFIG.gn runs this around GN actions with `python3 -S` and no
+# PYTHONPATH, so make sure the Fuchsia root is on sys.path for the imports
+# below.
+_FUCHSIA_DIR = Path(__file__).resolve().parent.parent.parent
+if str(_FUCHSIA_DIR) not in sys.path:
+    sys.path.insert(0, str(_FUCHSIA_DIR))
+
+from build.rbe import cl_utils, fuchsia  # noqa: E402
 
 _SCRIPT_BASENAME = Path(__file__).name
 

@@ -26,13 +26,15 @@ from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-import cl_utils
-import depfile
-import fuchsia
-import linker
-import remote_action
-import rustc
-from build.rbe import casfs
+from build.rbe import (
+    casfs,
+    cl_utils,
+    depfile,
+    fuchsia,
+    linker,
+    remote_action,
+    rustc,
+)
 
 _SCRIPT_BASENAME = Path(__file__).name
 

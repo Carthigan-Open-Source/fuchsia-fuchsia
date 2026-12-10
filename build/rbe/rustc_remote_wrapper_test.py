@@ -16,12 +16,15 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-import cl_utils
-import fuchsia
-import remote_action
-import rustc
-import rustc_remote_wrapper
-from build.rbe import casfs, rbe_profile
+from build.rbe import (
+    casfs,
+    cl_utils,
+    fuchsia,
+    rbe_profile,
+    remote_action,
+    rustc,
+    rustc_remote_wrapper,
+)
 from build.resultstore import rs_profile
 
 _temp_dir = None

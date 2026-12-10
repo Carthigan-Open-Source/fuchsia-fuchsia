@@ -18,13 +18,17 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-import cl_utils
-import fuchsia
-import output_leak_scanner
-import remote_action
-import remotetool
-import textpb
-from build.rbe import casfs, rbe_profile, reclient
+from build.rbe import (
+    casfs,
+    cl_utils,
+    fuchsia,
+    output_leak_scanner,
+    rbe_profile,
+    reclient,
+    remote_action,
+    remotetool,
+    textpb,
+)
 from build.scripts import lock_utils
 
 _temp_dir = None

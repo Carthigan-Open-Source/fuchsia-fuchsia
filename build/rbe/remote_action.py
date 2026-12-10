@@ -35,13 +35,17 @@ from typing import (
     TypeAlias,
 )
 
-import cl_utils
-import depfile
-import fuchsia
-import output_leak_scanner
-import remotetool
-import textpb
-from build.rbe import casfs, rbe_profile, reclient
+from build.rbe import (
+    casfs,
+    cl_utils,
+    depfile,
+    fuchsia,
+    output_leak_scanner,
+    rbe_profile,
+    reclient,
+    remotetool,
+    textpb,
+)
 from build.scripts import lock_utils
 
 DownloaderCallback: TypeAlias = Callable[[], remotetool.RemoteTool]
@@ -1077,10 +1081,7 @@ class Ext4DownloadStubInfo(DownloadStubInfo):
 
             temp_dl.rename(dest_abs)
 
-        # TODO(https://fxbug.dev/584035303): Remove once this file migrates to
-        # `from build.rbe import ...`: `cl_utils` and `build.rbe.cl_utils` are
-        # the same module under two names, so their types don't match.
-        return status  # pyrefly: ignore[bad-return]
+        return status
 
 
 class CasfsDownloadStubInfo(DownloadStubInfo):
