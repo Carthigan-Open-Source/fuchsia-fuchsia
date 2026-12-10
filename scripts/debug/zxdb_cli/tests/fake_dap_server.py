@@ -91,15 +91,16 @@ class FakeDapServerMixin(unittest.IsolatedAsyncioTestCase):
                     self.received_dap_requests.append(req)
 
                     if req.get("command") == "initialize":
-                        resp = {
-                            "seq": req["seq"],
-                            "type": "response",
-                            "request_seq": req["seq"],
-                            "success": True,
-                            "command": "initialize",
-                            "body": {},
-                        }
-                        resp_body = json.dumps(resp).encode("utf-8")
+                        resp_body = json.dumps(
+                            {
+                                "seq": req["seq"],
+                                "type": "response",
+                                "request_seq": req["seq"],
+                                "success": True,
+                                "command": "initialize",
+                                "body": {},
+                            }
+                        ).encode("utf-8")
                         resp_header = (
                             f"Content-Length: {len(resp_body)}\r\n\r\n".encode(
                                 "utf-8"
@@ -260,15 +261,16 @@ class FakeDapServerMixin(unittest.IsolatedAsyncioTestCase):
                         writer.write(resp_header + resp_body)
                         await writer.drain()
                     elif req.get("command") == "threads":
-                        resp = {
-                            "seq": req["seq"],
-                            "type": "response",
-                            "request_seq": req["seq"],
-                            "success": True,
-                            "command": "threads",
-                            "body": {"threads": []},
-                        }
-                        resp_body = json.dumps(resp).encode("utf-8")
+                        resp_body = json.dumps(
+                            {
+                                "seq": req["seq"],
+                                "type": "response",
+                                "request_seq": req["seq"],
+                                "success": True,
+                                "command": "threads",
+                                "body": {"threads": []},
+                            }
+                        ).encode("utf-8")
                         resp_header = (
                             f"Content-Length: {len(resp_body)}\r\n\r\n".encode(
                                 "utf-8"

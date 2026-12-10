@@ -21,8 +21,6 @@ host_test_data_map(
     target_compatible_with = HOST_OS_CONSTRAINTS,
 )
 
-# TODO(https://fxbug.dev/575968075): Fix pre-existing Pyrefly implicit-any-empty-container
-# errors in fake_dap_server.py and remove no-pyrefly.
 py_library(
     name = "integration_test_lib",
     testonly = True,
@@ -37,7 +35,6 @@ py_library(
         "test_stack_trace.py",
     ],
     imports = [".."],
-    tags = ["no-pyrefly"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     deps = [
         "//scripts/debug/zxdb_cli/cli:cli_lib",
