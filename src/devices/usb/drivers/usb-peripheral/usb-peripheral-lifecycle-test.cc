@@ -557,32 +557,276 @@ TEST_F(UsbPeripheralReadyTest, GetDeviceDescriptor) {
 }
 
 TEST_F(UsbPeripheralReadyTest, GetDeviceQualifierDescriptor) {
-  // Validates standard GET_DESCRIPTOR request for the Device Qualifier Descriptor
-  // (fdescriptor::DescriptorType::kDeviceQualifier) per USB 2.0 Specification Section 9.4.3 &
-  // Section 9.6.2. Validates qualifier header length, bcdUSB version, reserved byte setting, and
-  // available alternate-speed configuration count.
-  fdescriptor::wire::UsbSetup setup;
-  setup.bm_request_type = fdescriptor::kStandardDeviceRequestIn;
-  setup.b_request = fidl::ToUnderlying(fdescriptor::StandardRequest::kGetDescriptor);
-  setup.w_value = usb_descriptor_w_value(fdescriptor::DescriptorType::kDeviceQualifier);
-  setup.w_index = 0;
-  setup.w_length = sizeof(usb_device_qualifier_descriptor_t);
-
+  // Validates standard GET_DESCRIPTOR(DEVICE_QUALIFIER) per USB 2.0 §9.4.3 / §9.6.2 and USB 3.2
+  // §9.2.6.6 / §9.4.3: speed gating, descriptor index and wIndex validation, bcdUSB >= 0x0200
+  // requirement, and descriptor header fields.
   fidl::Arena arena;
-  auto result = dci().buffer(arena)->Control(setup, fidl::VectorView<uint8_t>());
+  auto make_get_qual = [](uint8_t desc_idx = 0, uint16_t w_index = 0,
+                          uint16_t w_length = sizeof(usb_device_qualifier_descriptor_t)) {
+    return fdescriptor::wire::UsbSetup{
+        .bm_request_type = fdescriptor::kStandardDeviceRequestIn,
+        .b_request = fidl::ToUnderlying(fdescriptor::StandardRequest::kGetDescriptor),
+        .w_value = usb_descriptor_w_value(fdescriptor::DescriptorType::kDeviceQualifier, desc_idx),
+        .w_index = w_index,
+        .w_length = w_length,
+    };
+  };
+  auto expect_not_supported = [&](fdescriptor::wire::UsbSetup setup) {
+    auto res = dci().buffer(arena)->Control(setup, fidl::VectorView<uint8_t>());
+    ASSERT_TRUE(res.ok()) << res.FormatDescription();
+    ASSERT_TRUE(res->is_error());
+    EXPECT_STATUS(res->error_value(), ZX_ERR_NOT_SUPPORTED);
+  };
 
-  ASSERT_TRUE(result.ok()) << result.FormatDescription();
-  ASSERT_TRUE(result->is_ok());
+  for (auto invalid_speed : {
+           fdescriptor::UsbSpeed::kSuper,
+           fdescriptor::UsbSpeed::kEnhancedSuper,
+           fdescriptor::UsbSpeed::kLow,
+           fdescriptor::UsbSpeed::kUndefined,
+       }) {
+    ASSERT_OK(dci()->SetSpeed(invalid_speed).status());
+    expect_not_supported(make_get_qual());
+  }
 
-  auto& desc = result->value()->read;
-  ASSERT_EQ(desc.size(), sizeof(usb_device_qualifier_descriptor_t));
-  EXPECT_EQ(desc[0], sizeof(usb_device_qualifier_descriptor_t));
-  EXPECT_EQ(desc[1], fdescriptor::DescriptorType::kDeviceQualifier);
-  usb_device_qualifier_descriptor_t qualifier;
-  std::memcpy(&qualifier, desc.data(), sizeof(qualifier));
-  EXPECT_EQ(le16toh(qualifier.bcd_usb), USB_2_0);
-  EXPECT_EQ(qualifier.b_reserved, 0);
-  EXPECT_GE(qualifier.b_num_configurations, 1);
+  for (auto valid_speed : {
+           fdescriptor::UsbSpeed::kHigh,
+           fdescriptor::UsbSpeed::kFull,
+       }) {
+    ASSERT_OK(dci()->SetSpeed(valid_speed).status());
+
+    auto result = dci().buffer(arena)->Control(make_get_qual(), fidl::VectorView<uint8_t>());
+    ASSERT_TRUE(result.ok()) << result.FormatDescription();
+    ASSERT_TRUE(result->is_ok());
+
+    auto& desc = result->value()->read;
+    ASSERT_EQ(desc.size(), sizeof(usb_device_qualifier_descriptor_t));
+    EXPECT_EQ(desc[0], sizeof(usb_device_qualifier_descriptor_t));
+    EXPECT_EQ(desc[1], fdescriptor::DescriptorType::kDeviceQualifier);
+    usb_device_qualifier_descriptor_t qualifier;
+    std::memcpy(&qualifier, desc.data(), sizeof(qualifier));
+    EXPECT_EQ(le16toh(qualifier.bcd_usb), USB_2_0);
+    EXPECT_EQ(qualifier.b_reserved, 0);
+    EXPECT_GE(qualifier.b_num_configurations, 1);
+
+    expect_not_supported(make_get_qual(/*desc_idx=*/1));
+    expect_not_supported(make_get_qual(/*desc_idx=*/0, /*w_index=*/1));
+  }
+
+  // USB 1.x devices (bcdUSB < 0x0200) must reject DEVICE_QUALIFIER per USB 2.0 §9.6.2.
+  ASSERT_OK(dci()->SetSpeed(fdescriptor::UsbSpeed::kFull).status());
+  dut().RunInDriverContext([](UsbPeripheral& driver) { driver.SetBcdUsbForTesting(0x0110); });
+  expect_not_supported(make_get_qual());
+}
+
+TEST_F(ManagedUsbPeripheralTest, DeviceQualifierFieldsClampingAndTruncation) {
+  auto client = this->Client();
+  fidl::Arena arena;
+  auto make_qual_req = [](uint16_t w_length) {
+    return fdescriptor::wire::UsbSetup{
+        .bm_request_type = fdescriptor::kStandardDeviceRequestIn,
+        .b_request = fidl::ToUnderlying(fdescriptor::StandardRequest::kGetDescriptor),
+        .w_value = usb_descriptor_w_value(fdescriptor::DescriptorType::kDeviceQualifier, 0),
+        .w_index = 0,
+        .w_length = w_length,
+    };
+  };
+
+  // Before SetConfiguration, device_desc_.b_length is 0. High-Speed DEVICE_QUALIFIER must return
+  // ZX_ERR_INTERNAL instead of failing the bcdUSB < USB_2_0 check with ZX_ERR_NOT_SUPPORTED.
+  ASSERT_OK(dci()->SetSpeed(fdescriptor::UsbSpeed::kHigh).status());
+  {
+    auto unset_res = dci().buffer(arena)->Control(
+        make_qual_req(sizeof(usb_device_qualifier_descriptor_t)), fidl::VectorView<uint8_t>());
+    ASSERT_TRUE(unset_res.ok()) << unset_res.FormatDescription();
+    ASSERT_TRUE(unset_res->is_error());
+    EXPECT_STATUS(unset_res->error_value(), ZX_ERR_INTERNAL);
+  }
+
+  fperipheral::wire::DeviceDescriptor dev_desc =
+      UsbPeripheralReadyTest::CreateTestDeviceDescriptor();
+  dev_desc.bcd_usb = htole16(USB_3_0);
+  dev_desc.b_device_class = 0xef;
+  dev_desc.b_device_sub_class = 0x02;
+  dev_desc.b_device_protocol = 0x01;
+  dev_desc.b_max_packet_size0 = 9;
+
+  auto configs = UsbPeripheralReadyTest::CreateTestFunctionDescriptors(arena);
+  auto set_desc_res = client->SetConfiguration(dev_desc, configs);
+  ASSERT_TRUE(set_desc_res.ok()) << set_desc_res.FormatDescription();
+  ASSERT_TRUE(set_desc_res->is_ok());
+
+  auto read_qualifier = [&](usb_device_qualifier_descriptor_t* out) {
+    auto res = dci().buffer(arena)->Control(
+        make_qual_req(sizeof(usb_device_qualifier_descriptor_t)), fidl::VectorView<uint8_t>());
+    ASSERT_TRUE(res.ok()) << res.FormatDescription();
+    ASSERT_OK(res.value());
+    ASSERT_EQ(res->value()->read.size(), sizeof(usb_device_qualifier_descriptor_t));
+    std::memcpy(out, res->value()->read.data(), sizeof(*out));
+  };
+
+  // Full 10-byte read: clamps bcdUSB >= 0x0300 to 0x0210 and maps USB 3.x bMaxPacketSize0 (9 ->
+  // 64).
+  usb_device_qualifier_descriptor_t qualifier{};
+  ASSERT_NO_FATAL_FAILURE(read_qualifier(&qualifier));
+  EXPECT_EQ(qualifier.b_length, sizeof(usb_device_qualifier_descriptor_t));
+  EXPECT_EQ(qualifier.b_descriptor_type,
+            fidl::ToUnderlying(fdescriptor::DescriptorType::kDeviceQualifier));
+  EXPECT_EQ(le16toh(qualifier.bcd_usb), USB_2_1);
+  EXPECT_EQ(qualifier.b_device_class, 0xefu);
+  EXPECT_EQ(qualifier.b_device_sub_class, 0x02u);
+  EXPECT_EQ(qualifier.b_device_protocol, 0x01u);
+  EXPECT_EQ(qualifier.b_max_packet_size0, 64u);
+  EXPECT_EQ(qualifier.b_num_configurations, 1u);
+  EXPECT_EQ(qualifier.b_reserved, 0u);
+
+  // Verify bcdUSB preservation/clamping (USB 3.2 §9.2.6.6 / §9.6.1) and bMaxPacketSize0 mapping
+  // using ClearFunctions + SetConfiguration to vary the device descriptor.
+  struct ClampingCase {
+    fdescriptor::UsbSpeed speed;
+    uint16_t bcd_usb;
+    uint8_t input_mps0;
+    uint16_t expected_bcd_usb;
+    uint8_t expected_mps0;
+  };
+  constexpr ClampingCase kClampingCases[] = {
+      // bcdUSB preservation and >= USB_3_0 clamping.
+      {
+          .speed = fdescriptor::UsbSpeed::kHigh,
+          .bcd_usb = USB_2_0,
+          .input_mps0 = 64,
+          .expected_bcd_usb = USB_2_0,
+          .expected_mps0 = 64,
+      },
+      {
+          .speed = fdescriptor::UsbSpeed::kHigh,
+          .bcd_usb = USB_2_0_1,
+          .input_mps0 = 64,
+          .expected_bcd_usb = USB_2_0_1,
+          .expected_mps0 = 64,
+      },
+      {
+          .speed = fdescriptor::UsbSpeed::kHigh,
+          .bcd_usb = USB_2_1,
+          .input_mps0 = 64,
+          .expected_bcd_usb = USB_2_1,
+          .expected_mps0 = 64,
+      },
+      {
+          .speed = fdescriptor::UsbSpeed::kHigh,
+          .bcd_usb = USB_3_0,
+          .input_mps0 = 64,
+          .expected_bcd_usb = USB_2_1,
+          .expected_mps0 = 64,
+      },
+      {
+          .speed = fdescriptor::UsbSpeed::kHigh,
+          .bcd_usb = USB_3_1,
+          .input_mps0 = 9,
+          .expected_bcd_usb = USB_2_1,
+          .expected_mps0 = 64,
+      },
+      // Valid Full-Speed bMaxPacketSize0 values preserved at High-Speed.
+      {
+          .speed = fdescriptor::UsbSpeed::kHigh,
+          .bcd_usb = USB_2_0,
+          .input_mps0 = 8,
+          .expected_bcd_usb = USB_2_0,
+          .expected_mps0 = 8,
+      },
+      {
+          .speed = fdescriptor::UsbSpeed::kHigh,
+          .bcd_usb = USB_2_0,
+          .input_mps0 = 16,
+          .expected_bcd_usb = USB_2_0,
+          .expected_mps0 = 16,
+      },
+      {
+          .speed = fdescriptor::UsbSpeed::kHigh,
+          .bcd_usb = USB_2_0,
+          .input_mps0 = 32,
+          .expected_bcd_usb = USB_2_0,
+          .expected_mps0 = 32,
+      },
+      // Invalid High-Speed values (9 below USB_3_0, 0, 128) warn and clamp to 64.
+      {
+          .speed = fdescriptor::UsbSpeed::kHigh,
+          .bcd_usb = USB_2_1,
+          .input_mps0 = 9,
+          .expected_bcd_usb = USB_2_1,
+          .expected_mps0 = 64,
+      },
+      {
+          .speed = fdescriptor::UsbSpeed::kHigh,
+          .bcd_usb = USB_2_0,
+          .input_mps0 = 0,
+          .expected_bcd_usb = USB_2_0,
+          .expected_mps0 = 64,
+      },
+      {
+          .speed = fdescriptor::UsbSpeed::kHigh,
+          .bcd_usb = USB_2_0,
+          .input_mps0 = 128,
+          .expected_bcd_usb = USB_2_0,
+          .expected_mps0 = 64,
+      },
+      // Full-Speed always reports 64 for the alternate High-Speed descriptor.
+      {
+          .speed = fdescriptor::UsbSpeed::kFull,
+          .bcd_usb = USB_2_0,
+          .input_mps0 = 8,
+          .expected_bcd_usb = USB_2_0,
+          .expected_mps0 = 64,
+      },
+      {
+          .speed = fdescriptor::UsbSpeed::kFull,
+          .bcd_usb = USB_3_0,
+          .input_mps0 = 9,
+          .expected_bcd_usb = USB_2_1,
+          .expected_mps0 = 64,
+      },
+  };
+  for (const auto& tc : kClampingCases) {
+    SCOPED_TRACE(testing::Message()
+                 << "speed=" << static_cast<unsigned>(fidl::ToUnderlying(tc.speed)) << " bcd_usb=0x"
+                 << std::hex << tc.bcd_usb << std::dec
+                 << " input_mps0=" << static_cast<unsigned>(tc.input_mps0));
+    auto clear_res = client->ClearFunctions();
+    ASSERT_TRUE(clear_res.ok()) << clear_res.FormatDescription();
+    dev_desc.bcd_usb = htole16(tc.bcd_usb);
+    dev_desc.b_max_packet_size0 = tc.input_mps0;
+    auto set_res = client->SetConfiguration(dev_desc, configs);
+    ASSERT_TRUE(set_res.ok()) << set_res.FormatDescription();
+    ASSERT_TRUE(set_res->is_ok());
+
+    ASSERT_OK(dci()->SetSpeed(tc.speed).status());
+    ASSERT_NO_FATAL_FAILURE(read_qualifier(&qualifier));
+    EXPECT_EQ(le16toh(qualifier.bcd_usb), tc.expected_bcd_usb);
+    EXPECT_EQ(qualifier.b_max_packet_size0, tc.expected_mps0);
+  }
+
+  // wLength > 10 clamps to 10 bytes, wLength == 0 returns 0 bytes without UB, and short wLength
+  // (4, 8) truncates cleanly.
+  auto over_res = dci().buffer(arena)->Control(make_qual_req(64), fidl::VectorView<uint8_t>());
+  ASSERT_TRUE(over_res.ok());
+  ASSERT_OK(over_res.value());
+  EXPECT_EQ(over_res->value()->read.size(), sizeof(usb_device_qualifier_descriptor_t));
+
+  auto zero_res = dci().buffer(arena)->Control(make_qual_req(0), fidl::VectorView<uint8_t>());
+  ASSERT_TRUE(zero_res.ok());
+  ASSERT_OK(zero_res.value());
+  EXPECT_EQ(zero_res->value()->read.size(), 0u);
+
+  for (uint16_t short_len : {uint16_t{4}, uint16_t{8}}) {
+    SCOPED_TRACE(testing::Message() << "short_len=" << short_len);
+    auto short_res =
+        dci().buffer(arena)->Control(make_qual_req(short_len), fidl::VectorView<uint8_t>());
+    ASSERT_TRUE(short_res.ok());
+    ASSERT_OK(short_res.value());
+    ASSERT_EQ(short_res->value()->read.size(), short_len);
+    EXPECT_EQ(short_res->value()->read[0], sizeof(usb_device_qualifier_descriptor_t));
+    EXPECT_EQ(short_res->value()->read[1],
+              fidl::ToUnderlying(fdescriptor::DescriptorType::kDeviceQualifier));
+  }
 }
 
 TEST_F(UnmanagedUsbPeripheralTest, ClearFunctionsWhenNoneAdded) {

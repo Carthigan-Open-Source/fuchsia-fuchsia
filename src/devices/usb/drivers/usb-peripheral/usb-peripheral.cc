@@ -1962,21 +1962,29 @@ bool UsbPeripheral::ValidateEndpoint(size_t function_index, uint8_t ep_address) 
   return endpoint_map_[*index] == function_index;
 }
 
+zx_status_t UsbPeripheral::ValidateDualSpeedSupport(std::string_view descriptor_name) const {
+  if (speed_ != fidl::ToUnderlying(fdescriptor::UsbSpeed::kHigh) &&
+      speed_ != fidl::ToUnderlying(fdescriptor::UsbSpeed::kFull)) {
+    // USB 3.2 §9.2.6.6 / §9.4.3 & USB 2.0 §9.4.3 / §9.6.2 / §9.6.4: Dual-speed descriptors are
+    // valid only for High-Speed-capable devices operating in High-Speed or Full-Speed.
+    fdf::debug("{} unsupported at speed {}", descriptor_name, speed_);
+    return ZX_ERR_NOT_SUPPORTED;
+  }
+  if (device_desc_.b_length != 0 && le16toh(device_desc_.bcd_usb) < USB_2_0) {
+    fdf::debug("{} unsupported for bcd_usb < {:#x}: {:#x}", descriptor_name, USB_2_0,
+               le16toh(device_desc_.bcd_usb));
+    return ZX_ERR_NOT_SUPPORTED;
+  }
+  return ZX_OK;
+}
+
 zx_status_t UsbPeripheral::GetConfigurationDescriptor(fdescriptor::DescriptorType desc_type,
                                                       uint8_t config_index, void* buffer,
                                                       size_t length, size_t* out_actual) const {
   if (desc_type == fdescriptor::DescriptorType::kOtherSpeedConfiguration) {
-    if (speed_ != fidl::ToUnderlying(fdescriptor::UsbSpeed::kHigh) &&
-        speed_ != fidl::ToUnderlying(fdescriptor::UsbSpeed::kFull)) {
-      // USB 3.2 §9.2.6.6 / §9.4.3 & USB 2.0 §9.4.3 / §9.6.4: OTHER_SPEED_CONFIGURATION is valid
-      // only for High-Speed-capable devices operating in High-Speed or Full-Speed.
-      fdf::debug("OTHER_SPEED_CONFIGURATION unsupported at speed {}", speed_);
-      return ZX_ERR_NOT_SUPPORTED;
-    }
-    if (device_desc_.b_length != 0 && le16toh(device_desc_.bcd_usb) < USB_2_0) {
-      fdf::debug("OTHER_SPEED_CONFIGURATION unsupported for bcd_usb < {:#x}: {:#x}", USB_2_0,
-                 le16toh(device_desc_.bcd_usb));
-      return ZX_ERR_NOT_SUPPORTED;
+    zx_status_t status = ValidateDualSpeedSupport("OTHER_SPEED_CONFIGURATION");
+    if (status != ZX_OK) {
+      return status;
     }
   }
   if (config_index >= configurations_.size()) {
@@ -2089,6 +2097,65 @@ zx_status_t UsbPeripheral::GetStringDescriptor(uint8_t string_index, uint16_t la
   return CopyDescriptor(desc, out_idx, buffer, length, out_actual);
 }
 
+zx_status_t UsbPeripheral::GetDeviceQualifierDescriptor(void* buffer, size_t length,
+                                                        size_t* out_actual) const {
+  zx_status_t status = ValidateDualSpeedSupport("DEVICE_QUALIFIER");
+  if (status != ZX_OK) {
+    return status;
+  }
+  if (device_desc_.b_length == 0) {
+    fdf::error("Device descriptor not set");
+    return ZX_ERR_INTERNAL;
+  }
+  const uint16_t bcd_usb = le16toh(device_desc_.bcd_usb);
+  uint8_t max_packet_size0 = 64;
+  if (speed_ == fidl::ToUnderlying(fdescriptor::UsbSpeed::kHigh)) {
+    // USB 2.0 §5.5.3 / §9.6.2: When operating at High-Speed, DEVICE_QUALIFIER describes
+    // Full-Speed operation, where valid bMaxPacketSize0 values are {8, 16, 32, 64}.
+    switch (device_desc_.b_max_packet_size0) {
+      case 8:
+      case 16:
+      case 32:
+      case 64:
+        max_packet_size0 = device_desc_.b_max_packet_size0;
+        break;
+      case 9:
+        if (bcd_usb >= USB_3_0) {
+          // USB 3.2 §9.2.6.6 / §9.6.1 (Table 9-11): Enhanced SuperSpeed encodes bMaxPacketSize0
+          // as exponent 9 (2^9 = 512). Map single-descriptor USB 3.x configs to 64 in USB 2.0
+          // mode per USB 2.0 §5.5.3 / §9.6.2.
+          max_packet_size0 = 64;
+          break;
+        }
+        [[fallthrough]];
+      default:
+        // TODO(https://fxbug.dev/592880441): Validate b_max_packet_size0 in SetDeviceDescriptor()
+        // and change this fallback to fdf::error + ZX_ERR_INTERNAL.
+        fdf::warn("Invalid bMaxPacketSize0 {} (bcdUSB {:#x}) for DEVICE_QUALIFIER; clamping to 64",
+                  device_desc_.b_max_packet_size0, bcd_usb);
+        max_packet_size0 = 64;
+        break;
+    }
+  }
+  usb_device_qualifier_descriptor_t qualifier = {
+      .b_length = sizeof(usb_device_qualifier_descriptor_t),
+      .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kDeviceQualifier),
+      // Clamp SuperSpeed+ revisions (>= 0x0300) to USB 2.1 (0x0210) per USB 3.2
+      // §9.2.6.6 / §9.6.1, preserving USB 2.0 / LPM / USB 2.1 (0x0200, 0x0201, 0x0210).
+      .bcd_usb = bcd_usb >= USB_3_0 ? htole16(USB_2_1) : device_desc_.bcd_usb,
+      .b_device_class = device_desc_.b_device_class,
+      .b_device_sub_class = device_desc_.b_device_sub_class,
+      .b_device_protocol = device_desc_.b_device_protocol,
+      .b_max_packet_size0 = max_packet_size0,
+      // All configurations in configurations_ are dual-speed across High-Speed and Full-Speed,
+      // with Bulk endpoint wMaxPacketSize translated dynamically by kOtherSpeedConfiguration
+      // (matching Linux drivers/usb/gadget/composite.c device_qual()).
+      .b_num_configurations = device_desc_.b_num_configurations,
+      .b_reserved = 0,
+  };
+  return CopyDescriptor(&qualifier, sizeof(qualifier), buffer, length, out_actual);
+}
+
 zx_status_t UsbPeripheral::GetDescriptor(uint8_t request_type, uint16_t value, uint16_t index,
                                          void* buffer, size_t length, size_t* out_actual) {
   TRACE_DURATION("usb-peripheral", __func__, "request_type", request_type, "value", value, "index",
@@ -2118,22 +2185,9 @@ zx_status_t UsbPeripheral::GetDescriptor(uint8_t request_type, uint16_t value, u
     return GetStringDescriptor(usb_descriptor_index_from_w_value(value), index, buffer, length,
                                out_actual);
   }
-  if (desc_type == fdescriptor::DescriptorType::kDeviceQualifier) {
-    if (device_desc_.b_length == 0) {
-      fdf::error("Device descriptor not set");
-      return ZX_ERR_INTERNAL;
-    }
-    usb_device_qualifier_descriptor_t qualifier = {};
-    // The first 8 bytes of usb_device_descriptor_t and usb_device_qualifier_descriptor_t match.
-    // Bytes 9 and 10 (b_num_configurations and b_reserved) are set explicitly below.
-    memcpy(&qualifier, &device_desc_, 8);
-    qualifier.b_length = sizeof(usb_device_qualifier_descriptor_t);
-    qualifier.b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kDeviceQualifier);
-    // TODO(b/459580056): Replace the following WAR with a correct solution.
-    qualifier.b_num_configurations = device_desc_.b_num_configurations;
-    qualifier.b_reserved = 0;
-
-    return CopyDescriptor(&qualifier, sizeof(qualifier), buffer, length, out_actual);
+  if (desc_type == fdescriptor::DescriptorType::kDeviceQualifier &&
+      usb_descriptor_index_from_w_value(value) == 0 && index == 0) {
+    return GetDeviceQualifierDescriptor(buffer, length, out_actual);
   }
   if (desc_type == fdescriptor::DescriptorType::kBos &&
       usb_descriptor_index_from_w_value(value) == 0 && index == 0) {
