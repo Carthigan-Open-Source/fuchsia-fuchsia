@@ -24,4 +24,4 @@ mod types;
 #[cfg(test)]
 pub(crate) mod test_util;
 
-pub use crate::rfcomm::server::RfcommServer;
+pub use crate::rfcomm::server::{InboundChannelFn, RfcommServer};

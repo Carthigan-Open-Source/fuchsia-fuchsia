@@ -409,7 +409,10 @@ impl ProfileRegistrar {
         for mut service in services.iter_mut().filter(|def| is_rfcomm_service_definition(def)) {
             let server_channel = self
                 .rfcomm_server
-                .allocate_server_channel(receiver.clone(), parameters.security_requirements.clone())
+                .allocate_server_channel(
+                    receiver.inbound_channel_fn(),
+                    parameters.security_requirements.clone(),
+                )
                 .await
                 .expect("just checked");
             update_svc_def_with_server_channel(&mut service, server_channel)?;
