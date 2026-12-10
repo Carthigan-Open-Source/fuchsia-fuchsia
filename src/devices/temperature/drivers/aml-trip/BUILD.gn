@@ -9,11 +9,6 @@ fuchsia_driver_package("package") {
   driver_components = [ ":aml-trip" ]
 }
 
-group("tests") {
-  testonly = true
-  deps = [ "tests:aml-trip-test-package" ]
-}
-
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
 #
 #  ________  _________  ________  ________

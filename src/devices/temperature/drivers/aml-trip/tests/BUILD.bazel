@@ -1,0 +1,84 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_test_binary(
+    name = "aml-trip-test-bin",
+    srcs = ["aml-trip-test.cc"],
+    build_flags = ["//build/config:all_source"],
+    tags = ["manual"],
+    deps = [
+        "//sdk/fidl/fuchsia.driver.compat:fuchsia.driver.compat_cpp",
+        "//sdk/fidl/fuchsia.hardware.clock:fuchsia.hardware.clock_cpp",
+        # In Bazel, wire_test_base.h is separated into the _cpp_testing target.
+        "//sdk/fidl/fuchsia.hardware.clock:fuchsia.hardware.clock_cpp_testing",
+        "//sdk/fidl/fuchsia.hardware.platform.bus:fuchsia.hardware.platform.bus_cpp",
+        "//sdk/fidl/fuchsia.hardware.platform.device:fuchsia.hardware.platform.device_cpp",
+        "//sdk/fidl/fuchsia.hardware.temperature:fuchsia.hardware.temperature_cpp",
+        "//sdk/fidl/fuchsia.hardware.trippoint:fuchsia.hardware.trippoint_cpp",
+        "//sdk/lib/driver/compat/cpp",
+        "//sdk/lib/driver/fake-mmio-reg/cpp",
+        "//sdk/lib/driver/fake-platform-device/cpp",
+        "//sdk/lib/driver/mmio/testing/cpp",
+        "//sdk/lib/driver/testing/cpp",
+        "//src/devices/lib/amlogic",
+        "//src/devices/temperature/drivers/aml-trip:common",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/predicates",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/fzl",
+        "//zircon/system/ulib/hwreg",
+        "//zircon/system/ulib/pretty",
+        "//zircon/system/ulib/sync",
+    ],
+)
+
+fx_packaged_binary(
+    name = "aml-trip-test-bin-packaged",
+    testonly = True,
+    binary = ":aml-trip-test-bin",
+    binary_name = "aml-trip-test-bin",
+)
+
+fx_component_manifest(
+    name = "aml-trip-test-manifest",
+    testonly = True,
+    component_name = "aml-trip-test-package",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/sys/testing:elf_test_runner.shard.cml",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "aml-trip-test.cml",
+)
+
+fx_test_component(
+    name = "aml-trip-test-component",
+    compiled_manifest = ":aml-trip-test-manifest",
+    deps = [":aml-trip-test-bin-packaged"],
+)
+
+fx_package(
+    name = "aml-trip-test-package-pkg",
+    package_name = "aml-trip-test-package",
+    testonly = True,
+    test_components = [":aml-trip-test-component"],
+)
+
+fx_test(
+    name = "aml-trip-test-package",
+    max_log_severity = "ERROR",
+    package = ":aml-trip-test-package-pkg",
+)
