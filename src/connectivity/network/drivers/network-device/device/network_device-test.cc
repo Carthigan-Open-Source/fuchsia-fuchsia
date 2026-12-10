@@ -597,6 +597,15 @@ TEST_F(NetworkDeviceTest, InvalidRxThreshold) {
   ASSERT_STATUS(CreateDevice(), ZX_ERR_NOT_SUPPORTED);
 }
 
+TEST_F(NetworkDeviceTest, InitFailsAfterTxQueueStarted) {
+  // A zero rx_depth passes the checks in Init but makes RxQueue creation fail after the TxQueue
+  // thread has started. Init must stop that thread before it returns the error, or destroying the
+  // TxQueue asserts and takes the whole driver host down.
+  impl_.info().rx_depth = 0;
+  impl_.info().rx_threshold = 0;
+  ASSERT_STATUS(CreateDevice(), ZX_ERR_INVALID_ARGS);
+}
+
 class PrepareVmoCallbackParamTest : public NetworkDeviceTest,
                                     public ::testing::WithParamInterface<bool> {
  public:
