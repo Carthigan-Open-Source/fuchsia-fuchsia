@@ -350,6 +350,10 @@ class Dwc3TestHelper {
     drv.event_fifo_.WriteForTesting(event);
   }
 
+  static Dwc3::Endpoint& GetEp0Endpoint(Dwc3& drv, uint8_t ep_num) {
+    ZX_ASSERT(ep_num == Dwc3::kEp0Out || ep_num == Dwc3::kEp0In);
+    return (ep_num == Dwc3::kEp0Out) ? drv.ep0_.out : drv.ep0_.in;
+  }
   static Dwc3::UserEndpoint* GetUserEndpoint(Dwc3& drv, uint8_t ep_num) {
     return drv.get_user_endpoint(ep_num);
   }

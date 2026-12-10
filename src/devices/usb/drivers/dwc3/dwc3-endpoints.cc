@@ -93,12 +93,15 @@ zx_status_t Dwc3::EpStartSingleTransfer(Endpoint& ep, TrbFifo& fifo, uint32_t ty
   ep.transfer_state = Endpoint::TransferState::kStartingSingle;
   if (zx_status_t status = CmdEpStartTransfer(ep, trb_phys); status != ZX_OK) {
     if (status != ZX_ERR_TIMED_OUT) {
-      // Hardware synchronously rejected DEPSTRTXFER; roll back software TRB/state tracking and
-      // record the pending DEPEVT_CMD_CMPLT(status != 0) so HandleEpTransferStartFailedEvent()
-      // ignores it without disturbing any subsequently issued DEPSTRTXFER.
+      // Hardware did not accept DEPSTRTXFER; roll back software TRB/state tracking. When hardware
+      // synchronously rejected a written command (status != ZX_ERR_BAD_STATE), record the pending
+      // DEPEVT_CMD_CMPLT(status != 0) so HandleEpTransferStartFailedEvent() ignores it without
+      // disturbing a subsequent DEPSTRTXFER. A skipped write (ZX_ERR_BAD_STATE) generates no event.
       // On ZX_ERR_TIMED_OUT, CMDACT is still set and hardware may still fetch the TRB, so keep
       // kStartingSingle and leave the TRB intact until canceled or reset.
-      ep.sync_failed_start_events++;
+      if (status != ZX_ERR_BAD_STATE) {
+        ep.sync_failed_start_events++;
+      }
       ep.transfer_state = Endpoint::TransferState::kIdle;
       ep.rsrc_id = Endpoint::kInvalidResourceId;
       ep.queued_trbs--;
@@ -471,10 +474,13 @@ void Dwc3::UserEpQueueNextSingle(UserEndpoint& uep) {
                    zx_status_get_string(status));
         if (status != ZX_ERR_TIMED_OUT) {
           // Clear transfer_state before RemoveRequests() so it does not record a stale start for
-          // a command that hardware synchronously rejected, and track its pending failure event.
+          // a skipped or synchronously rejected command. Track a pending DEPEVT_CMD_CMPLT failure
+          // event only when the driver wrote DEPSTRTXFER (status != ZX_ERR_BAD_STATE).
           // On ZX_ERR_TIMED_OUT, keep kStartingSingle and leave the active request/TRBs owned by
           // hardware until the start completes, is canceled, or the controller resets.
-          uep.ep.sync_failed_start_events++;
+          if (status != ZX_ERR_BAD_STATE) {
+            uep.ep.sync_failed_start_events++;
+          }
           uep.ep.transfer_state = Endpoint::TransferState::kIdle;
           uep.server->RemoveRequests(status);
         }
@@ -554,10 +560,13 @@ void Dwc3::UserEpQueueNextOngoing(UserEndpoint& uep, bool start_transfer) {
                  zx_status_get_string(status));
       if (status != ZX_ERR_TIMED_OUT) {
         // Clear transfer_state before RemoveRequests() so it does not record a stale start for a
-        // command that hardware synchronously rejected, and track its pending failure event.
+        // skipped or synchronously rejected command. Track a pending DEPEVT_CMD_CMPLT failure
+        // event only when the driver wrote DEPSTRTXFER (status != ZX_ERR_BAD_STATE).
         // On ZX_ERR_TIMED_OUT, keep kStartingOngoing and leave active requests/TRBs owned by
         // hardware.
-        uep.ep.sync_failed_start_events++;
+        if (status != ZX_ERR_BAD_STATE) {
+          uep.ep.sync_failed_start_events++;
+        }
         uep.ep.transfer_state = Endpoint::TransferState::kIdle;
         uep.server->RemoveRequests(status);
       }

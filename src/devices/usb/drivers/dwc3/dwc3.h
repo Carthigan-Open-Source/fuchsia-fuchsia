@@ -780,8 +780,17 @@ class Dwc3 : public fdf::DriverBase2,
   void SetDeviceState(fuchsia_hardware_usb_policy::DeviceState state);
   void SetDeviceState(fuchsia_hardware_usb_policy::DeviceState state, uint8_t address);
 
+  struct EpCmdParams {
+    uint32_t par0 = 0;
+    uint32_t par1 = 0;
+    uint32_t par2 = 0;
+  };
   static zx_status_t CmdStatusToZxStatus(uint32_t cmd_status);
+  [[nodiscard]] bool CheckEpCmdIdle(const char* caller_name, uint8_t ep_num);
   [[nodiscard]] zx_status_t WaitForCmdAct(const char* caller_name, const uint8_t ep_num);
+  [[nodiscard]] zx_status_t IssueEpCmd(const char* caller_name, uint8_t ep_num, uint32_t cmd_val,
+                                       std::optional<EpCmdParams> params,
+                                       bool write_barrier = false);
   void RecordEpCommandFailure(uint8_t ep_num, const char* caller_name,
                               std::optional<uint32_t> cmd_status, bool skipped_active = false);
 };

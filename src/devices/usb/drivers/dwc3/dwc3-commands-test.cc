@@ -2,10 +2,13 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <lib/fit/defer.h>
 #include <lib/inspect/cpp/reader.h>
 
 #include <atomic>
+#include <format>
 #include <memory>
+#include <string>
 
 #include <gtest/gtest.h>
 
@@ -19,6 +22,11 @@ namespace dwc3 {
 
 class Dwc3CommandsTest : public TestFixture<true> {
  protected:
+  void SetUp() override {
+    TestFixture<true>::SetUp();
+    dut_.RunInDriverContext([](Dwc3& drv) { Dwc3TestHelper::SetPowerOn(drv, true); });
+  }
+
   std::atomic<uint32_t> depcmd_val_{0};
   std::atomic<uint32_t> last_depcmd_raw_{0};
   std::atomic<uint32_t> depcfg0_val_{0};
@@ -49,6 +57,37 @@ class Dwc3CommandsTest : public TestFixture<true> {
               });
         });
   }
+
+  struct DepCmdHelper {
+    const char* name;
+    // Invokes the helper and returns its zx_status_t (bool helpers map true -> ZX_OK and
+    // false -> ZX_ERR_BAD_STATE).
+    zx_status_t (*invoke)(Dwc3&, Endpoint&);
+  };
+
+  static constexpr DepCmdHelper kAllDepCmdHelpers[] = {
+      {"CmdStartNewConfig",
+       [](Dwc3& drv, Endpoint& ep) { return Dwc3TestHelper::CmdStartNewConfig(drv, ep, 2); }},
+      {"CmdEpSetConfig",
+       [](Dwc3& drv, Endpoint& ep) { return Dwc3TestHelper::CmdEpSetConfig(drv, ep, false); }},
+      {"CmdEpTransferConfig",
+       [](Dwc3& drv, Endpoint& ep) { return Dwc3TestHelper::CmdEpTransferConfig(drv, ep); }},
+      {"CmdEpStartTransfer",
+       [](Dwc3& drv, Endpoint& ep) { return Dwc3TestHelper::CmdEpStartTransfer(drv, ep, 0x1000); }},
+      {"CmdEpUpdateTransfer",
+       [](Dwc3& drv, Endpoint& ep) {
+         return Dwc3TestHelper::CmdEpUpdateTransfer(drv, ep) ? ZX_OK : ZX_ERR_BAD_STATE;
+       }},
+      {"CmdEpEndTransfer",
+       [](Dwc3& drv, Endpoint& ep) {
+         return Dwc3TestHelper::CmdEpEndTransfer(drv, ep, /*cmd_ioc=*/true) ? ZX_OK
+                                                                            : ZX_ERR_BAD_STATE;
+       }},
+      {"CmdEpSetStall",
+       [](Dwc3& drv, Endpoint& ep) { return Dwc3TestHelper::CmdEpSetStall(drv, ep); }},
+      {"CmdEpClearStall",
+       [](Dwc3& drv, Endpoint& ep) { return Dwc3TestHelper::CmdEpClearStall(drv, ep); }},
+  };
 };
 
 TEST_F(Dwc3CommandsTest, CmdEpSetConfig) {
@@ -212,41 +251,22 @@ TEST_F(Dwc3CommandsTest, CmdEpStartTransfer) {
 TEST_F(Dwc3CommandsTest, CmdEpEndTransfer) {
   MockDepCmd(2, &cmd_written_);
 
-  const uint32_t initial_phycfg =
-      GUSB2PHYCFG::Get(0).FromValue(0).set_SUSPENDUSB20(1).set_ENBLSLPM(1).reg_value();
-  auto phycfg_val = std::make_shared<std::atomic<uint32_t>>(initial_phycfg);
-  auto phycfg_during_cmd = std::make_shared<std::atomic<uint32_t>>(initial_phycfg);
-
-  dut_.RunInEnvironmentTypeContext([this, phycfg_val, phycfg_during_cmd](Environment& env) {
-    auto& phycfg = env.reg_region()[GUSB2PHYCFG::Get(0).addr()];
-    phycfg.SetReadCallback([phycfg_val]() -> uint64_t { return phycfg_val->load(); });
-    phycfg.SetWriteCallback(
-        [phycfg_val](uint64_t val_raw) { phycfg_val->store(static_cast<uint32_t>(val_raw)); });
-
-    auto& depcmd = env.reg_region()[DEPCMD::Get(2).addr()];
-    depcmd.SetReadCallback([this]() -> uint32_t { return depcmd_val_.load(); });
-    depcmd.SetWriteCallback([this, phycfg_val, phycfg_during_cmd](uint64_t val_raw) {
-      uint32_t val = static_cast<uint32_t>(val_raw);
-      cmd_written_.store(true, std::memory_order_relaxed);
-      phycfg_during_cmd->store(phycfg_val->load());
-      depcmd_val_.store(val & ~(1 << 10));
-    });
-  });
-
   dut_.RunInDriverContext([&](Dwc3& drv) {
     auto* uep = Dwc3TestHelper::GetUserEndpoint(drv, 2);
     ASSERT_NE(uep, nullptr);
     auto& ep = uep->ep;
     ep.rsrc_id = 1;  // Valid resource ID
 
-    Dwc3TestHelper::SetPowerOn(drv, true);
-    Dwc3TestHelper::CmdEpEndTransfer(drv, ep);
+    EXPECT_TRUE(Dwc3TestHelper::CmdEpEndTransfer(drv, ep));
   });
 
-  EXPECT_TRUE(cmd_written_.load());
-  EXPECT_EQ(GUSB2PHYCFG::Get(0).FromValue(phycfg_during_cmd->load()).SUSPENDUSB20(), 0u);
-  EXPECT_EQ(GUSB2PHYCFG::Get(0).FromValue(phycfg_during_cmd->load()).ENBLSLPM(), 0u);
-  EXPECT_EQ(phycfg_val->load(), initial_phycfg);
+  ASSERT_TRUE(cmd_written_.load());
+  const auto cmd = DEPCMD::Get(2).FromValue(last_depcmd_raw_.load());
+  EXPECT_EQ(cmd.CMDTYP(), DEPCMD::DEPENDXFER);
+  EXPECT_EQ(cmd.COMMANDPARAM(), 1u);
+  EXPECT_EQ(cmd.CMDACT(), 1u);
+  EXPECT_EQ(cmd.CMDIOC(), 1u);
+  EXPECT_EQ(cmd.HIPRI_FORCERM(), 1u);
 }
 
 TEST_F(Dwc3CommandsTest, UserEpResetGuardsInvalidRsrc) {
@@ -299,27 +319,17 @@ TEST_F(Dwc3CommandsTest, CmdEpEndTransferNoIoc) {
   EXPECT_EQ(cmd.HIPRI_FORCERM(), 1u);
 }
 
-// Update Transfer is issued as an acknowledged command without parameters, polled until the
-// controller clears CMDACT, and keeps the USB 2.0 PHY clock ungated while it executes.
+// Update Transfer is issued as an acknowledged command without parameters and polled until the
+// controller clears CMDACT.
 TEST_F(Dwc3CommandsTest, CmdEpUpdateTransfer) {
   constexpr uint32_t kCmdActBusyReads = 3;
-  const uint32_t initial_phycfg =
-      GUSB2PHYCFG::Get(0).FromValue(0).set_SUSPENDUSB20(1).set_ENBLSLPM(1).reg_value();
-  auto phycfg_val = std::make_shared<std::atomic<uint32_t>>(initial_phycfg);
-  auto phycfg_during_cmd = std::make_shared<std::atomic<uint32_t>>(initial_phycfg);
   auto depcmd_writes = std::make_shared<std::atomic<uint32_t>>(0);
   auto busy_reads_remaining = std::make_shared<std::atomic<uint32_t>>(0);
   auto reads_after_write = std::make_shared<std::atomic<uint32_t>>(0);
   auto par_writes = std::make_shared<std::atomic<uint32_t>>(0);
 
-  dut_.RunInEnvironmentTypeContext([this, phycfg_val, phycfg_during_cmd, depcmd_writes,
-                                    busy_reads_remaining, reads_after_write,
+  dut_.RunInEnvironmentTypeContext([this, depcmd_writes, busy_reads_remaining, reads_after_write,
                                     par_writes](Environment& env) {
-    auto& phycfg = env.reg_region()[GUSB2PHYCFG::Get(0).addr()];
-    phycfg.SetReadCallback([phycfg_val]() -> uint64_t { return phycfg_val->load(); });
-    phycfg.SetWriteCallback(
-        [phycfg_val](uint64_t val_raw) { phycfg_val->store(static_cast<uint32_t>(val_raw)); });
-
     auto& depcmd = env.reg_region()[DEPCMD::Get(2).addr()];
     depcmd.SetReadCallback([depcmd_writes, busy_reads_remaining, reads_after_write]() -> uint32_t {
       if (depcmd_writes->load() > 0) {
@@ -331,11 +341,9 @@ TEST_F(Dwc3CommandsTest, CmdEpUpdateTransfer) {
       }
       return 0;
     });
-    depcmd.SetWriteCallback([this, phycfg_val, phycfg_during_cmd, depcmd_writes,
-                             busy_reads_remaining](uint64_t val_raw) {
+    depcmd.SetWriteCallback([this, depcmd_writes, busy_reads_remaining](uint64_t val_raw) {
       const uint32_t val = static_cast<uint32_t>(val_raw);
       last_depcmd_raw_.store(val);
-      phycfg_during_cmd->store(phycfg_val->load());
       depcmd_writes->fetch_add(1);
       busy_reads_remaining->store(DEPCMD::Get(2).FromValue(val).CMDACT() ? kCmdActBusyReads : 0);
     });
@@ -363,9 +371,6 @@ TEST_F(Dwc3CommandsTest, CmdEpUpdateTransfer) {
   // Polled DEPCMD until CMDACT cleared.
   EXPECT_EQ(busy_reads_remaining->load(), 0u);
   EXPECT_GT(reads_after_write->load(), kCmdActBusyReads);
-  EXPECT_EQ(GUSB2PHYCFG::Get(0).FromValue(phycfg_during_cmd->load()).SUSPENDUSB20(), 0u);
-  EXPECT_EQ(GUSB2PHYCFG::Get(0).FromValue(phycfg_during_cmd->load()).ENBLSLPM(), 0u);
-  EXPECT_EQ(phycfg_val->load(), initial_phycfg);
 }
 
 // With CMDIOC=0 there is no command complete event, so a rejection is only visible in
@@ -393,25 +398,6 @@ TEST_F(Dwc3CommandsTest, CmdEpUpdateTransferRejected) {
   });
 
   EXPECT_TRUE(cmd_written_.load());
-}
-
-// A previous command whose CMDACT never cleared may still be executing; Update Transfer must not
-// overwrite it.
-TEST_F(Dwc3CommandsTest, CmdEpUpdateTransferPreviousCommandActive) {
-  depcmd_val_.store(DEPCMD::Get(2).FromValue(0).set_CMDACT(1).reg_value());
-  MockDepCmd(2, &cmd_written_);
-
-  uint64_t timeouts_before = 0;
-  dut_.RunInDriverContext([&](Dwc3& drv) {
-    auto* uep = Dwc3TestHelper::GetUserEndpoint(drv, 2);
-    ASSERT_NE(uep, nullptr);
-    uep->ep.rsrc_id = 5;
-    timeouts_before = Dwc3TestHelper::GetCmdActTimeouts(drv);
-    EXPECT_FALSE(Dwc3TestHelper::CmdEpUpdateTransfer(drv, uep->ep));
-    EXPECT_EQ(Dwc3TestHelper::GetCmdActTimeouts(drv), timeouts_before);
-  });
-
-  EXPECT_FALSE(cmd_written_.load());
 }
 
 TEST_F(Dwc3CommandsTest, CmdEpUpdateTransferTimeout) {
@@ -594,8 +580,12 @@ TEST_F(Dwc3CommandsTest, WaitForCmdActReportsCmdStatusErrors) {
       mock_timeout->store(test_case.timeout);
       mock_cmd_status->store(test_case.cmd_status);
 
-      auto verify_command = [&](const char* cmd_name, zx_status_t status) {
+      auto verify_command = [&](const char* cmd_name, auto invoke) {
         SCOPED_TRACE(cmd_name);
+        // Clear any CMDACT=1 latched by a previous CmdActTimeout iteration so each helper
+        // executes and exercises WaitForCmdAct() rather than the pre-write CMDACT guard.
+        depcmd_val->store(0);
+        const zx_status_t status = invoke();
         EXPECT_EQ(status, test_case.expected_status);
         if (test_case.expects_failure_increment) {
           expected_failures++;
@@ -607,11 +597,14 @@ TEST_F(Dwc3CommandsTest, WaitForCmdActReportsCmdStatusErrors) {
         EXPECT_EQ(Dwc3TestHelper::GetCmdActTimeouts(drv), expected_timeouts);
       };
 
-      verify_command("CmdEpStartTransfer", Dwc3TestHelper::CmdEpStartTransfer(drv, ep, 0x1000));
-      verify_command("CmdEpSetConfig", Dwc3TestHelper::CmdEpSetConfig(drv, ep, false));
-      verify_command("CmdStartNewConfig", Dwc3TestHelper::CmdStartNewConfig(drv, ep, 2));
-      verify_command("CmdEpSetStall", Dwc3TestHelper::CmdEpSetStall(drv, ep));
-      verify_command("CmdEpClearStall", Dwc3TestHelper::CmdEpClearStall(drv, ep));
+      verify_command("CmdEpStartTransfer",
+                     [&]() { return Dwc3TestHelper::CmdEpStartTransfer(drv, ep, 0x1000); });
+      verify_command("CmdEpSetConfig",
+                     [&]() { return Dwc3TestHelper::CmdEpSetConfig(drv, ep, false); });
+      verify_command("CmdStartNewConfig",
+                     [&]() { return Dwc3TestHelper::CmdStartNewConfig(drv, ep, 2); });
+      verify_command("CmdEpSetStall", [&]() { return Dwc3TestHelper::CmdEpSetStall(drv, ep); });
+      verify_command("CmdEpClearStall", [&]() { return Dwc3TestHelper::CmdEpClearStall(drv, ep); });
     }
 
     inspect::Inspector inspector = Dwc3TestHelper::RecordMetrics(drv);
@@ -634,6 +627,292 @@ TEST_F(Dwc3CommandsTest, WaitForCmdActReportsCmdStatusErrors) {
     EXPECT_TRUE(saw_timeout_msg);
     EXPECT_FALSE(saw_bogus_cmdstatus_0);
   });
+}
+
+// Verifies that all eight DEPCMD helpers clear GUSB2PHYCFG(0).SUSPENDUSB20 and ENBLSLPM across
+// both command write and CMDACT polling, restore the saved value afterward, and skip writing
+// GUSB2PHYCFG(0) when neither bit is set.
+TEST_F(Dwc3CommandsTest, AllDepCmdHelpersUngateUsb2PhyClock) {
+  constexpr uint8_t kEpNum = 2;
+  constexpr uint32_t kBusyReads = 2;
+  constexpr uint32_t kPreservedUsbTrdTim = 9;
+
+  auto phycfg_val = std::make_shared<std::atomic<uint32_t>>(0);
+  auto phycfg_writes = std::make_shared<std::atomic<uint32_t>>(0);
+  auto phycfg_on_write = std::make_shared<std::atomic<uint32_t>>(0);
+  auto phycfg_poll_all_ungated = std::make_shared<std::atomic<bool>>(true);
+  auto depcmd_writes = std::make_shared<std::atomic<uint32_t>>(0);
+  auto busy_reads_remaining = std::make_shared<std::atomic<uint32_t>>(0);
+  auto poll_reads = std::make_shared<std::atomic<uint32_t>>(0);
+
+  auto cleanup_depcmd = DeferClearDepcmdCallbacks(kEpNum);
+  auto cleanup_phycfg = fit::defer([this]() {
+    dut_.RunInEnvironmentTypeContext([](Environment& env) {
+      auto& phycfg = env.reg_region()[GUSB2PHYCFG::Get(0).addr()];
+      phycfg.SetReadCallback([]() -> uint64_t { return 0; });
+      phycfg.SetWriteCallback([](uint64_t) {});
+    });
+  });
+
+  dut_.RunInEnvironmentTypeContext([phycfg_val, phycfg_writes, phycfg_on_write,
+                                    phycfg_poll_all_ungated, depcmd_writes, busy_reads_remaining,
+                                    poll_reads](Environment& env) {
+    auto& phycfg = env.reg_region()[GUSB2PHYCFG::Get(0).addr()];
+    phycfg.SetReadCallback([phycfg_val]() -> uint64_t { return phycfg_val->load(); });
+    phycfg.SetWriteCallback([phycfg_val, phycfg_writes](uint64_t val_raw) {
+      phycfg_writes->fetch_add(1);
+      phycfg_val->store(static_cast<uint32_t>(val_raw));
+    });
+
+    auto& depcmd = env.reg_region()[DEPCMD::Get(kEpNum).addr()];
+    depcmd.SetReadCallback([phycfg_val, phycfg_poll_all_ungated, depcmd_writes,
+                            busy_reads_remaining, poll_reads]() -> uint32_t {
+      if (depcmd_writes->load() > 0) {
+        poll_reads->fetch_add(1);
+        const auto cur_phy = GUSB2PHYCFG::Get(0).FromValue(phycfg_val->load());
+        if (cur_phy.SUSPENDUSB20() != 0 || cur_phy.ENBLSLPM() != 0 ||
+            cur_phy.USBTRDTIM() != kPreservedUsbTrdTim) {
+          phycfg_poll_all_ungated->store(false);
+        }
+      }
+      if (busy_reads_remaining->load() > 0) {
+        busy_reads_remaining->fetch_sub(1);
+        return DEPCMD::Get(kEpNum).FromValue(0).set_CMDACT(1).reg_value();
+      }
+      return 0;
+    });
+    depcmd.SetWriteCallback(
+        [phycfg_val, phycfg_on_write, depcmd_writes, busy_reads_remaining](uint64_t val_raw) {
+          phycfg_on_write->store(phycfg_val->load());
+          depcmd_writes->fetch_add(1);
+          const auto cmd = DEPCMD::Get(kEpNum).FromValue(static_cast<uint32_t>(val_raw));
+          busy_reads_remaining->store(cmd.CMDACT() ? kBusyReads : 0);
+        });
+  });
+
+  const uint32_t ungated_phycfg =
+      GUSB2PHYCFG::Get(0).FromValue(0).set_USBTRDTIM(kPreservedUsbTrdTim).reg_value();
+  struct GatedCase {
+    const char* label;
+    uint32_t phycfg;
+  };
+  const GatedCase kGatedCases[] = {
+      {"SUSPENDUSB20+ENBLSLPM", GUSB2PHYCFG::Get(0)
+                                    .FromValue(ungated_phycfg)
+                                    .set_SUSPENDUSB20(1)
+                                    .set_ENBLSLPM(1)
+                                    .reg_value()},
+      {"SUSPENDUSB20 only",
+       GUSB2PHYCFG::Get(0).FromValue(ungated_phycfg).set_SUSPENDUSB20(1).reg_value()},
+      {"ENBLSLPM only", GUSB2PHYCFG::Get(0).FromValue(ungated_phycfg).set_ENBLSLPM(1).reg_value()},
+  };
+
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    auto* uep = Dwc3TestHelper::GetUserEndpoint(drv, kEpNum);
+    ASSERT_NE(uep, nullptr);
+    auto& ep = uep->ep;
+    ep.type = fdescriptor::EndpointType::kBulk;
+    ep.max_packet_size = 512;
+    ep.interval = 0;
+    ep.rsrc_id = 1;
+
+    for (const DepCmdHelper& helper : kAllDepCmdHelpers) {
+      for (const GatedCase& gated_case : kGatedCases) {
+        SCOPED_TRACE(std::format("{} ({})", helper.name, gated_case.label));
+        phycfg_val->store(gated_case.phycfg);
+        phycfg_writes->store(0);
+        phycfg_on_write->store(gated_case.phycfg);
+        phycfg_poll_all_ungated->store(true);
+        depcmd_writes->store(0);
+        busy_reads_remaining->store(0);
+        poll_reads->store(0);
+
+        EXPECT_EQ(helper.invoke(drv, ep), ZX_OK);
+        EXPECT_EQ(depcmd_writes->load(), 1u);
+        EXPECT_GT(poll_reads->load(), kBusyReads);
+        const auto on_write = GUSB2PHYCFG::Get(0).FromValue(phycfg_on_write->load());
+        EXPECT_EQ(on_write.SUSPENDUSB20(), 0u);
+        EXPECT_EQ(on_write.ENBLSLPM(), 0u);
+        EXPECT_EQ(on_write.USBTRDTIM(), kPreservedUsbTrdTim);
+        EXPECT_TRUE(phycfg_poll_all_ungated->load());
+        EXPECT_EQ(phycfg_val->load(), gated_case.phycfg);
+        EXPECT_EQ(phycfg_writes->load(), 2u);
+      }
+
+      {
+        SCOPED_TRACE(std::format("{} (already ungated)", helper.name));
+        phycfg_val->store(ungated_phycfg);
+        phycfg_writes->store(0);
+        phycfg_poll_all_ungated->store(true);
+        depcmd_writes->store(0);
+        busy_reads_remaining->store(0);
+        poll_reads->store(0);
+
+        EXPECT_EQ(helper.invoke(drv, ep), ZX_OK);
+        EXPECT_EQ(depcmd_writes->load(), 1u);
+        EXPECT_EQ(phycfg_writes->load(), 0u);
+        EXPECT_EQ(phycfg_val->load(), ungated_phycfg);
+      }
+    }
+  });
+}
+
+// Verifies that all eight DEPCMD helpers refuse to touch DEPCMDPAR0-2, DEPCMD, or GUSB2PHYCFG(0)
+// when DEPCMD.CMDACT is already set, record a failure and Inspect event, and do not increment the
+// CMDACT timeout counter.
+TEST_F(Dwc3CommandsTest, AllDepCmdHelpersSkipWhenPreviousCommandActive) {
+  constexpr uint8_t kEpNum = 2;
+  const uint32_t gated_phycfg =
+      GUSB2PHYCFG::Get(0).FromValue(0).set_SUSPENDUSB20(1).set_ENBLSLPM(1).reg_value();
+
+  auto par_writes = std::make_shared<std::atomic<uint32_t>>(0);
+  auto depcmd_writes = std::make_shared<std::atomic<uint32_t>>(0);
+  auto phycfg_reads = std::make_shared<std::atomic<uint32_t>>(0);
+  auto phycfg_writes = std::make_shared<std::atomic<uint32_t>>(0);
+
+  auto cleanup_depcmd = DeferClearDepcmdCallbacks(kEpNum);
+  auto cleanup_extra = fit::defer([this]() {
+    dut_.RunInEnvironmentTypeContext([](Environment& env) {
+      for (uint32_t addr : {DEPCMDPAR0::Get(kEpNum).addr(), DEPCMDPAR1::Get(kEpNum).addr(),
+                            DEPCMDPAR2::Get(kEpNum).addr()}) {
+        env.reg_region()[addr].SetWriteCallback([](uint64_t) {});
+      }
+      auto& phycfg = env.reg_region()[GUSB2PHYCFG::Get(0).addr()];
+      phycfg.SetReadCallback([]() -> uint64_t { return 0; });
+      phycfg.SetWriteCallback([](uint64_t) {});
+    });
+  });
+
+  dut_.RunInEnvironmentTypeContext([gated_phycfg, par_writes, depcmd_writes, phycfg_reads,
+                                    phycfg_writes](Environment& env) {
+    auto& depcmd = env.reg_region()[DEPCMD::Get(kEpNum).addr()];
+    depcmd.SetReadCallback(
+        []() -> uint32_t { return DEPCMD::Get(kEpNum).FromValue(0).set_CMDACT(1).reg_value(); });
+    depcmd.SetWriteCallback([depcmd_writes](uint64_t) { depcmd_writes->fetch_add(1); });
+
+    for (uint32_t addr : {DEPCMDPAR0::Get(kEpNum).addr(), DEPCMDPAR1::Get(kEpNum).addr(),
+                          DEPCMDPAR2::Get(kEpNum).addr()}) {
+      env.reg_region()[addr].SetWriteCallback([par_writes](uint64_t) { par_writes->fetch_add(1); });
+    }
+
+    auto& phycfg = env.reg_region()[GUSB2PHYCFG::Get(0).addr()];
+    phycfg.SetReadCallback([gated_phycfg, phycfg_reads]() -> uint64_t {
+      phycfg_reads->fetch_add(1);
+      return gated_phycfg;
+    });
+    phycfg.SetWriteCallback([phycfg_writes](uint64_t) { phycfg_writes->fetch_add(1); });
+  });
+
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    Dwc3TestHelper::SetPowerOn(drv, true);
+    auto* uep = Dwc3TestHelper::GetUserEndpoint(drv, kEpNum);
+    ASSERT_NE(uep, nullptr);
+    auto& ep = uep->ep;
+    ep.type = fdescriptor::EndpointType::kBulk;
+    ep.max_packet_size = 512;
+    ep.interval = 0;
+    ep.rsrc_id = 1;
+
+    uint64_t expected_failures = ep.command_failures;
+    const uint64_t timeouts_before = Dwc3TestHelper::GetCmdActTimeouts(drv);
+
+    for (const DepCmdHelper& helper : kAllDepCmdHelpers) {
+      SCOPED_TRACE(helper.name);
+      par_writes->store(0);
+      depcmd_writes->store(0);
+      phycfg_reads->store(0);
+      phycfg_writes->store(0);
+
+      EXPECT_EQ(helper.invoke(drv, ep), ZX_ERR_BAD_STATE);
+      expected_failures++;
+
+      EXPECT_EQ(par_writes->load(), 0u);
+      EXPECT_EQ(depcmd_writes->load(), 0u);
+      EXPECT_EQ(phycfg_reads->load(), 0u);
+      EXPECT_EQ(phycfg_writes->load(), 0u);
+      EXPECT_EQ(ep.command_failures, expected_failures);
+      EXPECT_EQ(Dwc3TestHelper::GetCmdActTimeouts(drv), timeouts_before);
+    }
+
+    inspect::Inspector inspector = Dwc3TestHelper::RecordMetrics(drv);
+    auto hierarchy = inspect::ReadFromVmo(inspector.DuplicateVmo()).take_value();
+    const auto* history = hierarchy.GetByPath({"event_history"});
+    ASSERT_NE(history, nullptr);
+    for (const DepCmdHelper& helper : kAllDepCmdHelpers) {
+      const std::string expected_event =
+          std::format("{} for ep{} skipped: previous command still active", helper.name, kEpNum);
+      bool saw_skip_event = false;
+      for (const auto& child : history->children()) {
+        const auto* msg = child.node().get_property<inspect::StringPropertyValue>("event");
+        if (msg != nullptr && msg->value() == expected_event) {
+          saw_skip_event = true;
+          break;
+        }
+      }
+      EXPECT_TRUE(saw_skip_event) << "missing Inspect event: " << expected_event;
+    }
+  });
+}
+
+// Verifies that skipping CmdEpEndTransfer when DEPCMD.CMDACT is set marks dma_quiesce_uncertain
+// on user endpoints (to retain deferred pinned VMOs) and leaves it false on EP0.
+TEST_F(Dwc3CommandsTest, CmdEpEndTransferSkippedSetsUncertainDmaOnlyForUserEndpoints) {
+  auto ep0_out_writes = std::make_shared<std::atomic<uint32_t>>(0);
+  auto ep0_in_writes = std::make_shared<std::atomic<uint32_t>>(0);
+  auto ep2_writes = std::make_shared<std::atomic<uint32_t>>(0);
+
+  auto cleanup_ep0_out = DeferClearDepcmdCallbacks(0);
+  auto cleanup_ep0_in = DeferClearDepcmdCallbacks(1);
+  auto cleanup_ep2 = DeferClearDepcmdCallbacks(2);
+
+  dut_.RunInEnvironmentTypeContext([ep0_out_writes, ep0_in_writes, ep2_writes](Environment& env) {
+    auto install_busy = [&](uint8_t ep_num, const std::shared_ptr<std::atomic<uint32_t>>& writes) {
+      auto& depcmd = env.reg_region()[DEPCMD::Get(ep_num).addr()];
+      depcmd.SetReadCallback([ep_num]() -> uint32_t {
+        return DEPCMD::Get(ep_num).FromValue(0).set_CMDACT(1).reg_value();
+      });
+      depcmd.SetWriteCallback([writes](uint64_t) { writes->fetch_add(1); });
+    };
+    install_busy(0, ep0_out_writes);
+    install_busy(1, ep0_in_writes);
+    install_busy(2, ep2_writes);
+  });
+
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    Dwc3TestHelper::SetPowerOn(drv, true);
+    const uint64_t timeouts_before = Dwc3TestHelper::GetCmdActTimeouts(drv);
+
+    auto& ep0_out = Dwc3TestHelper::GetEp0Endpoint(drv, 0);
+    ep0_out.rsrc_id = 1;
+    ep0_out.dma_quiesce_uncertain = false;
+    const uint64_t ep0_out_failures_before = ep0_out.command_failures;
+    EXPECT_FALSE(Dwc3TestHelper::CmdEpEndTransfer(drv, ep0_out, /*cmd_ioc=*/false));
+    EXPECT_FALSE(ep0_out.dma_quiesce_uncertain);
+    EXPECT_EQ(ep0_out.command_failures, ep0_out_failures_before + 1);
+
+    auto& ep0_in = Dwc3TestHelper::GetEp0Endpoint(drv, 1);
+    ep0_in.rsrc_id = 2;
+    ep0_in.dma_quiesce_uncertain = false;
+    const uint64_t ep0_in_failures_before = ep0_in.command_failures;
+    EXPECT_FALSE(Dwc3TestHelper::CmdEpEndTransfer(drv, ep0_in, /*cmd_ioc=*/false));
+    EXPECT_FALSE(ep0_in.dma_quiesce_uncertain);
+    EXPECT_EQ(ep0_in.command_failures, ep0_in_failures_before + 1);
+
+    auto* uep = Dwc3TestHelper::GetUserEndpoint(drv, 2);
+    ASSERT_NE(uep, nullptr);
+    uep->ep.rsrc_id = 3;
+    uep->ep.dma_quiesce_uncertain = false;
+    const uint64_t ep2_failures_before = uep->ep.command_failures;
+    EXPECT_FALSE(Dwc3TestHelper::CmdEpEndTransfer(drv, uep->ep, /*cmd_ioc=*/false));
+    EXPECT_TRUE(uep->ep.dma_quiesce_uncertain);
+    EXPECT_EQ(uep->ep.command_failures, ep2_failures_before + 1);
+
+    EXPECT_EQ(Dwc3TestHelper::GetCmdActTimeouts(drv), timeouts_before);
+  });
+
+  EXPECT_EQ(ep0_out_writes->load(), 0u);
+  EXPECT_EQ(ep0_in_writes->load(), 0u);
+  EXPECT_EQ(ep2_writes->load(), 0u);
 }
 
 }  // namespace dwc3
