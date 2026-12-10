@@ -59,11 +59,11 @@ rustc_test("mmcblk_stub_test") {
            "//src/starnix/lib/starnix_uapi",
          ] + [ "//src/lib/fuchsia" ]
   output_name = "starnix_modules_mmcblk_stub_lib_test"
-  lint_config = "//src/starnix/config:starnix_clippy_lints_test"
   exclude_toolchain_tags = [
     "asan",
     "hwasan",
   ]
+  lint_config = "//src/starnix/config:starnix_clippy_lints_test"
 }
 
 fuchsia_component_manifest("starnix-mmcblk-stub-tests-manifest") {

@@ -783,65 +783,65 @@ if (is_linux && !is_host) {
   executable("procfs_test_exec_child") {
     testonly = true
     sources = [ "procfs_test_exec_child.cc" ]
+    exclude_toolchain_tags = [ "coverage" ]
     visibility = [
       ":*",
       "//src/starnix/tests/syscalls:*",
     ]
     deps = [ ":test_utils" ]
     emit_tool_path = false
-    exclude_toolchain_tags = [ "coverage" ]
   }
 }
 if (is_linux && !is_host) {
   executable("signal_handling_test_exec_child") {
     testonly = true
     sources = [ "signal_handling_test_exec_child.cc" ]
+    exclude_toolchain_tags = [ "coverage" ]
     visibility = [
       ":*",
       "//src/starnix/tests/syscalls:*",
     ]
     deps = [ ":test_utils" ]
     emit_tool_path = false
-    exclude_toolchain_tags = [ "coverage" ]
   }
 }
 if (is_linux && !is_host) {
   executable("syscall_test_exec_child") {
     testonly = true
     sources = [ "syscall_test_exec_child.cc" ]
+    exclude_toolchain_tags = [ "coverage" ]
     visibility = [
       ":*",
       "//src/starnix/tests/syscalls:*",
     ]
     deps = [ ":test_utils" ]
     emit_tool_path = false
-    exclude_toolchain_tags = [ "coverage" ]
   }
 }
 if (is_linux && !is_host) {
   executable("timers_test_exec_child") {
     testonly = true
     sources = [ "timers_test_exec_child.cc" ]
+    exclude_toolchain_tags = [ "coverage" ]
     visibility = [
       ":*",
       "//src/starnix/tests/syscalls:*",
     ]
     deps = [ ":test_utils" ]
     emit_tool_path = false
-    exclude_toolchain_tags = [ "coverage" ]
   }
 }
 if (is_linux && !is_host) {
   executable("print_uid_gid_exec_child") {
     testonly = true
     sources = [ "print_uid_gid_exec_child.cc" ]
+    exclude_toolchain_tags = [ "coverage" ]
     visibility = [
       ":*",
       "//src/starnix/tests/syscalls:*",
     ]
     deps = [ ":test_utils" ]
     emit_tool_path = false
-    exclude_toolchain_tags = [ "coverage" ]
   }
 }
 

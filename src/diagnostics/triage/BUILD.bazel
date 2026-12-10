@@ -105,11 +105,11 @@ rustc_binary_host_tool(
     srcs = ["src/main.rs"],
     crate_name = "triage",
     edition = "2024",
-    lint_config = "//build/config/rust/lints:clippy_warn_all",
-    tags = [
-        "exclude_toolchain_tags=asan",
-        "exclude_toolchain_tags=profile",
+    exclude_toolchain_tags = [
+        "asan",
+        "profile",
     ],
+    lint_config = "//build/config/rust/lints:clippy_warn_all",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//vendor/google:__subpackages__"],
     deps = [

@@ -6,58 +6,58 @@ load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
 
 package(default_applicable_licenses = ["//:license"])
 
-# GN target excludes coverage instrumentation variants and omits tool_paths.json entry.
+# GN target omits tool_paths.json entry.
 # @bazel2gn:raw_attribute:emit_tool_path = false
-# @bazel2gn:raw_attribute:exclude_toolchain_tags = [ "coverage" ]
 fx_cc_binary(
     name = "print_helper",
     testonly = True,
     srcs = ["print_helper.cc"],
+    exclude_toolchain_tags = ["coverage"],
     target_compatible_with = ["//build/bazel/platforms:linux_flavor_starnix"],
     visibility = ["//src/starnix/tests/syscalls:__subpackages__"],
 )
 
-# GN target excludes coverage instrumentation variants and omits tool_paths.json entry.
+# GN target omits tool_paths.json entry.
 # @bazel2gn:raw_attribute:emit_tool_path = false
-# @bazel2gn:raw_attribute:exclude_toolchain_tags = [ "coverage" ]
 fx_cc_binary(
     name = "clone_exec_helper",
     testonly = True,
     srcs = ["clone_exec_helper.cc"],
+    exclude_toolchain_tags = ["coverage"],
     target_compatible_with = ["//build/bazel/platforms:linux_flavor_starnix"],
     visibility = ["//src/starnix/tests/syscalls:__subpackages__"],
 )
 
-# GN target excludes coverage instrumentation variants and omits tool_paths.json entry.
+# GN target omits tool_paths.json entry.
 # @bazel2gn:raw_attribute:emit_tool_path = false
-# @bazel2gn:raw_attribute:exclude_toolchain_tags = [ "coverage" ]
 fx_cc_binary(
     name = "exit_zero",
     testonly = True,
     srcs = ["exit_zero.cc"],
+    exclude_toolchain_tags = ["coverage"],
     target_compatible_with = ["//build/bazel/platforms:linux_flavor_starnix"],
     visibility = ["//src/starnix/tests/syscalls:__subpackages__"],
 )
 
-# GN target excludes coverage instrumentation variants and omits tool_paths.json entry.
+# GN target omits tool_paths.json entry.
 # @bazel2gn:raw_attribute:emit_tool_path = false
-# @bazel2gn:raw_attribute:exclude_toolchain_tags = [ "coverage" ]
 fx_cc_binary(
     name = "custom_pt_interp_child",
     testonly = True,
     srcs = ["exit_zero.cc"],
+    exclude_toolchain_tags = ["coverage"],
     linkopts = ["-Wl,--dynamic-linker=./test_interp"],
     target_compatible_with = ["//build/bazel/platforms:linux_flavor_starnix"],
     visibility = ["//src/starnix/tests/syscalls:__subpackages__"],
 )
 
-# GN target excludes coverage instrumentation variants and omits tool_paths.json entry.
+# GN target omits tool_paths.json entry.
 # @bazel2gn:raw_attribute:emit_tool_path = false
-# @bazel2gn:raw_attribute:exclude_toolchain_tags = [ "coverage" ]
 fx_cc_binary(
     name = "signal_handling_test_exec_parent_before_exit",
     testonly = True,
     srcs = ["signal_handling_test_exec_parent_before_exit.cc"],
+    exclude_toolchain_tags = ["coverage"],
     target_compatible_with = ["//build/bazel/platforms:linux_flavor_starnix"],
     visibility = ["//src/starnix/tests/syscalls:__subpackages__"],
     deps = [
@@ -66,13 +66,13 @@ fx_cc_binary(
     ],
 )
 
-# GN target excludes coverage instrumentation variants and omits tool_paths.json entry.
+# GN target omits tool_paths.json entry.
 # @bazel2gn:raw_attribute:emit_tool_path = false
-# @bazel2gn:raw_attribute:exclude_toolchain_tags = [ "coverage" ]
 fx_cc_binary(
     name = "signal_handling_test_exec_parent_after_exit",
     testonly = True,
     srcs = ["signal_handling_test_exec_parent_after_exit.cc"],
+    exclude_toolchain_tags = ["coverage"],
     target_compatible_with = ["//build/bazel/platforms:linux_flavor_starnix"],
     visibility = ["//src/starnix/tests/syscalls:__subpackages__"],
     deps = [

@@ -43,12 +43,12 @@ rustc_test(
     crate = ":android_usb",
     # Matches program.binary in meta/starnix_android_usb_tests.cml for the GN copy.
     crate_name = "starnix_modules_android_usb_lib_test",
-    lint_config = "//src/starnix/config:starnix_clippy_lints_test",
     # TODO(https://fxbug.dev/42059075): Re-enable starnix in these environments.
-    tags = [
-        "exclude_toolchain_tags=asan",
-        "exclude_toolchain_tags=hwasan",
+    exclude_toolchain_tags = [
+        "asan",
+        "hwasan",
     ],
+    lint_config = "//src/starnix/config:starnix_clippy_lints_test",
     deps = [
         "//src/lib/fidl/rust/fidl",
         "//src/lib/fuchsia",

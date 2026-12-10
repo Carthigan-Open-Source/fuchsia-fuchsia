@@ -77,55 +77,56 @@ if (is_linux && !is_host) {
   executable("print_helper") {
     testonly = true
     sources = [ "print_helper.cc" ]
+    exclude_toolchain_tags = [ "coverage" ]
     visibility = [
       ":*",
       "//src/starnix/tests/syscalls/*",
     ]
     emit_tool_path = false
-    exclude_toolchain_tags = [ "coverage" ]
   }
 }
 if (is_linux && !is_host) {
   executable("clone_exec_helper") {
     testonly = true
     sources = [ "clone_exec_helper.cc" ]
+    exclude_toolchain_tags = [ "coverage" ]
     visibility = [
       ":*",
       "//src/starnix/tests/syscalls/*",
     ]
     emit_tool_path = false
-    exclude_toolchain_tags = [ "coverage" ]
   }
 }
 if (is_linux && !is_host) {
   executable("exit_zero") {
     testonly = true
     sources = [ "exit_zero.cc" ]
+    exclude_toolchain_tags = [ "coverage" ]
     visibility = [
       ":*",
       "//src/starnix/tests/syscalls/*",
     ]
     emit_tool_path = false
-    exclude_toolchain_tags = [ "coverage" ]
   }
 }
 if (is_linux && !is_host) {
   executable("custom_pt_interp_child") {
     testonly = true
     sources = [ "exit_zero.cc" ]
+    exclude_toolchain_tags = [ "coverage" ]
     ldflags = [ "-Wl,--dynamic-linker=./test_interp" ]
     visibility = [
       ":*",
       "//src/starnix/tests/syscalls/*",
     ]
     emit_tool_path = false
-    exclude_toolchain_tags = [ "coverage" ]
   }
 }
 if (is_linux && !is_host) {
   executable("signal_handling_test_exec_parent_before_exit") {
     testonly = true
     sources = [ "signal_handling_test_exec_parent_before_exit.cc" ]
+    exclude_toolchain_tags = [ "coverage" ]
     visibility = [
       ":*",
       "//src/starnix/tests/syscalls/*",
@@ -135,13 +136,13 @@ if (is_linux && !is_host) {
       "//third_party/googletest:gtest",
     ]
     emit_tool_path = false
-    exclude_toolchain_tags = [ "coverage" ]
   }
 }
 if (is_linux && !is_host) {
   executable("signal_handling_test_exec_parent_after_exit") {
     testonly = true
     sources = [ "signal_handling_test_exec_parent_after_exit.cc" ]
+    exclude_toolchain_tags = [ "coverage" ]
     visibility = [
       ":*",
       "//src/starnix/tests/syscalls/*",
@@ -151,6 +152,5 @@ if (is_linux && !is_host) {
       "//third_party/googletest:gtest",
     ]
     emit_tool_path = false
-    exclude_toolchain_tags = [ "coverage" ]
   }
 }

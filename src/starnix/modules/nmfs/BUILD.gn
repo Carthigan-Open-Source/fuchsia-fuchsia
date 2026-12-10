@@ -106,11 +106,11 @@ rustc_test("starnix_modules_nmfs_lib_test") {
            "//third_party/rust_crates:futures",
            "//third_party/rust_crates:test-case",
          ]
-  lint_config = "//src/starnix/config:starnix_clippy_lints_test"
   exclude_toolchain_tags = [
     "asan",
     "hwasan",
   ]
+  lint_config = "//src/starnix/config:starnix_clippy_lints_test"
 }
 
 fuchsia_component_manifest("starnix-nmfs-tests-manifest") {

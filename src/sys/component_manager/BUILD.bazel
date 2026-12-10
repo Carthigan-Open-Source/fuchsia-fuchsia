@@ -301,6 +301,9 @@ rustc_binary(
         ":elf_runner_cm",  # @bazel2gn:path_overwrite::elf_runner_cm($default_toolchain)
     ],
     edition = "2024",
+    exclude_toolchain_tags = [
+        "heapdump",
+    ],
     # As this is a large binary that uses many resources to compile (and takes
     # minutes when LTO is enabled, shift it to the large RBE worker pool)
     exec_properties = RBE_USE_LARGE_WORKER,
@@ -316,7 +319,6 @@ rustc_binary(
         "assert_no_deps=//third_party/rust_crates/vendor:regex",
         # component_manager should not depend on json5
         "assert_no_deps=//third_party/rust_crates/vendor:serde_json5",  # @bazel2gn:path_overwrite://third_party/rust_crates:serde_json5($current_toolchain)
-        "exclude_toolchain_tags=heapdump",
     ],
     deps = _COMPONENT_MANAGER_DEPS,
 )
@@ -348,12 +350,12 @@ rustc_test(
         "//src/sys/lib/fuchsia-bootfs:testdata_bootfs",
     ],
     edition = "2024",
+    exclude_toolchain_tags = [
+        "heapdump",
+    ],
     exec_properties = RBE_USE_LARGE_WORKER,
     proc_macro_deps = [
         "//third_party/rust_crates/vendor:paste",
-    ],
-    tags = [
-        "exclude_toolchain_tags=heapdump",
     ],
     deps = _COMPONENT_MANAGER_TEST_DEPS + [
         "//src/lib/test_util",
@@ -382,6 +384,9 @@ rustc_test(
         "//src/sys/lib/fuchsia-bootfs:testdata_bootfs",
     ],
     edition = "2024",
+    exclude_toolchain_tags = [
+        "heapdump",
+    ],
     exec_properties = RBE_USE_LARGE_WORKER,
     proc_macro_deps = _COMPONENT_MANAGER_PROC_MACRO_DEPS,
     rustc_env = {
@@ -389,9 +394,6 @@ rustc_test(
         "ELF_RUNNER_CM_PATH": "$(location :elf_runner_cm)",  # @bazel2gn:value_overwrite:${elf_runner_cm_path}
     },
     rustc_flags = ["--cfg=feature=\"src_model_tests\""],
-    tags = [
-        "exclude_toolchain_tags=heapdump",
-    ],
     deps = _COMPONENT_MANAGER_DEPS + _COMPONENT_MANAGER_TEST_DEPS + [
         "//src/lib/diagnostics/hierarchy/rust:diagnostics-hierarchy",  # @bazel2gn:path_overwrite://src/lib/diagnostics/hierarchy/rust
     ],
@@ -415,6 +417,9 @@ rustc_binary(
         ":elf_runner_cm",  # @bazel2gn:path_overwrite::elf_runner_cm($default_toolchain)
     ],
     edition = "2024",
+    exclude_toolchain_tags = [
+        "heapdump",
+    ],
     exec_properties = RBE_USE_LARGE_WORKER,
     proc_macro_deps = _COMPONENT_MANAGER_PROC_MACRO_DEPS,
     rustc_env = {
@@ -424,7 +429,6 @@ rustc_binary(
     tags = [
         "assert_no_deps=//third_party/rust_crates/vendor:regex",
         "assert_no_deps=//third_party/rust_crates/vendor:serde_json5",  # @bazel2gn:path_overwrite://third_party/rust_crates:serde_json5($current_toolchain)
-        "exclude_toolchain_tags=heapdump",
     ],
     visibility = [
         "//src/lib/fuchsia-component-test/tests:__pkg__",

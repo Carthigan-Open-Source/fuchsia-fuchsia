@@ -461,6 +461,11 @@ rustc_test(
     ) else [],
     crate_name = "starnix_core_lib_test",
     edition = "2024",
+    # TODO(https://fxbug.dev/42059075): Re-enable starnix in these environments.
+    exclude_toolchain_tags = [
+        "asan",
+        "hwasan",
+    ],
     # Linking the lib tests requires a lot of memory.
     # Notes: if (is_asan || target_cpu == "riscv64"), linking is known to
     # OOM on default RBE workers.
@@ -469,11 +474,6 @@ rustc_test(
     exec_properties = RBE_USE_LARGE_WORKER,
     link_deps = ["//src/starnix/kernel/syscall_loop:module_changes_breakpoint"],
     lint_config = "//src/starnix/config:starnix_clippy_lints_test",
-    # TODO(https://fxbug.dev/42059075): Re-enable starnix in these environments.
-    tags = [
-        "exclude_toolchain_tags=asan",
-        "exclude_toolchain_tags=hwasan",
-    ],
     deps = [
         "//src/connectivity/lib/net-declare",
         "//src/lib/diagnostics/testing/diagnostics-assertions/rust:diagnostics-assertions",

@@ -122,11 +122,11 @@ rustc_test("starnix_syscall_loop_test") {
     "//third_party/rust_crates:zerocopy",
   ]
   output_name = "starnix_syscall_loop_lib_test"
-  lint_config = "//src/starnix/build:kernel_library_config"
   exclude_toolchain_tags = [
     "asan",
     "hwasan",
   ]
+  lint_config = "//src/starnix/build:kernel_library_config"
 }
 
 fuchsia_component_manifest("starnix_syscall_loop_tests-manifest") {

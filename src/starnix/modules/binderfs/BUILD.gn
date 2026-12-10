@@ -159,11 +159,11 @@ if (is_fuchsia) {
       "//src/starnix/lib/selinux/testdata/micro_policies/hooks_tests_policy",
     ]
     output_name = "starnix_modules_binderfs_lib_test"
-    lint_config = "//src/starnix/config:starnix_clippy_lints_test"
     exclude_toolchain_tags = [
       "asan",
       "hwasan",
     ]
+    lint_config = "//src/starnix/config:starnix_clippy_lints_test"
     if (is_lto_variant || optimize == "size_lto" ||
         optimize == "size_thinlto") {
       _concurrent_jobs = concurrent_jobs.link_highmem

@@ -125,61 +125,61 @@ fx_cc_binary(
     visibility = ["//src/starnix/tests/syscalls:__pkg__"],
 )
 
-# GN target excludes coverage instrumentation variants and omits tool_paths.json entry.
+# GN target omits tool_paths.json entry.
 # @bazel2gn:raw_attribute:emit_tool_path = false
-# @bazel2gn:raw_attribute:exclude_toolchain_tags = [ "coverage" ]
 fx_cc_binary(
     name = "procfs_test_exec_child",
     testonly = True,
     srcs = ["procfs_test_exec_child.cc"],
+    exclude_toolchain_tags = ["coverage"],
     target_compatible_with = ["//build/bazel/platforms:linux_flavor_starnix"],
     visibility = ["//src/starnix/tests/syscalls:__pkg__"],
     deps = [":test_utils"],
 )
 
-# GN target excludes coverage instrumentation variants and omits tool_paths.json entry.
+# GN target omits tool_paths.json entry.
 # @bazel2gn:raw_attribute:emit_tool_path = false
-# @bazel2gn:raw_attribute:exclude_toolchain_tags = [ "coverage" ]
 fx_cc_binary(
     name = "signal_handling_test_exec_child",
     testonly = True,
     srcs = ["signal_handling_test_exec_child.cc"],
+    exclude_toolchain_tags = ["coverage"],
     target_compatible_with = ["//build/bazel/platforms:linux_flavor_starnix"],
     visibility = ["//src/starnix/tests/syscalls:__pkg__"],
     deps = [":test_utils"],
 )
 
-# GN target excludes coverage instrumentation variants and omits tool_paths.json entry.
+# GN target omits tool_paths.json entry.
 # @bazel2gn:raw_attribute:emit_tool_path = false
-# @bazel2gn:raw_attribute:exclude_toolchain_tags = [ "coverage" ]
 fx_cc_binary(
     name = "syscall_test_exec_child",
     testonly = True,
     srcs = ["syscall_test_exec_child.cc"],
+    exclude_toolchain_tags = ["coverage"],
     target_compatible_with = ["//build/bazel/platforms:linux_flavor_starnix"],
     visibility = ["//src/starnix/tests/syscalls:__pkg__"],
     deps = [":test_utils"],
 )
 
-# GN target excludes coverage instrumentation variants and omits tool_paths.json entry.
+# GN target omits tool_paths.json entry.
 # @bazel2gn:raw_attribute:emit_tool_path = false
-# @bazel2gn:raw_attribute:exclude_toolchain_tags = [ "coverage" ]
 fx_cc_binary(
     name = "timers_test_exec_child",
     testonly = True,
     srcs = ["timers_test_exec_child.cc"],
+    exclude_toolchain_tags = ["coverage"],
     target_compatible_with = ["//build/bazel/platforms:linux_flavor_starnix"],
     visibility = ["//src/starnix/tests/syscalls:__pkg__"],
     deps = [":test_utils"],
 )
 
-# GN target excludes coverage instrumentation variants and omits tool_paths.json entry.
+# GN target omits tool_paths.json entry.
 # @bazel2gn:raw_attribute:emit_tool_path = false
-# @bazel2gn:raw_attribute:exclude_toolchain_tags = [ "coverage" ]
 fx_cc_binary(
     name = "print_uid_gid_exec_child",
     testonly = True,
     srcs = ["print_uid_gid_exec_child.cc"],
+    exclude_toolchain_tags = ["coverage"],
     target_compatible_with = ["//build/bazel/platforms:linux_flavor_starnix"],
     visibility = ["//src/starnix/tests/syscalls:__pkg__"],
     deps = [":test_utils"],

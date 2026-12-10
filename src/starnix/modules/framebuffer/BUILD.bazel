@@ -63,12 +63,12 @@ rustc_test(
     # Needed so bazel2gn sets output_name to match program.binary in
     # meta/starnix_framebuffer_tests.cml.
     crate_name = "starnix_modules_framebuffer_lib_test",
-    lint_config = "//src/starnix/config:starnix_clippy_lints_test",
     # TODO(https://fxbug.dev/42059075): Re-enable starnix in these environments.
-    tags = [
-        "exclude_toolchain_tags=asan",
-        "exclude_toolchain_tags=hwasan",
+    exclude_toolchain_tags = [
+        "asan",
+        "hwasan",
     ],
+    lint_config = "//src/starnix/config:starnix_clippy_lints_test",
     deps = ["//src/lib/fuchsia"],
 )
 

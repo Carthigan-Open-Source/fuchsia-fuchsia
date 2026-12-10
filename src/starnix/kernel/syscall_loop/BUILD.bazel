@@ -81,12 +81,12 @@ rustc_test(
     crate = ":starnix_syscall_loop",
     crate_name = "starnix_syscall_loop_lib_test",
     edition = "2024",
-    lint_config = "//src/starnix/build:kernel_library_config",
     # TODO(https://fxbug.dev/42059075): Re-enable starnix in these environments.
-    tags = [
-        "exclude_toolchain_tags=asan",
-        "exclude_toolchain_tags=hwasan",
+    exclude_toolchain_tags = [
+        "asan",
+        "hwasan",
     ],
+    lint_config = "//src/starnix/build:kernel_library_config",
 )
 
 fx_packaged_binary(

@@ -91,12 +91,12 @@ if (is_fuchsia) {
              "//third_party/rust_crates:futures",
            ] + [ "//src/lib/fuchsia" ]
     output_name = "starnix_modules_perfetto_consumer_lib_test"
-    link_deps = [ "//zircon/system/ulib/trace-test-utils" ]
-    lint_config = "//src/starnix/config:starnix_clippy_lints_test"
     exclude_toolchain_tags = [
       "asan",
       "hwasan",
     ]
+    link_deps = [ "//zircon/system/ulib/trace-test-utils" ]
+    lint_config = "//src/starnix/config:starnix_clippy_lints_test"
   }
 }
 

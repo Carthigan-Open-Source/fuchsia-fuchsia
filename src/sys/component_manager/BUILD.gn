@@ -726,6 +726,7 @@ rustc_binary("bin") {
     ":elf_runner_cm($default_toolchain)",
   ]
   edition = "2024"
+  exclude_toolchain_tags = [ "heapdump" ]
   _concurrent_jobs = concurrent_jobs.rust_highmem
   configs += _concurrent_jobs.configs
   forward_variables_from(_concurrent_jobs.vars, "*")
@@ -739,7 +740,6 @@ rustc_binary("bin") {
     "//third_party/rust_crates:regex",
     "//third_party/rust_crates:serde_json5($current_toolchain)",
   ]
-  exclude_toolchain_tags = [ "heapdump" ]
   deps = _COMPONENT_MANAGER_DEPS
 }
 
@@ -773,10 +773,10 @@ rustc_test("bin_test") {
     ":elf_runner_cm($default_toolchain)",
     "//src/sys/lib/fuchsia-bootfs:testdata_bootfs",
   ]
+  exclude_toolchain_tags = [ "heapdump" ]
   _concurrent_jobs = concurrent_jobs.rust_highmem
   configs += _concurrent_jobs.configs
   forward_variables_from(_concurrent_jobs.vars, "*")
-  exclude_toolchain_tags = [ "heapdump" ]
 }
 
 rustc_test("src_model_tests") {
@@ -797,6 +797,7 @@ rustc_test("src_model_tests") {
     "//src/sys/lib/fuchsia-bootfs:testdata_bootfs",
   ]
   edition = "2024"
+  exclude_toolchain_tags = [ "heapdump" ]
   _concurrent_jobs = concurrent_jobs.rust_highmem
   configs += _concurrent_jobs.configs
   forward_variables_from(_concurrent_jobs.vars, "*")
@@ -806,7 +807,6 @@ rustc_test("src_model_tests") {
     "ELF_RUNNER_CM_PATH=${elf_runner_cm_path}",
   ]
   rustflags = [ "--cfg=feature=\"src_model_tests\"" ]
-  exclude_toolchain_tags = [ "heapdump" ]
   deps = _COMPONENT_MANAGER_DEPS + _COMPONENT_MANAGER_TEST_DEPS +
          [ "//src/lib/diagnostics/hierarchy/rust" ]
 }
@@ -828,6 +828,7 @@ rustc_binary("bin_with_tracing") {
     ":elf_runner_cm($default_toolchain)",
   ]
   edition = "2024"
+  exclude_toolchain_tags = [ "heapdump" ]
   _concurrent_jobs = concurrent_jobs.rust_highmem
   configs += _concurrent_jobs.configs
   forward_variables_from(_concurrent_jobs.vars, "*")
@@ -840,7 +841,6 @@ rustc_binary("bin_with_tracing") {
     "//third_party/rust_crates:regex",
     "//third_party/rust_crates:serde_json5($current_toolchain)",
   ]
-  exclude_toolchain_tags = [ "heapdump" ]
   visibility = [
     ":*",
     "//src/lib/fuchsia-component-test/tests:*",

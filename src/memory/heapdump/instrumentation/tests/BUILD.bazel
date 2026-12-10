@@ -14,12 +14,12 @@ load(
 package(default_applicable_licenses = ["//:license"])
 
 # Note: Fuchsia-only target matching Zircon/FIDL headers and instrumentation dep via target_compatible_with.
-# @bazel2gn:raw_attribute:exclude_toolchain_tags = [ "heapdump" ]
 fx_cc_test_binary(
     name = "bind",
     srcs = ["bind_test.cc"],
     # Needed for ASSERT_DEATH and ASSERT_EXIT tests.
     aspect_hints = ["//src/sys/test_runners/gtest:death_test"],
+    exclude_toolchain_tags = ["heapdump"],
     target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
         "//sdk/fidl/fuchsia.memory.heapdump.process:fuchsia.memory.heapdump.process_cpp",

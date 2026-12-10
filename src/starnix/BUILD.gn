@@ -36,9 +36,8 @@ bazel_test_suite("bazel_tests") {
   tests = [ "//src/starnix/..." ]
 
   # TODO(https://fxbug.dev/42059075): Re-enable starnix in these environments.
-  # The GN copies of these tests are excluded from asan/hwasan variants with
-  # exclude_toolchain_tags, which Bazel ignores. Add new starnix modules that
-  # skip ASan here too.
+  # Bazel now honors exclude_toolchain_tags; remove the migrated entries below
+  # in a follow-up CL once verified under ASan CQ.
   if (is_asan) {
     exclude_tests = [
       "//src/starnix/kernel/...",

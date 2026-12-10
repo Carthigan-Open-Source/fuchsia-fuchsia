@@ -57,12 +57,12 @@ rustc_test(
     crate = ":wakeup_test",
     # Matches program.binary in meta/starnix_wakeup_test_tests.cml for the generated GN test.
     crate_name = "starnix_modules_wakeup_test_lib_test",
-    lint_config = "//src/starnix/config:starnix_clippy_lints_test",
     # TODO(https://fxbug.dev/42059075): Re-enable starnix in these environments.
-    tags = [
-        "exclude_toolchain_tags=asan",
-        "exclude_toolchain_tags=hwasan",
+    exclude_toolchain_tags = [
+        "asan",
+        "hwasan",
     ],
+    lint_config = "//src/starnix/config:starnix_clippy_lints_test",
     deps = ["//src/lib/fuchsia"],
 )
 

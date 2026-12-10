@@ -122,11 +122,11 @@ if (is_fuchsia) {
              "//src/storage/lib/vfs/rust:vfs",
            ]
     output_name = "starnix_modules_magma_lib_test"
-    lint_config = "//src/starnix/config:starnix_clippy_lints_test"
     exclude_toolchain_tags = [
       "asan",
       "hwasan",
     ]
+    lint_config = "//src/starnix/config:starnix_clippy_lints_test"
   }
 }
 

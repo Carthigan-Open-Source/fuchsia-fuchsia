@@ -72,11 +72,11 @@ rustc_test("device_mapper_test") {
            "//src/storage/lib/dm_verity",
            "//third_party/rust_crates:bitflags",
          ] + [ "//src/lib/fuchsia" ]
-  lint_config = "//src/starnix/config:starnix_clippy_lints_test"
   exclude_toolchain_tags = [
     "asan",
     "hwasan",
   ]
+  lint_config = "//src/starnix/config:starnix_clippy_lints_test"
   output_name = "starnix_modules_device_mapper_lib_test"
 }
 

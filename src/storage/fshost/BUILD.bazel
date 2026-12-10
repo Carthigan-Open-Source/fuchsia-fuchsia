@@ -123,12 +123,12 @@ rustc_binary(
     ],
     build_flags = ["//build/config/rust:bootfs"],
     edition = "2024",
+    exclude_toolchain_tags = ["instrumented"],
     exec_properties = RBE_USE_LARGE_WORKER,
     link_deps = ["//third_party/zstd"],
     proc_macro_deps = [
         "//third_party/rust_crates/vendor:async-trait",
     ],
-    tags = ["exclude_toolchain_tags=instrumented"],
     # In GN, fshost is not wrapped in if (is_fuchsia), as GN only instantiates
     # it from Fuchsia-only targets; Bazel builds //...:all on host.
     # @bazel2gn:skip
@@ -203,11 +203,9 @@ rustc_test(
     name = "fshost_bin_test",
     build_flags = ["//build/config/rust:bootfs"],
     crate = ":fshost",
+    exclude_toolchain_tags = ["instrumented"],
     exec_properties = RBE_USE_LARGE_WORKER,
-    tags = [
-        "exclude_toolchain_tags=instrumented",
-        "manual",
-    ],
+    tags = ["manual"],
     target_compatible_with = ["@platforms//os:fuchsia"],
     deps = ["//src/lib/fuchsia-sync"],
 )

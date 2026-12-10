@@ -33,7 +33,6 @@ fx_cc_library(
 # runtimes that wouldn't be compatible.  But it supports variants like ubsan
 # that require plumbing a custom runtime, which isn't handled for this
 # experimental test stub binary.
-# @bazel2gn:raw_attribute:exclude_toolchain_tags = [ "custom-runtime" ]
 fx_cc_binary(
     name = "bin",
     srcs = ["driver_host.cc"],
@@ -41,6 +40,7 @@ fx_cc_binary(
     # which applies `//build/config/zircon:user-executable` by default.
     # @bazel2gn:skip
     build_flags = ["//build/config/zircon:user-executable"],
+    exclude_toolchain_tags = ["custom-runtime"],
     gn_output_name = "driver_host2",
     deps = [":entry_point"],
 )

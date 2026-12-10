@@ -30,6 +30,7 @@ import("//build/tools/bazel2gn/bazel_migration.gni")
 if (is_fuchsia) {
   cc_test_executable("bind") {
     sources = [ "bind_test.cc" ]
+    exclude_toolchain_tags = [ "heapdump" ]
     deps = [
       "//sdk/fidl/fuchsia.memory.heapdump.process:fuchsia.memory.heapdump.process_cpp",
       "//sdk/lib/async-loop:async-loop-cpp",
@@ -40,7 +41,6 @@ if (is_fuchsia) {
     deps += [ "//src/sys/test_runners/gtest:death_test" ]
     testonly = true
     emit_tool_path = false
-    exclude_toolchain_tags = [ "heapdump" ]
   }
 }
 

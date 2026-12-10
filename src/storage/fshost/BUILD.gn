@@ -104,12 +104,12 @@ rustc_binary("fshost") {
   ]
   configs += [ "//build/config/rust:bootfs" ]
   edition = "2024"
+  exclude_toolchain_tags = [ "instrumented" ]
   _concurrent_jobs = concurrent_jobs.rust_highmem
   configs += _concurrent_jobs.configs
   forward_variables_from(_concurrent_jobs.vars, "*")
   link_deps = [ "//third_party/zstd" ]
   proc_macro_deps = [ "//third_party/rust_crates:async-trait" ]
-  exclude_toolchain_tags = [ "instrumented" ]
   visibility = [ "./*" ]
   deps = [
     ":fshost_config_rust",
@@ -238,10 +238,10 @@ if (is_fuchsia) {
            ] + [ "//src/lib/fuchsia-sync" ]
     source_root = "src/main.rs"
     configs += [ "//build/config/rust:bootfs" ]
+    exclude_toolchain_tags = [ "instrumented" ]
     _concurrent_jobs = concurrent_jobs.rust_highmem
     configs += _concurrent_jobs.configs
     forward_variables_from(_concurrent_jobs.vars, "*")
-    exclude_toolchain_tags = [ "instrumented" ]
   }
 }
 
