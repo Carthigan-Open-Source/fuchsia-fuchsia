@@ -963,6 +963,19 @@ pub trait FsNodeOps: Send + Sync + AsAny + 'static {
         Ok(())
     }
 
+    /// Record an access-time update for `node`.
+    ///
+    /// Invoked from [`NamespaceNode::update_atime`] when the mount is neither `NOATIME` nor
+    /// `RDONLY`. `node.info` is not held, though callers (such as `getdents*`, `read_dirents`,
+    /// and `LoopDeviceFile::read`) may hold `FileObjectOffset` (which precedes
+    /// `FuseFsNodeInfoLevel`, `FsNodeInfoRecursiveLevel`, and `FsNodeInfoLevel`).
+    ///
+    /// The default implementation calls [`FsNode::default_update_atime`]; stacking filesystems
+    /// (such as overlayfs) may override this to forward the update directly to an underlying node.
+    fn update_atime(&self, node: &FsNode) {
+        node.default_update_atime();
+    }
+
     /// Get an extended attribute on the node.
     ///
     /// An implementation can systematically return a value. Otherwise, if `max_size` is 0, it can
@@ -3312,6 +3325,14 @@ impl FsNode {
         let mut info = self.info.write();
         let now = utc::utc_now();
         info.time_status_change = now;
+    }
+
+    /// Default access-time update for [`FsNodeOps::update_atime`]: updates `time_access` in memory
+    /// to now and sets `pending_time_access_update = true`.
+    pub fn default_update_atime(&self) {
+        let mut info = self.info.write();
+        info.time_access = utc::utc_now();
+        info.pending_time_access_update = true;
     }
 
     /// Update the atime and mtime if the `current_task` has write access, is the file owner, or

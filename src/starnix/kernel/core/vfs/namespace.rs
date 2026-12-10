@@ -7,7 +7,6 @@ use crate::task::{
     CurrentTask, EventHandler, Kernel, MountsWriteToken, TaskContainer, WaitCanceler, Waiter,
     confirm_fs_syscall_trace_if, register_delayed_call,
 };
-use crate::time::utc;
 use crate::vfs::fs_args::MountParams;
 use crate::vfs::fs_registry::FsRegistry;
 use crate::vfs::pseudo::dynamic_file::{DynamicFile, DynamicFileBuf, DynamicFileSource};
@@ -2227,11 +2226,7 @@ impl NamespaceNode {
     pub fn update_atime(&self) {
         // Do not update the atime of this node if it is mounted with the NOATIME or RDONLY flag.
         if !self.mount.flags().intersects(MountFlags::NOATIME | MountFlags::RDONLY) {
-            self.entry.node.update_info(|info| {
-                let now = utc::utc_now();
-                info.time_access = now;
-                info.pending_time_access_update = true;
-            });
+            self.entry.node.ops().update_atime(&self.entry.node);
         }
     }
 
@@ -2638,7 +2633,7 @@ mod test {
     use starnix_uapi::arc_key::PtrKey;
     use starnix_uapi::auth::FsCred;
     use starnix_uapi::errors::Errno;
-    use starnix_uapi::mount_flags::{MountFlags, MountpointFlags};
+    use starnix_uapi::mount_flags::{FileSystemFlags, MountFlags, MountpointFlags};
     use starnix_uapi::open_flags::OpenFlags;
     use starnix_uapi::unmount_flags::UnmountFlags;
     use starnix_uapi::{errno, error, mode, statfs};
@@ -3480,6 +3475,111 @@ mod test {
 
             drop(ns_downstream3);
             current_task.trigger_delayed_releaser();
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_update_atime_hook_respects_mount_flags() {
+        spawn_kernel_and_run(async |current_task| {
+            struct CountingAtimeFs;
+            impl FileSystemOps for CountingAtimeFs {
+                fn statfs(
+                    &self,
+                    _fs: &FileSystem,
+                    _current_task: &CurrentTask,
+                ) -> Result<statfs, Errno> {
+                    Ok(default_statfs(0))
+                }
+
+                fn name(&self) -> &'static FsStr {
+                    "counting_atime".into()
+                }
+            }
+
+            struct CountingAtimeDir {
+                calls: Arc<AtomicUsize>,
+            }
+            impl FsNodeOps for CountingAtimeDir {
+                fs_node_impl_dir_readonly!();
+
+                fn create_file_ops(
+                    &self,
+                    _node: &FsNode,
+                    _current_task: &CurrentTask,
+                    _flags: OpenFlags,
+                ) -> Result<Box<dyn FileOps>, Errno> {
+                    Ok(Box::new(MemoryDirectoryFile::new()))
+                }
+
+                fn update_atime(&self, _node: &FsNode) {
+                    self.calls.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+
+            let kernel = current_task.kernel();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let fs = FileSystem::new(
+                kernel,
+                CacheMode::Uncached,
+                CountingAtimeFs,
+                FileSystemOptions::default(),
+            )
+            .expect("create counting fs");
+            fs.create_root(fs.allocate_ino(), CountingAtimeDir { calls: calls.clone() });
+
+            let rw_ns = Namespace::new(fs.clone());
+            rw_ns.root().update_atime();
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert!(!rw_ns.root().entry.node.info().pending_time_access_update);
+
+            for skip_flags in [MountpointFlags::NOATIME, MountpointFlags::RDONLY] {
+                let ns = Namespace::new_with_flags(fs.clone(), skip_flags);
+                ns.root().update_atime();
+                assert_eq!(
+                    calls.load(Ordering::SeqCst),
+                    1,
+                    "update_atime hook must be skipped for {skip_flags:?}"
+                );
+            }
+
+            // Detached/anonymous nodes map to `MountFlags::NOATIME`, skipping the hook.
+            NamespaceNode::new_anonymous(fs.root().clone()).update_atime();
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                1,
+                "update_atime hook must be skipped for anonymous nodes"
+            );
+
+            // A read-only superblock (`FileSystemFlags::RDONLY` with empty `MountpointFlags`)
+            // also skips the hook.
+            let ro_fs = FileSystem::new(
+                kernel,
+                CacheMode::Uncached,
+                CountingAtimeFs,
+                FileSystemOptions { flags: FileSystemFlags::RDONLY.into(), ..Default::default() },
+            )
+            .expect("create readonly counting fs");
+            ro_fs.create_root(ro_fs.allocate_ino(), CountingAtimeDir { calls: calls.clone() });
+            Namespace::new(ro_fs).root().update_atime();
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                1,
+                "update_atime hook must be skipped for RDONLY superblock"
+            );
+
+            // Default `FsNodeOps::update_atime` sets `pending_time_access_update` and updates
+            // `time_access` on a writable mount.
+            let tmp_fs = TmpFs::new_fs(kernel);
+            let tmp_rw = Namespace::new(tmp_fs);
+            let old_atime = fuchsia_runtime::UtcInstant::from_nanos(1);
+            tmp_rw.root().entry.node.update_info(|info| {
+                info.time_access = old_atime;
+                info.pending_time_access_update = false;
+            });
+            tmp_rw.root().update_atime();
+            assert!(tmp_rw.root().entry.node.info().time_access > old_atime);
+            assert!(tmp_rw.root().entry.node.info().pending_time_access_update);
         })
         .await;
     }
