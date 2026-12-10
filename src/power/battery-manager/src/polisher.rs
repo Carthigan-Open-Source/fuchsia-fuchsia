@@ -4,6 +4,7 @@
 
 use crate::fpower;
 use log::{debug, info, warn};
+use std::collections::VecDeque;
 
 /// Polisher goes through the following stages of battery info processing to obtain better battery
 //  level, level status, time to full estimation and so on.
@@ -663,6 +664,149 @@ impl RateLimiter {
     }
 }
 
+const NANOS_PER_SEC: i64 = 1_000_000_000;
+
+/// A charger connect at most this long after a disconnect is considered a flap: most likely the
+/// charger dropped and returned without the cable being unplugged. A user who replugs the cable
+/// this quickly is counted as well.
+const CHARGER_FLAP_MAX_RECONNECT_DELAY: zx::BootDuration = zx::BootDuration::from_seconds(1);
+
+/// Flapping is reported once this many flaps fall within `CHARGER_FLAP_REPORTING_WINDOW`, so that
+/// a single flap is not reported.
+const CHARGER_FLAP_REPORTING_THRESHOLD: usize = 3;
+
+/// Flapping starts once `CHARGER_FLAP_REPORTING_THRESHOLD` flaps fall within this long of each
+/// other, and is over once this long passes without a flap, or once the charger is unplugged for
+/// longer than `CHARGER_FLAP_MAX_RECONNECT_DELAY`.
+const CHARGER_FLAP_REPORTING_WINDOW: zx::BootDuration = zx::BootDuration::from_seconds(60);
+
+/// What `ChargerFlapDetector` saw on one update.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ChargerFlapEvent {
+    /// The charger connected within `CHARGER_FLAP_MAX_RECONNECT_DELAY` of a disconnect.
+    pub flapped: bool,
+    /// That flap made the charger count as flapping.
+    pub started_flapping: bool,
+}
+
+/// When the charger connected, as far as battery-manager saw it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ChargerConnection {
+    /// No update with a timestamp has had a charger plugged in.
+    #[default]
+    Unknown,
+    /// The charger was already plugged in on battery-manager's first update, taken at this time.
+    /// It connected earlier, at a time battery-manager did not see.
+    PluggedInSinceStart(i64),
+    /// The charger last connected at this time.
+    Connected(i64),
+}
+
+/// Detects a charger that repeatedly disconnects and reconnects while it stays plugged in, for
+/// example because its input voltage sags.
+///
+/// A flap resets the averaged charge current, so a flapping charger can make the time to full
+/// estimate fail on the current read right after each reconnect.
+#[derive(Default)]
+struct ChargerFlapDetector {
+    /// Time of a disconnect that no connect has followed yet.
+    last_disconnect_ns: Option<i64>,
+    connection: ChargerConnection,
+    /// Times of the flaps within the last `CHARGER_FLAP_REPORTING_WINDOW`, oldest first.
+    recent_flap_times_ns: VecDeque<i64>,
+    /// Flaps since battery-manager started.
+    flap_count: u64,
+    flapping: bool,
+}
+
+impl ChargerFlapDetector {
+    /// Records that the charger was already plugged in on battery-manager's first update, taken
+    /// at `timestamp_ns`.
+    fn record_plugged_in_at_start(&mut self, timestamp_ns: i64) {
+        self.connection = ChargerConnection::PluggedInSinceStart(timestamp_ns);
+    }
+
+    /// Records the plug `transition` of an update taken at `timestamp_ns`, logs when the charger
+    /// starts or stops flapping, and returns what the update did.
+    ///
+    /// Elapsed times saturate, so that a timestamp at either end of the `i64` range is treated as
+    /// far apart from the others.
+    fn update(&mut self, transition: PlugTransition, timestamp_ns: i64) -> ChargerFlapEvent {
+        let mut event = ChargerFlapEvent::default();
+        let max_reconnect_delay_ns = CHARGER_FLAP_MAX_RECONNECT_DELAY.into_nanos();
+        match transition {
+            PlugTransition::Unplugged => self.last_disconnect_ns = Some(timestamp_ns),
+            PlugTransition::PluggedIn => {
+                self.connection = ChargerConnection::Connected(timestamp_ns);
+                let is_flap = self.last_disconnect_ns.take().is_some_and(|disconnect_ns| {
+                    (0..=max_reconnect_delay_ns)
+                        .contains(&timestamp_ns.saturating_sub(disconnect_ns))
+                });
+                if is_flap {
+                    self.flap_count += 1;
+                    self.recent_flap_times_ns.push_back(timestamp_ns);
+                    event.flapped = true;
+                } else {
+                    // A connect that is not a flap starts a new charging session, possibly on a
+                    // different charger: the flaps of the previous session do not count toward
+                    // it.
+                    self.recent_flap_times_ns.clear();
+                }
+            }
+            PlugTransition::None => {}
+        }
+
+        // A disconnect that outlasts the maximum reconnect delay is an unplug rather than a flap,
+        // and ends the charging session in the same way.
+        if self.last_disconnect_ns.is_some_and(|disconnect_ns| {
+            timestamp_ns.saturating_sub(disconnect_ns) > max_reconnect_delay_ns
+        }) {
+            self.recent_flap_times_ns.clear();
+        }
+
+        while self.recent_flap_times_ns.front().is_some_and(|flap_ns| {
+            timestamp_ns.saturating_sub(*flap_ns) > CHARGER_FLAP_REPORTING_WINDOW.into_nanos()
+        }) {
+            self.recent_flap_times_ns.pop_front();
+        }
+
+        if !self.flapping && self.recent_flap_times_ns.len() >= CHARGER_FLAP_REPORTING_THRESHOLD {
+            self.flapping = true;
+            event.started_flapping = true;
+            warn!(
+                "Charger is flapping: {} reconnects within {}s of a disconnect in the last {}s",
+                self.recent_flap_times_ns.len(),
+                CHARGER_FLAP_MAX_RECONNECT_DELAY.into_seconds(),
+                CHARGER_FLAP_REPORTING_WINDOW.into_seconds(),
+            );
+        } else if self.flapping && self.recent_flap_times_ns.is_empty() {
+            self.flapping = false;
+            info!("Charger stopped flapping ({} flaps since start)", self.flap_count);
+        }
+        event
+    }
+
+    /// Describes the charger connection at `now_ns` for a log message: how long ago the charger
+    /// connected, or how long ago it was first seen if it was plugged in from the start, and
+    /// whether it is flapping.
+    fn describe(&self, now_ns: Option<i64>) -> String {
+        let seconds_since = |since_ns: i64| {
+            now_ns
+                .filter(|now_ns| *now_ns >= since_ns)
+                .map(|now_ns| now_ns.saturating_sub(since_ns) as f64 / NANOS_PER_SEC as f64)
+        };
+        let connection = match self.connection {
+            ChargerConnection::Connected(connect_ns) => seconds_since(connect_ns)
+                .map(|seconds| format!("{seconds:.1}s since charger connect")),
+            ChargerConnection::PluggedInSinceStart(first_seen_ns) => seconds_since(first_seen_ns)
+                .map(|seconds| format!("plugged in since start {seconds:.1}s ago")),
+            ChargerConnection::Unknown => None,
+        }
+        .unwrap_or_else(|| "charger connect time unknown".to_string());
+        if self.flapping { format!("{connection}, charger flapping") } else { connection }
+    }
+}
+
 pub(crate) struct Polisher {
     config: crate::BatteryManagerConfig,
     curve_mapper: CurveMapper,
@@ -674,6 +818,9 @@ pub(crate) struct Polisher {
     /// Whether the curve was spliced to FULL on the previous update, so that only entering FULL is
     /// logged.
     spliced_to_full: bool,
+    flap_detector: ChargerFlapDetector,
+    /// What `flap_detector` saw on the last `polish_info`.
+    charger_flap_event: ChargerFlapEvent,
 }
 
 impl Polisher {
@@ -697,6 +844,8 @@ impl Polisher {
             rate_limiter,
             last_is_plugged_in: None,
             spliced_to_full: false,
+            flap_detector: ChargerFlapDetector::default(),
+            charger_flap_event: ChargerFlapEvent::default(),
         }
     }
 
@@ -793,7 +942,22 @@ impl Polisher {
                         debug!("Unable to estimate time to full: {:?}", e);
                     }
                     _ => {
-                        warn!("Failed to estimate time to full: {:?}", e);
+                        // The current tells a battery that drains while plugged in from a
+                        // configured charge limit of zero, and the connection tells a current read
+                        // right after a connect from a steady one.
+                        let current = match current_to_use {
+                            Some(current_ua) if avg_current.is_some() => {
+                                format!("{current_ua} uA tier average")
+                            }
+                            Some(current_ua) => format!("{current_ua} uA instantaneous"),
+                            None => "unknown".to_string(),
+                        };
+                        warn!(
+                            "Failed to estimate time to full: {:?} (current: {}, {})",
+                            e,
+                            current,
+                            self.flap_detector.describe(info.timestamp)
+                        );
                     }
                 }
                 info.time_remaining = Some(fpower::TimeRemaining::Indeterminate(0));
@@ -867,6 +1031,13 @@ impl Polisher {
                 _ => PlugTransition::None,
             };
 
+            if let Some(timestamp_ns) = info.timestamp {
+                if self.last_is_plugged_in.is_none() && is_plugged_in {
+                    self.flap_detector.record_plugged_in_at_start(timestamp_ns);
+                }
+                self.charger_flap_event = self.flap_detector.update(transition, timestamp_ns);
+            }
+
             self.curve_mapper.update_curve_state(
                 transition,
                 level,
@@ -901,6 +1072,7 @@ impl Polisher {
     pub fn polish_info(&mut self, info: fpower::BatteryInfo) -> fpower::BatteryInfo {
         let original_level = info.level_percent;
         let mut info = info;
+        self.charger_flap_event = ChargerFlapEvent::default();
 
         // 1. Scaled Real SoC
         self.scale_battery_level(&mut info);
@@ -962,6 +1134,12 @@ impl Polisher {
 
     pub fn reset_average_current(&mut self) {
         self.estimator.reset_average_current();
+    }
+
+    /// Whether the update given to the last `polish_info` was a charger flap, and whether that
+    /// flap made the charger count as flapping.
+    pub fn charger_flap_event(&self) -> ChargerFlapEvent {
+        self.charger_flap_event
     }
 }
 
@@ -1148,8 +1326,6 @@ mod tests {
         assert_eq!(polisher.curve_mapper.current_curve[1].real, 96.0);
         assert_eq!(polisher.curve_mapper.current_curve[1].ui, 96.0);
     }
-
-    const NANOS_PER_SEC: i64 = 1_000_000_000;
 
     #[fuchsia::test]
     fn test_discharge_curve_spoofing_hold() {
@@ -2320,5 +2496,194 @@ mod tests {
             polisher.estimator.tier_accumulated_time_ms < 60000, // 60s
             "Accumulator erroneously included the idle duration across the state transition!"
         );
+    }
+
+    #[fuchsia::test]
+    fn test_charger_flap_detector_reports_repeated_flaps() {
+        let mut detector = ChargerFlapDetector::default();
+
+        // Three disconnects, each followed by a connect 20 ms later. The third flap starts
+        // flapping.
+        for cycle in 0..3 {
+            let disconnect_ns = cycle * 2 * NANOS_PER_SEC;
+            assert_eq!(
+                detector.update(PlugTransition::Unplugged, disconnect_ns),
+                ChargerFlapEvent::default()
+            );
+            assert!(!detector.flapping);
+            assert_eq!(
+                detector.update(PlugTransition::PluggedIn, disconnect_ns + 20_000_000),
+                ChargerFlapEvent { flapped: true, started_flapping: cycle == 2 }
+            );
+        }
+        assert_eq!(detector.flap_count, 3);
+        assert!(detector.flapping);
+        assert_eq!(
+            detector.describe(Some(4 * NANOS_PER_SEC + 520_000_000)),
+            "0.5s since charger connect, charger flapping"
+        );
+
+        // Flapping ends once a whole window passes without a flap.
+        let window_ns = CHARGER_FLAP_REPORTING_WINDOW.into_nanos();
+        detector.update(PlugTransition::None, 4 * NANOS_PER_SEC + window_ns);
+        assert!(detector.flapping);
+        detector.update(PlugTransition::None, 5 * NANOS_PER_SEC + window_ns);
+        assert!(!detector.flapping);
+        assert_eq!(detector.flap_count, 3);
+    }
+
+    #[fuchsia::test]
+    fn test_charger_flap_detector_ignores_single_replug_and_slow_reconnect() {
+        let mut detector = ChargerFlapDetector::default();
+        assert_eq!(detector.describe(Some(0)), "charger connect time unknown");
+
+        // A connect that follows no disconnect is not a flap.
+        detector.update(PlugTransition::PluggedIn, 5 * NANOS_PER_SEC);
+        assert_eq!(detector.flap_count, 0);
+
+        // One quick replug is a flap, but is not reported as flapping.
+        detector.update(PlugTransition::Unplugged, 10 * NANOS_PER_SEC);
+        detector.update(PlugTransition::PluggedIn, 10 * NANOS_PER_SEC + 500_000_000);
+        assert_eq!(detector.flap_count, 1);
+        assert!(!detector.flapping);
+
+        // A connect later than the maximum reconnect delay after the disconnect is not a flap.
+        detector.update(PlugTransition::Unplugged, 20 * NANOS_PER_SEC);
+        detector.update(
+            PlugTransition::PluggedIn,
+            20 * NANOS_PER_SEC + CHARGER_FLAP_MAX_RECONNECT_DELAY.into_nanos() + 1,
+        );
+        assert_eq!(detector.flap_count, 1);
+        assert!(!detector.flapping);
+        assert_eq!(detector.describe(Some(30 * NANOS_PER_SEC)), "9.0s since charger connect");
+    }
+
+    /// Flaps the charger three times, starting at `start_ns`, so that it counts as flapping.
+    fn flap_three_times(detector: &mut ChargerFlapDetector, start_ns: i64) {
+        for cycle in 0..3 {
+            let disconnect_ns = start_ns + cycle * 2 * NANOS_PER_SEC;
+            detector.update(PlugTransition::Unplugged, disconnect_ns);
+            detector.update(PlugTransition::PluggedIn, disconnect_ns + 20_000_000);
+        }
+        assert!(detector.flapping);
+    }
+
+    #[fuchsia::test]
+    fn test_charger_flap_detector_unplug_ends_flapping() {
+        let mut detector = ChargerFlapDetector::default();
+        let max_reconnect_delay_ns = CHARGER_FLAP_MAX_RECONNECT_DELAY.into_nanos();
+
+        // A connect later than the maximum reconnect delay after a disconnect is a new charging
+        // session, possibly on another charger: it is not flapping, well within the reporting
+        // window of the earlier flaps.
+        flap_three_times(&mut detector, 0);
+        detector.update(PlugTransition::Unplugged, 10 * NANOS_PER_SEC);
+        assert!(detector.flapping);
+        assert_eq!(
+            detector.update(PlugTransition::PluggedIn, 12 * NANOS_PER_SEC),
+            ChargerFlapEvent::default()
+        );
+        assert!(!detector.flapping);
+        assert_eq!(detector.describe(Some(12 * NANOS_PER_SEC)), "0.0s since charger connect");
+
+        // One flap in the new session does not bring the earlier flaps back.
+        detector.update(PlugTransition::Unplugged, 13 * NANOS_PER_SEC);
+        assert_eq!(
+            detector.update(PlugTransition::PluggedIn, 13 * NANOS_PER_SEC + 20_000_000),
+            ChargerFlapEvent { flapped: true, started_flapping: false }
+        );
+        assert!(!detector.flapping);
+
+        // Staying unplugged for longer than the maximum reconnect delay ends flapping too, on the
+        // next update.
+        flap_three_times(&mut detector, 20 * NANOS_PER_SEC);
+        detector.update(PlugTransition::Unplugged, 30 * NANOS_PER_SEC);
+        detector.update(PlugTransition::None, 30 * NANOS_PER_SEC + max_reconnect_delay_ns);
+        assert!(detector.flapping);
+        detector.update(PlugTransition::None, 30 * NANOS_PER_SEC + max_reconnect_delay_ns + 1);
+        assert!(!detector.flapping);
+        assert_eq!(detector.flap_count, 7);
+    }
+
+    #[fuchsia::test]
+    fn test_charger_flap_detector_describes_charger_plugged_in_at_start() {
+        let mut detector = ChargerFlapDetector::default();
+        detector.record_plugged_in_at_start(5 * NANOS_PER_SEC);
+        assert_eq!(detector.update(PlugTransition::None, 5 * NANOS_PER_SEC), Default::default());
+        assert_eq!(detector.describe(Some(17 * NANOS_PER_SEC)), "plugged in since start 12.0s ago");
+        assert_eq!(detector.describe(None), "charger connect time unknown");
+
+        // A connect that battery-manager sees replaces it.
+        detector.update(PlugTransition::Unplugged, 20 * NANOS_PER_SEC);
+        detector.update(PlugTransition::PluggedIn, 25 * NANOS_PER_SEC);
+        assert_eq!(detector.describe(Some(26 * NANOS_PER_SEC)), "1.0s since charger connect");
+    }
+
+    #[fuchsia::test]
+    fn test_charger_flap_detector_tolerates_extreme_timestamps() {
+        let mut detector = ChargerFlapDetector::default();
+
+        // The elapsed times between these timestamps do not fit in an `i64`.
+        detector.update(PlugTransition::Unplugged, i64::MIN);
+        detector.update(PlugTransition::PluggedIn, i64::MAX);
+        assert_eq!(detector.flap_count, 0);
+        detector.update(PlugTransition::Unplugged, i64::MAX);
+        detector.update(PlugTransition::PluggedIn, i64::MIN);
+        assert_eq!(detector.flap_count, 0);
+        assert!(!detector.flapping);
+        assert_eq!(detector.describe(Some(i64::MAX)), "9223372036.9s since charger connect");
+    }
+
+    #[fuchsia::test]
+    fn test_polish_info_counts_charger_flaps() {
+        let mut polisher = Polisher::new();
+        let plugged = fpower::BatteryInfo {
+            level_percent: Some(50.0),
+            charge_status: Some(fpower::ChargeStatus::Charging),
+            charge_source: Some(fpower::ChargeSource::AcAdapter),
+            present_charging_current_ua: Some(500_000),
+            timestamp: Some(0),
+            ..Default::default()
+        };
+        let unplugged = fpower::BatteryInfo {
+            charge_status: Some(fpower::ChargeStatus::Discharging),
+            charge_source: Some(fpower::ChargeSource::None),
+            present_charging_current_ua: Some(-500_000),
+            ..plugged.clone()
+        };
+
+        // The charger is plugged in on the first update.
+        polisher.polish_info(plugged.clone());
+        assert_eq!(polisher.charger_flap_event(), ChargerFlapEvent::default());
+        assert_eq!(
+            polisher.flap_detector.describe(Some(NANOS_PER_SEC / 2)),
+            "plugged in since start 0.5s ago"
+        );
+
+        for cycle in 1..=3 {
+            let disconnect_ns = cycle * NANOS_PER_SEC;
+            polisher.polish_info(fpower::BatteryInfo {
+                timestamp: Some(disconnect_ns),
+                ..unplugged.clone()
+            });
+            assert_eq!(polisher.charger_flap_event(), ChargerFlapEvent::default());
+            polisher.polish_info(fpower::BatteryInfo {
+                timestamp: Some(disconnect_ns + 10_000_000),
+                ..plugged.clone()
+            });
+            assert_eq!(
+                polisher.charger_flap_event(),
+                ChargerFlapEvent { flapped: true, started_flapping: cycle == 3 }
+            );
+            assert_eq!(polisher.flap_detector.flap_count, cycle as u64);
+        }
+
+        // The event is that of the last update only.
+        polisher.polish_info(fpower::BatteryInfo {
+            timestamp: Some(4 * NANOS_PER_SEC),
+            ..plugged.clone()
+        });
+        assert_eq!(polisher.charger_flap_event(), ChargerFlapEvent::default());
+        assert!(polisher.flap_detector.flapping);
     }
 }

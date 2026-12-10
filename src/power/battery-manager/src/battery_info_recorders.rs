@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+use crate::polisher::ChargerFlapEvent;
 use fidl_fuchsia_power_battery::{self as fpower, ChargeStatus};
 use fuchsia_async as fasync;
 use fuchsia_inspect::{
@@ -398,6 +399,7 @@ pub struct BatteryInfoRecorders {
     premature_charge_done_count: UintProperty,
     thermal_health_degraded_count: UintProperty,
     overvoltage_count: UintProperty,
+    charger_flap_count: UintProperty,
     last_anomaly_timestamp_ns: IntProperty,
     last_anomaly_reason: StringProperty,
     update_processing_latency_us: UintExponentialHistogramProperty,
@@ -559,6 +561,7 @@ impl BatteryInfoRecorders {
         let thermal_health_degraded_count =
             anomalies_node.create_uint("thermal_health_degraded_count", 0);
         let overvoltage_count = anomalies_node.create_uint("overvoltage_count", 0);
+        let charger_flap_count = anomalies_node.create_uint("charger_flap_count", 0);
         let last_anomaly_timestamp_ns = anomalies_node.create_int("last_anomaly_timestamp_ns", 0);
         let last_anomaly_reason = anomalies_node.create_string("last_anomaly_reason", "none");
 
@@ -622,6 +625,7 @@ impl BatteryInfoRecorders {
             premature_charge_done_count,
             thermal_health_degraded_count,
             overvoltage_count,
+            charger_flap_count,
             last_anomaly_timestamp_ns,
             last_anomaly_reason,
             update_processing_latency_us,
@@ -873,6 +877,25 @@ impl BatteryInfoRecorders {
 
     pub fn record_charger_disconnect(&self) {
         self.charger_disconnect_count.add(1);
+    }
+
+    /// Records what the charger flap detector saw on the update taken at `timestamp_ns`.
+    ///
+    /// A flap, a connect that came shortly after a disconnect, is counted but is not an anomaly by
+    /// itself: a quick replug of the cable causes one. The flap that starts flapping is recorded
+    /// as the last anomaly.
+    ///
+    /// Call this after `record_battery_update` for the same update. That records the update's own
+    /// anomalies, such as the non-positive current that usually follows a reconnect, and would
+    /// otherwise replace this one.
+    pub fn record_charger_flap_event(&self, event: ChargerFlapEvent, timestamp_ns: i64) {
+        if event.flapped {
+            self.charger_flap_count.add(1);
+        }
+        if event.started_flapping {
+            self.last_anomaly_timestamp_ns.set(timestamp_ns);
+            self.last_anomaly_reason.set("charger_flapping");
+        }
     }
 
     pub fn record_wake_lease_state(&self, active: bool, newly_acquired: bool) {
@@ -1304,6 +1327,11 @@ mod tests {
         recorders.record_disconnected();
         recorders.record_charger_disconnect();
         recorders.record_wake_lease_state(true, true);
+        // Two flaps that do not start flapping, and an update that is not a flap.
+        let flap = ChargerFlapEvent { flapped: true, started_flapping: false };
+        recorders.record_charger_flap_event(flap, 100_000_000);
+        recorders.record_charger_flap_event(flap, 110_000_000);
+        recorders.record_charger_flap_event(ChargerFlapEvent::default(), 120_000_000);
 
         let info = fpower::BatteryInfo {
             status: Some(fpower::BatteryStatus::Ok),
@@ -1358,6 +1386,7 @@ mod tests {
                     premature_charge_done_count: 1u64,
                     thermal_health_degraded_count: 1u64,
                     overvoltage_count: 0u64,
+                    charger_flap_count: 2u64,
                     last_anomaly_timestamp_ns: 123_456_789i64,
                     last_anomaly_reason: "thermal_health_degraded",
                 },
@@ -1392,6 +1421,22 @@ mod tests {
                     }
                 },
             }
+        });
+
+        // Flaps were counted above without becoming the last anomaly. The flap that starts
+        // flapping does.
+        recorders.record_charger_flap_event(
+            ChargerFlapEvent { flapped: true, started_flapping: true },
+            200_000_000,
+        );
+        assert_data_tree!(global_inspector, root: contains {
+            diagnostics: contains {
+                anomalies: contains {
+                    charger_flap_count: 3u64,
+                    last_anomaly_timestamp_ns: 200_000_000i64,
+                    last_anomaly_reason: "charger_flapping",
+                },
+            },
         });
     }
 

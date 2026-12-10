@@ -761,7 +761,7 @@ impl BatteryManager {
         let old_is_plugged_in = Polisher::is_plugged_in(&self.cached_battery_info.borrow());
         let new_is_plugged_in = Polisher::is_plugged_in(&info);
 
-        let mut info = {
+        let (mut info, flap_event) = {
             let mut data_polisher = self.data_polisher.borrow_mut();
             if !old_is_plugged_in && new_is_plugged_in {
                 data_polisher.reset_average_current();
@@ -769,16 +769,18 @@ impl BatteryManager {
             if recovery_event == FaultRecoveryEvent::Recovered {
                 data_polisher.reset_rate_limiter();
             }
-            data_polisher.polish_info(info)
+            let info = data_polisher.polish_info(info);
+            (info, data_polisher.charger_flap_event())
         };
 
         self.determine_suspend_status(info.charge_source, info.charge_status, sag).await;
 
-        if info.timestamp.is_none() {
-            info.timestamp = Some(get_current_time());
-        }
+        let timestamp_ns = *info.timestamp.get_or_insert_with(get_current_time);
 
         self.publish_to_inspect(&info, premature_charge_done, inspect_charge_source);
+        // Recorded after the update's own anomalies, so that the start of flapping is not
+        // replaced by the non-positive current that usually follows a reconnect.
+        self.info_recorders.record_charger_flap_event(flap_event, timestamp_ns);
 
         let elapsed_ns = (get_current_time() - start_time_ns).max(0) as u64;
         self.info_recorders.record_update_latency_us(elapsed_ns / 1_000);
@@ -4915,6 +4917,70 @@ mod tests {
                     charge_source: "None",
                     charge_source_connected_count: 0u64,
                     charge_source_disconnected_count: 1u64,
+                },
+            },
+        });
+    }
+
+    /// Verifies that charger flaps are counted in Inspect, and that the start of flapping is the
+    /// last anomaly of its update, although that update also charges with a non-positive current.
+    #[fuchsia::test]
+    async fn test_charger_flapping_recorded_in_inspect() {
+        use diagnostics_assertions::assert_data_tree;
+
+        let (_dir, battery_manager) = create_manager();
+
+        // The battery still drains on each update with the charger connected, as it does right
+        // after a reconnect. That is an anomaly of its own.
+        let plugged = fpower::BatteryInfo {
+            level_percent: Some(50.0),
+            charge_status: Some(fpower::ChargeStatus::Charging),
+            charge_source: Some(fpower::ChargeSource::AcAdapter),
+            present_charging_current_ua: Some(-500_000),
+            timestamp: Some(0),
+            ..Default::default()
+        };
+        let unplugged = fpower::BatteryInfo {
+            charge_status: Some(fpower::ChargeStatus::Discharging),
+            charge_source: Some(fpower::ChargeSource::None),
+            ..plugged.clone()
+        };
+        // Three disconnects, each followed by a connect 10 ms later.
+        let mut updates = vec![(0, &plugged)];
+        for second in 1..=3i64 {
+            let disconnect_ns = second * 1_000_000_000;
+            updates.extend([(disconnect_ns, &unplugged), (disconnect_ns + 10_000_000, &plugged)]);
+        }
+        for (timestamp_ns, info) in updates {
+            let info = fpower::BatteryInfo { timestamp: Some(timestamp_ns), ..info.clone() };
+            battery_manager
+                .apply_update(DriverUpdate::LegacyBatteryInfo { info, wake_lease: None }, None)
+                .await;
+        }
+
+        let global_inspector = inspect::component::inspector();
+        assert_data_tree!(global_inspector, root: contains {
+            diagnostics: contains {
+                anomalies: contains {
+                    charger_flap_count: 3u64,
+                    charging_zero_or_negative_current_count: 4u64,
+                    last_anomaly_timestamp_ns: 3_010_000_000i64,
+                    last_anomaly_reason: "charger_flapping",
+                },
+            },
+        });
+
+        // A later update with the same current is a newer anomaly, and is not a flap.
+        let info = fpower::BatteryInfo { timestamp: Some(4_000_000_000), ..plugged };
+        battery_manager
+            .apply_update(DriverUpdate::LegacyBatteryInfo { info, wake_lease: None }, None)
+            .await;
+        assert_data_tree!(global_inspector, root: contains {
+            diagnostics: contains {
+                anomalies: contains {
+                    charger_flap_count: 3u64,
+                    last_anomaly_timestamp_ns: 4_000_000_000i64,
+                    last_anomaly_reason: "charging_with_non_positive_current",
                 },
             },
         });
