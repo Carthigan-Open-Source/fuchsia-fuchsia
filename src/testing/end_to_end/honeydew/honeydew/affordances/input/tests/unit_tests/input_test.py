@@ -63,7 +63,6 @@ class InputTest(unittest.IsolatedAsyncioTestCase):
             issubclass(input_errors.InputError, errors.HoneydewError)
         )
         self.mock_user_input.verify_supported.assert_called_once_with()
-        self.assertIsInstance(self.mock_touch, affordance.AsyncLazyReady)
         await self.gestures.make_ready()
         self.mock_touch.make_ready.assert_awaited_once_with()
         self.assertEqual(
@@ -91,6 +90,7 @@ class InputTest(unittest.IsolatedAsyncioTestCase):
         self.mock_touch.tap.assert_called_once_with(
             ui_types.Coordinate(50, 180)
         )
+        self.assertIsInstance(self.mock_touch, affordance.AsyncLazyReady)
 
     async def test_gestures_dynamic_screen_size_callable(self) -> None:
         """Verifies Gestures accepts a callable screen_size and recreates touch device on change."""
