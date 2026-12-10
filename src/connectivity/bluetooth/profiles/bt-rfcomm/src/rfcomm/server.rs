@@ -3,10 +3,10 @@
 // found in the LICENSE file.
 
 use anyhow::{Error, format_err};
+use bt_common::PeerId;
 use bt_rfcomm::ServerChannel;
 use bt_rfcomm::frame::mux_commands::RlsError;
 use detachable_map::{DetachableMap, DetachableWeak};
-use fuchsia_bluetooth::types::PeerId;
 use futures::FutureExt;
 use futures::future::FusedFuture;
 use futures::lock::Mutex;

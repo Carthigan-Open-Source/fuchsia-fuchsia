@@ -2,8 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+use bt_common::PeerId;
 use bt_rfcomm::{DLCI, Role, ServerChannel};
-use fuchsia_bluetooth::types::PeerId;
 
 use crate::rfcomm::diagnostics::{DataStream, Diagnostics, StringProperty, UintProperty};
 use crate::rfcomm::session::channel::{Credits, FlowControlMode};

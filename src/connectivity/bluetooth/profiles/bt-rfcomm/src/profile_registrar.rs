@@ -242,7 +242,7 @@ impl ProfileRegistrar {
         match psm_from_protocol(&local).ok_or_else(|| format_err!("No PSM provided"))? {
             Psm::RFCOMM => {
                 let session_fut = self.rfcomm_server.new_l2cap_connection(
-                    peer_id,
+                    bt_common::PeerId(peer_id.0),
                     channel.try_into()?,
                     self.registered_services
                         .security_requirements()
@@ -265,7 +265,7 @@ impl ProfileRegistrar {
     /// Validates that there is an active connection with the peer specified by `peer_id`. If not,
     /// creates and delivers the L2CAP connection to the RFCOMM server.
     async fn ensure_service_connection(&mut self, peer_id: PeerId) -> Result<(), ErrorCode> {
-        if self.rfcomm_server.is_active_session(&peer_id) {
+        if self.rfcomm_server.is_active_session(&bt_common::PeerId(peer_id.0)) {
             return Ok(());
         }
 
@@ -289,7 +289,7 @@ impl ProfileRegistrar {
         let session_fut = self
             .rfcomm_server
             .new_l2cap_connection(
-                peer_id,
+                bt_common::PeerId(peer_id.0),
                 l2cap_channel,
                 security_requirements.as_ref().map(Into::into).unwrap_or_default(),
             )
@@ -345,7 +345,11 @@ impl ProfileRegistrar {
                     responder.send(channel).map_err(|e| RfcommError::from(format_err!("{e:?}")))
                 });
                 self.rfcomm_server
-                    .open_rfcomm_channel(peer_id, server_channel, outbound_channel_fn)
+                    .open_rfcomm_channel(
+                        bt_common::PeerId(peer_id.0),
+                        server_channel,
+                        outbound_channel_fn,
+                    )
                     .await?;
             }
         }
@@ -722,7 +726,7 @@ impl ProfileRegistrar {
         info!("Received RFCOMM Test request: {:?}", request);
         match request {
             RfcommTestRequest::Disconnect { id, .. } => {
-                let peer_id = id.into();
+                let peer_id = bt_common::PeerId(id.value);
                 if let Err(e) = self.rfcomm_server.disconnect_session(peer_id).await {
                     warn!(peer_id:%; "Failed to disconnect RFCOMM session: {e:?}");
                 }
@@ -737,7 +741,7 @@ impl ProfileRegistrar {
                         return;
                     }
                 };
-                let peer_id = id.into();
+                let peer_id = bt_common::PeerId(id.value);
                 if let Err(e) = self
                     .rfcomm_server
                     .send_remote_line_status(peer_id, server_channel, status_to_rls_error(status))

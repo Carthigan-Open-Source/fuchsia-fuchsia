@@ -202,7 +202,7 @@ impl ConnectionReceiverClient {
             let fidl_channel = bredr::Channel::try_from(channel)
                 .map_err(|e| format_err!("Failed to convert RFCOMM channel to FIDL: {e:?}"))?;
             receiver
-                .connected(peer_id, fidl_channel, protocol)
+                .connected(PeerId(peer_id.0), fidl_channel, protocol)
                 .map_err(|e| RfcommError::from(Error::from(e)))
         })
     }
@@ -605,7 +605,7 @@ pub(crate) mod tests {
         let receiver = ConnectionReceiverClient::V1(proxy);
         let deliver = receiver.inbound_channel_fn();
 
-        let id = PeerId(42);
+        let id = bt_common::PeerId(42);
         let sc = ServerChannel::try_from(5).unwrap();
         let expected_protocol: Vec<bredr::ProtocolDescriptor> =
             build_rfcomm_protocol(sc).iter().map(Into::into).collect();
@@ -620,7 +620,7 @@ pub(crate) mod tests {
                 protocol,
                 ..
             }))) => {
-                assert_eq!(peer_id, id.into());
+                assert_eq!(peer_id, PeerId(id.0).into());
                 assert_eq!(protocol, expected_protocol);
                 match transport {
                     Transport::Socket => assert!(channel.socket.is_some()),
@@ -646,7 +646,7 @@ pub(crate) mod tests {
         let receiver = ConnectionReceiverClient::V2(proxy);
         let deliver = receiver.inbound_channel_fn();
 
-        let id = PeerId(42);
+        let id = bt_common::PeerId(42);
         let sc = ServerChannel::try_from(5).unwrap();
         let expected_protocol: Vec<bredr::ProtocolDescriptor> =
             build_rfcomm_protocol(sc).iter().map(Into::into).collect();
@@ -660,7 +660,7 @@ pub(crate) mod tests {
                 responder,
             }))) => {
                 responder.send().expect("can respond");
-                assert_eq!(payload.peer_id, Some(id.into()));
+                assert_eq!(payload.peer_id, Some(PeerId(id.0).into()));
                 assert_eq!(payload.protocol, Some(expected_protocol));
                 let channel = payload.channel.expect("channel present");
                 match transport {
