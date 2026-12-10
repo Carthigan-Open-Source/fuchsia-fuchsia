@@ -119,8 +119,8 @@ def compute_clang_features(
     # @rules_cc sets the "pic" build variable for compile actions that produce
     # PIC objects (*.pic.o) and leaves it unset for non-PIC objects (*.o).
     # Emit -fPIC when "pic" is available and -fPIE when "pic" is not available.
-    # For link actions, emit -fPIC for dynamic libraries and -fPIE (plus -pie
-    # on Linux) for executables.
+    # For link actions, emit -fPIC for Fuchsia dynamic libraries and -fPIE
+    # (plus -pie on Linux) for executables.
     # See //build/bazel/BAZEL_PIE_VS_PIC.md for details.
     pic_feature = feature(
         name = "pic",
@@ -139,6 +139,11 @@ def compute_clang_features(
                     ),
                 ],
             ),
+        ] + ([
+            # On Fuchsia, //build/config/fuchsia:shared_library_config sets
+            # `ldflags = ["-fPIC"]`. On Linux, //build/config:shared_library_config
+            # only sets `cflags = ["-fPIC"]` (and `clang++ -shared` passes the
+            # same arguments to `ld.lld` with or without `-fPIC`).
             flag_set(
                 actions = [
                     ACTION_NAMES.cpp_link_dynamic_library,
@@ -148,6 +153,7 @@ def compute_clang_features(
                     flag_group(flags = ["-fPIC"]),
                 ],
             ),
+        ] if is_fuchsia else []) + [
             flag_set(
                 actions = [ACTION_NAMES.cpp_link_executable],
                 flag_groups = [

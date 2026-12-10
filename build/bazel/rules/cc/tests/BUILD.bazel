@@ -350,6 +350,20 @@ fx_cc_shared_library_link_actions_test(
     target_under_test = ":test_no_import_shared_library",
 )
 
+fx_cc_shared_library_link_actions_test(
+    name = "fuchsia_shlib_pic_link_flag_test",
+    expected_link_flags = ["-fPIC"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    target_under_test = ":test_no_import_shared_library",
+)
+
+fx_cc_shared_library_link_actions_test(
+    name = "linux_shlib_no_pic_link_flag_test",
+    target_compatible_with = ["@platforms//os:linux"],
+    target_under_test = ":test_no_import_shared_library",
+    unexpected_link_flags = ["-fPIC"],
+)
+
 # Tests the `dynamic_link_for_side_effects = True` opt-in, which links the raw
 # ELF stub directly without an `INPUT(AS_NEEDED(...))` wrapper.
 cc_link_stub_from_ifs_file(
@@ -373,6 +387,7 @@ test_suite(
     name = "analysis_tests",
     tests = [
         ":fuchsia_only_overlap_propagation_test",
+        ":fuchsia_shlib_pic_link_flag_test",
         ":fx_shlib_info_test",
         ":fx_shlib_link_actions_test",
         ":headers_overlap_propagation_test",
@@ -601,7 +616,10 @@ filegroup(
         ":platform_overlap_propagation_test",
         ":zx_library_utils_test",
         "//build/bazel/rules/cc/tests/src/zx_lib:targets_to_build_in_host_configurations",
-    ],
+    ] + select({
+        "@platforms//os:linux": [":linux_shlib_no_pic_link_flag_test"],
+        "//conditions:default": [],
+    }),
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//build/bazel/rules/tests:__pkg__"],
 )
