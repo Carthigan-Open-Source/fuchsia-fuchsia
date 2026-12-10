@@ -3,6 +3,8 @@
     "//third_party/Vulkan-Headers:vulkan_headers": "//third_party/Vulkan-Headers/src:vulkan_headers",
     "//third_party/Vulkan-Loader:libvulkan": "//third_party/Vulkan-Loader/src:libvulkan",
     "//third_party/Vulkan-Utility-Libraries:vulkan_layer_settings": "//third_party/Vulkan-Utility-Libraries/src:vulkan_layer_settings",
+    "//third_party/Vulkan-ValidationLayers:VkLayer_khronos_validation": "//third_party/Vulkan-ValidationLayers/src:VkLayer_khronos_validation",
+    "//third_party/Vulkan-ValidationLayers:vulkan_gen_json_files": "//third_party/Vulkan-ValidationLayers/src:vulkan_gen_json_files",
     "//third_party/glslang:glslang_default_resource_limits_sources": "//third_party/glslang/src:glslang_default_resource_limits_sources",
     "//third_party/glslang:glslang_sources": "//third_party/glslang/src:glslang_sources",
     "//third_party/shaderc:libshaderc": "//third_party/shaderc/src:libshaderc",
