@@ -460,6 +460,7 @@ TEST_F(CheckpointTest, PurgeOrphanInode) TA_NO_THREAD_SAFETY_ANALYSIS {
         superblock_info.ClearCpFlags(CpFlag::kCpErrorFlag);
       }
       ASSERT_EQ(fs().PurgeOrphanInodes(), 0);
+      ASSERT_FALSE(superblock_info.TestCpFlags(CpFlag::kCpOrphanPresentFlag));
 
       for (ino_t ino : inos) {
         fbl::RefPtr<VnodeF2fs> vnode;
@@ -956,6 +957,48 @@ TEST_F(CheckpointTest, ValidateCheckpointSecondCpPackDiskFail) {
   }
 }
 
+TEST_F(CheckpointTest, InvalidCrc) {
+  fs().Sync();
+  const uint64_t version = fs().GetSuperblockInfo().GetCheckpointVer();
+  const block_t header_addr = fs().GetSuperblockInfo().StartCpAddr();
+  env_.PowerCut();
+
+  // Change the header of the last checkpoint pack, and keep its CRC.
+  BlockBuffer<Checkpoint> header;
+  ASSERT_EQ(env_.device().Readblk(header_addr, header.get()), ZX_OK);
+  header->elapsed_time = ~header->elapsed_time;
+  ASSERT_EQ(env_.device().Writeblk(header_addr, header.get()), ZX_OK);
+
+  // f2fs mounts with the previous checkpoint.
+  env_.Mount();
+  ASSERT_EQ(fs().GetSuperblockInfo().GetCheckpointVer(), version - 1);
+}
+
+TEST_F(CheckpointTest, InvalidFooterVersion) {
+  fs().Sync();
+  const uint64_t version = fs().GetSuperblockInfo().GetCheckpointVer();
+  const block_t header_addr = fs().GetSuperblockInfo().StartCpAddr();
+  const block_t footer_addr =
+      header_addr + LeToCpu(fs().GetSuperblockInfo().GetCheckpoint().cp_pack_total_block_count) - 1;
+  const Superblock &superblock = fs().GetSuperblockInfo().GetSuperblock();
+  const block_t first_pack_addr = LeToCpu(superblock.cp_blkaddr);
+  const block_t second_pack_addr = first_pack_addr + (1 << LeToCpu(superblock.log_blocks_per_seg));
+  const block_t previous_header_addr =
+      header_addr == first_pack_addr ? second_pack_addr : first_pack_addr;
+  env_.PowerCut();
+
+  // Replace the footer of the last checkpoint pack with the header of the previous one. The
+  // footer has a valid CRC, but its version is different from that of the header.
+  BlockBuffer<Checkpoint> previous_header;
+  ASSERT_EQ(env_.device().Readblk(previous_header_addr, previous_header.get()), ZX_OK);
+  ASSERT_EQ(LeToCpu(previous_header->checkpoint_ver), version - 1);
+  ASSERT_EQ(env_.device().Writeblk(footer_addr, previous_header.get()), ZX_OK);
+
+  // f2fs mounts with the previous checkpoint.
+  env_.Mount();
+  ASSERT_EQ(fs().GetSuperblockInfo().GetCheckpointVer(), version - 1);
+}
+
 TEST_F(CheckpointTest, FlushNatEntriesDiskFail) {
   env_.DisableFsck();
 
@@ -1076,6 +1119,41 @@ TEST_F(CheckpointTest, ReadCompactSummaryDiskFail) TA_NO_THREAD_SAFETY_ANALYSIS 
 
     DeviceTester::SetHook(&fs(), nullptr);
     fs().GetSuperblockInfo().ClearCpFlags(CpFlag::kCpErrorFlag);
+  }
+}
+
+TEST_F(CheckpointTest, InvalidJournalEntryCount) TA_NO_THREAD_SAFETY_ANALYSIS {
+  SegmentManager &segment_manager = fs().GetSegmentManager();
+  // It writes a checkpoint to get compact summary blocks, which the checkpoint of mkfs does not
+  // have.
+  fs().Sync();
+  ASSERT_TRUE(fs().GetSuperblockInfo().TestCpFlags(CpFlag::kCpCompactSumFlag));
+
+  fbl::RefPtr<Page> summary_page;
+  {
+    LockedPage page;
+    ASSERT_EQ(fs().GetMetaPage(segment_manager.StartSumBlock(), &page), ZX_OK);
+    summary_page = page.CopyRefPtr();
+  }
+
+  // A compact summary block starts with the NAT journal and the SIT journal, and each journal
+  // starts with the number of its entries.
+  struct Journal {
+    size_t offset;
+    size_t max_entries;
+  };
+  const Journal journals[] = {{0, kNatJournalEntries}, {kSumJournalSize, kSitJournalEntries}};
+  for (const Journal &journal : journals) {
+    uint16_t entries = 0;
+    ASSERT_EQ(summary_page->Read(&entries, journal.offset, sizeof(entries)), ZX_OK);
+    const uint16_t invalid_entries =
+        CpuToLe(safemath::checked_cast<uint16_t>(journal.max_entries + 1));
+    ASSERT_EQ(summary_page->Write(&invalid_entries, journal.offset, sizeof(invalid_entries)),
+              ZX_OK);
+    EXPECT_EQ(segment_manager.ReadCompactedSummaries(), ZX_ERR_OUT_OF_RANGE);
+
+    ASSERT_EQ(summary_page->Write(&entries, journal.offset, sizeof(entries)), ZX_OK);
+    ASSERT_EQ(segment_manager.ReadCompactedSummaries(), ZX_OK);
   }
 }
 
