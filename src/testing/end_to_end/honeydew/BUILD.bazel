@@ -225,6 +225,7 @@ py_library(
         "honeydew/utils/power.py",
         "honeydew/utils/properties.py",
         "honeydew/utils/screenshot.py",
+        "honeydew/utils/serial_utils.py",
     ],
     data = [
         "//src/developer/ffx/plugins/inspect:ffx_inspect_tool_test_data",
@@ -278,6 +279,7 @@ py_library(
         "//src/lib/diagnostics/python/fuchsia_inspect",
         "//src/testing/end_to_end/mobly_base_tests/fuchsia_async_extension",
         "//src/testing/sl4f/fidl:fuchsia.test.audio_python",
+        "//third_party/pylibs/pyserial",
         "//third_party/pypng",
         "//third_party/snippet-uiautomator:snippet-uiautomator_testonly",
     ],

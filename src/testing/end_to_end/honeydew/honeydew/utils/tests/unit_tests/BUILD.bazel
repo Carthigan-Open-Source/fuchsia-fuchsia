@@ -57,3 +57,14 @@ host_py_test(
         "//third_party/parameterized",
     ],
 )
+
+host_py_test(
+    name = "serial_utils_test",
+    testonly = True,
+    srcs = ["serial_utils_test.py"],
+    test_args = ["-v"],
+    deps = [
+        "//src/testing/end_to_end/honeydew",
+        "//third_party/pylibs/pyserial",
+    ],
+)
