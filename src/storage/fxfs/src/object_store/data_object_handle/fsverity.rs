@@ -217,6 +217,7 @@ impl<S: LocalHandleOwner> DataObjectHandle<S> {
     /// - `Ok(FsverityStateInner)` if the Merkle tree was read and verified.
     /// - `Err(_)` on I/O, missing encryption key (`FxfsError::NoKey`), inconsistency, or Merkle
     ///   tree integrity errors (`FxfsError::IntegrityError`).
+    #[trace(name = DataObjectHandle::load_fsverity_state, "oid" => self.object_id())]
     async fn load_fsverity_state(
         &self,
         descriptor: &FsverityMetadata,
