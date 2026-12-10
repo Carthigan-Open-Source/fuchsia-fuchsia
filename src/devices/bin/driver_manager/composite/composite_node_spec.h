@@ -65,6 +65,12 @@ class CompositeNodeSpec {
     return driver_host_name_for_colocation_;
   }
 
+  bool HasSameDefinition(const CompositeNodeSpec& other) const {
+    return name_ == other.name_ &&
+           driver_host_name_for_colocation_ == other.driver_host_name_for_colocation_ &&
+           parent_specs_ == other.parent_specs_;
+  }
+
   std::optional<NodeWkPtr> completed_composite_node() const {
     return parent_set_collector_.completed_composite_node();
   }

@@ -16,22 +16,42 @@ namespace fdfw = fuchsia_driver_framework;
 CompositeNodeSpecManager::CompositeNodeSpecManager(CompositeManagerBridge* bridge)
     : bridge_(bridge) {}
 
+std::optional<fit::result<fdfw::CompositeNodeSpecError>>
+CompositeNodeSpecManager::CheckExistingSpec(const CompositeNodeSpec& spec) const {
+  auto it = specs_.find(spec.name());
+  if (it == specs_.end()) {
+    return std::nullopt;
+  }
+  if (it->second->HasSameDefinition(spec)) {
+    fdf_log::info("Composite node spec '{}' already exists with the same definition", spec.name());
+    return fit::ok();
+  }
+  fdf_log::error("Duplicate composite node spec {} with different definition", spec.name());
+  return fit::error(fdfw::CompositeNodeSpecError::kAlreadyExists);
+}
+
 void CompositeNodeSpecManager::AddSpec(
     fuchsia_driver_framework::wire::CompositeNodeSpec fidl_spec,
     std::unique_ptr<CompositeNodeSpec> spec,
     fit::callback<void(fit::result<fdfw::CompositeNodeSpecError>)> callback) {
   ZX_ASSERT(spec);
   ZX_ASSERT(fidl_spec.has_name() && fidl_spec.has_parents2() && !fidl_spec.parents2().empty());
+  ZX_ASSERT(spec->name() == fidl_spec.name().get());
 
-  auto name = std::string(fidl_spec.name().get());
-  if (specs_.find(name) != specs_.end()) {
-    fdf_log::error("Duplicate composite node spec {}", name);
-    return callback(fit::error(fdfw::CompositeNodeSpecError::kAlreadyExists));
+  if (auto existing = CheckExistingSpec(*spec); existing.has_value()) {
+    callback(*existing);
+    return;
   }
 
   AddToIndexCallback index_callback = [this, spec_impl = std::move(spec),
-                                       callback = std::move(callback),
-                                       name](zx::result<> result) mutable {
+                                       callback =
+                                           std::move(callback)](zx::result<> result) mutable {
+    if (result.is_ok() || result.status_value() == ZX_ERR_ALREADY_EXISTS) {
+      if (auto existing = CheckExistingSpec(*spec_impl); existing.has_value()) {
+        callback(*existing);
+        return;
+      }
+    }
     if (!result.is_ok()) {
       fdf_log::error("CompositeNodeSpecManager::AddCompositeNodeSpec failed: {}",
                      result.status_value());
@@ -40,7 +60,8 @@ void CompositeNodeSpecManager::AddSpec(
     }
 
     const auto& parent_specs = spec_impl->parent_specs();
-    specs_[name] = std::move(spec_impl);
+    std::string name = spec_impl->name();
+    specs_[std::move(name)] = std::move(spec_impl);
 
     // Now that there is a new composite node spec, attempt binds only for resources whose
     // properties can match at least one parent spec of the newly added composite node spec.

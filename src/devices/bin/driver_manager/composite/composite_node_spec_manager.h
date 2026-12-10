@@ -9,6 +9,7 @@
 #include <lib/inspect/cpp/inspector.h>
 #include <lib/zx/result.h>
 
+#include <optional>
 #include <unordered_map>
 
 #include "src/devices/bin/driver_manager/composite/composite_manager_bridge.h"
@@ -35,8 +36,12 @@ class CompositeNodeSpecManager {
   explicit CompositeNodeSpecManager(CompositeManagerBridge* bridge);
 
   // Adds a composite node spec to the driver index. If it's successfully added, then the
-  // CompositeNodeSpecManager stores the composite node spec in a map. After that, it sends a call
-  // to CompositeManagerBridge to bind all unbound devices.
+  // CompositeNodeSpecManager stores the composite node spec in a map and sends a call to
+  // CompositeManagerBridge to bind all unbound devices.
+  //
+  // If a spec with the same name already exists and has an identical definition, succeeds as a
+  // no-op while preserving the existing spec and its bound parents. If an existing spec with the
+  // same name has a different definition, returns kAlreadyExists.
   void AddSpec(
       fuchsia_driver_framework::wire::CompositeNodeSpec fidl_spec,
       std::unique_ptr<CompositeNodeSpec> spec,
@@ -63,6 +68,9 @@ class CompositeNodeSpecManager {
   const CompositeNodeSpecMap& specs() const { return specs_; }
 
  private:
+  std::optional<fit::result<fuchsia_driver_framework::CompositeNodeSpecError>> CheckExistingSpec(
+      const CompositeNodeSpec& spec) const;
+
   void OnRequestRebindComplete(std::string spec_name,
                                fit::callback<void(zx::result<>)> rebind_spec_completer);
 

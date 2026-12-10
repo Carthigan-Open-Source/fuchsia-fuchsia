@@ -27,7 +27,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum NodePropertyValue {
     IntValue(u32),
     StringValue(FlyStr),
@@ -58,7 +58,7 @@ impl std::convert::From<NodePropertyValue> for fdf::NodePropertyValue {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct NodeProperty {
     pub key: FlyStr,
     pub value: fdf::NodePropertyValue,

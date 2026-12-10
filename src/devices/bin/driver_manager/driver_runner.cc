@@ -508,14 +508,6 @@ void DriverRunner::AddSpec(AddSpecRequestView request, AddSpecCompleter::Sync& c
 
   std::string driver_host_name_for_colocation =
       request->has_driver_host() ? std::string(request->driver_host().get()) : std::string();
-  if (!driver_host_name_for_colocation.empty() && !dynamic_linker_args_.has_value() &&
-      GetDriverHost(driver_host_name_for_colocation) == nullptr) {
-    zx::result result = CreateDriverHost(/*use_next_vdso=*/true, driver_host_name_for_colocation);
-    if (result.is_error()) {
-      fdf_log::warn("Failed to pre-create driver host '{}': {}", driver_host_name_for_colocation,
-                    result.status_string());
-    }
-  }
 
   std::vector<fuchsia_driver_framework::ParentSpec2> parents =
       fidl::ToNatural(request->parents2()).value();
@@ -656,6 +648,15 @@ void DriverRunner::handle_unknown_method(
 
 void DriverRunner::AddSpecToDriverIndex(fuchsia_driver_framework::wire::CompositeNodeSpec group,
                                         AddToIndexCallback callback) {
+  if (group.has_driver_host() && !group.driver_host().empty() &&
+      !dynamic_linker_args_.has_value() && GetDriverHost(group.driver_host().get()) == nullptr) {
+    zx::result result = CreateDriverHost(/*use_next_vdso=*/true, group.driver_host().get());
+    if (result.is_error()) {
+      fdf_log::warn("Failed to pre-create driver host '{}': {}", group.driver_host().get(),
+                    result.status_string());
+    }
+  }
+
   driver_index_->AddCompositeNodeSpec(group).Then(
       [callback = std::move(callback)](
           fidl::WireUnownedResult<fdi::DriverIndex::AddCompositeNodeSpec>& result) mutable {
