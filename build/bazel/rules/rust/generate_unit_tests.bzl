@@ -52,7 +52,6 @@ _ALLOWED_PACKAGES = {
     "src/developer/ffx/core/macro": True,
     "src/developer/ffx/lib/addr": True,
     "src/developer/ffx/lib/arg_parsing": True,
-    "src/developer/ffx/lib/buildid": True,
     "src/developer/ffx/lib/compat_info": True,
     "src/developer/ffx/lib/diagnostics": True,
     "src/developer/ffx/lib/doctor_utils": True,
