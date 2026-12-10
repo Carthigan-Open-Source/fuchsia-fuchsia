@@ -287,7 +287,7 @@
     <project name="linux-syscall-support"
              path="third_party/linux-syscall-support/src"
              remote="https://chromium.googlesource.com/linux-syscall-support"
-             revision="29164a80da4d41134950d76d55199ea33fbb9613"/>
+             revision="b4205548fe543c342787e15901f3bc7fad83bbb2"/>
     <project name="llvm-project/libc"
              path="third_party/llvm-libc/src"
              remote="https://llvm.googlesource.com/llvm-project/libc"
