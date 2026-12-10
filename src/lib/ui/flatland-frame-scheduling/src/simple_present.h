@@ -47,7 +47,7 @@ class FlatlandConnection final : public fidl::AsyncEventHandler<fuchsia_ui_compo
   // This library is linked into the `vulkan_layers` SDK atom, so it may be built at API levels
   // where `fuchsia.ui.composition/Flatland` is still closed. Keep this guard's level in sync with
   // the `open(added=...)` level of `Flatland`.
-#if FUCHSIA_API_LEVEL_AT_LEAST(HEAD)
+#if FUCHSIA_API_LEVEL_AT_LEAST(NEXT)
   // fidl::AsyncEventHandler
   void handle_unknown_event(
       fidl::UnknownEventMetadata<fuchsia_ui_composition::Flatland> metadata) override;

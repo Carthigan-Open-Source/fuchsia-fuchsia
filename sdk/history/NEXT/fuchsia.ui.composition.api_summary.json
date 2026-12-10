@@ -475,7 +475,7 @@
     {
         "kind": "protocol",
         "name": "fuchsia.ui.composition/Flatland",
-        "openness": "closed",
+        "openness": "open",
         "transport": "channel"
     },
     {

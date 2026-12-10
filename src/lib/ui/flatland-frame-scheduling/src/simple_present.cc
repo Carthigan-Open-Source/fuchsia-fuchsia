@@ -113,7 +113,7 @@ void FlatlandConnection::OnFramePresented(
     presented_callbacks_.pop();
   }
 }
-#if FUCHSIA_API_LEVEL_AT_LEAST(HEAD)
+#if FUCHSIA_API_LEVEL_AT_LEAST(NEXT)
 void FlatlandConnection::handle_unknown_event(
     fidl::UnknownEventMetadata<fuchsia_ui_composition::Flatland> metadata) {
   // Only the first is logged: this runs in every Vulkan app, and a newer platform may send an

@@ -90,7 +90,7 @@ pub fn start_flatland_presentation_loop(
                         // CTF builds this component at API levels where `Flatland` may still be
                         // closed; keep the level in sync with the `open(added=...)` level of
                         // `Flatland`.
-                        #[cfg(fuchsia_api_level_at_least = "HEAD")]
+                        #[cfg(fuchsia_api_level_at_least = "NEXT")]
                         Some(Ok(ui_comp::FlatlandEvent::_UnknownEvent { ordinal, .. })) => {
                             warn!("Ignoring unknown Flatland event with ordinal {ordinal}");
                         }

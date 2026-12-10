@@ -166,7 +166,7 @@ void FlatlandView::OnError(fidl::Event<fuchsia_ui_composition::Flatland::OnError
   FX_LOGST(ERROR, kTag) << "OnFlatlandError: " << static_cast<uint32_t>(event.error());
 }
 
-#if FUCHSIA_API_LEVEL_AT_LEAST(HEAD)
+#if FUCHSIA_API_LEVEL_AT_LEAST(NEXT)
 void FlatlandView::handle_unknown_event(
     fidl::UnknownEventMetadata<fuchsia_ui_composition::Flatland> metadata) {
   // Only the first is logged: this is used by Vulkan apps built with the SDK, and a newer platform
