@@ -153,10 +153,10 @@ def main(unparsed_args: list[str] | None = None) -> None:
 
     args = parser.parse_args(unparsed_args)
 
-    input_paths_map = map(os.path.abspath, args.input)
-    input_paths = list(
-        filter(os.path.exists, input_paths_map)
-    )  # conventionally ignore empty inputs
+    # conventionally ignore empty inputs
+    input_paths = [
+        p for p in map(os.path.abspath, args.input) if os.path.exists(p)
+    ]
     input_dirs = list(filter(os.path.isdir, input_paths))
     if len(input_dirs) > 0:
         assert len(input_dirs) == len(
