@@ -101,6 +101,12 @@ class F2fsTestEnv {
   std::unique_ptr<BcacheMapper> TakeDevice();
   void PutDevice(std::unique_ptr<BcacheMapper> device);
 
+  // It skips fsck when F2fsTestEnv goes out of scope.
+  void DisableFsck() { options_.fsck_on_exit = false; }
+
+  // The loop that the vfs of f2fs runs on.
+  async::Loop &loop() { return loop_; }
+
   bool is_mounted() const { return static_cast<bool>(fs_); }
   MountOptions &mount_options() { return options_.mount_options; }
 
@@ -119,6 +125,41 @@ class F2fsTestEnv {
   std::unique_ptr<BcacheMapper> bc_;
   std::unique_ptr<F2fs> fs_;
   fbl::RefPtr<Dir> root_;
+};
+
+// A fixture for the tests that follow the sequence of F2fsTestEnv. A test starts with f2fs
+// mounted on a new filesystem, and f2fs is unmounted and checked by fsck after the test.
+class F2fsTest : public testing::Test {
+ protected:
+  explicit F2fsTest(TestEnvOptions options = {}) : env_(std::move(options)) {}
+
+  F2fs &fs() { return env_.fs(); }
+  Dir &root() { return env_.root(); }
+
+  F2fsTestEnv env_;
+};
+
+// A fixture for the tests that work on a file in the root directory.
+class F2fsFileTest : public F2fsTest {
+ protected:
+  explicit F2fsFileTest(TestEnvOptions options = {})
+      : F2fsTest(std::move(options)), file_(env_.CreateFile(root(), "file")) {}
+
+  File &file() { return *file_; }
+
+  LockedPage GetLockedPage(pgoff_t index) {
+    LockedPage page;
+    ZX_ASSERT(file().GrabLockedPage(index, &page) == ZX_OK);
+    return page;
+  }
+
+  fbl::RefPtr<Page> GetPage(pgoff_t index) {
+    zx::result pages = file().GrabPages(index, index + 1);
+    ZX_ASSERT(pages.is_ok());
+    return pages->front();
+  }
+
+  OpenVnode<File> file_;
 };
 
 }  // namespace f2fs
