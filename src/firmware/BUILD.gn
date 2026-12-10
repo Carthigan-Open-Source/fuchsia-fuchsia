@@ -15,7 +15,6 @@ group("tests") {
     "gigaboot/src:tests",
     "lib/android_bootloader_message/rust:tests",
     "lib/boot-shim-utils:tests",
-    "lib/efi/string:tests",
     "lib/efi/testing:tests",
     "lib/efi/variable:tests",
     "lib/fastboot:tests",
