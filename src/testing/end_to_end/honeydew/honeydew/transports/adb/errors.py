@@ -18,7 +18,7 @@ class AdbCommandError(AdbError):
     """Exception for errors raised by ADB commands."""
 
 
-class AdbTimeoutError(AdbError, errors.HoneydewTimeoutError, TimeoutError):
+class AdbTimeoutError(AdbError, errors.HoneydewTimeoutError):
     """Exception for ADB commands timing out."""
 
 

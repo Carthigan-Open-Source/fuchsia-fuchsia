@@ -51,6 +51,20 @@ class HostCmdError(HoneydewError):
     """Exception for reporting host command failures."""
 
 
+class HoneydewTimeoutError(HoneydewError):
+    """Exception for timeout based raised by Honeydew.
+
+    Every Honeydew timeout error (e.g. `AdbTimeoutError`, `FfxTimeoutError`,
+    `HttpTimeoutError`) inherits from this class, so callers can catch all of
+    them with `except HoneydewTimeoutError`.
+
+    Note: Honeydew timeout errors intentionally do not inherit from the
+    built-in `TimeoutError`, which is a subclass of `OSError`. Otherwise any
+    `except OSError:` block around a Honeydew call would also catch, and could
+    silently swallow, Honeydew timeouts.
+    """
+
+
 class TransportError(HoneydewError):
     """Exception for errors raised by Honeydew transports."""
 
@@ -59,7 +73,7 @@ class HttpRequestError(TransportError):
     """Exception for errors raised by HTTP requests running on host machine."""
 
 
-class HttpTimeoutError(HttpRequestError, TimeoutError):
+class HttpTimeoutError(HttpRequestError, HoneydewTimeoutError):
     """Exception for errors raised by HTTP requests timing out on host machine."""
 
 
@@ -69,10 +83,6 @@ class HealthCheckError(HoneydewError):
 
 class TransportConnectionError(HoneydewError):
     """Raised when transport's check_connection fails."""
-
-
-class HoneydewTimeoutError(HoneydewError):
-    """Exception for timeout based raised by Honeydew."""
 
 
 class HoneydewDataResourceError(HoneydewError):

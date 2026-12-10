@@ -293,7 +293,8 @@ class AdbTests(unittest.TestCase):
                     ctx.exception, errors.HoneydewTimeoutError
                 )
                 self.assertIsInstance(ctx.exception, adb_errors.AdbError)
-                self.assertIsInstance(ctx.exception, TimeoutError)
+                # Not the built-in TimeoutError, which is an OSError.
+                self.assertNotIsInstance(ctx.exception, OSError)
         with self.assertRaises(ValueError):
             adb._validate_timeout(float("nan"))
 
