@@ -35,13 +35,19 @@ follow these guidelines:
 
 ## Add paragraph {#add-paragraph}
 
-The paragraph underneath the header line describes the change in better detail.
-Focus on the behavioral aspects of the change (at whatever level it operates),
-along with its purpose and rationale, rather than incidental details or how the
-change was developed. Describe the change in plain language instead of walking
-through files or listing internal implementation details that are clearer in the
-diff; mention specific symbols only when they are part of an external or
-user-facing interface.
+Keep the body concise. Typically start with a brief summary of the resulting
+behavior and its purpose, optionally followed by short paragraphs for
+non-obvious rationale, trade-offs, or caveats.
+
+When writing the body:
+
+* Focus on the behavioral change (at whatever level it operates) and why it is
+  needed, rather than prior state, unchanged behavior, incidental details, or
+  how the change was developed.
+* Write in plain language rather than walking through files, listing test
+  cases, or repeating implementation details that are clearer in the diff.
+* Mention specific symbols only when they are part of an external or
+  user-facing interface.
 
 For example, see [this commit][style-guide-example]:
 
