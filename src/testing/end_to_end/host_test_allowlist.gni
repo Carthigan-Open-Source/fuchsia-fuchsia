@@ -25,6 +25,8 @@ battery_fidls_allowlist = [
   "//sdk/fidl/fuchsia.hardware.power.battery:fuchsia.hardware.power.battery",
   "//sdk/fidl/fuchsia.hardware.power.charger:fuchsia.hardware.power.charger",
   "//sdk/fidl/fuchsia.hardware.power.source:fuchsia.hardware.power.source",
+  "//sdk/fidl/fuchsia.power.battery:fuchsia.power.battery",
+  "//sdk/fidl/fuchsia.power.battery.test:fuchsia.power.battery.test",
   "//sdk/fidl/fuchsia.power.broker:fuchsia.power.broker",
 ]
 

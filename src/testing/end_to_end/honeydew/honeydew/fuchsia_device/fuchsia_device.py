@@ -52,6 +52,9 @@ from honeydew.affordances.hello_world import (
 )
 from honeydew.affordances.location import location
 from honeydew.affordances.media import media as media_affordance
+from honeydew.affordances.power.battery_manager import (
+    battery_manager as battery_manager_affordance,
+)
 from honeydew.affordances.power.system_power_state_controller import (
     system_power_state_controller as system_power_state_controller_interface,
 )
@@ -745,6 +748,21 @@ class FuchsiaDevice(
             reboot_affordance=self,
             fuchsia_device_close=self,
             charger=lambda: self.charger,
+        )
+
+    @properties.Affordance
+    def battery_manager(self) -> battery_manager_affordance.BatteryManager:
+        """Returns a battery_manager affordance object.
+
+        Returns:
+            battery_manager_affordance.BatteryManager object
+        """
+        return battery_manager_affordance.BatteryManager(
+            device_name=self.device_name,
+            component=self.component,
+            fuchsia_controller=self.fuchsia_controller,
+            reboot_affordance=self,
+            fuchsia_device_close=self,
         )
 
     @properties.Affordance

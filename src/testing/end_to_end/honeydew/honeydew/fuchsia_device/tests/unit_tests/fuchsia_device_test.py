@@ -38,6 +38,9 @@ from honeydew.affordances.hello_fuchsia import (
 from honeydew.affordances.hello_fuchsia import types as hello_fuchsia_types
 from honeydew.affordances.hello_world import hello_world
 from honeydew.affordances.location import location
+from honeydew.affordances.power.battery_manager import (
+    battery_manager as battery_manager_affordance,
+)
 from honeydew.affordances.power.system_power_state_controller import (
     system_power_state_controller_using_starnix,
 )
@@ -825,6 +828,25 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
         mock_find_capability_monikers.assert_any_call(
             self.fd_fc_obj.component,
             charger_affordance.CHARGER_SERVICE,
+        )
+
+    @mock.patch.object(
+        component.Component,
+        "find_capability_monikers",
+        return_value=("core/battery_manager",),
+        autospec=True,
+    )
+    def test_battery_manager(
+        self, mock_find_capability_monikers: mock.Mock
+    ) -> None:
+        """Verifies that `fuchsia_device` exposes the `battery_manager` affordance."""
+        self.assertIsInstance(
+            self.fd_fc_obj.battery_manager,
+            battery_manager_affordance.BatteryManager,
+        )
+        mock_find_capability_monikers.assert_called_once_with(
+            self.fd_fc_obj.component,
+            battery_manager_affordance.GOVERNOR_DEBUG_PROTOCOL,
         )
 
     @mock.patch.object(
