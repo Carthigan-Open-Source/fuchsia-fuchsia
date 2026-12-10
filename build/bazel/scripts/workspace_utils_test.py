@@ -1121,6 +1121,48 @@ class GnTargetsDirTest(unittest.TestCase):
             ),
         )
 
+        empty_dir_generated = workspace_utils.GeneratedWorkspaceFiles()
+        workspace_utils.record_gn_targets_dir_from_entries(
+            empty_dir_generated,
+            build_dir,
+            entries,
+            all_licenses_path,
+            empty_output_directories=True,
+        )
+        empty_dir_json = json.loads(empty_dir_generated.to_json())
+        self.assertEqual(
+            empty_dir_json["bundles/assembly/BUILD.bazel"]["content"],
+            dedent(
+                """\
+            # AUTO-GENERATED - DO NOT EDIT
+
+            load("@rules_license//rules:license.bzl", "license")
+
+            package(default_visibility = ["//visibility:public"])
+
+            # From GN target: //bundles/assembly:eng.platform_artifacts(//build/toolchain/fuchsia:x64)
+            license(
+                name = "eng.bazel_inputs.license",
+                package_name = "Legacy Ninja Build Outputs",
+                license_text = "_files/obj/bundles/assembly/eng/platform_artifacts/eng.platform_artifacts.licenses.spdx.json",
+            )
+            filegroup(
+                name = "eng.bazel_inputs",
+                applicable_licenses = [":eng.bazel_inputs.license"],
+                srcs = [],
+            )
+            alias(
+                name = "eng.bazel_inputs.directory",
+                actual = "_files/obj/bundles/assembly/eng/platform_artifacts",
+            )
+            """
+            ),
+        )
+        self.assertEqual(
+            empty_dir_json["src/drivers/virtio/BUILD.bazel"]["content"],
+            generated_json["src/drivers/virtio/BUILD.bazel"]["content"],
+        )
+
         self.assertEqual(
             generated_json["src/drivers/virtio/BUILD.bazel"]["content"],
             dedent(

@@ -1435,6 +1435,8 @@ def record_gn_targets_dir_from_entries(
     build_dir: Path,
     manifest_entries_package_map: BazelPackageAndTargetToGnInputsEntriesMap,
     all_licenses_spdx_path: Path,
+    *,
+    empty_output_directories: bool = False,
 ) -> None:
     # Ensure build_dir is absolute. Most symlink targets must be absolute for Bazel
     # to work properly.
@@ -1578,15 +1580,27 @@ def record_gn_targets_dir_from_entries(
                     f"{files_subdir}/{dir_link}", target_dir
                 )
 
-                # NOTE: allow_empty is necessary when performing queries
-                # before building anything. The glob() might return an empty
-                # list in this case since there is nothing built from Ninja yet.
+                if empty_output_directories:
+                    # Leave output_directory filegroups empty to match a clean
+                    # build before Ninja has populated these directories.
+                    # Otherwise incremental builds see stale outputs on disk
+                    # and hide analysis errors that only fail on clean builds.
+                    dir_srcs = "[]"
+                else:
+                    # NOTE: allow_empty is necessary when performing queries
+                    # before building anything. The glob() might return an empty
+                    # list in this case since there is nothing built from Ninja yet.
+                    dir_srcs = (
+                        f'glob(["{files_subdir}/{dir_link}/**"], '
+                        "exclude_directories=1, allow_empty=True)"
+                    )
+
                 content += dedent(
                     """\
                     filegroup(
                         name = "{name}",
                         applicable_licenses = [":{license_target_name}"],
-                        srcs = glob(["{ninja_path}/**"], exclude_directories=1, allow_empty=True),
+                        srcs = {dir_srcs},
                     )
                     alias(
                         name = "{name}.directory",
@@ -1596,6 +1610,7 @@ def record_gn_targets_dir_from_entries(
                 ).format(
                     name=bazel_name,
                     license_target_name=license_target_name,
+                    dir_srcs=dir_srcs,
                     ninja_path=f"{files_subdir}/{dir_link}",
                 )
 

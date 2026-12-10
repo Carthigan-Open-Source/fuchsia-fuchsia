@@ -2487,15 +2487,23 @@ class BazelTestsUtilsTest(unittest.TestCase):
             self.bazel_paths.ninja_build_dir
             / "build/bazel/tests_json.gn_targets"
         )
+        query_gn_targets_dir = (
+            self.bazel_paths.ninja_build_dir
+            / "build/bazel/tests_json_query.gn_targets"
+        )
         module_bazel = gn_targets_dir / "MODULE.bazel"
+        query_module_bazel = query_gn_targets_dir / "MODULE.bazel"
         os.utime(module_bazel, (1000, 1000))
+        os.utime(query_module_bazel, (1000, 1000))
 
         gn_targets_symlink = (
             self.bazel_paths.workspace
             / "fuchsia_build_generated/gn_targets_dir"
         )
         self.assertTrue(gn_targets_symlink.is_symlink())
-        self.assertEqual(gn_targets_symlink.resolve(), gn_targets_dir.resolve())
+        self.assertEqual(
+            gn_targets_symlink.resolve(), query_gn_targets_dir.resolve()
+        )
         symlink_ino = gn_targets_symlink.lstat().st_ino
 
         mock_runner.push_result(stdout="")
@@ -2504,8 +2512,12 @@ class BazelTestsUtilsTest(unittest.TestCase):
         )
 
         self.assertEqual(module_bazel.stat().st_mtime, 1000)
+        self.assertEqual(query_module_bazel.stat().st_mtime, 1000)
         self.assertEqual(gn_targets_symlink.lstat().st_ino, symlink_ino)
         self.assertTrue((gn_targets_dir / "all_licenses.spdx.json").exists())
+        self.assertTrue(
+            (query_gn_targets_dir / "all_licenses.spdx.json").exists()
+        )
 
         # Deleting `tests_json.gn_targets` while leaving its
         # `.generated-info.json` intact must still repopulate the directory.
@@ -2516,6 +2528,60 @@ class BazelTestsUtilsTest(unittest.TestCase):
         )
         self.assertTrue(module_bazel.is_file())
         self.assertTrue((gn_targets_dir / "all_licenses.spdx.json").exists())
+
+    def test_generate_tests_json_uses_empty_output_directories_for_queries(
+        self,
+    ) -> None:
+        manifest_path = (
+            self.bazel_paths.ninja_build_dir
+            / "target_tests.gn_targets_manifest.json"
+        )
+        manifest_path.write_text(
+            json.dumps(
+                [
+                    {
+                        "bazel_name": "inlined",
+                        "bazel_package": "build/assembly/overrides",
+                        "generator_label": "//build/assembly/overrides:inlined(//build/toolchain/fuchsia:x64)",
+                        "license_spdx_file": "obj/build/assembly/overrides/inlined.spdx.json",
+                        "output_directory": "gen/build/assembly/overrides/inlined",
+                    }
+                ]
+            )
+        )
+
+        mock_runner = MockCommandRunner()
+        mock_runner.push_result(stdout="")
+        bazel_tests_utils.generate_tests_json(
+            self.bazel_paths, command_runner=mock_runner
+        )
+
+        build_gn_targets = (
+            self.bazel_paths.ninja_build_dir
+            / "build/bazel/tests_json.gn_targets/build/assembly/overrides/BUILD.bazel"
+        ).read_text()
+        self.assertIn(
+            'srcs = glob(["_files/gen/build/assembly/overrides/inlined/**"]',
+            build_gn_targets,
+        )
+
+        query_gn_targets_dir = (
+            self.bazel_paths.ninja_build_dir
+            / "build/bazel/tests_json_query.gn_targets"
+        )
+        query_gn_targets = (
+            query_gn_targets_dir / "build/assembly/overrides/BUILD.bazel"
+        ).read_text()
+        self.assertIn("srcs = [],", query_gn_targets)
+        self.assertNotIn("glob(", query_gn_targets)
+
+        gn_targets_symlink = (
+            self.bazel_paths.workspace
+            / "fuchsia_build_generated/gn_targets_dir"
+        )
+        self.assertEqual(
+            gn_targets_symlink.resolve(), query_gn_targets_dir.resolve()
+        )
 
     def _write_rbe_settings(
         self, bazel_enable: bool, bazel_exec_strategy: str
