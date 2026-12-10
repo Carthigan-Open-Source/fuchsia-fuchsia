@@ -489,6 +489,7 @@ impl UfsDriver {
         let interrupt = check_fidl("GetInterruptById", pdev.get_interrupt_by_id(0, 0).await)?;
         let pdev_config = Self::read_pdev_config(&pdev).await?;
         let io_coherent_dma = pdev_config.io_coherent_dma.unwrap_or(false);
+        let bump_host_tactivate = pdev_config.bump_host_tactivate.unwrap_or(false);
 
         let phy_proxy = context
             .incoming
@@ -509,7 +510,7 @@ impl UfsDriver {
             bti,
             phy_proxy,
             bus: Bus::Pdev { interconnect_path },
-            quirks: HostQuirks::for_pdev(),
+            quirks: HostQuirks::for_pdev().with_bump_host_tactivate(bump_host_tactivate),
             io_coherent_dma,
         }))
     }
@@ -2819,6 +2820,92 @@ mod tests {
         scope.cancel().await;
     }
 
+    #[fuchsia::test]
+    async fn test_bump_host_tactivate_config_bring_up_and_restore() {
+        use crate::constants::{GOOGLE_UFSHCI_MANUFACTURER_ID, PA_TACTIVATE};
+        use crate::power::tests::{FakeBringUpLink, spawn_bring_up_hardware};
+        use std::sync::atomic::AtomicUsize;
+
+        const SYNOPSYS_DEFAULT_HCMID: u16 = 0x05e6;
+        // `spawn_bring_up_hardware` reports reset-default `PA_TACTIVATE == 2`.
+        for (hcmid, bump_host_tactivate, expected_quirk, expected_writes, expected_inspect) in [
+            (SYNOPSYS_DEFAULT_HCMID, false, false, vec![], 2u64),
+            (SYNOPSYS_DEFAULT_HCMID, true, true, vec![3, 3], 3u64),
+            (GOOGLE_UFSHCI_MANUFACTURER_ID, true, true, vec![3, 3], 3u64),
+        ] {
+            let (mmio_vmo, processor) = create_unstarted_test_processor(None);
+            let controller = Arc::clone(processor.controller());
+            let hcs = hcs_power_mode_status(PowerModeStatus::PowerLocal) | HCS_DEVICE_PRESENT;
+            let mut uic_regs = uic_hardware(&mmio_vmo, hcs);
+            uic_regs.store32(HostControllerIdentificationReg::OFFSET, u32::from(hcmid));
+            let utp = fake_utp(&mmio_vmo, &processor);
+            let done = Arc::new(AtomicBool::new(false));
+            let hw = spawn_bring_up_hardware(
+                utp,
+                uic_regs,
+                [FakeBringUpLink::healthy(); 2],
+                Arc::new(AtomicUsize::new(1)),
+                Arc::clone(&done),
+            );
+
+            let inspector = Inspector::default();
+            let ufs_node = inspector.root().create_child("ufs");
+            let mut manager = DeviceManager::new(
+                HostQuirks::for_pdev().with_bump_host_tactivate(bump_host_tactivate),
+            );
+            manager.init_inspect(&ufs_node);
+            let scope = fasync::Scope::new();
+            let power = PowerControl::new(
+                manager,
+                Arc::clone(&processor),
+                None,
+                PlatformPower::new(
+                    Arc::clone(&controller),
+                    Bus::Pdev { interconnect_path: None },
+                    None,
+                    scope.to_handle(),
+                ),
+            );
+            let mut guard = power.lock().await;
+            guard.mark_off();
+            assert_eq!(guard.bring_up_initial().await.map(|u| u.len()), Ok(1));
+            assert_eq!(guard.quirks.increment_host_pa_tactivate, expected_quirk);
+
+            // Simulate `PowerDown` resume after link reset restoring volatile UniPro defaults.
+            assert_eq!(guard.restore_config().await, Ok(()));
+            assert_eq!(guard.quirks.increment_host_pa_tactivate, expected_quirk);
+
+            done.store(true, Ordering::Release);
+            let trace = hw.join().unwrap();
+            let tactivate_writes: Vec<u32> = trace
+                .attempt_cmds
+                .iter()
+                .filter_map(|&(_, opcode, attr, arg3)| {
+                    (opcode == UicCommandOpcode::DmeSet as u32 && attr == PA_TACTIVATE)
+                        .then_some(arg3)
+                })
+                .collect();
+            assert_eq!(
+                tactivate_writes, expected_writes,
+                "hcmid={hcmid:#06x} bump_host_tactivate={bump_host_tactivate}"
+            );
+            inspector.root().record(ufs_node);
+            diagnostics_assertions::assert_data_tree!(inspector, root: contains {
+                ufs: contains {
+                    controller: contains {
+                        unipro: contains {
+                            host_t_activate: expected_inspect,
+                        },
+                    },
+                },
+            });
+
+            drop(guard);
+            drop(power);
+            scope.cancel().await;
+        }
+    }
+
     /// Spawns a local fake `UfsPhy` server that replies `Ok(())` to `SetPowerState` and
     /// `PrePowerModeChange` and delegates each `Init` call index (`0, 1, ...`) to `on_init`:
     /// `Some(res)` sends `res`, while `None` closes the channel without replying.
@@ -3332,6 +3419,117 @@ mod tests {
             assert_eq!(*observed_policy.lock(), expected_policy);
 
             drop(harness);
+            scope.cancel().await;
+        }
+    }
+
+    #[fuchsia::test]
+    async fn test_pdev_driver_config_bump_host_tactivate() {
+        use fdf_component::testing::harness::TestHarness;
+        use fidl_fuchsia_driver_metadata as fdr;
+
+        struct PdevResourcesProbe {
+            quirks: HostQuirks,
+            io_coherent_dma: bool,
+        }
+
+        impl Driver for PdevResourcesProbe {
+            const NAME: &'static str = "ufs-pdev-resources-probe";
+
+            async fn start(context: DriverContext) -> Result<Self, DriverError> {
+                let resources = UfsDriver::try_acquire_pdev_resources(&context)
+                    .await?
+                    .expect("expected platform device resources");
+                Ok(Self { quirks: resources.quirks, io_coherent_dma: resources.io_coherent_dma })
+            }
+
+            async fn stop(self) {}
+        }
+
+        for (metadata, expected_bump, expected_coherent) in [
+            (Err(zx::Status::NOT_FOUND), false, false),
+            (Ok(encode_pdev_config(vec![])), false, false),
+            (
+                Ok(encode_pdev_config(vec![(
+                    "bump_host_tactivate",
+                    fdr::DictionaryValue::Boolean(false),
+                )])),
+                false,
+                false,
+            ),
+            (
+                Ok(encode_pdev_config(vec![(
+                    "bump_host_tactivate",
+                    fdr::DictionaryValue::Boolean(true),
+                )])),
+                true,
+                false,
+            ),
+            (
+                Ok(encode_pdev_config(vec![
+                    ("io_coherent_dma", fdr::DictionaryValue::Boolean(true)),
+                    ("bump_host_tactivate", fdr::DictionaryValue::Boolean(true)),
+                ])),
+                true,
+                true,
+            ),
+        ] {
+            let mmio_vmo = Arc::new(zx::Vmo::create(crate::testing::MMIO_SIZE as u64).unwrap());
+            let metadata = metadata.map_err(zx::Status::into_raw);
+            let scope = fasync::Scope::new();
+            let pdev_scope = scope.to_handle();
+
+            let mut service_fs = ServiceFs::new();
+            service_fs.dir("svc").add_fidl_service_instance(
+                PDEV_INSTANCE,
+                move |fpdev::ServiceRequest::Device(mut stream)| {
+                    let mmio_vmo = mmio_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
+                    let metadata = metadata.clone();
+                    pdev_scope.spawn(async move {
+                        while let Some(Ok(req)) = stream.next().await {
+                            match req {
+                                fpdev::DeviceRequest::GetMmioById { responder, .. } => {
+                                    let vmo =
+                                        mmio_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
+                                    let _ = responder.send(Ok(fpdev::Mmio {
+                                        offset: Some(0),
+                                        size: Some(crate::testing::MMIO_SIZE as u64),
+                                        vmo: Some(vmo),
+                                        ..Default::default()
+                                    }));
+                                }
+                                fpdev::DeviceRequest::GetBtiById { responder, .. } => {
+                                    let bti = fake_bti::FakeBti::create().unwrap();
+                                    let handle =
+                                        bti.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
+                                    let _ = responder.send(Ok(handle));
+                                }
+                                fpdev::DeviceRequest::GetInterruptById { responder, .. } => {
+                                    let irq = zx::VirtualInterrupt::create_virtual().unwrap();
+                                    let _ = responder.send(Ok(zx::Interrupt::from(
+                                        zx::NullableHandle::from(irq),
+                                    )));
+                                }
+                                fpdev::DeviceRequest::GetMetadata { id, responder } => {
+                                    assert_eq!(id, PDEV_CONFIG_METADATA_ID);
+                                    let _ = responder.send(metadata.as_deref().map_err(|&e| e));
+                                }
+                                other => panic!("Unexpected pdev request: {other:?}"),
+                            }
+                        }
+                    });
+                },
+            );
+
+            let mut harness =
+                TestHarness::<PdevResourcesProbe>::new().set_driver_incoming(service_fs);
+            let dut = harness.start_driver().await.expect("try_acquire_pdev_resources failed");
+            let (quirks, io_coherent_dma) =
+                dut.run_on_driver(async |probe| (probe.quirks, probe.io_coherent_dma)).await;
+            assert_eq!(quirks.increment_host_pa_tactivate, expected_bump);
+            assert_eq!(io_coherent_dma, expected_coherent);
+
+            dut.stop_driver().await;
             scope.cancel().await;
         }
     }

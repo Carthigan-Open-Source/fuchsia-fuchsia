@@ -21,6 +21,14 @@
                     type: "bool",
                     description: "DMA is coherent with CPU caches; map descriptors cached.",
                 },
+
+                // Increment local PA_TActivate by 1 PA_Granularity unit after link startup on host
+                // controllers that require additional Hibern8-exit PHY wake margin beyond those
+                // matched automatically by HCMID.
+                bump_host_tactivate: {
+                    type: "bool",
+                    description: "Increment local PA_TActivate by 1 PA_Granularity unit.",
+                },
             },
         },
     ],

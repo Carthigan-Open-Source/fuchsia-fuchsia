@@ -50,6 +50,13 @@ impl HostQuirks {
         }
         self
     }
+
+    /// Applies the opt-in `bump_host_tactivate` configuration flag without clearing an already
+    /// enabled `increment_host_pa_tactivate` quirk.
+    pub fn with_bump_host_tactivate(mut self, bump: bool) -> Self {
+        self.increment_host_pa_tactivate |= bump;
+        self
+    }
 }
 
 /// Device hibernate timing quirks selected from the Device Descriptor's `wManufacturerID`.
@@ -103,6 +110,43 @@ mod tests {
         assert_eq!(
             HostQuirks::for_pdev().with_host_manufacturer_id(0x1234),
             HostQuirks::for_pdev()
+        );
+    }
+
+    #[fuchsia::test]
+    fn test_host_quirks_with_bump_host_tactivate() {
+        const SYNOPSYS_DEFAULT_HCMID: u16 = 0x05e6;
+        assert_eq!(
+            HostQuirks::for_pdev()
+                .with_bump_host_tactivate(false)
+                .with_host_manufacturer_id(SYNOPSYS_DEFAULT_HCMID),
+            HostQuirks::for_pdev()
+        );
+        assert_eq!(
+            HostQuirks::for_pdev()
+                .with_bump_host_tactivate(true)
+                .with_host_manufacturer_id(SYNOPSYS_DEFAULT_HCMID),
+            HostQuirks { increment_host_pa_tactivate: true, ..HostQuirks::for_pdev() }
+        );
+        assert_eq!(
+            HostQuirks::for_pdev()
+                .with_bump_host_tactivate(true)
+                .with_host_manufacturer_id(GOOGLE_UFSHCI_MANUFACTURER_ID),
+            HostQuirks { increment_host_pa_tactivate: true, ..HostQuirks::for_pdev() }
+        );
+        assert_eq!(
+            HostQuirks::for_pdev()
+                .with_host_manufacturer_id(GOOGLE_UFSHCI_MANUFACTURER_ID)
+                .with_bump_host_tactivate(false),
+            HostQuirks { increment_host_pa_tactivate: true, ..HostQuirks::for_pdev() }
+        );
+        assert_eq!(
+            HostQuirks::from_pci_ids(INTEL_VENDOR_ID, 0x98FA).with_bump_host_tactivate(true),
+            HostQuirks { intel: true, qemu: false, increment_host_pa_tactivate: true }
+        );
+        assert_eq!(
+            HostQuirks::from_pci_ids(0x144D, 0x0001).with_bump_host_tactivate(false),
+            HostQuirks::default()
         );
     }
 
