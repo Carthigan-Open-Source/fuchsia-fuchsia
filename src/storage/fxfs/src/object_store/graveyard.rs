@@ -1142,7 +1142,7 @@ mod tests {
                     replace_child(&mut transaction, None, (&root_dir, "dir"))
                         .await
                         .expect("replace_child failed"),
-                    ReplacedChild::Directory(id) if id == dir_id
+                    ReplacedChild::Object(id) if id == dir_id
                 );
                 transaction.commit().await.expect("commit failed");
                 assert_eq!(store.graveyard_count(), 1);

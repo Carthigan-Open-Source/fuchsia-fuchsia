@@ -661,7 +661,7 @@ impl vfs::node::Node for FxFile {
         if requested_attributes.contains(fio::NodeAttributesQuery::PENDING_ACCESS_TIME_UPDATE) {
             self.handle
                 .store()
-                .update_access_time(self.handle.object_id(), props.as_mut().unwrap(), || true)
+                .update_access_time(self.handle.object_id(), props.as_mut().unwrap())
                 .await
                 .map_err(map_to_status)?;
         }

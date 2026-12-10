@@ -763,21 +763,9 @@ impl FxVolume {
         node.open_as_file().ok_or_else(|| FxfsError::NotFound.into())
     }
 
-    /// Marks the given directory deleted.
-    pub fn mark_directory_deleted(&self, object_id: u64) {
-        if let Some(node) = self.cache.get(object_id) {
-            // It's possible that node is a placeholder, in which case we don't need to wait for it
-            // to be resolved because it should be blocked behind the locks that are held by the
-            // caller, and once they're dropped, it'll be found to be deleted via the tree.
-            if let Ok(dir) = node.into_any().downcast::<FxDirectory>() {
-                dir.set_deleted();
-            }
-        }
-    }
-
     /// If `object_id` is currently open in the node cache, marks it to be purged when its last open
-    /// connection closes; otherwise returns [`PurgeAction::PurgeNow`] so the caller purges it
-    /// immediately.
+    /// connection closes (and, for directories, marks it deleted so child lookups and mutations
+    /// fail); otherwise returns [`PurgeAction::PurgeNow`] so the caller purges it immediately.
     ///
     /// This must be called inside the commit callback of a transaction that deletes the last
     /// reference to `object_id` (after removing it from any `dirent_cache`), while transaction

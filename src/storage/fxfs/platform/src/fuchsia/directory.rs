@@ -28,6 +28,7 @@ use fxfs_crypto::WrappingKeyId;
 use fxfs_macros::ToWeakNode;
 use std::any::Any;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use vfs::directory::dirents_sink::{self, AppendResult};
 use vfs::directory::entry::{DirectoryEntry, EntryInfo, GetEntryInfo, OpenRequest};
 use vfs::directory::entry_container::{
@@ -40,6 +41,9 @@ use vfs::directory::watchers::event_producers::SingleNameEventProducer;
 use vfs::execution_scope::ExecutionScope;
 use vfs::path::Path;
 use vfs::{ObjectRequest, ObjectRequestRef, ProtocolsExt, ToObjectRequest, attributes, symlink};
+
+// We use the top-bit of `open_count` to indicate that the directory needs to be purged.
+const TO_BE_PURGED: u64 = 1 << 63;
 
 struct ReplaceWithPurgeResult<'a> {
     transaction: Transaction<'a>,
@@ -57,6 +61,7 @@ pub struct FxDirectory {
     parent: Option<Mutex<Arc<FxDirectory>>>,
     directory: object_store::Directory<FxVolume>,
     watchers: Mutex<Watchers>,
+    open_count: AtomicU64,
 }
 
 impl RootDir for FxDirectory {
@@ -83,6 +88,7 @@ impl FxDirectory {
             parent: parent.map(|p| Mutex::new(p)),
             directory,
             watchers: Mutex::new(Watchers::new()),
+            open_count: AtomicU64::new(0),
         }
     }
 
@@ -612,7 +618,7 @@ impl FxDirectory {
     /// To avoid holding a directory `WriteLock` across extent-trimming disk I/O (which would
     /// block concurrent lookups), this method optimistically attempts a single-transaction purge
     /// while holding normal transaction locks, and retries once falling back to the graveyard if
-    /// a concurrent lookup opens the target file during the I/O window.
+    /// a concurrent lookup opens the target node during the I/O window.
     async fn replace_child_with_purge<'a>(
         self: &'a Arc<Self>,
         src: Option<(&'a Arc<FxDirectory>, &'a str)>,
@@ -728,17 +734,20 @@ impl FxDirectory {
             // `dst` is user supplied name and may have different case.
             let actual_dst_name = replace_context.dst_name.as_deref().unwrap_or(dst).to_owned();
 
-            // Closed files are flushed on close (`SyncMode::PreClose`), so `dirent_cache`
-            // typically holds the last strong `Arc<dyn FxNode>`. Evicting it here synchronously
-            // removes the node from `NodeCache`.
+            // Closed files (flushed on close via `SyncMode::PreClose`), symlinks, and empty
+            // directories typically have their last strong `Arc<dyn FxNode>` held by
+            // `dirent_cache`. Evicting it here synchronously removes the node from `NodeCache`.
             if allow_purge && replace_context.dst_id_and_descriptor.is_some() {
                 self.remove_from_dirent_cache(&actual_dst_name);
             }
             let can_purge = allow_purge
                 && match replace_context.dst_id_and_descriptor.as_ref() {
-                    Some((dst_id, ObjectDescriptor::File | ObjectDescriptor::Symlink)) => {
-                        !self.volume().cache().contains_key(*dst_id)
-                    }
+                    Some((
+                        dst_id,
+                        ObjectDescriptor::File
+                        | ObjectDescriptor::Symlink
+                        | ObjectDescriptor::Directory,
+                    )) => !self.volume().cache().contains_key(*dst_id),
                     _ => false,
                 };
 
@@ -825,13 +834,6 @@ impl FxDirectory {
                             PurgeAction::Defer => None,
                         }
                     }
-                    ReplacedChild::Directory(id) => {
-                        let store = self.store();
-                        store.filesystem().queue_tombstone_object(store.store_object_id(), id);
-                        self.did_remove(&actual_dst_name);
-                        self.volume().mark_directory_deleted(id);
-                        None
-                    }
                 };
                 self.did_add(dst, Some(moved_node));
                 purge_id
@@ -840,7 +842,11 @@ impl FxDirectory {
             .map_err(map_to_status)?;
 
         if let Some(id) = purge_id {
-            self.store().purge(id, truncate_guard.as_ref()).await.map_err(map_to_status)?;
+            // If purging fails, we should still return success, since the object will appear
+            // unlinked at this point anyways.  The object should be cleaned up on a later mount.
+            if let Err(e) = self.store().purge(id, truncate_guard.as_ref()).await {
+                warn!(error:? = e; "Failed to purge object");
+            }
         }
         Ok(())
     }
@@ -905,12 +911,32 @@ impl FxNode for FxDirectory {
         }
     }
 
-    // If these ever do anything, BlobDirectory might need to be fixed.
-    fn open_count_add_one(&self) {}
-    fn open_count_sub_one(self: Arc<Self>) {}
+    fn open_count_add_one(&self) {
+        let old = self.open_count.fetch_add(1, Ordering::Relaxed);
+        assert!(old != TO_BE_PURGED && (old & !TO_BE_PURGED) != TO_BE_PURGED - 1);
+    }
+
+    fn open_count_sub_one(self: Arc<Self>) {
+        let old = self.open_count.fetch_sub(1, Ordering::Relaxed);
+        assert!(old & !TO_BE_PURGED > 0);
+        if old == 1 | TO_BE_PURGED {
+            let store = self.store();
+            store.filesystem().queue_tombstone_object(store.store_object_id(), self.object_id());
+        }
+    }
 
     fn object_descriptor(&self) -> ObjectDescriptor {
         ObjectDescriptor::Directory
+    }
+
+    fn mark_to_be_purged(self: Arc<Self>) {
+        self.set_deleted();
+        let old = self.open_count.fetch_or(TO_BE_PURGED, Ordering::Relaxed);
+        assert!(old & TO_BE_PURGED == 0);
+        if old == 0 {
+            let store = self.store();
+            store.filesystem().queue_tombstone_object(store.store_object_id(), self.object_id());
+        }
     }
 }
 
@@ -957,24 +983,14 @@ impl MutableDirectory for FxDirectory {
                     .await
                     .map_err(map_to_status)?;
 
-                // If purging fails, we should still return success, since the file will appear
-                // unlinked at this point anyways.  The file should be cleaned up on a later mount.
+                // If purging fails, we should still return success, since the object will appear
+                // unlinked at this point anyways.  The object should be cleaned up on a later
+                // mount.
                 if purge_action == PurgeAction::PurgeNow {
                     if let Err(e) = self.store().purge(id, truncate_guard.as_ref()).await {
-                        warn!(error:? = e; "Failed to purge file");
+                        warn!(error:? = e; "Failed to purge object");
                     }
                 }
-            }
-            ReplacedChild::Directory(id) => {
-                transaction
-                    .commit_with_callback(|_| {
-                        let store = self.store();
-                        store.filesystem().queue_tombstone_object(store.store_object_id(), id);
-                        self.did_remove(&actual_dst_name);
-                        self.volume().mark_directory_deleted(id);
-                    })
-                    .await
-                    .map_err(map_to_status)?;
             }
         }
         Ok(())
@@ -1107,7 +1123,7 @@ impl vfs::node::Node for FxDirectory {
 
         if requested_attributes.contains(fio::NodeAttributesQuery::PENDING_ACCESS_TIME_UPDATE) {
             self.store()
-                .update_access_time(self.directory.object_id(), &mut props, || !self.is_deleted())
+                .update_access_time(self.directory.object_id(), &mut props)
                 .await
                 .map_err(map_to_status)?;
         }
@@ -1140,7 +1156,7 @@ impl vfs::node::Node for FxDirectory {
                     | fio::Operations::MODIFY_DIRECTORY,
                 content_size: props.data_attribute_size,
                 storage_size: props.allocated_size,
-                link_count: props.refs + 1 + props.sub_dirs,
+                link_count: if props.refs == 0 { 0 } else { props.refs + 1 + props.sub_dirs },
                 id: self.directory.object_id(),
                 change_time: props.change_time.as_nanos(),
                 verity_enabled: false,
@@ -1172,6 +1188,14 @@ impl vfs::node::Node for FxDirectory {
     async fn remove_extended_attribute(&self, name: Vec<u8>) -> Result<(), zx::Status> {
         self.directory.remove_extended_attribute(name).await.map_err(map_to_status)
     }
+
+    fn will_clone(&self) {
+        self.open_count_add_one();
+    }
+
+    fn close(self: Arc<Self>) {
+        self.open_count_sub_one();
+    }
 }
 
 impl VfsDirectory for FxDirectory {
@@ -1182,8 +1206,13 @@ impl VfsDirectory for FxDirectory {
         flags: fio::Flags,
         object_request: ObjectRequestRef<'_>,
     ) -> Result<(), zx::Status> {
-        self.volume().scope().clone().spawn(object_request.take().handle_async(
-            async move |object_request| self.open_async(scope, path, flags, object_request).await,
+        let opened = OpenedNode::new(self);
+        opened.volume().scope().clone().spawn(object_request.take().handle_async(
+            async move |object_request| {
+                // `opened` keeps this directory's open count non-zero while `open_async` runs
+                // (e.g. if a caller clones and immediately closes the original connection).
+                Arc::clone(&opened).open_async(scope, path, flags, object_request).await
+            },
         ));
         Ok(())
     }
@@ -1382,17 +1411,13 @@ mod tests {
     use fuchsia_fs::file;
     use futures::{StreamExt, join};
     use fxfs::filesystem::SyncOptions;
-    use fxfs::lsm_tree::Query;
-    use fxfs::lsm_tree::types::{ItemRef, LayerIterator};
     use fxfs::object_store::transaction::{LockKey, lock_keys};
-    use fxfs::object_store::{ObjectKey, ObjectKeyData, ObjectValue, Timestamp};
+    use fxfs::object_store::{MAX_INLINE_XATTR_SIZE, ObjectKey, ObjectValue, Timestamp};
     use fxfs_crypt_common::CryptBase;
     use fxfs_crypto::{FSCRYPT_PADDING, WrappingKeyId};
-    use std::future::poll_fn;
     use std::os::fd::AsRawFd;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::task::Poll;
     use std::time::Duration;
     use storage_device::DeviceHolder;
     use storage_device::fake_device::FakeDevice;
@@ -1402,20 +1427,6 @@ mod tests {
     use vfs::path::Path;
 
     const WRAPPING_KEY_ID: WrappingKeyId = u128::to_le_bytes(2);
-
-    async fn yield_to_executor() {
-        let mut done = false;
-        poll_fn(|cx| {
-            if done {
-                Poll::Ready(())
-            } else {
-                done = true;
-                cx.waker().wake_by_ref();
-                Poll::Pending
-            }
-        })
-        .await;
-    }
 
     #[fuchsia::test]
     async fn test_open_root_dir() {
@@ -5792,85 +5803,120 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_directory_immediately_tombstoned() {
-        let fixture = TestFixture::new().await;
+        let commits = Arc::new(AtomicU64::new(0));
+        let (mut hooks, fs_hooks) = fxfs::hooks::Hooks::new();
+        let commits_clone = commits.clone();
+        hooks.set_pre_commit(move |_| {
+            commits_clone.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        });
+        let fixture = TestFixture::open(
+            DeviceHolder::new(FakeDevice::new(16384, 512)),
+            TestFixtureOptions { hooks: Some(fs_hooks), ..Default::default() },
+        )
+        .await;
         let root = fixture.root();
+        let store = fixture.volume().volume().store();
 
-        let dir = open_dir_checked(
-            &root,
-            "foo",
-            fio::Flags::FLAG_MAYBE_CREATE
-                | fio::PERM_WRITABLE
-                | fio::Flags::PROTOCOL_DIRECTORY
-                | fio::Flags::PERM_GET_ATTRIBUTES,
-            fio::Options::default(),
-        )
-        .await;
+        let create_closed_dir = async |name: &str, xattr: Option<(&[u8], Vec<u8>)>| -> u64 {
+            let dir = open_dir_checked(
+                &root,
+                name,
+                fio::Flags::FLAG_MAYBE_CREATE
+                    | fio::PERM_READABLE
+                    | fio::PERM_WRITABLE
+                    | fio::Flags::PROTOCOL_DIRECTORY
+                    | fio::Flags::PERM_GET_ATTRIBUTES,
+                fio::Options::default(),
+            )
+            .await;
+            let (_mutable, immutable) = dir
+                .get_attributes(fio::NodeAttributesQuery::ID)
+                .await
+                .expect("transport error on get_attributes")
+                .expect("get_attributes failed");
+            let object_id = immutable.id.unwrap();
+            if let Some((attr_name, attr_val)) = xattr {
+                dir.set_extended_attribute(
+                    attr_name,
+                    fio::ExtendedAttributeValue::Bytes(attr_val),
+                    fio::SetExtendedAttributeMode::Set,
+                )
+                .await
+                .expect("FIDL call failed")
+                .expect("set_extended_attribute failed");
+            }
+            close_dir_checked(dir).await;
+            object_id
+        };
 
-        let (_mutable, immutable) = dir
-            .get_attributes(fio::NodeAttributesQuery::ID)
-            .await
-            .expect("transport error on get_attributes")
-            .expect("get_attributes failed");
-        let foo_object_id = immutable.id.unwrap();
-
-        let dir = open_dir_checked(
-            &root,
+        let foo_object_id =
+            create_closed_dir("foo", Some((b"user.inline", b"foo_val".to_vec()))).await;
+        let bar_object_id = create_closed_dir(
             "bar",
-            fio::Flags::FLAG_MAYBE_CREATE
-                | fio::PERM_WRITABLE
-                | fio::Flags::PROTOCOL_DIRECTORY
-                | fio::Flags::PERM_GET_ATTRIBUTES,
-            fio::Options::default(),
+            Some((b"user.large", vec![0xab; MAX_INLINE_XATTR_SIZE + 256])),
+        )
+        .await;
+        let baz_object_id =
+            create_closed_dir("baz", Some((b"user.inline", b"baz_val".to_vec()))).await;
+        let qux_object_id = create_closed_dir(
+            "qux",
+            Some((b"user.large", vec![0xcd; MAX_INLINE_XATTR_SIZE + 256])),
         )
         .await;
 
-        let (_mutable, immutable) = dir
-            .get_attributes(fio::NodeAttributesQuery::ID)
-            .await
-            .expect("transport error on get_attributes")
-            .expect("get_attributes failed");
-        let bar_object_id = immutable.id.unwrap();
-
-        // Check rename.
+        // 1. Rename over closed directory with out-of-line xattr: falls back to graveyard +
+        // synchronous `store().purge()` (2 transactions) with zero graveyard leftover.
         let (status, dst_token) = root.deprecated_get_token().await.expect("FIDL call failed");
         zx::Status::ok(status).expect("get_token failed");
+        let commits_before = commits.load(Ordering::Relaxed);
         root.rename("foo", zx::Event::from(dst_token.unwrap()), "bar")
             .await
             .expect("FIDL call failed")
             .expect("rename failed");
+        assert_eq!(commits.load(Ordering::Relaxed) - commits_before, 2);
+        assert_eq!(graveyard_entry_value(&fixture, bar_object_id).await, None);
+        assert_eq!(store.graveyard_count(), 0);
+        assert!(!object_exists_in_tree(&fixture, bar_object_id).await);
 
-        // Allow the graveyard to run.
-        yield_to_executor().await;
+        // 2. Rename over closed directory with only inline xattr: purged directly in 1 transaction
+        // without touching the graveyard.
+        let (status, dst_token) = root.deprecated_get_token().await.expect("FIDL call failed");
+        zx::Status::ok(status).expect("get_token failed");
+        let commits_before = commits.load(Ordering::Relaxed);
+        root.rename("bar", zx::Event::from(dst_token.unwrap()), "baz")
+            .await
+            .expect("FIDL call failed")
+            .expect("rename failed");
+        assert_eq!(commits.load(Ordering::Relaxed) - commits_before, 1);
+        assert_eq!(graveyard_entry_value(&fixture, baz_object_id).await, None);
+        assert_eq!(store.graveyard_count(), 0);
+        assert!(!object_exists_in_tree(&fixture, baz_object_id).await);
 
-        // The easiest way to verify the object has been deleted is to scan the LSM tree.
-        let assert_not_found = async |oid| {
-            let tree = fixture.volume().volume().store().tree();
-            let layer_set = tree.layer_set();
-            let mut merger = layer_set.merger();
-            let mut iter = merger.query(Query::FullScan).await.unwrap();
-            while let Some(item) = iter.get() {
-                match item {
-                    ItemRef { value: ObjectValue::None, .. } => {}
-                    ItemRef {
-                        key: ObjectKey { object_id, data: ObjectKeyData::Object }, ..
-                    } => {
-                        assert_ne!(*object_id, oid);
-                    }
-                    _ => {}
-                }
-                iter.advance().await.unwrap();
-            }
-        };
-
-        assert_not_found(bar_object_id).await;
-
-        // Now check unlink.
-        root.unlink("bar", &Default::default())
+        // 3. Unlink closed directory with only inline xattr: purged directly in 1 transaction
+        // without touching the graveyard.
+        let commits_before = commits.load(Ordering::Relaxed);
+        root.unlink("baz", &Default::default())
             .await
             .expect("FIDL call failed")
             .expect("unlink failed");
+        assert_eq!(commits.load(Ordering::Relaxed) - commits_before, 1);
+        assert_eq!(graveyard_entry_value(&fixture, foo_object_id).await, None);
+        assert_eq!(store.graveyard_count(), 0);
+        assert!(!object_exists_in_tree(&fixture, foo_object_id).await);
 
-        assert_not_found(foo_object_id).await;
+        // 4. Unlink closed directory with out-of-line xattr: falls back to graveyard +
+        // synchronous `store().purge()` (`PurgeAction::PurgeNow`, 2 transactions) with zero
+        // graveyard leftover.
+        let commits_before = commits.load(Ordering::Relaxed);
+        root.unlink("qux", &Default::default())
+            .await
+            .expect("FIDL call failed")
+            .expect("unlink failed");
+        assert_eq!(commits.load(Ordering::Relaxed) - commits_before, 2);
+        assert_eq!(graveyard_entry_value(&fixture, qux_object_id).await, None);
+        assert_eq!(store.graveyard_count(), 0);
+        assert!(!object_exists_in_tree(&fixture, qux_object_id).await);
 
         fixture.close().await;
     }
@@ -5923,16 +5969,37 @@ mod tests {
         )
         .await;
 
+        let (before_mutable, _) = dir
+            .get_attributes(fio::NodeAttributesQuery::ACCESS_TIME)
+            .await
+            .expect("FIDL call failed")
+            .expect("get_attributes failed");
+        let initial_atime = before_mutable.access_time.unwrap();
+
         root.unlink("foo", &fio::UnlinkOptions::default())
             .await
             .expect("FIDL call failed")
             .expect("unlink failed");
 
-        // Requesting PENDING_ACCESS_TIME_UPDATE should not fail even if the directory is deleted.
-        dir.get_attributes(fio::NodeAttributesQuery::PENDING_ACCESS_TIME_UPDATE)
+        // Requesting PENDING_ACCESS_TIME_UPDATE should update access_time even after unlink while
+        // the directory handle remains open.
+        let (after_mutable, _) = dir
+            .get_attributes(
+                fio::NodeAttributesQuery::ACCESS_TIME
+                    | fio::NodeAttributesQuery::PENDING_ACCESS_TIME_UPDATE,
+            )
             .await
             .expect("FIDL call failed")
             .expect("get_attributes failed");
+        let updated_atime = after_mutable.access_time.unwrap();
+        assert!(updated_atime > initial_atime);
+
+        let (persisted_mutable, _) = dir
+            .get_attributes(fio::NodeAttributesQuery::ACCESS_TIME)
+            .await
+            .expect("FIDL call failed")
+            .expect("get_attributes failed");
+        assert_eq!(persisted_mutable.access_time, Some(updated_atime));
 
         fixture.close().await;
     }
@@ -7166,6 +7233,693 @@ mod tests {
 
         close_dir_checked(dir).await;
         close_file_checked(file).await;
+        fixture.close().await;
+    }
+
+    async fn list_xattrs(dir: &fio::DirectoryProxy) -> Vec<Vec<u8>> {
+        let (iterator_client, iterator_server) =
+            create_proxy::<fio::ExtendedAttributeIteratorMarker>();
+        dir.list_extended_attributes(iterator_server).expect("FIDL call failed");
+        let mut names = Vec::new();
+        loop {
+            let (chunk, last) = iterator_client
+                .get_next()
+                .await
+                .expect("FIDL call failed")
+                .expect("get_next failed");
+            names.extend(chunk);
+            if last {
+                break;
+            }
+        }
+        names
+    }
+
+    async fn object_exists_in_tree(fixture: &TestFixture, oid: u64) -> bool {
+        fixture
+            .volume()
+            .volume()
+            .store()
+            .tree()
+            .exists(&ObjectKey::object(oid))
+            .await
+            .expect("exists failed")
+    }
+
+    async fn graveyard_entry_value(fixture: &TestFixture, oid: u64) -> Option<ObjectValue> {
+        let store = fixture.volume().volume().store();
+        store
+            .tree()
+            .find_value(&ObjectKey::graveyard_entry(store.graveyard_directory_object_id(), oid))
+            .await
+            .expect("find_value failed")
+    }
+
+    #[fuchsia::test]
+    async fn test_unlink_open_directory_defers_purge_and_preserves_xattrs() {
+        let fixture = TestFixture::new().await;
+        let root = fixture.root();
+        let store = fixture.volume().volume().store();
+
+        let dir = open_dir_checked(
+            &root,
+            "foo",
+            fio::Flags::FLAG_MAYBE_CREATE
+                | fio::PERM_READABLE
+                | fio::PERM_WRITABLE
+                | fio::Flags::PROTOCOL_DIRECTORY,
+            fio::Options::default(),
+        )
+        .await;
+        let (_mutable, immutable) = dir
+            .get_attributes(fio::NodeAttributesQuery::ID)
+            .await
+            .expect("FIDL call failed")
+            .expect("get_attributes failed");
+        let dir_id = immutable.id.unwrap();
+
+        // Populate POSIX attributes and both inline and out-of-line extended attributes.
+        dir.update_attributes(&fio::MutableNodeAttributes {
+            mode: Some(0o755),
+            uid: Some(1000),
+            gid: Some(2000),
+            ..Default::default()
+        })
+        .await
+        .expect("FIDL call failed")
+        .map_err(zx::ok)
+        .expect("update_attributes failed");
+
+        let inline_name = b"system.posix_acl_access";
+        let inline_val = b"acl_v2_payload".to_vec();
+        let large_name = b"user.large";
+        let large_val = vec![0x42; MAX_INLINE_XATTR_SIZE + 256];
+        dir.set_extended_attribute(
+            inline_name,
+            fio::ExtendedAttributeValue::Bytes(inline_val.clone()),
+            fio::SetExtendedAttributeMode::Set,
+        )
+        .await
+        .expect("FIDL call failed")
+        .expect("set inline xattr failed");
+        dir.set_extended_attribute(
+            large_name,
+            fio::ExtendedAttributeValue::Bytes(large_val.clone()),
+            fio::SetExtendedAttributeMode::Set,
+        )
+        .await
+        .expect("FIDL call failed")
+        .expect("set large xattr failed");
+
+        let (_, before_immut) = dir
+            .get_attributes(fio::NodeAttributesQuery::CHANGE_TIME)
+            .await
+            .expect("FIDL call failed")
+            .expect("get_attributes failed");
+        let ctime_before_unlink = before_immut.change_time.unwrap();
+
+        // Unlink while `dir` is open.
+        root.unlink("foo", &fio::UnlinkOptions::default())
+            .await
+            .expect("FIDL call failed")
+            .expect("unlink failed");
+
+        // The name is gone from `root`, but `dir_id` stays live in the graveyard while open.
+        assert_eq!(
+            open_dir(&root, "foo", fio::Flags::PROTOCOL_DIRECTORY, &Default::default())
+                .await
+                .expect_err("open succeeded after unlink")
+                .root_cause()
+                .downcast_ref::<zx::Status>()
+                .expect("No status"),
+            &zx::Status::NOT_FOUND,
+        );
+        fixture.fs().graveyard().flush().await;
+        assert!(object_exists_in_tree(&fixture, dir_id).await);
+        assert_eq!(graveyard_entry_value(&fixture, dir_id).await, Some(ObjectValue::Some));
+        assert_eq!(store.graveyard_count(), 1);
+
+        // Child mutations, lookups, enumeration, and directory policy changes must fail/be empty.
+        assert_eq!(
+            open_file(
+                &dir,
+                "child",
+                fio::Flags::FLAG_MAYBE_CREATE | fio::PERM_READABLE | fio::Flags::PROTOCOL_FILE,
+                &Default::default(),
+            )
+            .await
+            .expect_err("create file in unlinked dir succeeded")
+            .root_cause()
+            .downcast_ref::<zx::Status>()
+            .expect("No status"),
+            &zx::Status::ACCESS_DENIED,
+        );
+        assert_eq!(
+            open_dir(
+                &dir,
+                "subdir",
+                fio::Flags::FLAG_MAYBE_CREATE | fio::PERM_READABLE | fio::Flags::PROTOCOL_DIRECTORY,
+                &Default::default(),
+            )
+            .await
+            .expect_err("create subdir in unlinked dir succeeded")
+            .root_cause()
+            .downcast_ref::<zx::Status>()
+            .expect("No status"),
+            &zx::Status::ACCESS_DENIED,
+        );
+        assert_eq!(
+            open_file(&dir, "missing", fio::PERM_READABLE, &Default::default())
+                .await
+                .expect_err("lookup in unlinked dir succeeded")
+                .root_cause()
+                .downcast_ref::<zx::Status>()
+                .expect("No status"),
+            &zx::Status::NOT_FOUND,
+        );
+        let (_sym_proxy, sym_server) = create_proxy::<fio::SymlinkMarker>();
+        assert_eq!(
+            dir.create_symlink("sym", b"target", Some(sym_server))
+                .await
+                .expect("FIDL call failed")
+                .expect_err("create_symlink in unlinked dir succeeded"),
+            zx::Status::ACCESS_DENIED.into_raw(),
+        );
+        let file = open_file_checked(
+            &root,
+            "sibling",
+            fio::Flags::FLAG_MAYBE_CREATE
+                | fio::PERM_READABLE
+                | fio::PERM_WRITABLE
+                | fio::Flags::PROTOCOL_FILE,
+            &Default::default(),
+        )
+        .await;
+        let dir_token = dir.get_token().await.expect("FIDL call failed").expect("get_token failed");
+        assert_eq!(
+            file.link_into(dir_token, "hardlink", &fio::LinkIntoOptions::default())
+                .await
+                .expect("FIDL call failed")
+                .expect_err("link_into unlinked dir succeeded"),
+            zx::Status::ACCESS_DENIED.into_raw(),
+        );
+        let dir_token = dir.get_token().await.expect("FIDL call failed").expect("get_token failed");
+        assert_eq!(
+            root.rename("sibling", dir_token, "moved")
+                .await
+                .expect("FIDL call failed")
+                .expect_err("rename into unlinked dir succeeded"),
+            zx::Status::NOT_FOUND.into_raw(),
+        );
+        close_file_checked(file).await;
+        root.unlink("sibling", &fio::UnlinkOptions::default())
+            .await
+            .expect("FIDL call failed")
+            .expect("unlink sibling failed");
+
+        assert!(fuchsia_fs::directory::readdir(&dir).await.expect("readdir failed").is_empty());
+        assert_eq!(
+            dir.update_attributes(&fio::MutableNodeAttributes {
+                casefold: Some(true),
+                ..Default::default()
+            })
+            .await
+            .expect("FIDL call failed")
+            .expect_err("casefold update on unlinked dir succeeded"),
+            zx::Status::ACCESS_DENIED.into_raw(),
+        );
+        assert_eq!(
+            dir.update_attributes(&fio::MutableNodeAttributes {
+                encryption_policy: Some(fio::FscryptPolicy {
+                    key_identifier: [1; 16],
+                    flags: fxfs::object_store::LEGACY_FSCRYPT_FLAGS,
+                }),
+                ..Default::default()
+            })
+            .await
+            .expect("FIDL call failed")
+            .expect_err("encryption_policy update on unlinked dir succeeded"),
+            zx::Status::ACCESS_DENIED.into_raw(),
+        );
+
+        // Attributes and extended attributes remain readable and updatable while open.
+        let (mutable, immutable) = dir
+            .get_attributes(
+                fio::NodeAttributesQuery::MODE
+                    | fio::NodeAttributesQuery::UID
+                    | fio::NodeAttributesQuery::GID
+                    | fio::NodeAttributesQuery::LINK_COUNT
+                    | fio::NodeAttributesQuery::CHANGE_TIME
+                    | fio::NodeAttributesQuery::ID,
+            )
+            .await
+            .expect("FIDL call failed")
+            .expect("get_attributes failed");
+        assert_eq!(mutable.mode, Some(0o755));
+        assert_eq!(mutable.uid, Some(1000));
+        assert_eq!(mutable.gid, Some(2000));
+        assert_eq!(immutable.id, Some(dir_id));
+        assert_eq!(immutable.link_count, Some(0));
+        assert!(immutable.change_time.unwrap() > ctime_before_unlink);
+
+        assert_eq!(
+            dir.get_extended_attribute(inline_name)
+                .await
+                .expect("FIDL call failed")
+                .expect("get inline xattr failed"),
+            fio::ExtendedAttributeValue::Bytes(inline_val.clone()),
+        );
+        assert_eq!(
+            dir.get_extended_attribute(large_name)
+                .await
+                .expect("FIDL call failed")
+                .expect("get large xattr failed"),
+            fio::ExtendedAttributeValue::Bytes(large_val.clone()),
+        );
+        let mut names = list_xattrs(&dir).await;
+        names.sort();
+        let mut expected_names = vec![inline_name.to_vec(), large_name.to_vec()];
+        expected_names.sort();
+        assert_eq!(names, expected_names);
+
+        // Setting, updating, and removing xattrs and mutable POSIX attributes work while open.
+        dir.set_extended_attribute(
+            b"user.added_inline",
+            fio::ExtendedAttributeValue::Bytes(b"new_inline".to_vec()),
+            fio::SetExtendedAttributeMode::Set,
+        )
+        .await
+        .expect("FIDL call failed")
+        .expect("set added inline xattr failed");
+        let added_large_val = vec![0x77; MAX_INLINE_XATTR_SIZE + 512];
+        dir.set_extended_attribute(
+            b"user.added_large",
+            fio::ExtendedAttributeValue::Bytes(added_large_val.clone()),
+            fio::SetExtendedAttributeMode::Set,
+        )
+        .await
+        .expect("FIDL call failed")
+        .expect("set added large xattr failed");
+        assert_eq!(
+            dir.get_extended_attribute(b"user.added_large")
+                .await
+                .expect("FIDL call failed")
+                .expect("get added large xattr failed"),
+            fio::ExtendedAttributeValue::Bytes(added_large_val),
+        );
+        dir.remove_extended_attribute(large_name)
+            .await
+            .expect("FIDL call failed")
+            .expect("remove large xattr failed");
+        assert_eq!(
+            dir.get_extended_attribute(large_name)
+                .await
+                .expect("FIDL call failed")
+                .expect_err("removed xattr still present"),
+            zx::Status::NOT_FOUND.into_raw(),
+        );
+        dir.update_attributes(&fio::MutableNodeAttributes {
+            mode: Some(0o700),
+            ..Default::default()
+        })
+        .await
+        .expect("FIDL call failed")
+        .map_err(zx::ok)
+        .expect("mode update on unlinked dir failed");
+        let (mutable, _) = dir
+            .get_attributes(fio::NodeAttributesQuery::MODE)
+            .await
+            .expect("FIDL call failed")
+            .expect("get_attributes failed");
+        assert_eq!(mutable.mode, Some(0o700));
+
+        // Additional cloned / reopened directory and PROTOCOL_NODE connections keep `dir_id` alive
+        // until the very last connection closes.
+        let (cloned_dir, cloned_dir_server) = create_proxy::<fio::DirectoryMarker>();
+        dir.clone(cloned_dir_server.into_channel().into()).expect("clone failed");
+        let reopened_dot = open_dir_checked(
+            &dir,
+            ".",
+            fio::PERM_READABLE | fio::Flags::PROTOCOL_DIRECTORY,
+            fio::Options::default(),
+        )
+        .await;
+        let (node_ref, node_ref_server) = create_proxy::<fio::NodeMarker>();
+        dir.open(
+            ".",
+            fio::Flags::PROTOCOL_NODE | fio::Flags::PERM_GET_ATTRIBUTES,
+            &fio::Options::default(),
+            node_ref_server.into_channel(),
+        )
+        .expect("open PROTOCOL_NODE failed");
+        let _ = node_ref
+            .get_attributes(fio::NodeAttributesQuery::ID)
+            .await
+            .expect("FIDL call failed")
+            .expect("node_ref get_attributes failed");
+        let (node_ref_clone, node_ref_clone_server) = create_proxy::<fio::NodeMarker>();
+        node_ref.clone(node_ref_clone_server.into_channel().into()).expect("node clone failed");
+        let _ = node_ref_clone
+            .get_attributes(fio::NodeAttributesQuery::ID)
+            .await
+            .expect("FIDL call failed")
+            .expect("node_ref_clone get_attributes failed");
+
+        // Close original `dir`, then each additional connection one by one.
+        close_dir_checked(dir).await;
+        fixture.fs().graveyard().flush().await;
+        assert!(object_exists_in_tree(&fixture, dir_id).await);
+        assert_eq!(
+            cloned_dir
+                .get_extended_attribute(inline_name)
+                .await
+                .expect("FIDL call failed")
+                .expect("get xattr on cloned dir failed"),
+            fio::ExtendedAttributeValue::Bytes(inline_val.clone()),
+        );
+
+        close_dir_checked(cloned_dir).await;
+        close_dir_checked(reopened_dot).await;
+        fixture.fs().graveyard().flush().await;
+        // Still kept alive by the two `PROTOCOL_NODE` connections.
+        assert!(object_exists_in_tree(&fixture, dir_id).await);
+
+        node_ref.close().await.expect("FIDL call failed").expect("node_ref close failed");
+        fixture.fs().graveyard().flush().await;
+        assert!(object_exists_in_tree(&fixture, dir_id).await);
+
+        // Closing the final connection triggers tombstone and clears the graveyard.
+        node_ref_clone
+            .close()
+            .await
+            .expect("FIDL call failed")
+            .expect("node_ref_clone close failed");
+        fixture.fs().graveyard().flush().await;
+        assert!(!object_exists_in_tree(&fixture, dir_id).await);
+        assert_eq!(graveyard_entry_value(&fixture, dir_id).await, None);
+        assert_eq!(store.graveyard_count(), 0);
+
+        fixture.close().await;
+    }
+
+    #[fuchsia::test]
+    async fn test_rename_over_open_directory_defers_purge_and_preserves_xattrs() {
+        let fixture = TestFixture::new().await;
+        let root = fixture.root();
+        let store = fixture.volume().volume().store();
+
+        let src = open_dir_checked(
+            &root,
+            "src",
+            fio::Flags::FLAG_MAYBE_CREATE
+                | fio::PERM_READABLE
+                | fio::PERM_WRITABLE
+                | fio::Flags::PROTOCOL_DIRECTORY,
+            fio::Options::default(),
+        )
+        .await;
+        let (_, src_immut) = src
+            .get_attributes(fio::NodeAttributesQuery::ID)
+            .await
+            .expect("FIDL call failed")
+            .expect("get_attributes failed");
+        let src_id = src_immut.id.unwrap();
+        close_dir_checked(src).await;
+
+        let dst = open_dir_checked(
+            &root,
+            "dst",
+            fio::Flags::FLAG_MAYBE_CREATE
+                | fio::PERM_READABLE
+                | fio::PERM_WRITABLE
+                | fio::Flags::PROTOCOL_DIRECTORY,
+            fio::Options::default(),
+        )
+        .await;
+        let (_, dst_immut) = dst
+            .get_attributes(fio::NodeAttributesQuery::ID)
+            .await
+            .expect("FIDL call failed")
+            .expect("get_attributes failed");
+        let dst_id = dst_immut.id.unwrap();
+
+        dst.set_extended_attribute(
+            b"system.posix_acl_default",
+            fio::ExtendedAttributeValue::Bytes(b"default_acl".to_vec()),
+            fio::SetExtendedAttributeMode::Set,
+        )
+        .await
+        .expect("FIDL call failed")
+        .expect("set inline xattr failed");
+        let large_val = vec![0xcd; MAX_INLINE_XATTR_SIZE + 256];
+        dst.set_extended_attribute(
+            b"user.large",
+            fio::ExtendedAttributeValue::Bytes(large_val.clone()),
+            fio::SetExtendedAttributeMode::Set,
+        )
+        .await
+        .expect("FIDL call failed")
+        .expect("set large xattr failed");
+
+        let (_, before_immut) = dst
+            .get_attributes(fio::NodeAttributesQuery::CHANGE_TIME)
+            .await
+            .expect("FIDL call failed")
+            .expect("get_attributes failed");
+        let ctime_before_rename = before_immut.change_time.unwrap();
+
+        // Rename `src` over the still-open `dst`.
+        let root_token =
+            root.get_token().await.expect("FIDL call failed").expect("get_token failed");
+        root.rename("src", root_token, "dst")
+            .await
+            .expect("FIDL call failed")
+            .expect("rename failed");
+
+        // `dst` path now resolves to `src_id`, while replaced `dst_id` stays alive in graveyard.
+        let new_dst = open_dir_checked(
+            &root,
+            "dst",
+            fio::PERM_READABLE | fio::Flags::PROTOCOL_DIRECTORY,
+            fio::Options::default(),
+        )
+        .await;
+        let (_, new_dst_immut) = new_dst
+            .get_attributes(fio::NodeAttributesQuery::ID)
+            .await
+            .expect("FIDL call failed")
+            .expect("get_attributes failed");
+        assert_eq!(new_dst_immut.id, Some(src_id));
+        close_dir_checked(new_dst).await;
+
+        fixture.fs().graveyard().flush().await;
+        assert!(object_exists_in_tree(&fixture, dst_id).await);
+        assert_eq!(graveyard_entry_value(&fixture, dst_id).await, Some(ObjectValue::Some));
+        assert_eq!(store.graveyard_count(), 1);
+
+        // Child mutations fail, while xattrs and attributes remain usable on `dst`.
+        assert_eq!(
+            open_file(
+                &dst,
+                "nope",
+                fio::Flags::FLAG_MAYBE_CREATE | fio::PERM_READABLE | fio::Flags::PROTOCOL_FILE,
+                &Default::default(),
+            )
+            .await
+            .expect_err("create in renamed-over dir succeeded")
+            .root_cause()
+            .downcast_ref::<zx::Status>()
+            .expect("No status"),
+            &zx::Status::ACCESS_DENIED,
+        );
+        assert_eq!(
+            dst.get_extended_attribute(b"system.posix_acl_default")
+                .await
+                .expect("FIDL call failed")
+                .expect("get inline xattr failed"),
+            fio::ExtendedAttributeValue::Bytes(b"default_acl".to_vec()),
+        );
+        assert_eq!(
+            dst.get_extended_attribute(b"user.large")
+                .await
+                .expect("FIDL call failed")
+                .expect("get large xattr failed"),
+            fio::ExtendedAttributeValue::Bytes(large_val),
+        );
+        let mut names = list_xattrs(&dst).await;
+        names.sort();
+        assert_eq!(names, vec![b"system.posix_acl_default".to_vec(), b"user.large".to_vec()]);
+        let (_, immut) = dst
+            .get_attributes(
+                fio::NodeAttributesQuery::LINK_COUNT | fio::NodeAttributesQuery::CHANGE_TIME,
+            )
+            .await
+            .expect("FIDL call failed")
+            .expect("get_attributes failed");
+        assert_eq!(immut.link_count, Some(0));
+        assert!(immut.change_time.unwrap() > ctime_before_rename);
+
+        // Closing `dst` triggers tombstone while leaving `src_id` untouched.
+        close_dir_checked(dst).await;
+        fixture.fs().graveyard().flush().await;
+        assert!(!object_exists_in_tree(&fixture, dst_id).await);
+        assert!(object_exists_in_tree(&fixture, src_id).await);
+        assert_eq!(graveyard_entry_value(&fixture, dst_id).await, None);
+        assert_eq!(store.graveyard_count(), 0);
+
+        fixture.close().await;
+    }
+
+    #[fuchsia::test]
+    async fn test_unlink_closed_parent_with_open_unlinked_child() {
+        let fixture = TestFixture::new().await;
+        let root = fixture.root();
+        let store = fixture.volume().volume().store();
+
+        let parent = open_dir_checked(
+            &root,
+            "parent",
+            fio::Flags::FLAG_MAYBE_CREATE
+                | fio::PERM_READABLE
+                | fio::PERM_WRITABLE
+                | fio::Flags::PROTOCOL_DIRECTORY,
+            fio::Options::default(),
+        )
+        .await;
+        let (_, parent_immut) = parent
+            .get_attributes(fio::NodeAttributesQuery::ID)
+            .await
+            .expect("FIDL call failed")
+            .expect("get_attributes failed");
+        let parent_id = parent_immut.id.unwrap();
+
+        let child = open_dir_checked(
+            &parent,
+            "child",
+            fio::Flags::FLAG_MAYBE_CREATE
+                | fio::PERM_READABLE
+                | fio::PERM_WRITABLE
+                | fio::Flags::PROTOCOL_DIRECTORY,
+            fio::Options::default(),
+        )
+        .await;
+        let (_, child_immut) = child
+            .get_attributes(fio::NodeAttributesQuery::ID)
+            .await
+            .expect("FIDL call failed")
+            .expect("get_attributes failed");
+        let child_id = child_immut.id.unwrap();
+        child
+            .set_extended_attribute(
+                b"user.tag",
+                fio::ExtendedAttributeValue::Bytes(b"child_val".to_vec()),
+                fio::SetExtendedAttributeMode::Set,
+            )
+            .await
+            .expect("FIDL call failed")
+            .expect("set xattr failed");
+
+        // Unlink `child` while keeping `child` open. `child`'s `FxDirectory` retains an `Arc`
+        // parent reference to `parent` in `NodeCache`.
+        parent
+            .unlink("child", &fio::UnlinkOptions::default())
+            .await
+            .expect("FIDL call failed")
+            .expect("unlink child failed");
+        close_dir_checked(parent).await;
+
+        // Unlink the now-closed, empty `parent`. Even though `parent` is still referenced by
+        // `child.parent` in `NodeCache`, its `open_count` is 0 so it must be queued for
+        // tombstoning immediately.
+        assert!(fixture.volume().volume().cache().contains_key(parent_id));
+        root.unlink("parent", &fio::UnlinkOptions::default())
+            .await
+            .expect("FIDL call failed")
+            .expect("unlink parent failed");
+        assert!(fixture.volume().volume().cache().contains_key(parent_id));
+
+        fixture.fs().graveyard().flush().await;
+        assert!(!object_exists_in_tree(&fixture, parent_id).await);
+        assert_eq!(graveyard_entry_value(&fixture, parent_id).await, None);
+
+        // `child` remains alive and readable until closed.
+        assert!(object_exists_in_tree(&fixture, child_id).await);
+        assert_eq!(
+            child
+                .get_extended_attribute(b"user.tag")
+                .await
+                .expect("FIDL call failed")
+                .expect("get xattr on child failed"),
+            fio::ExtendedAttributeValue::Bytes(b"child_val".to_vec()),
+        );
+
+        close_dir_checked(child).await;
+        fixture.fs().graveyard().flush().await;
+        assert!(!object_exists_in_tree(&fixture, child_id).await);
+        assert_eq!(store.graveyard_count(), 0);
+
+        fixture.close().await;
+    }
+
+    #[fuchsia::test]
+    async fn test_clone_and_immediate_close_unlinked_directory() {
+        let fixture = TestFixture::new().await;
+        let root = fixture.root();
+        let store = fixture.volume().volume().store();
+
+        let dir = open_dir_checked(
+            &root,
+            "foo",
+            fio::Flags::FLAG_MAYBE_CREATE
+                | fio::PERM_READABLE
+                | fio::PERM_WRITABLE
+                | fio::Flags::PROTOCOL_DIRECTORY,
+            fio::Options::default(),
+        )
+        .await;
+        let (_, immut) = dir
+            .get_attributes(fio::NodeAttributesQuery::ID)
+            .await
+            .expect("FIDL call failed")
+            .expect("get_attributes failed");
+        let dir_id = immut.id.unwrap();
+        dir.set_extended_attribute(
+            b"user.k",
+            fio::ExtendedAttributeValue::Bytes(b"v".to_vec()),
+            fio::SetExtendedAttributeMode::Set,
+        )
+        .await
+        .expect("FIDL call failed")
+        .expect("set xattr failed");
+
+        root.unlink("foo", &fio::UnlinkOptions::default())
+            .await
+            .expect("FIDL call failed")
+            .expect("unlink failed");
+
+        // Pipeline Clone followed immediately by Close on the original handle without waiting for
+        // the clone to respond first. `FxDirectory::open` must hold an `OpenedNode` synchronously
+        // so closing `dir` cannot prematurely purge `dir_id`.
+        let (cloned, cloned_server) = create_proxy::<fio::DirectoryMarker>();
+        dir.clone(cloned_server.into_channel().into()).expect("clone failed");
+        close_dir_checked(dir).await;
+
+        fixture.fs().graveyard().flush().await;
+        assert!(object_exists_in_tree(&fixture, dir_id).await);
+        assert_eq!(
+            cloned
+                .get_extended_attribute(b"user.k")
+                .await
+                .expect("FIDL call failed")
+                .expect("get xattr on cloned handle failed"),
+            fio::ExtendedAttributeValue::Bytes(b"v".to_vec()),
+        );
+
+        close_dir_checked(cloned).await;
+        fixture.fs().graveyard().flush().await;
+        assert!(!object_exists_in_tree(&fixture, dir_id).await);
+        assert_eq!(store.graveyard_count(), 0);
+
         fixture.close().await;
     }
 }

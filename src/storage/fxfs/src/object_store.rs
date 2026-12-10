@@ -3347,13 +3347,11 @@ impl ObjectStore {
     // Updates and commits the changes to access time in ObjectProperties. The update matches
     // Linux's RELATIME. That is, access time is updated to the current time if access time is less
     // than or equal to the last modification or status change, or if it has been more than a day
-    // since the last access.  `precondition` is a condition to be checked *after* taking the lock
-    // on the object.  If `precondition` returns false, no update will be performed.
+    // since the last access.
     pub async fn update_access_time(
         &self,
         object_id: u64,
         props: &mut ObjectProperties,
-        precondition: impl FnOnce() -> bool,
     ) -> Result<(), Error> {
         let access_time = props.access_time.as_nanos();
         let modification_time = props.modification_time.as_nanos();
@@ -3371,20 +3369,18 @@ impl ObjectStore {
                     Options { reservation: ReservationOptions::Borrowed, ..Default::default() },
                 )
                 .await?;
-            if precondition() {
-                self.update_attributes(
-                    &mut transaction,
-                    object_id,
-                    Some(&fio::MutableNodeAttributes {
-                        access_time: Some(now.as_nanos()),
-                        ..Default::default()
-                    }),
-                    None,
-                )
-                .await?;
-                transaction.commit().await?;
-                props.access_time = now;
-            }
+            self.update_attributes(
+                &mut transaction,
+                object_id,
+                Some(&fio::MutableNodeAttributes {
+                    access_time: Some(now.as_nanos()),
+                    ..Default::default()
+                }),
+                None,
+            )
+            .await?;
+            transaction.commit().await?;
+            props.access_time = now;
         }
         Ok(())
     }

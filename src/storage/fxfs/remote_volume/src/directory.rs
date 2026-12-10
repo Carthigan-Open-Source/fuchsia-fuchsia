@@ -5,7 +5,7 @@
 use crate::file::RemoteFile;
 use crate::symlink::RemoteSymlink;
 use crate::{NodeKind, RemoteObjectStore};
-use anyhow::{Error, bail, ensure};
+use anyhow::{Error, bail};
 use fidl_fuchsia_io as fio;
 use futures::executor::block_on;
 use fxfs::errors::FxfsError;
@@ -295,7 +295,7 @@ impl RemoteDirectory {
                 abilities: DIRECTORY_ABILITIES,
                 content_size: props.data_attribute_size,
                 storage_size: props.allocated_size,
-                link_count: props.refs + 1 + props.sub_dirs,
+                link_count: if props.refs == 0 { 0 } else { props.refs + 1 + props.sub_dirs },
                 id: self.directory.object_id(),
                 change_time: props.change_time.as_nanos(),
                 verity_enabled: false,
@@ -305,7 +305,6 @@ impl RemoteDirectory {
 
     pub fn get_extended_attribute(&self, name: Vec<u8>) -> Result<Vec<u8>, Error> {
         let _guard = self.directory.owner().read_lock(self.directory.object_id());
-        ensure!(!self.directory.is_deleted(), FxfsError::Deleted);
         RemoteObjectStore::get_extended_attribute_locked(self.directory.handle(), name)
     }
 

@@ -63,7 +63,9 @@ pub struct LookupEntry {
 /// A directory stores name to child object mappings.
 pub struct Directory<S: HandleOwner> {
     handle: StoreObjectHandle<S>,
-    /// True if the directory has been deleted and is no longer accessible.
+    /// True if the directory has been unlinked from its parent. Child lookups, enumeration, child
+    /// mutations, and directory policy changes are disallowed while open handles remain alive in
+    /// the graveyard to serve attribute and extended attribute operations until closed.
     is_deleted: AtomicBool,
     /// The type of directory (encryption, casefolding, etc.)
     dir_type: Mutex<DirType>,
@@ -422,21 +424,6 @@ impl<S: HandleOwner> Directory<S> {
     }
 
     pub async fn get_properties(&self) -> Result<ObjectProperties, Error> {
-        if self.is_deleted() {
-            return Ok(ObjectProperties {
-                refs: 0,
-                allocated_size: 0,
-                data_attribute_size: 0,
-                creation_time: Timestamp::zero(),
-                modification_time: Timestamp::zero(),
-                access_time: Timestamp::zero(),
-                change_time: Timestamp::zero(),
-                sub_dirs: 0,
-                posix_attributes: None,
-                dir_type: DirType::Normal,
-            });
-        }
-
         let value = self
             .store()
             .tree()
@@ -456,7 +443,7 @@ impl<S: HandleOwner> Directory<S> {
                         ..
                     },
             } => Ok(ObjectProperties {
-                refs: 1,
+                refs: if self.is_deleted() { 0 } else { 1 },
                 allocated_size: 0,
                 data_attribute_size: 0,
                 creation_time,
@@ -532,7 +519,6 @@ impl<S: HandleOwner> Directory<S> {
     }
 
     pub async fn list_extended_attributes(&self) -> Result<Vec<Vec<u8>>, Error> {
-        ensure!(!self.is_deleted(), FxfsError::Deleted);
         self.handle.list_extended_attributes().await
     }
 
@@ -617,6 +603,7 @@ impl<S: LocalHandleOwner> Directory<S> {
                 Options::default(),
             )
             .await?;
+        ensure!(!self.is_deleted(), FxfsError::Deleted);
         ensure!(!self.has_children().await?, FxfsError::NotEmpty);
         let mut mutation =
             self.store().txn_get_object_mutation(&transaction, self.object_id()).await?;
@@ -722,6 +709,7 @@ impl<S: LocalHandleOwner> Directory<S> {
         transaction: &mut Transaction<'_>,
         info: impl Into<FscryptDirInfo>,
     ) -> Result<Arc<dyn Cipher>, Error> {
+        ensure!(!self.is_deleted(), FxfsError::Deleted);
         let info = info.into();
         let object_id = self.object_id();
         let store = self.store();
@@ -1423,9 +1411,8 @@ impl<S: LocalHandleOwner> Directory<S> {
         sub_dirs_delta: i64,
         change_time: Option<Timestamp>,
     ) -> Result<(), Error> {
-        ensure!(!self.is_deleted(), FxfsError::Deleted);
-
         if sub_dirs_delta != 0 {
+            ensure!(!self.is_deleted(), FxfsError::Deleted);
             let mut mutation =
                 self.store().txn_get_object_mutation(&transaction, self.object_id()).await?;
             if let ObjectValue::Object { kind: ObjectKind::Directory { sub_dirs, .. }, .. } =
@@ -1520,7 +1507,6 @@ impl<S: LocalHandleOwner> Directory<S> {
     }
 
     pub async fn get_extended_attribute(&self, name: Vec<u8>) -> Result<Vec<u8>, Error> {
-        ensure!(!self.is_deleted(), FxfsError::Deleted);
         self.handle.get_extended_attribute(name).await
     }
 
@@ -1530,12 +1516,10 @@ impl<S: LocalHandleOwner> Directory<S> {
         value: Vec<u8>,
         mode: SetExtendedAttributeMode,
     ) -> Result<(), Error> {
-        ensure!(!self.is_deleted(), FxfsError::Deleted);
         self.handle.set_extended_attribute(name, value, mode).await
     }
 
     pub async fn remove_extended_attribute(&self, name: Vec<u8>) -> Result<(), Error> {
-        ensure!(!self.is_deleted(), FxfsError::Deleted);
         self.handle.remove_extended_attribute(name).await
     }
 }
@@ -1820,20 +1804,19 @@ impl<'a, 'b> DirectoryIterator<'a, 'b> {
 pub enum ReplacedChild {
     None,
 
-    // "Object" can be a file or symbolic link, but not a directory.
+    // The file, symlink, or empty directory was moved to the graveyard.
     Object(u64),
     ObjectWithRemainingLinks(u64),
-    Directory(u64),
 
-    // The file or symlink was purged directly in the single transaction.
+    // The file, symlink, or empty directory was purged directly in the single transaction.
     Purged(u64),
 }
 
 /// Moves src.0/src.1 to dst.0/dst.1.
 ///
 /// If |dst.0| already has a child |dst.1|, it is removed from dst.0.  For files, if this was their
-/// last reference, the file is moved to the graveyard.  For directories, the removed directory will
-/// be deleted permanently (and must be empty).
+/// last reference, the file is moved to the graveyard.  For directories, the removed directory
+/// (which must be empty) is moved to the graveyard.
 ///
 /// If |src| is None, this is effectively the same as unlink(dst.0/dst.1).
 pub async fn replace_child<'a, S: LocalHandleOwner>(
@@ -1845,8 +1828,8 @@ pub async fn replace_child<'a, S: LocalHandleOwner>(
 }
 
 /// Like `replace_child`, but if `can_purge` is true and the replaced child is a file or symlink
-/// with no remaining references, it will attempt to purge the object directly in the current
-/// transaction, skipping the graveyard.
+/// with no remaining references, or an empty directory, it will attempt to purge the object
+/// directly in the current transaction, skipping the graveyard.
 pub async fn replace_child_with_purge<'a, S: LocalHandleOwner>(
     transaction: &mut Transaction<'a>,
     src: Option<(&'a Directory<S>, &str)>,
@@ -1927,8 +1910,8 @@ pub async fn replace_child_with_purge<'a, S: LocalHandleOwner>(
 ///
 /// If |dst.0| already has a child |dst.1|, it is removed from dst.0.  For files, if this was their
 /// last reference, the file is moved to the graveyard.  For directories, the removed directory will
-/// be moved to the graveyard (and must be empty).  The caller is responsible for tombstoning files
-/// (when it is no longer open) and directories (immediately after committing the transaction).
+/// be moved to the graveyard (and must be empty).  The caller is responsible for tombstoning
+/// graveyarded files and directories once they are no longer open.
 ///
 /// `sub_dirs_delta` can be used if `src` is a directory and happened to already be a child of
 /// `dst`.
@@ -1969,6 +1952,35 @@ async fn replace_child_with_object_impl<'a, S: LocalHandleOwner>(
         None => (None, None),
     };
     let store_id = dst.0.store().store_object_id();
+
+    let new_value = match src {
+        Some((id, descriptor)) => ObjectValue::child(id, descriptor),
+        None => ObjectValue::None,
+    };
+    let new_key = if matches!(new_value, ObjectValue::None) {
+        None
+    } else if dst.0.dir_type().is_encrypted() {
+        match dst.0.get_fscrypt_key().await? {
+            CipherHolder::Cipher(cipher) => {
+                let encrypted_dst_name = encrypt_filename(&*cipher, dst.0.object_id(), dst.1)?;
+                let dst_hash_code = if dst.0.dir_type().is_casefold() {
+                    Some(cipher.hash_code_casefold(dst.1))
+                } else {
+                    cipher.hash_code(encrypted_dst_name.as_bytes(), dst.1)
+                };
+                Some(ObjectKey::encrypted_child(
+                    dst.0.object_id(),
+                    encrypted_dst_name,
+                    dst_hash_code,
+                ))
+            }
+            CipherHolder::Unavailable => {
+                bail!(FxfsError::NoKey);
+            }
+        }
+    } else {
+        Some(ObjectKey::child(dst.0.object_id(), dst.1, dst.0.dir_type()))
+    };
 
     let result = match deleted_id_and_descriptor {
         Some((old_id, ObjectDescriptor::File | ObjectDescriptor::Symlink)) => {
@@ -2023,11 +2035,29 @@ async fn replace_child_with_object_impl<'a, S: LocalHandleOwner>(
                 bail!(FxfsError::NotEmpty);
             }
 
-            // Directories might have extended attributes which might require multiple transactions
-            // to delete, so we delete directories via the graveyard.
-            dst.0.store().add_to_graveyard(transaction, old_id);
             sub_dirs_delta -= 1;
-            ReplacedChild::Directory(old_id)
+            let purged = can_purge
+                && matches!(
+                    dst.0
+                        .store()
+                        .trim_some(
+                            transaction,
+                            old_id,
+                            AttributeId::SORTED_START,
+                            TrimMode::Tombstone(TombstoneMode::Object),
+                        )
+                        .await?,
+                    TrimResult::Done(None)
+                );
+            if purged {
+                ReplacedChild::Purged(old_id)
+            } else {
+                dst.0.store().update_attributes(transaction, old_id, None, Some(timestamp)).await?;
+                // Directories might have out-of-line extended attributes which require additional
+                // transactions to delete, or might still be open, so we delete via the graveyard.
+                dst.0.store().add_to_graveyard(transaction, old_id);
+                ReplacedChild::Object(old_id)
+            }
         }
         Some((_, ObjectDescriptor::Volume)) => {
             bail!(anyhow!(FxfsError::Inconsistent).context("Unexpected volume child"))
@@ -2038,36 +2068,6 @@ async fn replace_child_with_object_impl<'a, S: LocalHandleOwner>(
                 bail!(FxfsError::NotFound);
             }
             ReplacedChild::None
-        }
-    };
-    let new_value = match src {
-        Some((id, descriptor)) => ObjectValue::child(id, descriptor),
-        None => ObjectValue::None,
-    };
-    let new_key = if matches!(new_value, ObjectValue::None) {
-        None
-    } else {
-        if dst.0.dir_type().is_encrypted() {
-            match dst.0.get_fscrypt_key().await? {
-                CipherHolder::Cipher(cipher) => {
-                    let encrypted_dst_name = encrypt_filename(&*cipher, dst.0.object_id(), dst.1)?;
-                    let dst_hash_code = if dst.0.dir_type().is_casefold() {
-                        Some(cipher.hash_code_casefold(dst.1))
-                    } else {
-                        cipher.hash_code(encrypted_dst_name.as_bytes(), dst.1)
-                    };
-                    Some(ObjectKey::encrypted_child(
-                        dst.0.object_id(),
-                        encrypted_dst_name,
-                        dst_hash_code,
-                    ))
-                }
-                CipherHolder::Unavailable => {
-                    bail!(FxfsError::NoKey);
-                }
-            }
-        } else {
-            Some(ObjectKey::child(dst.0.object_id(), dst.1, dst.0.dir_type()))
         }
     };
 
@@ -2103,7 +2103,9 @@ mod tests {
     };
     use crate::errors::FxfsError;
     use crate::filesystem::{FxFilesystem, SyncOptions};
-    use crate::fsck::{fsck, fsck_volume};
+    use crate::fsck::{
+        FsckOptions, fsck, fsck_volume, fsck_volume_with_options, fsck_with_options,
+    };
     use crate::lsm_tree::Query;
     use crate::object_handle::{ObjectHandle, WriteObjectHandle};
     use crate::object_store::directory::{
@@ -2114,9 +2116,9 @@ mod tests {
     use crate::object_store::transaction::{Options, lock_keys};
     use crate::object_store::volume::root_volume;
     use crate::object_store::{
-        AttributeId, HandleOptions, LockKey, NewChildStoreOptions, ObjectDescriptor, ObjectKind,
-        ObjectStore, SetExtendedAttributeMode, StoreObjectHandle, StoreOptions, SymlinkTarget,
-        resolve_symlink,
+        AttributeId, HandleOptions, LockKey, MAX_INLINE_XATTR_SIZE, NewChildStoreOptions,
+        ObjectDescriptor, ObjectKind, ObjectStore, SetExtendedAttributeMode, StoreObjectHandle,
+        StoreOptions, SymlinkTarget, resolve_symlink,
     };
     use anyhow::Error;
     use assert_matches::assert_matches;
@@ -2695,15 +2697,15 @@ mod tests {
             let mut transaction = fs
                 .root_store()
                 .new_transaction(
-                    lock_keys![LockKey::object(
-                        store.store_object_id(),
-                        parent_directory.object_id(),
-                    )],
+                    lock_keys![
+                        LockKey::object(store.store_object_id(), parent_directory.object_id()),
+                        LockKey::object(store.store_object_id(), dst_oid),
+                    ],
                     Options::default(),
                 )
                 .await
                 .expect("new transaction failed");
-            replace_child_with_object(
+            let err = replace_child_with_object(
                 &mut transaction,
                 Some((src_child.0, src_child.1)),
                 (&parent_directory, &encrypted_dst_name.expect("dst child not found")),
@@ -2713,6 +2715,7 @@ mod tests {
             )
             .await
             .expect_err("renames should fail within a locked directory");
+            assert!(FxfsError::NoKey.matches(&err), "unexpected error: {err:?}");
         }
         fs.close().await.expect("Close failed");
     }
@@ -2901,7 +2904,7 @@ mod tests {
             replace_child(&mut transaction, None, (&dir, "foo"))
                 .await
                 .expect("replace_child failed"),
-            ReplacedChild::Directory(..)
+            ReplacedChild::Object(..)
         );
         transaction.commit().await.expect("commit failed");
 
@@ -3212,6 +3215,258 @@ mod tests {
         );
 
         fs.close().await.expect("Close failed");
+    }
+
+    #[test_case(false; "unencrypted")]
+    #[test_case(true; "encrypted")]
+    #[fuchsia::test]
+    async fn test_replace_child_with_purge_directory(encrypted: bool) {
+        let device = DeviceHolder::new(FakeDevice::new(8192, TEST_DEVICE_BLOCK_SIZE));
+        let fs = FxFilesystem::new_empty(device).await.expect("new_empty failed");
+        let strict_fsck = FsckOptions { fail_on_warning: true, ..Default::default() };
+        let crypt: Option<Arc<CryptBase>> = encrypted.then(|| {
+            let crypt = Arc::new(new_insecure_crypt());
+            crypt
+                .add_wrapping_key(WRAPPING_KEY_ID, [1; 32].into())
+                .expect("add_wrapping_key failed");
+            crypt
+        });
+        let store = if let Some(crypt) = crypt.clone() {
+            let root_vol = root_volume(fs.clone()).await.expect("root_volume failed");
+            root_vol
+                .new_volume(
+                    "vol",
+                    NewChildStoreOptions {
+                        options: StoreOptions {
+                            crypt: Some(crypt as Arc<dyn Crypt>),
+                            ..StoreOptions::default()
+                        },
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("new_volume failed")
+        } else {
+            fs.root_store()
+        };
+        let store_id = store.store_object_id();
+        let root_dir = Directory::open(&store, store.root_directory_object_id())
+            .await
+            .expect("open root_dir failed");
+
+        let mut transaction = store
+            .new_transaction(
+                lock_keys![LockKey::object(store_id, root_dir.object_id())],
+                Options::default(),
+            )
+            .await
+            .expect("new_transaction failed");
+        let empty_dir =
+            root_dir.create_child_dir(&mut transaction, "empty").await.expect("create empty");
+        let inline_dir = root_dir
+            .create_child_dir(&mut transaction, "inline_xattr")
+            .await
+            .expect("create inline_xattr");
+        let large_dir = root_dir
+            .create_child_dir(&mut transaction, "large_xattr")
+            .await
+            .expect("create large_xattr");
+        let non_empty_dir = root_dir
+            .create_child_dir(&mut transaction, "non_empty")
+            .await
+            .expect("create non_empty");
+        transaction.commit().await.expect("commit failed");
+
+        let mut transaction = store
+            .new_transaction(
+                lock_keys![LockKey::object(store_id, non_empty_dir.object_id())],
+                Options::default(),
+            )
+            .await
+            .expect("new_transaction failed");
+        non_empty_dir
+            .create_child_file(&mut transaction, "child")
+            .await
+            .expect("create child failed");
+        transaction.commit().await.expect("commit failed");
+
+        inline_dir
+            .set_extended_attribute(
+                b"user.inline".to_vec(),
+                b"val".to_vec(),
+                SetExtendedAttributeMode::Set,
+            )
+            .await
+            .expect("set inline xattr failed");
+        large_dir
+            .set_extended_attribute(
+                b"user.large".to_vec(),
+                vec![0xaa; MAX_INLINE_XATTR_SIZE + 128],
+                SetExtendedAttributeMode::Set,
+            )
+            .await
+            .expect("set large xattr failed");
+
+        // 1. Plain empty directory and directory with inline xattr are purged directly in one
+        // transaction without touching the graveyard.
+        for (name, dir_id) in
+            [("empty", empty_dir.object_id()), ("inline_xattr", inline_dir.object_id())]
+        {
+            let mut transaction = store
+                .new_transaction(
+                    lock_keys![
+                        LockKey::object(store_id, root_dir.object_id()),
+                        LockKey::object(store_id, dir_id),
+                    ],
+                    Options::default(),
+                )
+                .await
+                .expect("new_transaction failed");
+            assert_matches!(
+                replace_child_with_purge(&mut transaction, None, (&root_dir, name), true)
+                    .await
+                    .expect("replace_child_with_purge failed"),
+                ReplacedChild::Purged(id) if id == dir_id
+            );
+            transaction.commit().await.expect("commit failed");
+            assert_eq!(root_dir.lookup(name).await.expect("lookup failed"), None);
+            assert_eq!(store.graveyard_count(), 0);
+            assert!(!store.tree().exists(&ObjectKey::object(dir_id)).await.expect("exists failed"));
+        }
+
+        if encrypted {
+            let mut transaction = store
+                .new_transaction(
+                    lock_keys![LockKey::object(store_id, root_dir.object_id())],
+                    Options::default(),
+                )
+                .await
+                .expect("new_transaction failed");
+            let fscrypt_dir = root_dir
+                .create_child_dir(&mut transaction, "fscrypt_empty")
+                .await
+                .expect("create fscrypt_empty");
+            transaction.commit().await.expect("commit failed");
+            let fscrypt_id = fscrypt_dir.object_id();
+
+            let mut transaction = store
+                .new_transaction(
+                    lock_keys![LockKey::object(store_id, fscrypt_id)],
+                    Options::default(),
+                )
+                .await
+                .expect("new_transaction failed");
+            fscrypt_dir
+                .set_wrapping_key(&mut transaction, WRAPPING_KEY_ID)
+                .await
+                .expect("set_wrapping_key failed");
+            transaction.commit().await.expect("commit failed");
+            assert!(store.tree().exists(&ObjectKey::keys(fscrypt_id)).await.expect("exists"));
+            assert!(
+                fscrypt_dir
+                    .get_fscrypt_key()
+                    .await
+                    .expect("get_fscrypt_key failed")
+                    .into_cipher()
+                    .is_some()
+            );
+
+            let mut transaction = store
+                .new_transaction(
+                    lock_keys![
+                        LockKey::object(store_id, root_dir.object_id()),
+                        LockKey::object(store_id, fscrypt_id),
+                    ],
+                    Options::default(),
+                )
+                .await
+                .expect("new_transaction failed");
+            assert_matches!(
+                replace_child_with_purge(&mut transaction, None, (&root_dir, "fscrypt_empty"), true)
+                    .await
+                    .expect("replace_child_with_purge failed"),
+                ReplacedChild::Purged(id) if id == fscrypt_id
+            );
+            transaction.commit().await.expect("commit failed");
+            assert_eq!(root_dir.lookup("fscrypt_empty").await.expect("lookup failed"), None);
+            assert_eq!(store.graveyard_count(), 0);
+            assert!(
+                !store.tree().exists(&ObjectKey::object(fscrypt_id)).await.expect("exists failed")
+            );
+            assert!(
+                !store.tree().exists(&ObjectKey::keys(fscrypt_id)).await.expect("exists failed")
+            );
+            assert!(fscrypt_dir.get_fscrypt_key().await.is_err());
+        }
+
+        // 2. Directory with out-of-line extended attribute cannot be purged in a single
+        // transaction, so it falls back to the graveyard and updates `change_time`.
+        let large_id = large_dir.object_id();
+        let large_before = large_dir.get_properties().await.expect("get_properties failed");
+        let mut transaction = store
+            .new_transaction(
+                lock_keys![
+                    LockKey::object(store_id, root_dir.object_id()),
+                    LockKey::object(store_id, large_id),
+                ],
+                Options::default(),
+            )
+            .await
+            .expect("new_transaction failed");
+        assert_matches!(
+            replace_child_with_purge(&mut transaction, None, (&root_dir, "large_xattr"), true)
+                .await
+                .expect("replace_child_with_purge failed"),
+            ReplacedChild::Object(id) if id == large_id
+        );
+        transaction.commit().await.expect("commit failed");
+        assert_eq!(store.graveyard_count(), 1);
+        assert!(store.tree().exists(&ObjectKey::object(large_id)).await.expect("exists failed"));
+        let large_after = large_dir.get_properties().await.expect("get_properties failed");
+        let root_after = root_dir.get_properties().await.expect("get_properties failed");
+        assert_eq!(large_after.change_time, root_after.change_time);
+        assert!(large_after.change_time > large_before.change_time);
+        if encrypted {
+            assert!(store.key_manager().get(large_id).await.expect("get failed").is_some());
+        }
+
+        fs.tombstone_object(store_id, large_id, None).await.expect("tombstone_object failed");
+        assert_eq!(store.graveyard_count(), 0);
+        assert!(!store.tree().exists(&ObjectKey::object(large_id)).await.expect("exists failed"));
+        if encrypted {
+            assert!(store.key_manager().get(large_id).await.expect("get failed").is_none());
+        }
+
+        // 3. Non-empty directory still fails with `NotEmpty` without mutating or purging.
+        let mut transaction = store
+            .new_transaction(
+                lock_keys![
+                    LockKey::object(store_id, root_dir.object_id()),
+                    LockKey::object(store_id, non_empty_dir.object_id()),
+                ],
+                Options::default(),
+            )
+            .await
+            .expect("new_transaction failed");
+        let err = replace_child_with_purge(&mut transaction, None, (&root_dir, "non_empty"), true)
+            .await
+            .expect_err("replace_child_with_purge on non-empty dir should fail");
+        assert!(FxfsError::NotEmpty.matches(&err));
+        drop(transaction);
+        assert!(root_dir.lookup("non_empty").await.expect("lookup failed").is_some());
+
+        fsck_with_options(fs.clone(), &strict_fsck).await.expect("fsck failed");
+        if let Some(crypt) = crypt {
+            fsck_volume_with_options(
+                fs.as_ref(),
+                &strict_fsck,
+                store_id,
+                Some(crypt as Arc<dyn Crypt>),
+            )
+            .await
+            .expect("fsck_volume failed");
+        }
+        fs.close().await.expect("close failed");
     }
 
     #[fuchsia::test]
@@ -3625,6 +3880,192 @@ mod tests {
         let layer_set = dir.store().tree().layer_set();
         let mut merger = layer_set.merger();
         assert_access_denied(dir.iter(&mut merger).await.map(|_| {}));
+    }
+
+    #[fuchsia::test]
+    async fn test_deleted_dir_allows_attributes_and_xattrs() {
+        let device = DeviceHolder::new(FakeDevice::new(8192, TEST_DEVICE_BLOCK_SIZE));
+        let fs = FxFilesystem::new_empty(device).await.expect("new_empty failed");
+        let root_store = fs.root_store();
+        let root_dir = Directory::open(&root_store, root_store.root_directory_object_id())
+            .await
+            .expect("open root_dir failed");
+
+        let mut transaction = root_store
+            .new_transaction(
+                lock_keys![LockKey::object(root_store.store_object_id(), root_dir.object_id())],
+                Options::default(),
+            )
+            .await
+            .expect("new_transaction failed");
+        let dir =
+            root_dir.create_child_dir(&mut transaction, "foo").await.expect("create_child_dir");
+        transaction.commit().await.expect("commit failed");
+
+        let transaction = root_store
+            .new_transaction(
+                lock_keys![LockKey::object(root_store.store_object_id(), dir.object_id())],
+                Options::default(),
+            )
+            .await
+            .expect("new_transaction failed");
+        dir.update_attributes(
+            transaction,
+            Some(&fio::MutableNodeAttributes { mode: Some(0o755), ..Default::default() }),
+            0,
+            None,
+        )
+        .await
+        .expect("update_attributes failed");
+        dir.set_extended_attribute(
+            b"user.inline".to_vec(),
+            b"val".to_vec(),
+            SetExtendedAttributeMode::Set,
+        )
+        .await
+        .expect("set inline xattr failed");
+
+        let before_props = dir.get_properties().await.expect("get_properties failed");
+
+        // Move `dir` into the graveyard and mark it deleted (simulating an open unlinked dir).
+        let mut transaction = root_store
+            .new_transaction(
+                lock_keys![
+                    LockKey::object(root_store.store_object_id(), root_dir.object_id()),
+                    LockKey::object(root_store.store_object_id(), dir.object_id()),
+                ],
+                Options::default(),
+            )
+            .await
+            .expect("new_transaction failed");
+        assert_matches!(
+            replace_child(&mut transaction, None, (&root_dir, "foo")).await.expect("replace_child"),
+            ReplacedChild::Object(id) if id == dir.object_id()
+        );
+        transaction.commit().await.expect("commit failed");
+        dir.set_deleted();
+
+        // Live graveyarded directory returns real attributes with refs == 0 and updated ctime.
+        let parent_props = root_dir.get_properties().await.expect("get_properties failed");
+        let props = dir.get_properties().await.expect("get_properties failed");
+        assert_eq!(props.refs, 0);
+        assert_eq!(props.posix_attributes.expect("missing posix_attributes").mode, 0o755);
+        assert_eq!(props.change_time, parent_props.change_time);
+        assert!(props.change_time > before_props.change_time);
+        assert_eq!(props.creation_time, before_props.creation_time);
+        assert_eq!(props.access_time, before_props.access_time);
+        assert_eq!(props.modification_time, before_props.modification_time);
+
+        // Extended attributes remain readable, listable, writable, and removable.
+        assert_eq!(
+            dir.get_extended_attribute(b"user.inline".to_vec()).await.expect("get xattr failed"),
+            b"val"
+        );
+        assert_eq!(
+            dir.list_extended_attributes().await.expect("list xattrs failed"),
+            vec![b"user.inline".to_vec()]
+        );
+        dir.set_extended_attribute(
+            b"user.new".to_vec(),
+            b"new_val".to_vec(),
+            SetExtendedAttributeMode::Set,
+        )
+        .await
+        .expect("set xattr on deleted dir failed");
+        assert_eq!(
+            dir.get_extended_attribute(b"user.new".to_vec()).await.expect("get new xattr failed"),
+            b"new_val"
+        );
+        dir.remove_extended_attribute(b"user.inline".to_vec())
+            .await
+            .expect("remove xattr on deleted dir failed");
+        assert!(
+            FxfsError::NotFound
+                .matches(&dir.get_extended_attribute(b"user.inline".to_vec()).await.unwrap_err())
+        );
+
+        // Updating mutable POSIX attributes succeeds while sub_dirs and policy updates fail.
+        let transaction = root_store
+            .new_transaction(
+                lock_keys![LockKey::object(root_store.store_object_id(), dir.object_id())],
+                Options::default(),
+            )
+            .await
+            .expect("new_transaction failed");
+        dir.update_attributes(
+            transaction,
+            Some(&fio::MutableNodeAttributes { mode: Some(0o700), ..Default::default() }),
+            0,
+            None,
+        )
+        .await
+        .expect("update_attributes mode on deleted dir failed");
+        assert_eq!(
+            dir.get_properties().await.expect("get_properties").posix_attributes.unwrap().mode,
+            0o700
+        );
+
+        let transaction = root_store
+            .new_transaction(
+                lock_keys![LockKey::object(root_store.store_object_id(), dir.object_id())],
+                Options::default(),
+            )
+            .await
+            .expect("new_transaction failed");
+        assert!(
+            FxfsError::Deleted
+                .matches(&dir.update_attributes(transaction, None, 1, None).await.unwrap_err())
+        );
+        assert!(FxfsError::Deleted.matches(&dir.set_casefold(true).await.unwrap_err()));
+
+        let mut transaction = root_store
+            .new_transaction(
+                lock_keys![LockKey::object(root_store.store_object_id(), dir.object_id())],
+                Options::default(),
+            )
+            .await
+            .expect("new_transaction failed");
+        assert!(
+            FxfsError::Deleted.matches(
+                &dir.set_wrapping_key(&mut transaction, WRAPPING_KEY_ID).await.unwrap_err()
+            )
+        );
+        drop(transaction);
+
+        let transaction = root_store
+            .new_transaction(
+                lock_keys![LockKey::object(root_store.store_object_id(), dir.object_id())],
+                Options::default(),
+            )
+            .await
+            .expect("new_transaction failed");
+        assert!(
+            FxfsError::Deleted.matches(
+                &dir.update_attributes(
+                    transaction,
+                    Some(&fio::MutableNodeAttributes {
+                        encryption_policy: Some(fio::FscryptPolicy {
+                            key_identifier: WRAPPING_KEY_ID,
+                            flags: crate::object_store::LEGACY_FSCRYPT_FLAGS,
+                        }),
+                        ..Default::default()
+                    }),
+                    0,
+                    None,
+                )
+                .await
+                .unwrap_err()
+            )
+        );
+
+        // Tombstoning cleans up the graveyarded directory and its extended attributes.
+        fs.tombstone_object(root_store.store_object_id(), dir.object_id(), None)
+            .await
+            .expect("tombstone_object failed");
+        assert!(FxfsError::NotFound.matches(&dir.get_properties().await.unwrap_err()));
+
+        fsck(fs.clone()).await.expect("fsck failed");
+        fs.close().await.expect("close failed");
     }
 
     #[fuchsia::test]
@@ -4501,6 +4942,7 @@ mod tests {
             .expect("create_child_dir failed");
         transaction.commit().await.expect("commit failed");
         let dir_props = dir.get_properties().await.expect("get_properties failed");
+        let child_dir2_props = child_dir2.get_properties().await.expect("get_properties failed");
         let foo_props = foo.get_properties().await.expect("get_properties failed");
 
         transaction = fs
@@ -4520,7 +4962,7 @@ mod tests {
             replace_child(&mut transaction, Some((&child_dir1, "foo")), (&dir, "dir2"))
                 .await
                 .expect("replace_child failed"),
-            ReplacedChild::Directory(_)
+            ReplacedChild::Object(_)
         );
         transaction.commit().await.expect("commit failed");
         // Both mtime and ctime for dir should be updated
@@ -4539,6 +4981,13 @@ mod tests {
         assert_eq!(moved_foo_props.creation_time, foo_props.creation_time);
         assert_eq!(moved_foo_props.access_time, foo_props.access_time);
         assert_eq!(moved_foo_props.modification_time, foo_props.modification_time);
+        // Only ctime for replaced dir2 should be updated
+        let replaced_dir2_props = child_dir2.get_properties().await.expect("get_properties failed");
+        assert_eq!(replaced_dir2_props.change_time, time_of_replacement);
+        assert!(replaced_dir2_props.change_time > child_dir2_props.change_time);
+        assert_eq!(replaced_dir2_props.creation_time, child_dir2_props.creation_time);
+        assert_eq!(replaced_dir2_props.access_time, child_dir2_props.access_time);
+        assert_eq!(replaced_dir2_props.modification_time, child_dir2_props.modification_time);
         fs.close().await.expect("Close failed");
     }
 
@@ -5002,7 +5451,7 @@ mod tests {
             let root_directory = Directory::open(&store, store.root_directory_object_id())
                 .await
                 .expect("open failed");
-            let _directory = root_directory
+            let foo = root_directory
                 .create_child_dir(&mut transaction, "foo")
                 .await
                 .expect("create_child_dir failed");
@@ -5017,10 +5466,10 @@ mod tests {
             let mut transaction = fs
                 .root_store()
                 .new_transaction(
-                    lock_keys![LockKey::object(
-                        store.store_object_id(),
-                        store.root_directory_object_id()
-                    )],
+                    lock_keys![
+                        LockKey::object(store.store_object_id(), store.root_directory_object_id()),
+                        LockKey::object(store.store_object_id(), foo.object_id()),
+                    ],
                     Options::default(),
                 )
                 .await

@@ -141,6 +141,16 @@ impl ObjectCache<ObjectKey, ObjectValue> for TreeCache {
             }
         } else {
             inner.remove(key);
+            if matches!(key.data, ObjectKeyData::Object) {
+                // Tombstoning an object consumes mutable-layer records for `key.object_id`,
+                // including its `Keys` record. Evicting any cached `ObjectKey::keys` entry avoids
+                // serving stale cached keys after the mutable-layer merge discards them and
+                // reclaims a cache slot. Note that `ObjectKeyData::Keys` still uses
+                // `MergeType::OptimizedMerge`, so point lookups will not observe a mutable-layer
+                // tombstone once `Keys` has been flushed to a persistent layer; `ExtendedAttribute`
+                // entries remain LRU-evicted to keep `invalidate` O(1).
+                inner.remove(&ObjectKey::keys(key.object_id));
+            }
         }
     }
 
@@ -366,5 +376,45 @@ mod tests {
         assert_matches!(cache.lookup_or_reserve(&key), ObjectCacheResult::Value(_));
         cache.clear();
         assert_matches!(cache.lookup_or_reserve(&key), ObjectCacheResult::Placeholder(_));
+    }
+
+    #[fuchsia::test]
+    async fn test_object_invalidation_evicts_keys() {
+        let cache = TreeCache::new();
+        let object_key = ObjectKey::object(1);
+        let keys_key = ObjectKey::keys(1);
+        let now = Timestamp::now();
+        let object_value1 = ObjectValue::file(1, 0, now, now, now, now, None, None);
+        let object_value2 = ObjectValue::file(2, 0, now, now, now, now, None, None);
+        let keys_value = ObjectValue::keys(
+            vec![(2, EncryptionKey::FscryptInoLblk32File { key_identifier: [3u8; 16] })].into(),
+        );
+        let placeholder = match cache.lookup_or_reserve(&object_key) {
+            ObjectCacheResult::Placeholder(placeholder) => placeholder,
+            _ => panic!("Expected cache miss with placeholder returned."),
+        };
+        placeholder.complete(Some(&object_value1));
+        let placeholder = match cache.lookup_or_reserve(&keys_key) {
+            ObjectCacheResult::Placeholder(placeholder) => placeholder,
+            _ => panic!("Expected cache miss with placeholder returned."),
+        };
+        placeholder.complete(Some(&keys_value));
+        assert_matches!(cache.lookup_or_reserve(&keys_key), ObjectCacheResult::Value(_));
+
+        // Updating a live object entry must leave its cached `Keys` entry intact.
+        cache.invalidate(&object_key, Some(object_value2.clone()));
+        match cache.lookup_or_reserve(&object_key) {
+            ObjectCacheResult::Value(result) => assert_eq!(&*result, &object_value2),
+            _ => panic!("Expected updated object entry to remain cached."),
+        }
+        match cache.lookup_or_reserve(&keys_key) {
+            ObjectCacheResult::Value(result) => assert_eq!(&*result, &keys_value),
+            _ => panic!("Expected keys entry to remain cached after live object update."),
+        }
+
+        // Removing the object entry (tombstone) must also evict its cached `Keys` entry.
+        cache.invalidate(&object_key, None);
+        assert_matches!(cache.lookup_or_reserve(&object_key), ObjectCacheResult::Placeholder(_));
+        assert_matches!(cache.lookup_or_reserve(&keys_key), ObjectCacheResult::Placeholder(_));
     }
 }
