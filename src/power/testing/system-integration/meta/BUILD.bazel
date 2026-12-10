@@ -1,0 +1,24 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/components:cml_shard.bzl", "cml_shard")
+
+package(default_applicable_licenses = ["//:license"])
+
+cml_shard(
+    name = "client_base.shard",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//sdk/lib/trace:client.shard",
+    ],
+    shard = "client_base.shard.cml",
+)
+
+cml_shard(
+    name = "client.shard",
+    includes = [":client_base.shard"],
+    shard = "client.shard.cml",
+    visibility = ["//src/power/testing/system-integration:__subpackages__"],
+)
