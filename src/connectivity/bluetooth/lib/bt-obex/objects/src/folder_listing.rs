@@ -528,22 +528,23 @@ mod tests {
     use super::*;
     use chrono::{NaiveDate, NaiveTime};
 
-    use std::fs;
     use std::io::Cursor;
 
-    #[fuchsia::test]
+    #[test]
     fn parse_empty_folder_listing_success() {
-        const EMPTY_FOLDER_LISTING_TEST_FILE: &str = "/pkg/data/sample_folder_listing_1.xml";
-        let bytes = fs::read(EMPTY_FOLDER_LISTING_TEST_FILE).expect("should be ok");
-        let folder_listing = FolderListing::parse(Cursor::new(bytes)).expect("should be ok");
+        const EMPTY_FOLDER_LISTING_TEST_BYTES: &[u8] =
+            include_bytes!("../test/sample_folder_listing_1.xml");
+        let folder_listing = FolderListing::parse(Cursor::new(EMPTY_FOLDER_LISTING_TEST_BYTES))
+            .expect("should be ok");
         assert_eq!(folder_listing, FolderListing::new_empty());
     }
 
-    #[fuchsia::test]
+    #[test]
     fn parse_simple_folder_listing_success() {
-        const FOLDER_LISTING_TEST_FILE: &str = "/pkg/data/sample_folder_listing_2.xml";
-        let bytes = fs::read(FOLDER_LISTING_TEST_FILE).expect("should be ok");
-        let folder_listing = FolderListing::parse(Cursor::new(bytes)).expect("should be ok");
+        const FOLDER_LISTING_TEST_BYTES: &[u8] =
+            include_bytes!("../test/sample_folder_listing_2.xml");
+        let folder_listing =
+            FolderListing::parse(Cursor::new(FOLDER_LISTING_TEST_BYTES)).expect("should be ok");
         assert_eq!(
             folder_listing,
             FolderListing {
@@ -582,11 +583,12 @@ mod tests {
         );
     }
 
-    #[fuchsia::test]
+    #[test]
     fn parse_detailed_folder_listing_success() {
-        const DETAILED_FOLDER_LISTING_TEST_FILE: &str = "/pkg/data/sample_folder_listing_3.xml";
-        let bytes = fs::read(DETAILED_FOLDER_LISTING_TEST_FILE).expect("should be ok");
-        let folder_listing = FolderListing::parse(Cursor::new(bytes)).expect("should be ok");
+        const DETAILED_FOLDER_LISTING_TEST_BYTES: &[u8] =
+            include_bytes!("../test/sample_folder_listing_3.xml");
+        let folder_listing = FolderListing::parse(Cursor::new(DETAILED_FOLDER_LISTING_TEST_BYTES))
+            .expect("should be ok");
         assert_eq!(
             folder_listing,
             FolderListing {
@@ -669,27 +671,26 @@ mod tests {
         );
     }
 
-    #[fuchsia::test]
+    #[test]
     fn parse_folder_listing_fail() {
-        let bad_sample_xml_files = vec![
-            "/pkg/data/bad_sample.xml",
-            "/pkg/data/bad_sample_folder_listing_1.xml",
-            "/pkg/data/bad_sample_folder_listing_2.xml",
-            "/pkg/data/bad_sample_folder_listing_3.xml",
-            "/pkg/data/bad_sample_folder_listing_4.xml",
-            "/pkg/data/bad_sample_folder_listing_5.xml",
-            "/pkg/data/bad_sample_folder_listing_6.xml",
-            "/pkg/data/bad_sample_folder_listing_7.xml",
-            "/pkg/data/bad_sample_folder_listing_8.xml",
+        let bad_sample_xml_files: &[&[u8]] = &[
+            include_bytes!("../test/bad_sample.xml"),
+            include_bytes!("../test/bad_sample_folder_listing_1.xml"),
+            include_bytes!("../test/bad_sample_folder_listing_2.xml"),
+            include_bytes!("../test/bad_sample_folder_listing_3.xml"),
+            include_bytes!("../test/bad_sample_folder_listing_4.xml"),
+            include_bytes!("../test/bad_sample_folder_listing_5.xml"),
+            include_bytes!("../test/bad_sample_folder_listing_6.xml"),
+            include_bytes!("../test/bad_sample_folder_listing_7.xml"),
+            include_bytes!("../test/bad_sample_folder_listing_8.xml"),
         ];
 
-        bad_sample_xml_files.iter().for_each(|f| {
-            let bytes = fs::read(f).expect("should be ok");
+        for bytes in bad_sample_xml_files {
             let _ = FolderListing::parse(Cursor::new(bytes)).expect_err("should have failed");
-        });
+        }
     }
 
-    #[fuchsia::test]
+    #[test]
     fn build_empty_folder_listing_success() {
         // Empty folder listing example.
         let empty_folder_listing = FolderListing::new_empty();
@@ -702,7 +703,7 @@ mod tests {
         );
     }
 
-    #[fuchsia::test]
+    #[test]
     fn build_simple_folder_listing_success() {
         let folder_listing = FolderListing {
             parent_folder: true,
@@ -726,7 +727,7 @@ mod tests {
         );
     }
 
-    #[fuchsia::test]
+    #[test]
     fn build_detailed_folder_listing_success() {
         let detailed_folder_listing = FolderListing {
             parent_folder: true,
