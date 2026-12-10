@@ -81,7 +81,7 @@ It will be set below and passed to other toolchains through toolchain_args
 
 **Current value (from the default):** `[]`
 
-From //build/config/BUILDCONFIG.gn:814
+From //build/config/BUILDCONFIG.gn:817
 
 ### allowed_test_device_types
 
@@ -3436,7 +3436,7 @@ These take precedence over `profile_source_files`.
 
 **Current value (from the default):** `["//prebuilt/*"]`
 
-From //build/config/profile/config.gni:18
+From //build/config/profile/config.gni:19
 
 ### dwarf_version
 
@@ -4042,7 +4042,7 @@ This is just added to [`known_variants`](#known_variants).
 
 **Current value (from the default):** `[]`
 
-From //build/config/BUILDCONFIG.gn:576
+From //build/config/BUILDCONFIG.gn:579
 
 ### fat_lto_objects
 
@@ -4192,7 +4192,7 @@ specific `generated_licenses_spdx` template invocation via the
 
 **Current value (from the default):** `true`
 
-From //build/licenses/generated_licenses_spdx.gni:14
+From //build/licenses/generated_licenses_spdx.gni:15
 
 ### generate_plasa_artifacts
 
@@ -4301,7 +4301,7 @@ Valid values: "cpp", "rust"
 
 **Current value (from the default):** `"cpp"`
 
-From //src/ui/input/drivers/goodix-gt6853/BUILD.gn:20
+From //src/ui/input/drivers/goodix-gt6853/BUILD.gn:26
 
 ### goodix_gt92xx_driver_flavor
 
@@ -5074,7 +5074,7 @@ Each element of the list is one variant, which is a scope defining:
 }]
 ```
 
-From //build/config/BUILDCONFIG.gn:322
+From //build/config/BUILDCONFIG.gn:325
 
 ### link_rbe_check
 
@@ -5284,39 +5284,6 @@ From //third_party/mini_chromium/src/build/platform.gni:31
 **Current value (from the default):** `false`
 
 From //third_party/perfetto/gn/perfetto.gni:254
-
-### msd_arm_enable_all_cores
-
-Enable all 8 cores, which is faster but emits more heat.
-
-**Current value (from the default):** `true`
-
-From //src/graphics/drivers/msd-arm-mali/src/BUILD.gn:9
-
-### msd_arm_enable_cache_coherency
-
-With this flag set the system tries to use cache coherent memory if the
-GPU supports it.
-
-**Current value (from the default):** `true`
-
-From //src/graphics/drivers/msd-arm-mali/src/BUILD.gn:13
-
-### msd_arm_enable_protected_debug_swap_mode
-
-In protected mode, faults don't return as much information so they're much
-harder to debug. To work around that, add a mode where protected atoms are
-executed in non-protected mode and vice-versa.
-
-NOTE: The memory security ranges should also be set (in TrustZone) to the
-opposite of normal, so that non-protected mode accesses can only access
-protected memory and vice versa. Also, growable memory faults won't work in
-this mode, so larger portions of growable memory should precommitted (which
-is not done by default).
-
-**Current value (from the default):** `false`
-
-From //src/graphics/drivers/msd-arm-mali/src/BUILD.gn:24
 
 ### msd_arm_mali_csf_firmware_label
 
@@ -6084,7 +6051,7 @@ Profile data path that is used by PGO.
 
 **Current value (from the default):** `""`
 
-From //build/config/profile/config.gni:47
+From //build/config/profile/config.gni:48
 
 ### prebuilt_dart_sdk
 
@@ -6189,7 +6156,7 @@ List of paths to source files to be instrumented by `profile` variants.
 
 **Current value (from the default):** `["//*"]`
 
-From //build/config/profile/config.gni:10
+From //build/config/profile/config.gni:11
 
 ### profile_source_files_list_files
 
@@ -6198,7 +6165,7 @@ and functions to be instrumented by `profile` variants.
 
 **Current value (from the default):** `[]`
 
-From //build/config/profile/config.gni:44
+From //build/config/profile/config.gni:45
 
 ### pw_assert_BACKEND
 
@@ -8736,7 +8703,7 @@ is satisfied if any of the strings matches against the candidate string.
 
 **Current value (from the default):** `[]`
 
-From //build/config/BUILDCONFIG.gn:804
+From //build/config/BUILDCONFIG.gn:807
 
 ### select_variant_canonical
 
@@ -8746,7 +8713,7 @@ See //build/toolchain/clang_toolchain.gni for details.
 
 **Current value (from the default):** `[]`
 
-From //build/config/BUILDCONFIG.gn:809
+From //build/config/BUILDCONFIG.gn:812
 
 ### select_variant_shortcuts
 
@@ -8823,7 +8790,7 @@ a list that can be spliced into [`select_variant`](#select_variant).
 }]
 ```
 
-From //build/config/BUILDCONFIG.gn:583
+From //build/config/BUILDCONFIG.gn:586
 
 ### skip_buildtools_check
 
@@ -9121,7 +9088,7 @@ for details and documentation for each field.
 }
 ```
 
-From //build/config/BUILDCONFIG.gn:1005
+From //build/config/BUILDCONFIG.gn:1008
 
 ### truncate_build_info_commit_date
 
@@ -9221,8 +9188,8 @@ From //src/lib/ui/carnelian/BUILD.gn:23
 
 ### use_llvm_libc_string_functions
 
-**NOTE: Experimental** Use the llvm-libc implementations of string
-functions.
+**NOTE: Experimental TODO(https://fxbug.dev/42141211)**
+Use the llvm-libc implementations of string functions.
 
 **Current value (from the default):** `false`
 
@@ -9500,7 +9467,7 @@ This allows testing for a Zircon-specific toolchain with:
 
 **Current value (from the default):** `false`
 
-From //build/config/BUILDCONFIG.gn:1022
+From //build/config/BUILDCONFIG.gn:1025
 
 ### zx_assert_level
 
