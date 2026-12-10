@@ -51,8 +51,49 @@ class FakeSessionControlServer(media_session.SessionControlServer):
             )
         )
 
+    def play(self):
+        raise NotImplementedError
 
-FakeSessionControlServer.__abstractmethods__ = frozenset()
+    def pause(self):
+        raise NotImplementedError
+
+    def stop(self):
+        raise NotImplementedError
+
+    def seek(self, request: media_session.SessionControlSeekRequest):
+        raise NotImplementedError
+
+    def skip_forward(self):
+        raise NotImplementedError
+
+    def skip_reverse(self):
+        raise NotImplementedError
+
+    def next_item(self):
+        raise NotImplementedError
+
+    def prev_item(self):
+        raise NotImplementedError
+
+    def set_playback_rate(
+        self, request: media_session.SessionControlSetPlaybackRateRequest
+    ):
+        raise NotImplementedError
+
+    def set_repeat_mode(
+        self, request: media_session.SessionControlSetRepeatModeRequest
+    ):
+        raise NotImplementedError
+
+    def set_shuffle_mode(
+        self, request: media_session.SessionControlSetShuffleModeRequest
+    ):
+        raise NotImplementedError
+
+    def bind_volume_control(
+        self, request: media_session.SessionControlBindVolumeControlRequest
+    ):
+        raise NotImplementedError
 
 
 class FakeActiveSessionServer(media_session.ActiveSessionServer):
@@ -149,7 +190,7 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
         )
         sc_server = FakeSessionControlServer(
             sc_server_ch, status_response=expected_response
-        )  # type: ignore[abstract]
+        )
 
         loop = asyncio.get_running_loop()
         as_task = loop.create_task(as_server.serve())

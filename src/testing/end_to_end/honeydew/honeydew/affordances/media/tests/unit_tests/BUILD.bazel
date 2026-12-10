@@ -10,10 +10,6 @@ host_py_test(
     name = "media_test",
     testonly = True,
     srcs = ["media_test.py"],
-    # TODO(https://fxbug.dev/575968075): Fix Pyrefly errors on
-    # FakeSessionControlServer instantiation in media_test.py and remove
-    # "no-pyrefly". GN still type checks this test with mypy.
-    tags = ["no-pyrefly"],
     deps = [
         "//src/testing/end_to_end/honeydew",
         "//third_party/mobly",
