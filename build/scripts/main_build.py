@@ -113,39 +113,6 @@ def ts_msg(
         print(f"[{time.time():.9f}] [{_SCRIPT.name}]: {text}", file=file)
 
 
-def _parse_cfg_text(text: str) -> dict[str, str]:
-    """Parses a key-value .cfg string into a dictionary.
-
-    Lines starting with '#' or empty lines are ignored.
-    """
-    cfg_data: dict[str, str] = {}
-    for line in text.splitlines():
-        line = line.strip()
-        if not line or line.startswith("#"):
-            continue
-        # Key-value lines are formatted as 'key=value'
-        key, _, value = line.partition("=")
-        key = key.strip()
-        if key:
-            cfg_data[key] = value.strip()
-    return cfg_data
-
-
-def _parse_cfg_file(config_path: pathlib.Path) -> dict[str, str]:
-    """Safely reads a key-value .cfg file and parses it into a dictionary."""
-    try:
-        if config_path.is_file():
-            return _parse_cfg_text(config_path.read_text())
-    except Exception as e:
-        # Speculative configuration parsing of user cfg files is non-critical to
-        # core build orchestration. Print a diagnostic warning but proceed.
-        msg(
-            f"Warning: Failed to read RBE/ResultStore config file {config_path}: {e}",
-            file=sys.stderr,
-        )
-    return {}
-
-
 def _extract_project_id_from_instance(instance_val: str) -> str | None:
     """Extracts the GCP project ID from an RBE/ResultStore instance string.
 
@@ -808,51 +775,36 @@ class FuchsiaBuildContext(object):
 
     @functools.cached_property
     def rbe_instance(self) -> str | None:
-        """Returns the active RBE instance name, prioritizing CLI flag over configs."""
+        """Returns the active RBE instance name, prioritizing CLI flag over profile."""
         if self.config.rbe_instance:
             return self.config.rbe_instance
 
         if not self.rbe_enabled:
             return None
 
-        for config_path in self.get_reproxy_configs():
-            cfg_dict = _parse_cfg_file(config_path)
-            instance = cfg_dict.get("instance")
-            if instance:
-                return instance
-        return None
+        return self.rbe_profile.rbe_instance or None
 
     @functools.cached_property
     def resultstore_instance(self) -> str | None:
-        """Returns the active ResultStore instance name, prioritizing CLI flag over configs."""
+        """Returns the active ResultStore instance name, prioritizing CLI flag over profile."""
         if self.config.resultstore_instance:
             return self.config.resultstore_instance
 
-        if not self.needs_auth:
+        if self.config.resultstore == "none":
             return None
 
-        for config_path in self.get_rsproxy_configs():
-            cfg_dict = _parse_cfg_file(config_path)
-            instance = cfg_dict.get("rs_instance")
-            if instance:
-                return instance
-        return None
+        return self.resultstore_profile.rs_instance or None
 
     @functools.cached_property
     def cas_instance(self) -> str | None:
-        """Returns the active CAS instance name, prioritizing CLI flag over configs."""
+        """Returns the active CAS instance name, prioritizing CLI flag over profile."""
         if self.config.cas_instance:
             return self.config.cas_instance
 
-        if not self.needs_auth:
+        if self.config.resultstore == "none":
             return None
 
-        for config_path in self.get_rsproxy_configs():
-            cfg_dict = _parse_cfg_file(config_path)
-            instance = cfg_dict.get("cas_instance")
-            if instance:
-                return instance
-        return None
+        return self.resultstore_profile.cas_instance or None
 
     @functools.cached_property
     def rbe_quota_project(self) -> str:
@@ -1361,11 +1313,6 @@ class FuchsiaBuildContext(object):
             path_val = cfg.get("path")
             if isinstance(path_val, str):
                 yield self.build_dir / path_val
-
-    def get_rsproxy_configs(self) -> Iterable[pathlib.Path]:
-        """Yields the paths to the ResultStore/rsproxy configuration files."""
-        yield self.source_dir / "build/resultstore/fuchsia-resultstore.cfg"
-        yield self.source_dir / "build/resultstore/fuchsia-resultstore-gcertauth.cfg"
 
     @functools.cached_property
     def _rbe_config_data(self) -> Iterable[JSONObject]:
