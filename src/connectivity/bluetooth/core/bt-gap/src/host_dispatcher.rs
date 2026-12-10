@@ -557,6 +557,11 @@ impl HostDispatcherInspect {
     }
 }
 
+struct ActivePairingDispatcher {
+    handle: PairingDispatcherHandle,
+    _task: fasync::Task<()>,
+}
+
 /// The HostDispatcher acts as a proxy aggregating multiple HostAdapters
 /// It appears as a Host to higher level systems, and is responsible for
 /// routing commands to the appropriate HostAdapter
@@ -583,7 +588,7 @@ struct HostDispatcherState {
     // from the new host and forwards them along a clone of this channel to GAS
     gas_channel_sender: mpsc::Sender<LocalServiceRequest>,
 
-    pairing_dispatcher: Option<PairingDispatcherHandle>,
+    pairing_dispatcher: Option<ActivePairingDispatcher>,
 
     watch_peers_broker: WatchPeersBroker,
     watch_hosts_broker: WatchHostsBroker,
@@ -628,21 +633,20 @@ impl HostDispatcherState {
         output: OutputCapability,
     ) -> types::Result<()> {
         match self.pairing_dispatcher.as_ref() {
-            Some(dispatcher) if !dispatcher.is_closed() => {
+            Some(dispatcher) if !dispatcher.handle.is_closed() => {
                 Err(format_err!("Another Delegate is active"))?
             }
             _ => {
-                let (mut dispatcher, handle) = PairingDispatcher::new(delegate, input, output);
+                // Drop the old pairing dispatcher first so its task cancellation is queued
+                // ahead of spawning the new dispatcher.
+                self.pairing_dispatcher = None;
+                let (mut dispatcher, mut handle) = PairingDispatcher::new(delegate, input, output);
                 let _ = dispatcher.iattach(&self.inspect._inspect, "pairing_delegate");
                 for host in self.host_devices.values() {
                     handle.add_host(host.id(), host.proxy().clone());
                 }
-                // Old pairing dispatcher dropped; this drops all host pairings
-                self.pairing_dispatcher = Some(handle);
-                // Spawn handling of the new pairing requests
-                // TODO(https://fxbug.dev/42152480) - We should avoid detach() here, and consider a more
-                // explicit way to track this task
-                fasync::Task::spawn(dispatcher.run()).detach();
+                let task = fasync::Task::spawn(dispatcher.run());
+                self.pairing_dispatcher = Some(ActivePairingDispatcher { handle, _task: task });
                 Ok(())
             }
         }
@@ -1823,8 +1827,8 @@ impl HostDispatcher {
     fn handle_pairing_requests(&self, host: HostDevice) {
         let mut dispatcher = self.state.write();
 
-        if let Some(handle) = &mut dispatcher.pairing_dispatcher {
-            handle.add_host(host.id(), host.proxy().clone());
+        if let Some(active) = &mut dispatcher.pairing_dispatcher {
+            active.handle.add_host(host.id(), host.proxy().clone());
         }
     }
 
