@@ -80,7 +80,9 @@ impl From<Errno> for zx_status::Status {
             crate::uapi::ENOTDIR => zx_status::Status::NOT_DIR,
             crate::uapi::EOPNOTSUPP => zx_status::Status::NOT_SUPPORTED,
             crate::uapi::EBADF => zx_status::Status::BAD_HANDLE,
-            crate::uapi::EACCES => zx_status::Status::ACCESS_DENIED,
+            crate::uapi::EACCES | crate::uapi::EPERM | crate::uapi::EROFS => {
+                zx_status::Status::ACCESS_DENIED
+            }
             crate::uapi::EAGAIN => zx_status::Status::SHOULD_WAIT,
             crate::uapi::EFBIG => zx_status::Status::FILE_BIG,
             crate::uapi::ENOSPC => zx_status::Status::NO_SPACE,
@@ -579,5 +581,15 @@ mod tests {
             error,
             expected_prefix
         );
+    }
+
+    #[test]
+    fn errno_to_zx_status() {
+        assert_eq!(zx_status::Status::from(errno!(EACCES)), zx_status::Status::ACCESS_DENIED);
+        assert_eq!(zx_status::Status::from(errno!(EPERM)), zx_status::Status::ACCESS_DENIED);
+        assert_eq!(zx_status::Status::from(errno!(EROFS)), zx_status::Status::ACCESS_DENIED);
+        assert_eq!(zx_status::Status::from(errno!(EINVAL)), zx_status::Status::INVALID_ARGS);
+        assert_eq!(zx_status::Status::from(errno!(ENOTSUP)), zx_status::Status::NOT_SUPPORTED);
+        assert_eq!(zx_status::Status::from(errno!(ENOSYS)), zx_status::Status::NOT_SUPPORTED);
     }
 }
