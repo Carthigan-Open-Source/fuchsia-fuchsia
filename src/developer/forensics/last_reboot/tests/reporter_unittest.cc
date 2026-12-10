@@ -63,21 +63,19 @@ struct UngracefulShutdownTestParam {
 
 struct GracefulShutdownTestParam {
   std::string test_name;
-  std::string graceful_shutdown_info;
+  std::vector<GracefulShutdownReason> graceful_shutdown_reasons;
   cobalt::LastRebootReason output_last_reboot_reason;
 };
 
 struct GracefulShutdownWithCrashTestParam {
   std::string test_name;
-  std::string graceful_shutdown_info_contents;
   std::vector<GracefulShutdownReason> graceful_shutdown_reasons;
+  std::optional<std::string> graceful_shutdown_info_contents;
   std::string reboot_reason;
 
   std::string output_crash_signature;
-  zx::duration output_uptime;
-  zx::duration output_runtime;
   cobalt::LastRebootReason output_last_reboot_reason;
-  std::string output_graceful_action;
+  std::optional<std::string> output_graceful_action;
 };
 
 template <typename TestParam>
@@ -568,22 +566,19 @@ using GracefulReporterTest = ReporterTest<GracefulShutdownTestParam>;
 std::vector<GracefulShutdownTestParam> GracefulShutdownTestCases() {
   return {
       {
-          "UserRequest",
-          ToJson(GracefulShutdownAction::kReboot, {GracefulShutdownReason::kUserRequest},
-                 zx::msec(65487494), zx::msec(64208920)),
-          cobalt::LastRebootReason::kUserRequest,
+          .test_name = "UserRequest",
+          .graceful_shutdown_reasons = {GracefulShutdownReason::kUserRequest},
+          .output_last_reboot_reason = cobalt::LastRebootReason::kUserRequest,
       },
       {
-          "SystemUpdate",
-          ToJson(GracefulShutdownAction::kReboot, {GracefulShutdownReason::kSystemUpdate},
-                 zx::msec(65487494), zx::msec(64208920)),
-          cobalt::LastRebootReason::kSystemUpdate,
+          .test_name = "SystemUpdate",
+          .graceful_shutdown_reasons = {GracefulShutdownReason::kSystemUpdate},
+          .output_last_reboot_reason = cobalt::LastRebootReason::kSystemUpdate,
       },
       {
-          "ZbiSwap",
-          ToJson(GracefulShutdownAction::kReboot, {GracefulShutdownReason::kZbiSwap},
-                 zx::msec(65487494), zx::msec(64208920)),
-          cobalt::LastRebootReason::kZbiSwap,
+          .test_name = "ZbiSwap",
+          .graceful_shutdown_reasons = {GracefulShutdownReason::kZbiSwap},
+          .output_last_reboot_reason = cobalt::LastRebootReason::kZbiSwap,
       },
   };
 }
@@ -600,7 +595,9 @@ TEST_P(GracefulReporterTest, Succeed) {
   WriteZirconRebootLogContents(
       "HW REBOOT REASON (WARM BOOT)\n\n"
       "ZIRCON REBOOT REASON (NO CRASH)\n\nUPTIME (ms)\n65487494\nRUNTIME (ms)\n64208920");
-  WriteGracefulShutdownInfoContents(param.graceful_shutdown_info);
+  WriteGracefulShutdownInfoContents(ToJson(GracefulShutdownAction::kReboot,
+                                           param.graceful_shutdown_reasons, zx::msec(65487494),
+                                           zx::msec(64208920)));
 
   SetUpCrashReporter(std::make_unique<stubs::CrashReporterNoFileExpected>());
   SetUpCobaltServer(std::make_unique<stubs::CobaltLoggerFactory>(dispatcher()));
@@ -619,135 +616,84 @@ using GracefulWithCrashReporterTest = ReporterTest<GracefulShutdownWithCrashTest
 std::vector<GracefulShutdownWithCrashTestParam> GracefulShutdownWithCrashTestCases() {
   return {
       {
-          "SessionFailure",
-          ToJson(GracefulShutdownAction::kReboot, {GracefulShutdownReason::kSessionFailure},
-                 zx::msec(65487494), zx::msec(64208920)),
-          {GracefulShutdownReason::kSessionFailure},
-          "FINAL REBOOT REASON (SESSION FAILURE)",
-          "fuchsia-session-failure",
-          zx::msec(65487494),
-          zx::msec(64208920),
-          cobalt::LastRebootReason::kSessionFailure,
-          "REBOOT",
+          .test_name = "SessionFailure",
+          .graceful_shutdown_reasons = {GracefulShutdownReason::kSessionFailure},
+          .reboot_reason = "FINAL REBOOT REASON (SESSION FAILURE)",
+          .output_crash_signature = "fuchsia-session-failure",
+          .output_last_reboot_reason = cobalt::LastRebootReason::kSessionFailure,
       },
       {
-          "OOM",
-          ToJson(GracefulShutdownAction::kReboot, {GracefulShutdownReason::kOutOfMemory},
-                 zx::msec(65487494), zx::msec(64208920)),
-          {GracefulShutdownReason::kOutOfMemory},
-          "FINAL REBOOT REASON (OOM)",
-          "fuchsia-oom",
-          zx::msec(65487494),
-          zx::msec(64208920),
-          cobalt::LastRebootReason::kSystemOutOfMemory,
-          "REBOOT",
+          .test_name = "OOM",
+          .graceful_shutdown_reasons = {GracefulShutdownReason::kOutOfMemory},
+          .reboot_reason = "FINAL REBOOT REASON (OOM)",
+          .output_crash_signature = "fuchsia-oom",
+          .output_last_reboot_reason = cobalt::LastRebootReason::kSystemOutOfMemory,
       },
       {
-          "SysmgrFailure",
-          ToJson(GracefulShutdownAction::kReboot, {GracefulShutdownReason::kSysmgrFailure},
-                 zx::msec(65487494), zx::msec(64208920)),
-          {GracefulShutdownReason::kSysmgrFailure},
-          "FINAL REBOOT REASON (SYSMGR FAILURE)",
-          "fuchsia-sysmgr-failure",
-          zx::msec(65487494),
-          zx::msec(64208920),
-          cobalt::LastRebootReason::kSysmgrFailure,
-          "REBOOT",
+          .test_name = "SysmgrFailure",
+          .graceful_shutdown_reasons = {GracefulShutdownReason::kSysmgrFailure},
+          .reboot_reason = "FINAL REBOOT REASON (SYSMGR FAILURE)",
+          .output_crash_signature = "fuchsia-sysmgr-failure",
+          .output_last_reboot_reason = cobalt::LastRebootReason::kSysmgrFailure,
       },
       {
-          "CriticalComponentFailure",
-          ToJson(GracefulShutdownAction::kReboot,
-                 {GracefulShutdownReason::kCriticalComponentFailure}, zx::msec(65487494),
-                 zx::msec(64208920)),
-          {GracefulShutdownReason::kCriticalComponentFailure},
-          "FINAL REBOOT REASON (CRITICAL COMPONENT FAILURE)",
-          "fuchsia-critical-component-failure",
-          zx::msec(65487494),
-          zx::msec(64208920),
-          cobalt::LastRebootReason::kCriticalComponentFailure,
-          "REBOOT",
+          .test_name = "CriticalComponentFailure",
+          .graceful_shutdown_reasons = {GracefulShutdownReason::kCriticalComponentFailure},
+          .reboot_reason = "FINAL REBOOT REASON (CRITICAL COMPONENT FAILURE)",
+          .output_crash_signature = "fuchsia-critical-component-failure",
+          .output_last_reboot_reason = cobalt::LastRebootReason::kCriticalComponentFailure,
       },
       {
-          "CriticalDriverFailure",
-          ToJson(GracefulShutdownAction::kReboot, {GracefulShutdownReason::kCriticalDriverFailure},
-                 zx::msec(65487494), zx::msec(64208920)),
-          {GracefulShutdownReason::kCriticalDriverFailure},
-          "FINAL REBOOT REASON (CRITICAL DRIVER FAILURE)",
-          "fuchsia-critical-driver-failure",
-          zx::msec(65487494),
-          zx::msec(64208920),
-          cobalt::LastRebootReason::kCriticalDriverFailure,
-          "REBOOT",
+          .test_name = "CriticalDriverFailure",
+          .graceful_shutdown_reasons = {GracefulShutdownReason::kCriticalDriverFailure},
+          .reboot_reason = "FINAL REBOOT REASON (CRITICAL DRIVER FAILURE)",
+          .output_crash_signature = "fuchsia-critical-driver-failure",
+          .output_last_reboot_reason = cobalt::LastRebootReason::kCriticalDriverFailure,
       },
       {
-          "RetrySystemUpdate",
-          ToJson(GracefulShutdownAction::kReboot, {GracefulShutdownReason::kRetrySystemUpdate},
-                 zx::msec(65487494), zx::msec(64208920)),
-          {GracefulShutdownReason::kRetrySystemUpdate},
-          "FINAL REBOOT REASON (RETRY SYSTEM UPDATE)",
-          "fuchsia-retry-system-update",
-          zx::msec(65487494),
-          zx::msec(64208920),
-          cobalt::LastRebootReason::kRetrySystemUpdate,
-          "REBOOT",
+          .test_name = "RetrySystemUpdate",
+          .graceful_shutdown_reasons = {GracefulShutdownReason::kRetrySystemUpdate},
+          .reboot_reason = "FINAL REBOOT REASON (RETRY SYSTEM UPDATE)",
+          .output_crash_signature = "fuchsia-retry-system-update",
+          .output_last_reboot_reason = cobalt::LastRebootReason::kRetrySystemUpdate,
       },
       {
-          "HighTemperature",
-          ToJson(GracefulShutdownAction::kReboot, {GracefulShutdownReason::kHighTemperature},
-                 zx::msec(65487494), zx::msec(64208920)),
-          {GracefulShutdownReason::kHighTemperature},
-          "FINAL REBOOT REASON (HIGH TEMPERATURE)",
-          "fuchsia-shutdown-high-temperature",
-          zx::msec(65487494),
-          zx::msec(64208920),
-          cobalt::LastRebootReason::kHighTemperature,
-          "REBOOT",
+          .test_name = "HighTemperature",
+          .graceful_shutdown_reasons = {GracefulShutdownReason::kHighTemperature},
+          .reboot_reason = "FINAL REBOOT REASON (HIGH TEMPERATURE)",
+          .output_crash_signature = "fuchsia-shutdown-high-temperature",
+          .output_last_reboot_reason = cobalt::LastRebootReason::kHighTemperature,
       },
       {
-          "NotSupported",
-          ToJson(GracefulShutdownAction::kReboot, {GracefulShutdownReason::kNotSupported},
-                 zx::msec(65487494), zx::msec(64208920)),
-          {GracefulShutdownReason::kNotSupported},
-          "FINAL REBOOT REASON (GENERIC GRACEFUL)",
-          "fuchsia-shutdown-undetermined-userspace-reason",
-          zx::msec(65487494),
-          zx::msec(64208920),
-          cobalt::LastRebootReason::kGenericGraceful,
-          "REBOOT",
+          .test_name = "NotSupported",
+          .graceful_shutdown_reasons = {GracefulShutdownReason::kNotSupported},
+          .reboot_reason = "FINAL REBOOT REASON (GENERIC GRACEFUL)",
+          .output_crash_signature = "fuchsia-shutdown-undetermined-userspace-reason",
+          .output_last_reboot_reason = cobalt::LastRebootReason::kGenericGraceful,
       },
       {
-          "NotParseable",
-          R"({"reasons": [ "NOT PARSEABLE REASON" ] })",
-          {GracefulShutdownReason::kNotParseable},
-          "FINAL REBOOT REASON (GENERIC GRACEFUL)",
-          "fuchsia-shutdown-undetermined-userspace-reason",
-          zx::msec(65487494),
-          zx::msec(64208920),
-          cobalt::LastRebootReason::kGenericGraceful,
-          "REBOOT",
+          .test_name = "NotParseable",
+          .graceful_shutdown_reasons = {GracefulShutdownReason::kNotParseable},
+          .graceful_shutdown_info_contents = R"({"reasons": [ "NOT PARSEABLE REASON" ] })",
+          .reboot_reason = "FINAL REBOOT REASON (GENERIC GRACEFUL)",
+          .output_crash_signature = "fuchsia-shutdown-undetermined-userspace-reason",
+          .output_last_reboot_reason = cobalt::LastRebootReason::kGenericGraceful,
       },
       {
-          "None",
-          ToJson(GracefulShutdownAction::kReboot, /*reasons=*/{}, zx::msec(65487494),
-                 zx::msec(64208920)),
-          {},
-          "FINAL REBOOT REASON (GENERIC GRACEFUL)",
-          "fuchsia-shutdown-undetermined-userspace-reason",
-          zx::msec(65487494),
-          zx::msec(64208920),
-          cobalt::LastRebootReason::kGenericGraceful,
-          "REBOOT",
+          .test_name = "None",
+          .graceful_shutdown_reasons = {},
+          .reboot_reason = "FINAL REBOOT REASON (GENERIC GRACEFUL)",
+          .output_crash_signature = "fuchsia-shutdown-undetermined-userspace-reason",
+          .output_last_reboot_reason = cobalt::LastRebootReason::kGenericGraceful,
       },
       {
-          "InvalidSchema",
-          R"({ "reasons": "not-an-array" })",
-          {GracefulShutdownReason::kNotParseable},
-          "FINAL REBOOT REASON (GENERIC GRACEFUL)",
-          "fuchsia-shutdown-undetermined-userspace-reason",
-          zx::msec(65487494),
-          zx::msec(64208920),
-          cobalt::LastRebootReason::kGenericGraceful,
-          "NOT PARSEABLE",
+          .test_name = "InvalidSchema",
+          .graceful_shutdown_reasons = {GracefulShutdownReason::kNotParseable},
+          .graceful_shutdown_info_contents = R"({ "reasons": "not-an-array" })",
+          .reboot_reason = "FINAL REBOOT REASON (GENERIC GRACEFUL)",
+          .output_crash_signature = "fuchsia-shutdown-undetermined-userspace-reason",
+          .output_last_reboot_reason = cobalt::LastRebootReason::kGenericGraceful,
+          .output_graceful_action = "NOT PARSEABLE",
       },
   };
 }
@@ -760,26 +706,32 @@ INSTANTIATE_TEST_SUITE_P(WithVariousRebootLogs, GracefulWithCrashReporterTest,
 
 TEST_P(GracefulWithCrashReporterTest, Succeed) {
   const GracefulShutdownWithCrashTestParam& param = GetParam();
+  const zx::duration output_uptime = zx::msec(65487494);
+  const zx::duration output_runtime = zx::msec(64208920);
 
   const std::string zircon_reboot_log = fxl::StringPrintf(
       "HW REBOOT REASON (WARM BOOT)\n\n"
       "ZIRCON REBOOT REASON (NO CRASH)\n\nUPTIME (ms)\n%lu\nRUNTIME (ms)\n%lu",
-      param.output_uptime.to_msecs(), param.output_runtime.to_secs());
+      output_uptime.to_msecs(), output_runtime.to_secs());
   WriteZirconRebootLogContents(zircon_reboot_log);
 
-  if (!param.graceful_shutdown_info_contents.empty()) {
-    WriteGracefulShutdownInfoContents(param.graceful_shutdown_info_contents);
-  }
+  const std::string graceful_shutdown_info_contents =
+      param.graceful_shutdown_info_contents.has_value()
+          ? *param.graceful_shutdown_info_contents
+          : ToJson(GracefulShutdownAction::kReboot, param.graceful_shutdown_reasons, output_uptime,
+                   output_runtime);
+  WriteGracefulShutdownInfoContents(graceful_shutdown_info_contents);
 
+  const std::string output_graceful_action = param.output_graceful_action.value_or("REBOOT");
   SetUpCrashReporter(std::make_unique<stubs::CrashReporter>(stubs::CrashReporter::Expectations{
       .crash_signature = param.output_crash_signature,
       .reboot_log = fxl::StringPrintf(
           "%s\nGRACEFUL SHUTDOWN ACTION: (%s)\nGRACEFUL REBOOT REASONS: (%s)\n\n%s",
-          zircon_reboot_log.c_str(), param.output_graceful_action.c_str(),
+          zircon_reboot_log.c_str(), output_graceful_action.c_str(),
           feedback::ToRawStrings(param.graceful_shutdown_reasons).c_str(),
           param.reboot_reason.c_str()),
-      .uptime = param.output_uptime,
-      .runtime = param.output_runtime,
+      .uptime = output_uptime,
+      .runtime = output_runtime,
       .is_fatal = true,
   }));
   SetUpCobaltServer(std::make_unique<stubs::CobaltLoggerFactory>(dispatcher()));
@@ -788,17 +740,19 @@ TEST_P(GracefulWithCrashReporterTest, Succeed) {
 
   EXPECT_THAT(ReceivedCobaltEvents(),
               UnorderedElementsAreArray({
-                  cobalt::Event(param.output_last_reboot_reason, param.output_uptime.to_usecs()),
+                  cobalt::Event(param.output_last_reboot_reason, output_uptime.to_usecs()),
               }));
 }
 
 TEST_P(GracefulWithCrashReporterTest, SucceedForLegacyFile) {
   const GracefulShutdownWithCrashTestParam& param = GetParam();
+  const zx::duration output_uptime = zx::msec(65487494);
+  const zx::duration output_runtime = zx::msec(64208920);
 
   const std::string zircon_reboot_log = fxl::StringPrintf(
       "HW REBOOT REASON (WARM BOOT)\n\n"
       "ZIRCON REBOOT REASON (NO CRASH)\n\nUPTIME (ms)\n%lu\nRUNTIME (ms)\n%lu",
-      param.output_uptime.to_msecs(), param.output_runtime.to_secs());
+      output_uptime.to_msecs(), output_runtime.to_secs());
   WriteZirconRebootLogContents(zircon_reboot_log);
 
   if (!param.graceful_shutdown_reasons.empty()) {
@@ -815,8 +769,8 @@ TEST_P(GracefulWithCrashReporterTest, SucceedForLegacyFile) {
           param.graceful_shutdown_reasons.empty() ? "NONE" : "REBOOT",
           feedback::ToRawStrings(param.graceful_shutdown_reasons).c_str(),
           param.reboot_reason.c_str()),
-      .uptime = param.output_uptime,
-      .runtime = param.output_runtime,
+      .uptime = output_uptime,
+      .runtime = output_runtime,
       .is_fatal = true,
   }));
   SetUpCobaltServer(std::make_unique<stubs::CobaltLoggerFactory>(dispatcher()));
@@ -825,7 +779,7 @@ TEST_P(GracefulWithCrashReporterTest, SucceedForLegacyFile) {
 
   EXPECT_THAT(ReceivedCobaltEvents(),
               UnorderedElementsAreArray({
-                  cobalt::Event(param.output_last_reboot_reason, param.output_uptime.to_usecs()),
+                  cobalt::Event(param.output_last_reboot_reason, output_uptime.to_usecs()),
               }));
 }
 
