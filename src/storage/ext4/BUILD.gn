@@ -2,9 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/components.gni")
-import("//build/dist/resource.gni")
-
 group("ext4") {
   deps = [
     "lib/parser",
@@ -20,33 +17,6 @@ group("tests") {
     "server:tests",
   ]
 }
-
-# GN copy of the Bazel test "ext4-lib-tests", while the library is used in both
-# build systems. bazel2gn can't translate fuchsia_package_resource_group() yet.
-# LINT.IfChange
-resource("test-images") {
-  testonly = true
-  sources = [
-    "test_files/1file.img",
-    "test_files/extents.img",
-    "test_files/longdir.img",
-    "test_files/nest.img",
-    "test_files/nest64.img",
-    "test_files/xattr.img",
-  ]
-  outputs = [ "data/{{source_file_part}}" ]
-}
-
-fuchsia_unittest_package("ext4-lib-tests") {
-  package_name = "ext4-lib-tests-gn"
-  component_name = "ext4-lib-tests"
-  deps = [
-    ":ext4-lib_test",
-    ":test-images",
-  ]
-}
-
-# LINT.ThenChange(BUILD.bazel)
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
 #
@@ -151,4 +121,26 @@ if (is_fuchsia) {
       "//third_party/rust_crates:test-case",
     ]
   }
+}
+
+resource("test-images") {
+  testonly = true
+  sources = [
+    "test_files/1file.img",
+    "test_files/extents.img",
+    "test_files/longdir.img",
+    "test_files/nest.img",
+    "test_files/nest64.img",
+    "test_files/xattr.img",
+  ]
+  outputs = [ "data/{{source_file_part}}" ]
+}
+
+fuchsia_unittest_package("ext4-lib-tests") {
+  package_name = "ext4-lib-tests-gn"
+  component_name = "ext4-lib-tests"
+  deps = [
+    ":ext4-lib_test",
+    ":test-images",
+  ]
 }
