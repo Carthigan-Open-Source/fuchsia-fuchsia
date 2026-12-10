@@ -7,6 +7,17 @@
 load("@@//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
 load("@@//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 load("@rules_cc//cc:defs.bzl", "cc_import")
+load("@rules_license//rules:license.bzl", "license")
+
+package(default_applicable_licenses = [":license"])
+
+license(
+    name = "license",
+    package_name = "freetype2",
+    license_kinds = ["@rules_license//licenses/spdx:FTL"],
+    license_text = "docs/FTL.TXT",
+    package_url = "https://www.freetype.org/",
+)
 
 _SRCS = [
     "src/autofit/autofit.c",

@@ -1495,8 +1495,10 @@ icu_aib_bazel_inputs("setui_with_camera") {
       [ "//bundles/assembly/bazel_inputs/src/settings/service:setui_service" ]
 }
 
+# Kept empty because `group("platform_inputs")` depends on `:${aib}` for every
+# entry in `platform_aib_names`.
 group("fonts") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/fonts:pkg" ]
+  deps = []
 }
 
 group("fonts_hermetic") {

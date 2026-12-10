@@ -4937,7 +4937,7 @@ icu_assembly_input_bundle(
 assembly_input_bundle(
     name = "fonts",
     base_packages = [
-        "//bundles/assembly/bazel_inputs/src/fonts:pkg",
+        "//src/fonts:pkg",
     ],
 )
 
