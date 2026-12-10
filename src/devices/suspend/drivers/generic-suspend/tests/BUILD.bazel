@@ -1,0 +1,106 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+exports_files(
+    [
+        "generic-suspend-for-tests.cc",
+        "generic-suspend-for-tests.h",
+    ],
+    visibility = ["//src/devices/suspend/drivers/generic-suspend:__pkg__"],
+)
+
+fx_cc_test_binary(
+    name = "generic-suspend-test-bin",
+    srcs = [
+        "generic-suspend-test.cc",
+        "//src/devices/suspend/drivers/generic-suspend:generic-suspend.cc",
+        "//src/devices/suspend/drivers/generic-suspend:generic-suspend.h",
+    ],
+    build_flags = ["//build/config:all_source"],
+    tags = ["manual"],
+    # Uses Fuchsia-only Zircon, FIDL, and Driver SDK headers.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.driver.compat:fuchsia.driver.compat_cpp",
+        "//sdk/fidl/fuchsia.hardware.clock:fuchsia.hardware.clock_cpp",
+        "//sdk/fidl/fuchsia.hardware.platform.bus:fuchsia.hardware.platform.bus_cpp",
+        "//sdk/fidl/fuchsia.hardware.platform.device:fuchsia.hardware.platform.device_cpp",
+        "//sdk/fidl/fuchsia.hardware.power.suspend:fuchsia.hardware.power.suspend_cpp",
+        "//sdk/fidl/fuchsia.kernel:fuchsia.kernel_cpp",
+        "//sdk/fidl/fuchsia.power.observability:fuchsia.power.observability_cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/driver/compat/cpp",
+        "//sdk/lib/driver/devfs/cpp",
+        "//sdk/lib/driver/fake-platform-device/cpp",
+        "//sdk/lib/driver/testing/cpp",
+        "//src/devices/suspend/drivers/generic-suspend:generic-suspend-config",
+        "//src/lib/fxl/test:gtest_main",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/fzl",
+        "//zircon/system/ulib/hwreg",
+        "//zircon/system/ulib/inspect",
+        "//zircon/system/ulib/pretty",
+        "//zircon/system/ulib/sync",
+        "//zircon/system/ulib/trace",
+        "//zircon/system/ulib/zircon-internal",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+fx_packaged_binary(
+    name = "generic-suspend-test-bin_packaged",
+    testonly = True,
+    binary = ":generic-suspend-test-bin",
+    binary_name = "generic-suspend-test-bin",
+    tags = ["manual"],
+)
+
+fx_component_manifest(
+    name = "generic-suspend-test-package_manifest",
+    testonly = True,
+    component_name = "generic-suspend-test-package",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/sys/testing:elf_test_runner.shard.cml",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "generic-suspend-test.cml",
+    tags = ["manual"],
+)
+
+fx_test_component(
+    name = "generic-suspend-test-package_component",
+    compiled_manifest = ":generic-suspend-test-package_manifest",
+    tags = ["manual"],
+    deps = [":generic-suspend-test-bin_packaged"],
+)
+
+fx_package(
+    name = "generic-suspend-test-package_pkg",
+    package_name = "generic-suspend-test-package",
+    testonly = True,
+    test_components = [":generic-suspend-test-package_component"],
+)
+
+fx_test(
+    name = "generic-suspend-test-package",
+    max_log_severity = "ERROR",
+    package = ":generic-suspend-test-package_pkg",
+)

@@ -9,7 +9,7 @@ to your `fx set` invocation.
 ## Testing
 
 To add tests to your build, append `--with
-//src/devices/suspend/drivers:tests` to your `fx set` invocation.
+//src/devices:tests` to your `fx set` invocation.
 
 Run tests with:
 
