@@ -942,6 +942,9 @@ class FuchsiaBuildContext(object):
             socket_str = str(self.config.remote_proxy_socket)
             # Override for reproxy, through build/rbe/fuchsia-reproxy-wrap.sh:
             env["RBE_service"] = f"unix://{socket_str}"
+            # Route CAS through the same proxy socket rather than a direct
+            # profile cas_service endpoint.
+            env.pop("RBE_cas_service", None)
             # Override for rsproxy, through build/resultstore/fuchsia-rsproxy-wrap.sh:
             env["RS_cas_service"] = f"unix://{socket_str}"
 

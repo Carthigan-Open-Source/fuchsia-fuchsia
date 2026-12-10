@@ -121,7 +121,9 @@ class DiagnoseTcpTests(unittest.TestCase):
 
 class DiagnoseTlsTests(unittest.TestCase):
     @mock.patch.object(rbe_diagnose, "ssl", autospec=True, spec_set=True)
-    def test_tls_success_with_ca_cert(self, mock_ssl: mock.Mock) -> None:
+    def test_tls_success_with_ca_cert_and_server_name(
+        self, mock_ssl: mock.Mock
+    ) -> None:
         mock_ssl.SSLError = ssl.SSLError
         mock_s = mock.create_autospec(
             socket.socket, instance=True, spec_set=True
@@ -130,11 +132,17 @@ class DiagnoseTlsTests(unittest.TestCase):
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
             success = rbe_diagnose._diagnose_tls(
-                mock_s, "example.com", ca_cert=ca_cert
+                mock_s,
+                "127.0.0.1",
+                ca_cert=ca_cert,
+                server_hostname="rbe.example.com",
             )
         self.assertTrue(success)
         mock_ssl.create_default_context.assert_called_once_with(
             cafile="/etc/ssl/certs/custom-ca.pem"
+        )
+        mock_ssl.create_default_context.return_value.wrap_socket.assert_called_once_with(
+            mock_s, server_hostname="rbe.example.com"
         )
 
     @mock.patch.object(rbe_diagnose, "_diagnose_tls", autospec=True)
@@ -398,6 +406,37 @@ class MainTests(unittest.TestCase):
                 )
             mock_loas.assert_not_called()
             self.assertIn("auth_type='none'", output.getvalue())
+
+            split_prof = rbe_profile.fake(
+                profile_name="split",
+                rbe_service="grpcs://127.0.0.1:8980",
+                cas_service="grpcs://127.0.0.1:8981",
+                tls_server_name="rbe.example.com",
+                rbe_instance="main",
+                auth_type="none",
+            )
+            split_specs = rbe_diagnose._resolve_endpoints(
+                fuchsia_dir, split_prof.to_env_dict()
+            )
+            self.assertSequenceEqual(
+                split_specs,
+                (
+                    rbe_diagnose._EndpointSpec(
+                        host="127.0.0.1",
+                        port=8980,
+                        use_tls=True,
+                        ca_cert=None,
+                        tls_server_name="rbe.example.com",
+                    ),
+                    rbe_diagnose._EndpointSpec(
+                        host="127.0.0.1",
+                        port=8981,
+                        use_tls=True,
+                        ca_cert=None,
+                        tls_server_name="rbe.example.com",
+                    ),
+                ),
+            )
 
     @mock.patch.object(rbe_diagnose, "_diagnose_credentials", autospec=True)
     @mock.patch.object(

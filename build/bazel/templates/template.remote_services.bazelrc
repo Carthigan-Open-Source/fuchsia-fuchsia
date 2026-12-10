@@ -42,12 +42,10 @@ build:_remote_common --remote_download_outputs={remote_download_outputs}
 # both RBE and BES; see build/rbe/profiles/README.md if combining with BES.
 {rbe_tls_ca_cert_config}
 # remote: will request remote execution on cache-misses
-# (Note: if RbeProfile adds a separate cas_service override in the future,
-# --remote_cache={remote_cache} can also be set here when it differs.)
 build:remote --config=_remote_analysis
 build:remote --config=_remote_common
 build:remote --remote_executor={remote_executor}
-# Bazel waits on a single Execute stream with no deadline. Without keepalive
+{rbe_remote_cache_override_config}# Bazel waits on a single Execute stream with no deadline. Without keepalive
 # pings, a connection that dies silently (e.g. GCE dropping an idle TCP
 # connection) leaves the action hanging until the build times out. This
 # matches the Bazel 9 default.

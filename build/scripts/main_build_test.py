@@ -1694,6 +1694,10 @@ class BuildInvocationTest(MainBuildTestBase):
                     )
 
     def test_build_service_env_custom_overrides(self) -> None:
+        self.mock_rbe_load.return_value = rbe_profile.fake(
+            rbe_instance="projects/custom-rbe/instances/default",
+            cas_service="grpcs://my-cas.example.com:8981",
+        )
         context = self.create_context(
             rbe=True,
             resultstore="all",
@@ -1714,6 +1718,7 @@ class BuildInvocationTest(MainBuildTestBase):
             env["RBE_instance"], "projects/custom-rbe/instances/default"
         )
         self.assertEqual(env["RBE_service"], "unix:///tmp/rbe.sock")
+        self.assertNotIn("RBE_cas_service", env)
         self.assertEqual(
             env["FX_BUILD_INTERNAL_RBE_SERVICE"],
             "grpcs://remotebuildexecution.googleapis.com:443",

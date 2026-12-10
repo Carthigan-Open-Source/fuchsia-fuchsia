@@ -262,7 +262,9 @@ class ConfigureRemotetoolTests(unittest.TestCase):
     ) -> None:
         mock_load.return_value = rbe_profile.fake(
             rbe_service="grpcs://my-rbe.example.com:8980",
+            cas_service="grpcs://my-cas.example.com:8981",
             tls_ca_cert="/etc/ssl/certs/my-ca.pem",
+            tls_server_name="rbe.internal.example.com",
             rbe_instance="main",
             auth_type="none",
         )
@@ -277,19 +279,25 @@ class ConfigureRemotetoolTests(unittest.TestCase):
                 tool.config,
                 {
                     "service": "my-rbe.example.com:8980",
+                    "cas_service": "my-cas.example.com:8981",
                     "instance": "main",
                     "tls_ca_cert": "/etc/ssl/certs/my-ca.pem",
+                    "tls_server_name": "rbe.internal.example.com",
                 },
             )
+        custom_env = {"CUSTOM_ENV": "1"}
         with mock.patch.object(
             cl_utils,
             "subprocess_call",
             autospec=True,
             return_value=cl_utils.SubprocessResult(0),
         ) as mock_call:
-            tool.run(args=["--operation", "show_action"], env={})
+            tool.run(args=["--operation", "show_action"], env=custom_env)
         cmd = mock_call.call_args.args[0]
+        self.assertIn("--cas_service=my-cas.example.com:8981", cmd)
         self.assertIn("--tls_ca_cert=/etc/ssl/certs/my-ca.pem", cmd)
+        self.assertIn("--tls_server_name=rbe.internal.example.com", cmd)
+        self.assertEqual(mock_call.call_args.kwargs["env"], custom_env)
 
     @mock.patch.object(rbe_profile, "load", autospec=True)
     def test_configure_plaintext_grpc_profile_sets_service_no_security(

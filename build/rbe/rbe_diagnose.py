@@ -69,6 +69,7 @@ class _EndpointSpec:
     port: int = 443
     use_tls: bool = True
     ca_cert: Path | None = None
+    tls_server_name: str | None = None
 
 
 def _colorize(text: str, color_code: str) -> str:
@@ -180,6 +181,7 @@ def _diagnose_tls(
     sock: socket.socket,
     host: str,
     ca_cert: Path | None = None,
+    server_hostname: str | None = None,
 ) -> bool:
     """Diagnose TLS handshake overhead on the connected TCP socket.
 
@@ -191,7 +193,12 @@ def _diagnose_tls(
             cafile=str(ca_cert) if ca_cert is not None else None
         )
         with _measure_latency() as tls:
-            ssl_sock = context.wrap_socket(sock, server_hostname=host)
+            ssl_sock = context.wrap_socket(
+                sock,
+                server_hostname=(
+                    server_hostname if server_hostname is not None else host
+                ),
+            )
         if tls.duration > WARN_THRESHOLD_TLS:
             _print_status(
                 Status.WARN,
@@ -215,6 +222,7 @@ def _diagnose_endpoint(
     *,
     use_tls: bool = True,
     ca_cert: Path | None = None,
+    tls_server_name: str | None = None,
 ) -> bool:
     """Diagnose DNS, TCP, and (when enabled) TLS connectivity to an endpoint.
 
@@ -236,7 +244,9 @@ def _diagnose_endpoint(
         _print_status(Status.OK, "Plaintext gRPC configured (TLS skipped)")
         return True
 
-    return _diagnose_tls(sock, host, ca_cert=ca_cert)
+    return _diagnose_tls(
+        sock, host, ca_cert=ca_cert, server_hostname=tls_server_name
+    )
 
 
 def _check_gcloud_auth() -> None:
@@ -402,14 +412,17 @@ def _resolve_endpoints(
             endpoints.append(spec)
             seen.add(spec)
 
-    _add_endpoint(
-        _EndpointSpec(
-            host=prof.rbe_endpoint.host,
-            port=prof.rbe_endpoint.port,
-            use_tls=prof.rbe_endpoint.use_tls,
-            ca_cert=prof.resolve_tls_ca_cert(fuchsia_dir),
+    resolved_ca_cert = prof.resolve_tls_ca_cert(fuchsia_dir)
+    for ep in (prof.rbe_endpoint, prof.effective_cas_endpoint):
+        _add_endpoint(
+            _EndpointSpec(
+                host=ep.host,
+                port=ep.port,
+                use_tls=ep.use_tls,
+                ca_cert=resolved_ca_cert,
+                tls_server_name=ep.tls_server_name,
+            )
         )
-    )
     if prof.auth_type == "google" or _uses_google_resultstore(fuchsia_dir, env):
         covered_host_ports = {(ep.host, ep.port) for ep in endpoints}
         for host in _GOOGLE_BES_ENDPOINTS:
@@ -436,6 +449,7 @@ def _diagnose_endpoints(
                 spec.port,
                 use_tls=spec.use_tls,
                 ca_cert=spec.ca_cert,
+                tls_server_name=spec.tls_server_name,
             )
             for spec in specs
         )

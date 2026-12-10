@@ -80,6 +80,7 @@ def generate_rbe_config(
 
     resolved_ca_cert = rbe_prof.resolve_tls_ca_cert(fuchsia_dir)
     config["rbe_service"] = rbe_prof.rbe_service
+    config["rbe_cas_service"] = rbe_prof.effective_cas_endpoint.uri
     config["rbe_tls_ca_cert"] = (
         str(resolved_ca_cert) if resolved_ca_cert is not None else ""
     )
@@ -130,18 +131,22 @@ def generate_rbe_template_substitutions(
     rbe_service = config_dict.get(
         "rbe_service", rbe_profile.DEFAULT_RBE_SERVICE
     )
+    remote_cache = config_dict.get("rbe_cas_service") or rbe_service
     rbe_tls_ca_cert = config_dict.get("rbe_tls_ca_cert", "")
     rbe_auth_type = config_dict.get("rbe_auth_type", "google")
     rs_auth_type = config_dict.get("rs_auth_type", "google")
 
-    # Note: If RbeProfile gains an optional `cas_service` override in the
-    # future for split Execution vs. CAS/ActionCache deployments, populate
-    # `remote_cache` from `config_dict.get("cas_service") or rbe_service`.
     return {
         "remote_download_outputs": remote_download_outputs,
         "remote_instance_name": config_dict["rbe_instance"],
         "remote_executor": rbe_service,
-        "remote_cache": rbe_service,
+        "remote_cache": remote_cache,
+        "rbe_remote_cache_override_config": _optional_bazelrc_line(
+            bazel_invocation.CONFIG_REMOTE,
+            f"--remote_cache={remote_cache}"
+            if remote_cache != rbe_service
+            else None,
+        ),
         "rbe_tls_ca_cert_config": _optional_bazelrc_line(
             bazel_invocation.CONFIG_REMOTE_COMMON,
             f"--tls_certificate={rbe_tls_ca_cert}" if rbe_tls_ca_cert else None,

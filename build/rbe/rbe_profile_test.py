@@ -547,9 +547,15 @@ class RbeProfileTest(unittest.TestCase):
         self.assertIn("recursive '**' wildcards are not supported", msg)
 
     def test_serialized_env_vars_and_profile_override_helpers(self) -> None:
-        ambient_env = rbe_profile.fake().to_env_dict() | {"KEEP": "1"}
+        full_profile = rbe_profile.fake(
+            cas_service="grpcs://cas.example.com:443",
+            tls_ca_cert="certs/ca.pem",
+            tls_server_name="rbe.example.com",
+            compression_threshold=0,
+        )
+        ambient_env = full_profile.to_env_dict() | {"KEEP": "1"}
         self.assertTrue(
-            set(rbe_profile.fake().to_env_dict().keys()).issubset(
+            set(full_profile.to_env_dict().keys()).issubset(
                 rbe_profile._SERIALIZED_ENV_VARS
             )
         )
@@ -575,7 +581,7 @@ class RbeProfileTest(unittest.TestCase):
                 )
             self.assertEqual(
                 rbe_profile.load_if_present(fuchsia_dir, ambient_env),
-                rbe_profile.fake(),
+                full_profile,
             )
             with self.assertRaises(AttributeError):
                 setattr(rbe_profile.fake(), "rbe_instance", "mutated")
@@ -737,6 +743,146 @@ class RbeProfileTest(unittest.TestCase):
             with self.subTest(bad_cert=bad_cert):
                 with self.assertRaises(ValueError):
                     rbe_profile.fake(tls_ca_cert=bad_cert)
+
+    def test_cas_service_tls_server_name_and_compression_threshold(
+        self,
+    ) -> None:
+        default_prof = rbe_profile.fake()
+        self.assertIsNone(default_prof.cas_service)
+        self.assertIsNone(default_prof.cas_endpoint)
+        self.assertEqual(
+            default_prof.effective_cas_endpoint.uri,
+            rbe_profile.DEFAULT_RBE_SERVICE,
+        )
+        self.assertEqual(
+            default_prof.effective_cas_endpoint.host,
+            "remotebuildexecution.googleapis.com",
+        )
+        self.assertEqual(default_prof.effective_cas_endpoint.port, 443)
+        self.assertIsNone(default_prof.tls_server_name)
+        self.assertEqual(
+            default_prof.rbe_endpoint.effective_tls_server_name,
+            "remotebuildexecution.googleapis.com",
+        )
+        self.assertIsNone(default_prof.compression_threshold)
+        default_env = default_prof.to_env_dict()
+        self.assertNotIn(rbe_profile._ENV_CAS_SERVICE_URI, default_env)
+        self.assertNotIn(rbe_profile._ENV_RECLIENT_CAS_SERVICE, default_env)
+        self.assertNotIn(rbe_profile._ENV_TLS_SERVER_NAME, default_env)
+        self.assertNotIn(rbe_profile._ENV_RECLIENT_TLS_SERVER_NAME, default_env)
+        self.assertNotIn(
+            rbe_profile._ENV_RECLIENT_COMPRESSION_THRESHOLD, default_env
+        )
+
+        # Full round-trip with split cas_service, explicit SNI, and compression=-1.
+        custom = rbe_profile.RbeProfile.from_dict(
+            {
+                "rbe_instance": "main",
+                "remote_exec_root": "/b/f/w",
+                "container_image": "docker://gcr.io/fake/image",
+                "worker_pools": {
+                    "default": "Pool=default",
+                    "large": "Pool=large",
+                },
+                "profile_name": "custom",
+                "os_family": "Linux",
+                "auth_type": "none",
+                "rbe_service": "grpcs://127.0.0.1:8980",
+                "cas_service": "GRPCS://CAS.Example.com:8981/",
+                "tls_server_name": "rbe.internal.example.com",
+                "compression_threshold": -1,
+            }
+        )
+        self.assertEqual(custom.cas_service, "grpcs://cas.example.com:8981")
+        self.assertIsNotNone(custom.cas_endpoint)
+        assert custom.cas_endpoint is not None
+        self.assertEqual(
+            custom.effective_cas_endpoint.uri, "grpcs://cas.example.com:8981"
+        )
+        self.assertEqual(custom.effective_cas_endpoint.host, "cas.example.com")
+        self.assertEqual(custom.effective_cas_endpoint.port, 8981)
+        self.assertEqual(custom.cas_endpoint.host_port, "cas.example.com:8981")
+        self.assertEqual(
+            custom.rbe_endpoint.effective_tls_server_name,
+            "rbe.internal.example.com",
+        )
+        self.assertEqual(
+            custom.effective_cas_endpoint.effective_tls_server_name,
+            "rbe.internal.example.com",
+        )
+        self.assertEqual(custom.compression_threshold, -1)
+
+        custom_env = custom.to_env_dict()
+        self.assertEqual(
+            custom_env[rbe_profile._ENV_CAS_SERVICE_URI],
+            "grpcs://cas.example.com:8981",
+        )
+        self.assertEqual(
+            custom_env[rbe_profile._ENV_RECLIENT_CAS_SERVICE],
+            "cas.example.com:8981",
+        )
+        self.assertEqual(
+            custom_env[rbe_profile._ENV_TLS_SERVER_NAME],
+            "rbe.internal.example.com",
+        )
+        self.assertEqual(
+            custom_env[rbe_profile._ENV_RECLIENT_TLS_SERVER_NAME],
+            "rbe.internal.example.com",
+        )
+        self.assertEqual(
+            custom_env[rbe_profile._ENV_RECLIENT_COMPRESSION_THRESHOLD], "-1"
+        )
+        self.assertEqual(
+            rbe_profile.RbeProfile.from_env_dict(custom_env), custom
+        )
+
+        # Scheme mismatch between rbe_service and cas_service is rejected.
+        with self.assertRaises(ValueError) as ctx:
+            rbe_profile.fake(
+                rbe_service="grpcs://exec.example.com:443",
+                cas_service="grpc://cas.example.com:8980",
+                auth_type="none",
+            )
+        self.assertIn("same scheme", str(ctx.exception))
+
+        # Invalid tls_server_name cases.
+        with self.assertRaises(ValueError):
+            rbe_profile.fake(
+                rbe_service="grpc://localhost:50051",
+                tls_server_name="rbe.example.com",
+                auth_type="none",
+            )
+        with self.assertRaises(ValueError):
+            rbe_profile.fake(tls_server_name="bad name")
+
+        # Invalid compression_threshold cases (including JSON bool/float/str
+        # before serialization.instance_from_dict int() coercion).
+        with self.assertRaises(ValueError):
+            rbe_profile.fake(compression_threshold=True)
+        for bad_threshold in (False, True, 1.5, "1024"):
+            with self.subTest(bad_threshold=bad_threshold):
+                with self.assertRaises(ValueError) as ctx:
+                    rbe_profile.RbeProfile.from_dict(
+                        {
+                            "rbe_instance": "main",
+                            "remote_exec_root": "/b/f/w",
+                            "container_image": "docker://gcr.io/fake/image",
+                            "worker_pools": {
+                                "default": "Pool=default",
+                                "large": "Pool=large",
+                            },
+                            "profile_name": "custom",
+                            "os_family": "Linux",
+                            "auth_type": "none",
+                            "compression_threshold": bad_threshold,
+                        }
+                    )
+                self.assertIn("compression_threshold", str(ctx.exception))
+        with self.assertRaises(ValueError):
+            bad_env = custom_env | {
+                rbe_profile._ENV_RECLIENT_COMPRESSION_THRESHOLD: "not-an-int"
+            }
+            rbe_profile.RbeProfile.from_env_dict(bad_env)
 
 
 if __name__ == "__main__":

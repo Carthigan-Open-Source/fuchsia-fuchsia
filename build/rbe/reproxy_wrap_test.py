@@ -499,6 +499,104 @@ class GenerateBootstrapEnvTest(unittest.TestCase):
             reproxy_wrap._ENV_RECLIENT_TLS_SERVER_NAME, cleared_env
         )
 
+    def test_bootstrap_env_cas_service_sni_and_compression(self) -> None:
+        split_profile = rbe_profile.fake(
+            rbe_service="grpcs://127.0.0.1:8980",
+            cas_service="grpcs://127.0.0.1:8981",
+            tls_server_name="rbe.internal.example.com",
+            compression_threshold=-1,
+            rbe_instance="main",
+            auth_type="none",
+        )
+        direct_env = _make_bootstrap_env(
+            auth_type=auth_env.AuthType.NONE,
+            profile=split_profile,
+        )
+        self.assertEqual(
+            direct_env[reproxy_wrap._ENV_RECLIENT_CAS_SERVICE], "127.0.0.1:8981"
+        )
+        self.assertEqual(
+            direct_env[reproxy_wrap._ENV_RECLIENT_TLS_SERVER_NAME],
+            "rbe.internal.example.com",
+        )
+        self.assertEqual(
+            direct_env[reproxy_wrap._ENV_RECLIENT_COMPRESSION_THRESHOLD], "-1"
+        )
+
+        # When dialed through a unix:// proxy socket (via env or space-separated
+        # CLI flag), even an inherited RBE_cas_service from serialized profile
+        # env is cleared so CAS stays routed through the proxy socket.
+        inherited_env = split_profile.to_env_dict()
+        for base_override, cli_opts in (
+            (
+                inherited_env | {"RBE_service": "unix:///tmp/rbe_proxy.sock"},
+                (),
+            ),
+            (
+                inherited_env,
+                ("--service", "unix:///tmp/rbe_proxy.sock"),
+            ),
+        ):
+            with self.subTest(cli_opts=cli_opts):
+                proxied_env = _make_bootstrap_env(
+                    auth_type=auth_env.AuthType.NONE,
+                    base_env=base_override,
+                    profile=split_profile,
+                    cli_flags=reproxy_wrap._parse_bootstrap_cli_flags(cli_opts),
+                )
+                self.assertNotIn(
+                    reproxy_wrap._ENV_RECLIENT_CAS_SERVICE, proxied_env
+                )
+                self.assertEqual(
+                    proxied_env[reproxy_wrap._ENV_RECLIENT_TLS_SERVER_NAME],
+                    "rbe.internal.example.com",
+                )
+
+        # Non-unix `--service` override suppresses profile CAS and SNI injection.
+        override_service_env = _make_bootstrap_env(
+            auth_type=auth_env.AuthType.NONE,
+            profile=split_profile,
+            cli_flags=reproxy_wrap._parse_bootstrap_cli_flags(
+                ("--service", "other-rbe.example.com:443")
+            ),
+        )
+        self.assertNotIn(
+            reproxy_wrap._ENV_RECLIENT_CAS_SERVICE, override_service_env
+        )
+        self.assertNotIn(
+            reproxy_wrap._ENV_RECLIENT_TLS_SERVER_NAME, override_service_env
+        )
+
+        # Caller-supplied RBE_tls_server_name in env is preserved over profile SNI.
+        caller_sni_env = _make_bootstrap_env(
+            auth_type=auth_env.AuthType.NONE,
+            base_env={
+                reproxy_wrap._ENV_RECLIENT_TLS_SERVER_NAME: "caller.sni.example.com",
+            },
+            profile=split_profile,
+        )
+        self.assertEqual(
+            caller_sni_env[reproxy_wrap._ENV_RECLIENT_TLS_SERVER_NAME],
+            "caller.sni.example.com",
+        )
+
+        # Explicit `--tls_server_name` CLI flag suppresses env injection even with
+        # a `unix://` proxy socket.
+        cli_sni_proxied_env = _make_bootstrap_env(
+            auth_type=auth_env.AuthType.NONE,
+            profile=split_profile,
+            cli_flags=reproxy_wrap._parse_bootstrap_cli_flags(
+                (
+                    "--service",
+                    "unix:///tmp/rbe_proxy.sock",
+                    "--tls_server_name=cli.sni.example.com",
+                )
+            ),
+        )
+        self.assertNotIn(
+            reproxy_wrap._ENV_RECLIENT_TLS_SERVER_NAME, cli_sni_proxied_env
+        )
+
 
 class GenerateRewrapperEnvTest(unittest.TestCase):
     def test_rewrapper_env(self) -> None:

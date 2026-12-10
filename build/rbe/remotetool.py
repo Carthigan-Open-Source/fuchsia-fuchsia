@@ -270,18 +270,21 @@ class RemoteTool(object):
         """
         service = self.config["service"]
         instance = self.config["instance"]
-        # Note: service and instance default to the active RBE profile, and can be
-        # overridden by explicit flags in `args` (which are appended after `auto_args`).
-        # If RbeProfile adds an optional `cas_service` override in the future,
-        # `self.config.get("cas_service")` can also be forwarded as `--cas_service`.
+        # Note: service, cas_service, and instance default to the active RBE
+        # profile, and can be overridden by explicit flags in `args` (which are
+        # appended after `auto_args`).
         auto_args = [
             f"--service={service}",
             f"--instance={instance}",
         ]
+        if cas_service := self.config.get("cas_service"):
+            auto_args.append(f"--cas_service={cas_service}")
         if self.config.get("service_no_security") == "true":
             auto_args.append("--service_no_security=true")
         if tls_ca_cert := self.config.get("tls_ca_cert"):
             auto_args.append(f"--tls_ca_cert={tls_ca_cert}")
+        if tls_server_name := self.config.get("tls_server_name"):
+            auto_args.append(f"--tls_server_name={tls_server_name}")
 
         try:
             resolved_auth = auth_env.resolve_build_auth_type(
@@ -312,7 +315,7 @@ class RemoteTool(object):
 
         # TODO: cache 'show_action' results from this execution path
         # This requires parsing the args before passing them straight through.
-        result = cl_utils.subprocess_call(command, **kwargs)
+        result = cl_utils.subprocess_call(command, env=dict(env), **kwargs)
         if result.returncode != 0:
             for line in result.stderr:
                 print(line)
@@ -446,6 +449,14 @@ def configure(
     cfg_dict = _read_override_cfg(cfg)
 
     service = cfg_dict.get("service", prof.rbe_endpoint.host_port)
+    default_cas_service = (
+        prof.cas_endpoint.host_port if prof.cas_endpoint is not None else None
+    )
+    cas_service = (
+        cfg_dict.get("cas_service")
+        if "service" in cfg_dict
+        else cfg_dict.get("cas_service", default_cas_service)
+    )
     if "service_no_security" in cfg_dict:
         service_no_security = cfg_dict["service_no_security"].lower() == "true"
     elif "service" in cfg_dict:
@@ -462,15 +473,24 @@ def configure(
         if "service" in cfg_dict
         else cfg_dict.get("tls_ca_cert", default_tls_ca_cert)
     )
+    tls_server_name = (
+        cfg_dict.get("tls_server_name")
+        if "service" in cfg_dict
+        else cfg_dict.get("tls_server_name", prof.tls_server_name)
+    )
 
     reproxy_cfg = {
         "service": service,
         "instance": prof.rbe_instance,
     }
+    if cas_service:
+        reproxy_cfg["cas_service"] = cas_service
     if service_no_security:
         reproxy_cfg["service_no_security"] = "true"
     if tls_ca_cert and not service_no_security:
         reproxy_cfg["tls_ca_cert"] = tls_ca_cert
+    if tls_server_name and not service_no_security:
+        reproxy_cfg["tls_server_name"] = tls_server_name
 
     return RemoteTool(
         reproxy_cfg,
