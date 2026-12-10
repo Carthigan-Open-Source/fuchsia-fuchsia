@@ -14,7 +14,7 @@ In order for the system default ICU data files to be visible to a program in
 Fuchsia, you must include the resource dependency in your package:
 
 ```gn
-{% includecode gerrit_repo="fuchsia/fuchsia" gerrit_path="examples/intl/tz_version_parrot/rust/BUILD.gn" region_tag="icudata_resource" adjust_indentation="auto" %}
+{% includecode gerrit_repo="fuchsia/fuchsia" gerrit_path="examples/intl/tz_version_parrot/rust/BUILD.bazel" region_tag="icudata_resource" adjust_indentation="auto" %}
 ```
 
 ### Timezone configuration data
@@ -47,7 +47,7 @@ the set of i18n data is empty.
     * {Rust}
 
       ```gn
-      {% includecode gerrit_repo="fuchsia/fuchsia" gerrit_path="examples/intl/tz_version_parrot/rust/BUILD.gn" region_tag="icudata_library" adjust_indentation="auto" %}
+      {% includecode gerrit_repo="fuchsia/fuchsia" gerrit_path="examples/intl/tz_version_parrot/rust/BUILD.bazel" region_tag="icudata_library" adjust_indentation="auto" %}
       ```
 
       Note: You can find the Rust library source at
