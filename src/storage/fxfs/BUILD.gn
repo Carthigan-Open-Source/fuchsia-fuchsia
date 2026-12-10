@@ -625,6 +625,7 @@ rustc_library("migration") {
   visibility = [
     ":*",
     "//src/storage/f2fs_reader/migrate:*",
+    "//vendor/google/storage/*",
   ]
   deps = []
   deps += [
