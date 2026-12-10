@@ -82,9 +82,12 @@ fuchsia_hardware_usb_phy::Metadata ConvertMetadata(
   return metadata;
 }
 
-[[maybe_unused]] void dump_power_regs(const fdf::MmioBuffer& mmio) {
-  DUMP_REG(A0_RTI_GEN_PWR_SLEEP0, mmio)
-  DUMP_REG(A0_RTI_GEN_PWR_ISO0, mmio)
+[[maybe_unused]] void dump_power_regs(registers::RegistersIo& ao_rti_regs) {
+  DUMP_REG(AO_RTI_GEN_PWR_SLEEP0, ao_rti_regs)
+  DUMP_REG(AO_RTI_GEN_PWR_ISO0, ao_rti_regs)
+  if (zx::result status = ao_rti_regs.status(); status.is_error()) {
+    fdf::error("Failed to read AO-RTI power registers: {}", status);
+  }
 }
 
 [[maybe_unused]] void dump_hhi_mem_pd_regs(registers::RegistersIo& power_regs) {
@@ -94,11 +97,34 @@ fuchsia_hardware_usb_phy::Metadata ConvertMetadata(
   }
 }
 
+zx::result<registers::Registers> ConnectRegisters(const fdf::Namespace& incoming,
+                                                  std::string_view name) {
+  zx::result client_end = incoming.Connect<fuchsia_hardware_registers::Service::Device>(name);
+  if (client_end.is_error()) {
+    fdf::error("Failed to open {} register service: {}", name, client_end);
+    return client_end.take_error();
+  }
+  zx::result regs = registers::Registers::Create(std::move(*client_end));
+  if (regs.is_error()) {
+    fdf::error("Failed to initialize {} register I/O: {}", name, regs);
+    return regs.take_error();
+  }
+  return regs;
+}
+
 zx::result<> PowerOn(fidl::ClientEnd<fuchsia_hardware_registers::Device>& reset_register,
-                     const registers::Registers& power_registers, fdf::MmioBuffer& sleep_mmio,
-                     bool dump_regs = false) {
+                     const registers::Registers& power_registers,
+                     const registers::Registers& ao_rti_registers, bool dump_regs = false) {
   registers::RegistersIo power_regs(power_registers);
-  A0_RTI_GEN_PWR_SLEEP0::Get().ReadFrom(&sleep_mmio).set_usb_comb_power_off(0).WriteTo(&sleep_mmio);
+  registers::RegistersIo ao_rti_regs(ao_rti_registers);
+  AO_RTI_GEN_PWR_SLEEP0::Get()
+      .ReadFrom(&ao_rti_regs)
+      .set_usb_comb_power_off(0)
+      .WriteTo(&ao_rti_regs);
+  if (zx::result status = ao_rti_regs.status(); status.is_error()) {
+    fdf::error("Failed to power on USB combo domain: {}", status);
+    return status.take_error();
+  }
   HHI_MEM_PD_REG0::Get().ReadFrom(&power_regs).set_usb_comb_pd(0).WriteTo(&power_regs);
   if (zx::result status = power_regs.status(); status.is_error()) {
     fdf::error("Failed to power on USB combo memory PD: {}", status);
@@ -115,10 +141,14 @@ zx::result<> PowerOn(fidl::ClientEnd<fuchsia_hardware_registers::Device>& reset_
     return zx::error(ZX_ERR_INTERNAL);
   }
   zx::nanosleep(zx::deadline_after(zx::usec(100)));
-  A0_RTI_GEN_PWR_ISO0::Get()
-      .ReadFrom(&sleep_mmio)
+  AO_RTI_GEN_PWR_ISO0::Get()
+      .ReadFrom(&ao_rti_regs)
       .set_usb_comb_isolation_enable(0)
-      .WriteTo(&sleep_mmio);
+      .WriteTo(&ao_rti_regs);
+  if (zx::result status = ao_rti_regs.status(); status.is_error()) {
+    fdf::error("Failed to disable USB combo isolation: {}", status);
+    return status.take_error();
+  }
 
   fidl::WireUnownedResult register_result2 =
       fidl::WireCall(reset_register).buffer(arena)->WriteRegister32(RESET1_LEVEL_OFFSET, 0x4, 0x4);
@@ -128,7 +158,14 @@ zx::result<> PowerOn(fidl::ClientEnd<fuchsia_hardware_registers::Device>& reset_
     return zx::error(ZX_ERR_INTERNAL);
   }
   zx::nanosleep(zx::deadline_after(zx::usec(100)));
-  A0_RTI_GEN_PWR_SLEEP0::Get().ReadFrom(&sleep_mmio).set_pci_comb_power_off(0).WriteTo(&sleep_mmio);
+  AO_RTI_GEN_PWR_SLEEP0::Get()
+      .ReadFrom(&ao_rti_regs)
+      .set_pci_comb_power_off(0)
+      .WriteTo(&ao_rti_regs);
+  if (zx::result status = ao_rti_regs.status(); status.is_error()) {
+    fdf::error("Failed to power on PCI combo domain: {}", status);
+    return status.take_error();
+  }
 
   fidl::WireUnownedResult register_result3 =
       fidl::WireCall(reset_register)
@@ -140,11 +177,15 @@ zx::result<> PowerOn(fidl::ClientEnd<fuchsia_hardware_registers::Device>& reset_
     return zx::error(ZX_ERR_INTERNAL);
   }
 
-  A0_RTI_GEN_PWR_ISO0::Get()
-      .ReadFrom(&sleep_mmio)
+  AO_RTI_GEN_PWR_ISO0::Get()
+      .ReadFrom(&ao_rti_regs)
       .set_pci_comb_isolation_enable(0)
-      .WriteTo(&sleep_mmio);
-  A0_RTI_GEN_PWR_SLEEP0::Get().ReadFrom(&sleep_mmio).set_ge2d_power_off(0).WriteTo(&sleep_mmio);
+      .WriteTo(&ao_rti_regs);
+  AO_RTI_GEN_PWR_SLEEP0::Get().ReadFrom(&ao_rti_regs).set_ge2d_power_off(0).WriteTo(&ao_rti_regs);
+  if (zx::result status = ao_rti_regs.status(); status.is_error()) {
+    fdf::error("Failed to configure PCI isolation and GE2D power on: {}", status);
+    return status.take_error();
+  }
 
   HHI_MEM_PD_REG0::Get().ReadFrom(&power_regs).set_ge2d_pd(0).WriteTo(&power_regs);
   if (zx::result status = power_regs.status(); status.is_error()) {
@@ -152,24 +193,30 @@ zx::result<> PowerOn(fidl::ClientEnd<fuchsia_hardware_registers::Device>& reset_
     return status.take_error();
   }
 
-  A0_RTI_GEN_PWR_ISO0::Get()
-      .ReadFrom(&sleep_mmio)
+  AO_RTI_GEN_PWR_ISO0::Get()
+      .ReadFrom(&ao_rti_regs)
       .set_ge2d_isolation_enable(0)
-      .WriteTo(&sleep_mmio);
-  A0_RTI_GEN_PWR_ISO0::Get()
-      .ReadFrom(&sleep_mmio)
+      .WriteTo(&ao_rti_regs)
       .set_ge2d_isolation_enable(1)
-      .WriteTo(&sleep_mmio);
+      .WriteTo(&ao_rti_regs);
+  if (zx::result status = ao_rti_regs.status(); status.is_error()) {
+    fdf::error("Failed to toggle GE2D isolation: {}", status);
+    return status.take_error();
+  }
 
   HHI_MEM_PD_REG0::Get().ReadFrom(&power_regs).set_ge2d_pd(0xFF).WriteTo(&power_regs);
   if (zx::result status = power_regs.status(); status.is_error()) {
     fdf::error("Failed to power off GE2D memory PD: {}", status);
     return status.take_error();
   }
-  A0_RTI_GEN_PWR_SLEEP0::Get().ReadFrom(&sleep_mmio).set_ge2d_power_off(1).WriteTo(&sleep_mmio);
+  AO_RTI_GEN_PWR_SLEEP0::Get().ReadFrom(&ao_rti_regs).set_ge2d_power_off(1).WriteTo(&ao_rti_regs);
+  if (zx::result status = ao_rti_regs.status(); status.is_error()) {
+    fdf::error("Failed to power off GE2D domain: {}", status);
+    return status.take_error();
+  }
 
   if (dump_regs) {
-    dump_power_regs(sleep_mmio);
+    dump_power_regs(ao_rti_regs);
     dump_hhi_mem_pd_regs(power_regs);
   }
   return zx::ok();
@@ -225,11 +272,15 @@ zx::result<> AmlUsbPhyDevice::Start(fdf::DriverContext context) {
   std::vector<UsbPhy3> usbphy3;
   bool needs_hack = false;
   zx::result board_info = pdev.GetBoardInfo();
-  if (board_info.is_ok() &&
-      (board_info->board_name == "astro" || board_info->board_name == "nelson")) {
+  if (board_info.is_error()) {
+    fdf::error("Failed to get board info: {}", board_info);
+    return board_info.take_error();
+  }
+  if (board_info->board_name == "astro" || board_info->board_name == "nelson") {
     fdf::error("Using hack");
     needs_hack = true;
   }
+  const bool is_nelson = board_info->board_name == "nelson";
 
   zx::result usbctrl_mmio = MapMmio(pdev, 0);
   if (usbctrl_mmio.is_error()) {
@@ -237,14 +288,13 @@ zx::result<> AmlUsbPhyDevice::Start(fdf::DriverContext context) {
     return usbctrl_mmio.take_error();
   }
 
-  uint32_t idx = 1;
   const auto& usb_phy_modes = usb_phy_metadata.usb_phy_modes();
   if (!usb_phy_modes.has_value()) {
     fdf::error("Metadata missing usb_phy_modes field");
     return zx::error(ZX_ERR_INTERNAL);
   }
   for (size_t i = 0; i < usb_phy_modes.value().size(); ++i) {
-    zx::result mmio = MapMmio(pdev, idx);
+    zx::result mmio = MapMmio(pdev, static_cast<uint32_t>(i + 1));
     if (mmio.is_error()) {
       return mmio.take_error();
     }
@@ -278,7 +328,6 @@ zx::result<> AmlUsbPhyDevice::Start(fdf::DriverContext context) {
         fdf::error("Unsupported protocol type {}", static_cast<uint32_t>(protocol.value()));
         break;
     }
-    idx++;
   }
 
   zx::result interrupt = pdev.GetInterrupt(0);
@@ -287,21 +336,17 @@ zx::result<> AmlUsbPhyDevice::Start(fdf::DriverContext context) {
     return interrupt.take_error();
   }
 
-  // Optional sleep MMIO and power register.
-  if (zx::result sleep_mmio = MapMmio(pdev, idx++); sleep_mmio.is_ok()) {
-    zx::result power_register =
-        incoming->Connect<fuchsia_hardware_registers::Service::Device>("register-power");
-    if (power_register.is_error()) {
-      fdf::error("Failed to open power register service: {}", power_register);
-      return power_register.take_error();
-    }
-    zx::result power_regs = registers::Registers::Create(std::move(*power_register));
+  // Nelson requires HIU and AO-RTI power registers (optional in the manifest for other boards).
+  if (is_nelson) {
+    zx::result power_regs = ConnectRegisters(*incoming, "register-power");
     if (power_regs.is_error()) {
-      fdf::error("Failed to initialize power register I/O: {}", power_regs);
       return power_regs.take_error();
     }
-    fdf::info("Found power register and sleep MMIO.");
-    if (zx::result status = PowerOn(reset_register, *power_regs, *sleep_mmio); status.is_error()) {
+    zx::result ao_rti_regs = ConnectRegisters(*incoming, "register-ao-rti");
+    if (ao_rti_regs.is_error()) {
+      return ao_rti_regs.take_error();
+    }
+    if (zx::result status = PowerOn(reset_register, *power_regs, *ao_rti_regs); status.is_error()) {
       fdf::error("Failed to power on: {}", status);
       return status.take_error();
     }

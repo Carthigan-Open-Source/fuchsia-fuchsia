@@ -23,6 +23,7 @@ inline constexpr char REGISTER_MALI_HIU[] = "mali_hiu";
 inline constexpr char REGISTER_VDEC_HIU[] = "vdec_hiu";
 inline constexpr char REGISTER_DISPLAY_HIU[] = "display_hiu";
 inline constexpr char REGISTER_NNA_AO_RTI[] = "nna_ao_rti";
+inline constexpr char REGISTER_USB_PHY_AO_RTI[] = "usb_phy_ao_rti";
 
 struct MaskEntry32 {
   uint32_t value;
@@ -61,6 +62,13 @@ constexpr uint32_t HHI_MEM_PD_REG0_OFFSET = 0x40u << 2;
 constexpr uint32_t USB_COMB_PD_MASK = 0x3u << 30;
 constexpr uint32_t GE2D_PD_MASK = 0xFFu << 18;
 constexpr uint32_t USB_PHY_POWER_MEM_PD_MASK = USB_COMB_PD_MASK | GE2D_PD_MASK;
+
+// REGISTER_USB_PHY_AO_RTI constants
+constexpr uint32_t USB_COMB_AO_RTI_MASK = 1u << 17u;
+constexpr uint32_t PCI_COMB_AO_RTI_MASK = 1u << 18u;
+constexpr uint32_t GE2D_AO_RTI_MASK = 1u << 19u;
+constexpr uint32_t USB_PHY_AO_RTI_POWER_MASK =
+    USB_COMB_AO_RTI_MASK | PCI_COMB_AO_RTI_MASK | GE2D_AO_RTI_MASK;
 
 // REGISTER_NNA_RESET_LEVEL2 constants
 constexpr uint32_t NNA_RESET2_LEVEL_MASK = 0x1000;
