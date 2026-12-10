@@ -2,38 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/components.gni")
-import("//build/test.gni")
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/storage/lib/block_client/cpp:fake_device migrate
-test("inspect_unittests") {
-  output_name = "fs-inspect-unittests"
-  sources = [
-    "inspect_data_tests.cc",
-    "inspect_tree_tests.cc",
-    "operation_tracker/operation_tracker_fuchsia_tests.cc",
-  ]
-
-  deps = [
-    ":inspect",
-    "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_cpp",
-    "//sdk/lib/fit",
-    "//sdk/lib/fit-promise",
-    "//sdk/lib/inspect/testing/cpp",
-    "//src/lib/fxl/test:gtest_main",
-    "//src/storage/lib/block_client/cpp:fake_device",
-    "//third_party/googletest:gmock",
-    "//third_party/googletest:gtest",
-    "//zircon/system/ulib/inspect",
-    "//zircon/system/ulib/zx",
-  ]
-}
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/storage/lib/block_client/cpp:fake_device migrate
-fuchsia_unittest_package("vfs-inspect-tests") {
-  deps = [ ":inspect_unittests" ]
-}
-
 group("tests") {
   testonly = true
 
@@ -113,4 +81,34 @@ static_library("inspect") {
       "//zircon/system/ulib/inspect",
     ]
   }
+}
+if (is_fuchsia) {
+  cc_test_executable("inspect_unittests") {
+    sources = [
+      "inspect_data_tests.cc",
+      "inspect_tree_tests.cc",
+      "operation_tracker/operation_tracker_fuchsia_tests.cc",
+    ]
+    output_name = "fs-inspect-unittests"
+    deps = [
+      ":inspect",
+      "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_cpp",
+      "//sdk/lib/fit",
+      "//sdk/lib/fit-promise",
+      "//sdk/lib/inspect/testing/cpp",
+      "//src/lib/fxl/test:gtest_main",
+      "//src/storage/lib/block_client/cpp:fake_device",
+      "//third_party/googletest:gtest",
+      "//zircon/system/ulib/inspect",
+      "//zircon/system/ulib/zx",
+    ]
+    testonly = true
+    emit_tool_path = false
+  }
+}
+
+fuchsia_unittest_package("vfs-inspect-tests") {
+  package_name = "vfs-inspect-tests-gn"
+  component_name = "vfs-inspect-tests"
+  deps = [ ":inspect_unittests" ]
 }
