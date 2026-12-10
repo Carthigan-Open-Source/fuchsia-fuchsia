@@ -10,6 +10,7 @@ use fuchsia_async as fasync;
 use fuchsia_async::TimeoutExt;
 use fuchsia_bluetooth::types::PeerId;
 use fuchsia_component::server::{ServiceFs, ServiceObj};
+use futures::SinkExt;
 use futures::channel::mpsc;
 use futures::future::{FutureExt, TryFutureExt};
 use futures::stream::{StreamExt, TryStreamExt};
@@ -26,7 +27,7 @@ async fn get_controller_for_peer(
     sender: &mut mpsc::Sender<ServiceRequest>,
 ) -> Result<Controller, Error> {
     let (response, pcr) = ServiceRequest::new_controller_request(peer_id);
-    sender.try_send(pcr)?;
+    sender.feed(pcr).await?;
     match response.await {
         Ok(controller) => Ok(controller),
         Err(e) => Err(e.into()),
@@ -117,7 +118,7 @@ where
                     ServiceRequest::new_register_absolute_volume_handler_request(
                         absolute_volume_handler,
                     );
-                sender.try_send(register_absolute_volume_handler_request)?;
+                sender.feed(register_absolute_volume_handler_request).await?;
                 match response.await? {
                     Ok(_) => responder.send(Ok(()))?,
                     Err(_) => responder.send(Err(zx::Status::ALREADY_BOUND.into_raw()))?,
@@ -128,7 +129,7 @@ where
                 let target_handler = handler.into_proxy();
                 let (response, register_target_handler_request) =
                     ServiceRequest::new_register_target_handler_request(target_handler);
-                sender.try_send(register_target_handler_request)?;
+                sender.feed(register_target_handler_request).await?;
                 match response.await? {
                     Ok(_) => responder.send(Ok(()))?,
                     Err(_) => responder.send(Err(zx::Status::ALREADY_BOUND.into_raw()))?,
@@ -151,9 +152,7 @@ pub async fn handle_peer_manager_ext_requests(
                 info!("New test connection request for {}", peer_id);
 
                 let client_stream = client.into_stream();
-                let (response, pcr) = ServiceRequest::new_controller_request(peer_id);
-                sender.try_send(pcr)?;
-                let controller = response.await?;
+                let controller = get_controller_for_peer(peer_id, &mut sender).await?;
                 // BrowseControllerExt can remain connected after PeerManager disconnects.
                 browse_controller_service::spawn_ext_service(controller, client_stream).detach();
                 responder.send(Ok(()))?;
@@ -163,9 +162,7 @@ pub async fn handle_peer_manager_ext_requests(
                 info!("New test connection request for {}", peer_id);
 
                 let client_stream = client.into_stream();
-                let (response, pcr) = ServiceRequest::new_controller_request(peer_id);
-                sender.try_send(pcr)?;
-                let controller = response.await?;
+                let controller = get_controller_for_peer(peer_id, &mut sender).await?;
                 // ControllerExt can remain connected after PeerManager disconnects.
                 controller_service::spawn_ext_service(controller, client_stream).detach();
                 responder.send(Ok(()))?;
@@ -295,7 +292,7 @@ mod tests {
         let (peer_manager_proxy, peer_manager_requests) =
             create_proxy_and_stream::<PeerManagerMarker>();
 
-        let (client_sender, mut service_request_receiver) = mpsc::channel(512);
+        let (client_sender, mut service_request_receiver) = mpsc::channel(1);
 
         let (target_client, _target_server) = create_endpoints::<TargetHandlerMarker>();
 
@@ -343,7 +340,7 @@ mod tests {
         let (peer_manager_proxy, peer_manager_requests) =
             create_proxy_and_stream::<PeerManagerMarker>();
 
-        let (client_sender, mut service_request_receiver) = mpsc::channel(512);
+        let (client_sender, mut service_request_receiver) = mpsc::channel(1);
 
         let (profile_proxy, _profile_requests) = create_proxy_and_stream::<ProfileMarker>();
 
@@ -551,7 +548,7 @@ mod tests {
         let (peer_manager_ext_proxy, peer_manager_ext_requests) =
             create_proxy_and_stream::<PeerManagerExtMarker>();
 
-        let (client_sender, mut service_request_receiver) = mpsc::channel(512);
+        let (client_sender, mut service_request_receiver) = mpsc::channel(1);
 
         let (profile_proxy, _profile_requests) = create_proxy_and_stream::<ProfileMarker>();
 
@@ -812,7 +809,7 @@ mod tests {
             create_proxy_and_stream::<PeerManagerMarker>();
         let (ext_proxy, ext_requests) = create_proxy_and_stream::<PeerManagerExtMarker>();
 
-        let (client_sender, mut peer_controller_request_receiver) = mpsc::channel(512);
+        let (client_sender, mut peer_controller_request_receiver) = mpsc::channel(1);
 
         let (local, remote) = create_test_channels(transport);
         let remote_peer = AvcPeer::new(remote);
@@ -1265,5 +1262,212 @@ mod tests {
                 return;
             }
         }
+    }
+
+    #[fuchsia::test]
+    fn peer_manager_requests_wait_for_channel_capacity() {
+        let mut exec = fasync::TestExecutor::new();
+        let (peer_manager_proxy, peer_manager_requests) =
+            create_proxy_and_stream::<PeerManagerMarker>();
+        let (mut client_sender, mut service_request_receiver) = mpsc::channel(1);
+
+        // Fill the channel capacity (buffer size 1 + sender's guaranteed slot) so the sender starts
+        // parked and the next `feed` must wait for the receiver to drain.
+        let (_prefill_resp_1, prefill_req_1) = ServiceRequest::new_controller_request(PeerId(1));
+        client_sender.try_send(prefill_req_1).expect("first prefill ok");
+        let (_prefill_resp_2, prefill_req_2) = ServiceRequest::new_controller_request(PeerId(2));
+        client_sender.try_send(prefill_req_2).expect("second prefill ok");
+
+        let mut handler_fut =
+            pin!(handle_peer_manager_requests(peer_manager_requests, client_sender));
+
+        let (target_client, _target_server) = create_endpoints::<TargetHandlerMarker>();
+        let mut register_fut = pin!(peer_manager_proxy.register_target_handler(target_client));
+        let (volume_client, _volume_server) = create_endpoints::<AbsoluteVolumeHandlerMarker>();
+        let mut volume_fut = pin!(peer_manager_proxy.set_absolute_volume_handler(volume_client));
+
+        exec.run_until_stalled(&mut register_fut).expect_pending("waiting for handler");
+        exec.run_until_stalled(&mut volume_fut).expect_pending("waiting for handler");
+
+        // Handler should suspend on backpressure rather than failing or dropping requests.
+        exec.run_until_stalled(&mut handler_fut).expect_pending("suspended on full channel");
+        exec.run_until_stalled(&mut register_fut).expect_pending("still waiting");
+        exec.run_until_stalled(&mut volume_fut).expect_pending("still waiting");
+
+        // Drain the first prefilled request so the handler can enqueue the target handler request.
+        assert_matches!(
+            service_request_receiver.try_recv(),
+            Ok(ServiceRequest::GetController { peer_id, .. }) if peer_id == PeerId(1)
+        );
+        exec.run_until_stalled(&mut handler_fut).expect_pending("waiting for reply");
+
+        // Drain the second prefilled request, then reply to the target handler request.
+        assert_matches!(
+            service_request_receiver.try_recv(),
+            Ok(ServiceRequest::GetController { peer_id, .. }) if peer_id == PeerId(2)
+        );
+        match service_request_receiver.try_recv().expect("target handler request queued") {
+            ServiceRequest::RegisterTargetHandler { target_handler: _, reply } => {
+                reply.send(Ok(())).expect("reply ok");
+            }
+            other => panic!("Unexpected request: {other:?}"),
+        }
+
+        exec.run_until_stalled(&mut handler_fut).expect_pending("waiting for volume reply");
+        assert_matches!(exec.run_until_stalled(&mut register_fut).expect("ready"), Ok(Ok(())));
+
+        // Drain and reply to the second queued FIDL request.
+        match service_request_receiver.try_recv().expect("volume handler request queued") {
+            ServiceRequest::RegisterAbsoluteVolumeHandler { absolute_volume_handler: _, reply } => {
+                reply.send(Ok(())).expect("reply ok");
+            }
+            other => panic!("Unexpected request: {other:?}"),
+        }
+
+        exec.run_until_stalled(&mut handler_fut).expect_pending("waiting for next request");
+        assert_matches!(exec.run_until_stalled(&mut volume_fut).expect("ready"), Ok(Ok(())));
+
+        drop(peer_manager_proxy);
+        assert_matches!(
+            exec.run_until_stalled(&mut handler_fut).expect("handler finished"),
+            Ok(())
+        );
+    }
+
+    #[fuchsia::test]
+    fn peer_manager_volume_handler_waits_for_channel_capacity() {
+        let mut exec = fasync::TestExecutor::new();
+        let (peer_manager_proxy, peer_manager_requests) =
+            create_proxy_and_stream::<PeerManagerMarker>();
+        let (mut client_sender, mut service_request_receiver) = mpsc::channel(1);
+
+        // Fill the channel capacity (buffer size 1 + sender's guaranteed slot) so the sender starts
+        // parked and `SetAbsoluteVolumeHandler`'s `feed` must wait for the receiver to drain.
+        let (_prefill_resp_1, prefill_req_1) = ServiceRequest::new_controller_request(PeerId(1));
+        client_sender.try_send(prefill_req_1).expect("first prefill ok");
+        let (_prefill_resp_2, prefill_req_2) = ServiceRequest::new_controller_request(PeerId(2));
+        client_sender.try_send(prefill_req_2).expect("second prefill ok");
+
+        let mut handler_fut =
+            pin!(handle_peer_manager_requests(peer_manager_requests, client_sender));
+
+        let (volume_client, _volume_server) = create_endpoints::<AbsoluteVolumeHandlerMarker>();
+        let mut volume_fut = pin!(peer_manager_proxy.set_absolute_volume_handler(volume_client));
+        exec.run_until_stalled(&mut volume_fut).expect_pending("waiting for handler");
+
+        // Handler should suspend on backpressure rather than failing or dropping the request.
+        exec.run_until_stalled(&mut handler_fut).expect_pending("suspended on full channel");
+        exec.run_until_stalled(&mut volume_fut).expect_pending("still waiting");
+
+        // Drain the first prefilled request so the handler can enqueue the volume handler request.
+        assert_matches!(
+            service_request_receiver.try_recv(),
+            Ok(ServiceRequest::GetController { peer_id, .. }) if peer_id == PeerId(1)
+        );
+        exec.run_until_stalled(&mut handler_fut).expect_pending("waiting for volume reply");
+
+        // Drain the second prefilled request, then reply to the volume handler request.
+        assert_matches!(
+            service_request_receiver.try_recv(),
+            Ok(ServiceRequest::GetController { peer_id, .. }) if peer_id == PeerId(2)
+        );
+        match service_request_receiver.try_recv().expect("volume handler request queued") {
+            ServiceRequest::RegisterAbsoluteVolumeHandler { absolute_volume_handler: _, reply } => {
+                reply.send(Ok(())).expect("reply ok");
+            }
+            other => panic!("Unexpected request: {other:?}"),
+        }
+
+        exec.run_until_stalled(&mut handler_fut).expect_pending("waiting for next request");
+        assert_matches!(exec.run_until_stalled(&mut volume_fut).expect("ready"), Ok(Ok(())));
+
+        drop(peer_manager_proxy);
+        assert_matches!(
+            exec.run_until_stalled(&mut handler_fut).expect("handler finished"),
+            Ok(())
+        );
+    }
+
+    #[fuchsia::test]
+    fn peer_manager_ext_requests_wait_for_channel_capacity() {
+        let mut exec = fasync::TestExecutor::new();
+        let (peer_manager_ext_proxy, peer_manager_ext_requests) =
+            create_proxy_and_stream::<PeerManagerExtMarker>();
+        let (mut client_sender, mut service_request_receiver) = mpsc::channel(0);
+        let (profile_proxy, _profile_requests) = create_proxy_and_stream::<ProfileMarker>();
+
+        // Fill the sender's single guaranteed slot so the sender starts parked and the next `feed`
+        // suspends until drained.
+        let (_prefill_resp, prefill_req) = ServiceRequest::new_controller_request(PeerId(1));
+        client_sender.try_send(prefill_req).expect("prefill send ok");
+
+        let mut handler_fut =
+            pin!(handle_peer_manager_ext_requests(peer_manager_ext_requests, client_sender));
+
+        let (_controller_proxy, controller_server) = create_proxy();
+        let mut get_controller_fut = pin!(
+            peer_manager_ext_proxy.get_controller_for_target(&PeerId(2).into(), controller_server)
+        );
+        let (_browse_proxy, browse_server) = create_proxy();
+        let mut get_browse_fut = pin!(
+            peer_manager_ext_proxy
+                .get_browse_controller_for_target(&PeerId(3).into(), browse_server)
+        );
+
+        exec.run_until_stalled(&mut get_controller_fut).expect_pending("waiting for handler");
+        exec.run_until_stalled(&mut get_browse_fut).expect_pending("waiting for handler");
+
+        // Handler should suspend on backpressure rather than failing or dropping requests.
+        exec.run_until_stalled(&mut handler_fut).expect_pending("suspended on full channel");
+        exec.run_until_stalled(&mut get_controller_fut).expect_pending("still waiting");
+        exec.run_until_stalled(&mut get_browse_fut).expect_pending("still waiting");
+
+        // Drain the prefilled request so the first ext request can be sent.
+        assert_matches!(
+            service_request_receiver.try_recv(),
+            Ok(ServiceRequest::GetController { peer_id, .. }) if peer_id == PeerId(1)
+        );
+        exec.run_until_stalled(&mut handler_fut).expect_pending("waiting for controller reply");
+
+        match service_request_receiver.try_recv().expect("controller request queued") {
+            ServiceRequest::GetController { peer_id, reply } => {
+                assert_eq!(peer_id, PeerId(2));
+                let peer = RemotePeerHandle::spawn_peer(
+                    peer_id,
+                    Arc::new(TargetDelegate::new()),
+                    profile_proxy.clone(),
+                );
+                reply.send(Controller::new(peer)).expect("reply ok");
+            }
+            other => panic!("Unexpected request: {other:?}"),
+        }
+
+        exec.run_until_stalled(&mut handler_fut).expect_pending("waiting for browse reply");
+        assert_matches!(
+            exec.run_until_stalled(&mut get_controller_fut).expect("ready"),
+            Ok(Ok(()))
+        );
+
+        match service_request_receiver.try_recv().expect("browse controller request queued") {
+            ServiceRequest::GetController { peer_id, reply } => {
+                assert_eq!(peer_id, PeerId(3));
+                let peer = RemotePeerHandle::spawn_peer(
+                    peer_id,
+                    Arc::new(TargetDelegate::new()),
+                    profile_proxy.clone(),
+                );
+                reply.send(Controller::new(peer)).expect("reply ok");
+            }
+            other => panic!("Unexpected request: {other:?}"),
+        }
+
+        exec.run_until_stalled(&mut handler_fut).expect_pending("waiting for next request");
+        assert_matches!(exec.run_until_stalled(&mut get_browse_fut).expect("ready"), Ok(Ok(())));
+
+        drop(peer_manager_ext_proxy);
+        assert_matches!(
+            exec.run_until_stalled(&mut handler_fut).expect("handler finished"),
+            Ok(())
+        );
     }
 }
