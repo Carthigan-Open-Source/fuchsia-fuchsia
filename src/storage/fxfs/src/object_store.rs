@@ -77,7 +77,7 @@ use fxfs_crypto::{
 };
 use scopeguard::ScopeGuard;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fmt;
 use std::num::NonZero;
 use std::ops::Bound;
@@ -434,6 +434,12 @@ impl fmt::Debug for LockState {
     }
 }
 
+#[derive(PartialEq, Eq)]
+enum ReservedState {
+    Reserved,
+    Unreserved,
+}
+
 enum LastObjectId {
     // This is used when the store is encrypted, but the key and ID isn't yet available.
     Pending,
@@ -451,8 +457,7 @@ enum LastObjectId {
     },
 
     Low32Bit {
-        reserved: HashSet<u32>,
-        unreserved: Vec<u32>,
+        reserved: HashMap<u32, ReservedState>,
     },
 }
 
@@ -522,12 +527,8 @@ impl LastObjectId {
     /// Returns true if `id` is reserved (it must be 32 bits).
     fn is_reserved(&self, id: u64) -> bool {
         match self {
-            LastObjectId::Low32Bit { reserved, .. } => {
-                if let Ok(id) = id.try_into() {
-                    reserved.contains(&id)
-                } else {
-                    false
-                }
+            LastObjectId::Low32Bit { reserved } => {
+                u32::try_from(id).is_ok_and(|id| reserved.contains_key(&id))
             }
             _ => false,
         }
@@ -536,8 +537,8 @@ impl LastObjectId {
     /// Reserves `id`.
     fn reserve(&mut self, id: u64) {
         match self {
-            LastObjectId::Low32Bit { reserved, .. } => {
-                assert!(reserved.insert(id.try_into().unwrap()))
+            LastObjectId::Low32Bit { reserved } => {
+                assert!(reserved.insert(id.try_into().unwrap(), ReservedState::Reserved).is_none())
             }
             _ => unreachable!(),
         }
@@ -546,10 +547,10 @@ impl LastObjectId {
     /// Unreserves `id`.
     fn unreserve(&mut self, id: u64) {
         match self {
-            LastObjectId::Low32Bit { unreserved, .. } => {
+            LastObjectId::Low32Bit { reserved } => {
                 // To avoid races, where a reserved ID transitions from being reserved to being
-                // actually used in a committed transaction, we delay updating `reserved` until a
-                // suitable point.
+                // actually used in a committed transaction, we delay removing entries from
+                // `reserved` until a suitable point.
                 //
                 // On thread A, we might have:
                 //
@@ -558,26 +559,33 @@ impl LastObjectId {
                 //
                 // And on another thread B, we might have:
                 //
-                //   B1. Drain `unreserved`.
+                //   B1. Drain `Unreserved` entries.
                 //   B2. Check tree and `reserved` to see if ID is used.
                 //
                 // B2 will involve calling `LsmTree::layer_set` which should be thought of as a
                 // snapshot, so the change A1 might not be visible to thread B, but it won't matter
                 // because `reserved` will still include the ID.  So long as each thread does the
                 // operations in this order, it should be safe.
-                unreserved.push(id.try_into().unwrap())
+                //
+                // Objects created with an explicit ID (e.g. when importing another filesystem)
+                // were never reserved, so there is nothing to unreserve for them.  Callers
+                // inserting explicit IDs must ensure they do not collide with concurrent
+                // reservations.
+                if let Ok(id) = u32::try_from(id)
+                    && let Some(state) = reserved.get_mut(&id)
+                {
+                    *state = ReservedState::Unreserved;
+                }
             }
             _ => {}
         }
     }
 
-    /// Removes `unreserved` IDs from the `reserved` list.
+    /// Removes `Unreserved` IDs from the `reserved` map.
     fn drain_unreserved(&mut self) {
         match self {
-            LastObjectId::Low32Bit { reserved, unreserved } => {
-                for u in unreserved.drain(..) {
-                    assert!(reserved.remove(&u));
-                }
+            LastObjectId::Low32Bit { reserved } => {
+                reserved.retain(|_, state| *state == ReservedState::Reserved);
             }
             _ => {}
         }
@@ -924,10 +932,7 @@ impl ObjectStore {
         let filesystem = self.filesystem();
         let id = if options.reserve_32bit_object_ids { 0x1_0000_0000 } else { 0 };
         let (last_object_id, last_object_id_in_memory) = if options.low_32_bit_object_ids {
-            (
-                LastObjectIdInfo::Low32Bit,
-                LastObjectId::Low32Bit { reserved: HashSet::new(), unreserved: Vec::new() },
-            )
+            (LastObjectIdInfo::Low32Bit, LastObjectId::Low32Bit { reserved: HashMap::new() })
         } else if let Some(crypt) = &options.options.crypt {
             let (object_id_wrapped, object_id_unwrapped) =
                 crypt.create_key(handle.object_id(), KeyPurpose::Metadata).await?;
@@ -2186,9 +2191,7 @@ impl ObjectStore {
         } else {
             last_object_id = match info.last_object_id {
                 LastObjectIdInfo::Unencrypted { id } => LastObjectId::Unencrypted { id },
-                LastObjectIdInfo::Low32Bit => {
-                    LastObjectId::Low32Bit { reserved: HashSet::new(), unreserved: Vec::new() }
-                }
+                LastObjectIdInfo::Low32Bit => LastObjectId::Low32Bit { reserved: HashMap::new() },
                 _ => bail!(FxfsError::Inconsistent),
             };
         }
@@ -2522,10 +2525,8 @@ impl ObjectStore {
                     LastObjectId::Encrypted { id: *id, cipher: last_object_id_cipher.unwrap() };
             }
             LastObjectIdInfo::Low32Bit => {
-                *self.last_object_id.lock() = LastObjectId::Low32Bit {
-                    reserved: Default::default(),
-                    unreserved: Default::default(),
-                }
+                *self.last_object_id.lock() =
+                    LastObjectId::Low32Bit { reserved: Default::default() }
             }
             _ => unreachable!(),
         }
@@ -6070,6 +6071,99 @@ mod tests {
         transaction.commit().await.expect("commit failed");
 
         assert_matches!(store.store_info().unwrap().last_object_id, LastObjectIdInfo::Low32Bit);
+    }
+
+    #[fuchsia::test]
+    async fn test_low_32_bit_object_ids_with_explicit_ids() {
+        let device = DeviceHolder::new(FakeDevice::new(16384, TEST_DEVICE_BLOCK_SIZE));
+        let fs = FxFilesystem::new_empty(device).await.expect("new_empty failed");
+        let root_vol = root_volume(fs.clone()).await.expect("root_volume failed");
+        let store = root_vol
+            .new_volume(
+                "test",
+                NewChildStoreOptions { low_32_bit_object_ids: true, ..Default::default() },
+            )
+            .await
+            .expect("new_volume failed");
+
+        // Insert objects with explicit IDs (both within and above u32::MAX), as filesystem
+        // migration does with the source filesystem's inode numbers.  Neither ID was reserved.
+        const EXPLICIT_ID: u64 = 1234;
+        const HIGH_EXPLICIT_ID: u64 = (1u64 << 32) + 1;
+        let now = Timestamp::now();
+        for explicit_id in [EXPLICIT_ID, HIGH_EXPLICIT_ID] {
+            let mut transaction = fs
+                .root_store()
+                .new_transaction(
+                    lock_keys![LockKey::object(store.store_object_id(), explicit_id)],
+                    Options::default(),
+                )
+                .await
+                .expect("new_transaction failed");
+            transaction.add(
+                store.store_object_id(),
+                Mutation::insert_object(
+                    ObjectKey::object(explicit_id),
+                    ObjectValue::file(1, 0, now, now, now, now, None, None),
+                ),
+            );
+            transaction.commit().await.expect("commit failed");
+        }
+
+        // Reserve an ID via normal creation, then drop the uncommitted transaction so the ID is
+        // unreserved but still waiting to be drained.  Explicitly inserting that same ID before
+        // the next drain must not cause drain_unreserved to panic on a duplicate unreserve.
+        let root_dir =
+            Directory::open(&store, store.root_directory_object_id()).await.expect("open failed");
+        let dropped_id = {
+            let mut transaction = fs
+                .root_store()
+                .new_transaction(
+                    lock_keys![LockKey::object(store.store_object_id(), root_dir.object_id())],
+                    Options::default(),
+                )
+                .await
+                .expect("new_transaction failed");
+            let object = root_dir
+                .create_child_file(&mut transaction, "dropped")
+                .await
+                .expect("create failed");
+            object.object_id()
+        };
+        let mut transaction = fs
+            .root_store()
+            .new_transaction(
+                lock_keys![LockKey::object(store.store_object_id(), dropped_id)],
+                Options::default(),
+            )
+            .await
+            .expect("new_transaction failed");
+        transaction.add(
+            store.store_object_id(),
+            Mutation::insert_object(
+                ObjectKey::object(dropped_id),
+                ObjectValue::file(1, 0, now, now, now, now, None, None),
+            ),
+        );
+        transaction.commit().await.expect("commit failed");
+
+        // Allocating the next ID drains the unreserved IDs, which must succeed without reusing any
+        // of the explicitly inserted IDs.
+        let mut transaction = fs
+            .root_store()
+            .new_transaction(
+                lock_keys![LockKey::object(store.store_object_id(), root_dir.object_id())],
+                Options::default(),
+            )
+            .await
+            .expect("new_transaction failed");
+        let object =
+            root_dir.create_child_file(&mut transaction, "file").await.expect("create failed");
+        assert_ne!(object.object_id(), EXPLICIT_ID);
+        assert_ne!(object.object_id(), dropped_id);
+        transaction.commit().await.expect("commit failed");
+
+        fs.close().await.expect("close failed");
     }
 
     struct StallingCrypt {
