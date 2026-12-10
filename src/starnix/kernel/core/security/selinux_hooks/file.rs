@@ -65,12 +65,13 @@ pub(in crate::security) fn file_permission(
         );
     };
 
-    let node_sid = fs_node_effective_sid_and_class(fs_node).sid;
+    let FsNodeSidAndClass { sid: node_sid, class } = fs_node_effective_sid_and_class(fs_node);
 
     // Fast-path: If the caller SID, `FsNode` SID, and policy sequence number all match the values
-    // cached by `file_open()` then access checks can be skipped, because `file_open()` has already
-    // (re-)verified the caller's access to the `FsNode`.
-    if let Some(open_state) = file.security_state.state.open_state.get() {
+    // cached by `file_open()` (or lazily cached below for sockets) then access checks can be
+    // skipped, because the caller's access to the `FsNode` has already been verified.
+    let cached_open_state = file.security_state.state.open_state.get();
+    if let Some(open_state) = cached_open_state {
         if file.security_state.state.sid == current_sid
             && open_state.node_sid == node_sid
             && open_state.policy_seqno == security_server.policy_seqno()
@@ -79,20 +80,46 @@ pub(in crate::security) fn file_permission(
         }
     }
 
+    let file_flags = file.flags();
     // `WRITE` permission checks must distinguish between append-only and full write permissions.
-    if permission_flags.contains(PermissionFlags::WRITE) && file.flags().contains(OpenFlags::APPEND)
-    {
+    if permission_flags.contains(PermissionFlags::WRITE) && file_flags.contains(OpenFlags::APPEND) {
         permission_flags |= PermissionFlags::APPEND;
     }
 
+    let permission_check = build_permission_check(current_task, security_server);
     has_file_permissions(
-        &build_permission_check(current_task, security_server),
+        &permission_check,
         current_task,
         current_sid,
         file,
         common_fs_node_permissions_from_flags(permission_flags),
         current_task.into(),
-    )
+    )?;
+
+    // Fast-path: Sockets are created without invoking `file_open()`, so `open_state` is initially
+    // unset. On the first successful access by the creating domain, probe whether the socket's
+    // open-flag permissions are cleanly granted (neither permissive nor `auditallow`) and populate
+    // `open_state` so subsequent `read`/`write`/`writev` calls take the fast path above.
+    if matches!(class, FsNodeClass::Socket(_))
+        && file.security_state.state.sid == current_sid
+        && cached_open_state.is_none()
+        && !is_internal_operation(current_task)
+    {
+        // Capture the policy sequence number before validating access (alongside `node_sid` loaded
+        // above), so a concurrent policy reload or node relabel fails safe (as in `file_open()`).
+        let policy_seqno = security_server.policy_seqno();
+        let permissions = common_fs_node_permissions_from_flags(file_flags.into()).for_class(class);
+        let result = permission_check.has_permissions(current_sid, node_sid, permissions);
+        if result.granted && result.audit_permissions(permissions.class()).is_none() {
+            let _ = file
+                .security_state
+                .state
+                .open_state
+                .set(FileObjectOpenState { node_sid, policy_seqno });
+        }
+    }
+
+    Ok(())
 }
 
 /// Checks whether `current_task` is allowed to open `file` backed by `fs_node`.
@@ -511,8 +538,12 @@ mod tests {
     use crate::mm::{
         MappingBacking, MappingBackingMemory, MappingFlags, MappingMode, MappingName, PAGE_SIZE,
     };
-    use crate::security::selinux_hooks::testing::mutate_attrs_for_test;
+    use crate::security::selinux_hooks::set_cached_sid;
+    use crate::security::selinux_hooks::testing::{
+        mutate_attrs_for_test, spawn_kernel_with_selinux_hooks_test_policy_and_run,
+    };
     use crate::vfs::MemoryRegularFile;
+    use crate::vfs::socket::{SocketDomain, SocketFile, SocketProtocol, SocketType};
     use starnix_uapi::error;
     use std::future::Future;
     use std::sync::Arc;
@@ -541,11 +572,12 @@ mod tests {
         current_task: &CurrentTask,
         security_server: &SecurityServer,
         context: &[u8],
-    ) {
+    ) -> SecurityId {
         let sid = security_server.security_context_to_sid(context.into()).unwrap();
         mutate_attrs_for_test(current_task, |attrs| {
             attrs.current_sid = sid;
         });
+        sid
     }
 
     fn make_test_mapping(
@@ -724,6 +756,123 @@ mod tests {
                     Ok(()),
                 );
             }
+        })
+        .await;
+    }
+
+    fn create_test_socket(current_task: &CurrentTask, open_flags: OpenFlags) -> FileHandle {
+        SocketFile::new_socket(
+            current_task,
+            SocketDomain::Unix,
+            SocketType::Stream,
+            open_flags,
+            SocketProtocol::IP,
+            /* kernel_private = */ false,
+        )
+        .expect("failed to create socket")
+    }
+
+    #[fuchsia::test]
+    async fn file_permission_caches_open_state_for_creator_socket() {
+        spawn_kernel_with_selinux_hooks_test_policy_and_run(|current_task, security_server| {
+            let check = |file: &FileHandle, flags| {
+                file_permission(security_server, current_task, file, flags)
+            };
+            let policy_seqno = security_server.policy_seqno();
+
+            // `test_socket_rw_t` grants `{ create read write }` (without `append`), which matches
+            // `OpenFlags::RDWR` and populates `open_state` on first access.
+            let rw_sid =
+                set_current_sid(current_task, security_server, b"u:object_r:test_socket_rw_t:s0");
+            let denied_sid = security_server
+                .security_context_to_sid(b"u:object_r:test_socket_create_yes_t:s0".into())
+                .unwrap();
+
+            let socket_file = create_test_socket(current_task, OpenFlags::RDWR);
+            assert_eq!(socket_file.security_state.state.open_state.get(), None);
+            assert_eq!(check(&socket_file, PermissionFlags::WRITE), Ok(()));
+            assert_eq!(
+                socket_file.security_state.state.open_state.get(),
+                Some(&FileObjectOpenState { node_sid: rw_sid, policy_seqno })
+            );
+
+            // Subsequent checks by the creator hit the cached fast path; relabeling invalidates it.
+            assert_eq!(check(&socket_file, PermissionFlags::READ), Ok(()));
+            set_cached_sid(NonPrivateFsNode::new(socket_file.node()).unwrap(), denied_sid);
+            assert_eq!(check(&socket_file, PermissionFlags::WRITE), error!(EACCES));
+
+            // A `WRONLY` socket only requires `write` to cache `open_state`.
+            let write_only_sid = set_current_sid(
+                current_task,
+                security_server,
+                b"u:object_r:test_socket_write_only_t:s0",
+            );
+            let wronly_socket = create_test_socket(current_task, OpenFlags::WRONLY);
+            assert_eq!(check(&wronly_socket, PermissionFlags::WRITE), Ok(()));
+            assert_eq!(
+                wronly_socket.security_state.state.open_state.get(),
+                Some(&FileObjectOpenState { node_sid: write_only_sid, policy_seqno })
+            );
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn file_permission_does_not_cache_ineligible_socket() {
+        spawn_kernel_with_selinux_hooks_test_policy_and_run(|current_task, security_server| {
+            let check = |file: &FileHandle, flags| {
+                file_permission(security_server, current_task, file, flags)
+            };
+
+            // Partial permissions: `test_socket_write_only_t` lacks `read`, so an `RDWR` socket
+            // must not cache `open_state` on `WRITE`.
+            set_current_sid(
+                current_task,
+                security_server,
+                b"u:object_r:test_socket_write_only_t:s0",
+            );
+            let partial_socket = create_test_socket(current_task, OpenFlags::RDWR);
+            assert_eq!(check(&partial_socket, PermissionFlags::WRITE), Ok(()));
+            assert_eq!(partial_socket.security_state.state.open_state.get(), None);
+            assert_eq!(check(&partial_socket, PermissionFlags::READ), error!(EACCES));
+
+            // `auditallow`: `test_socket_auditallow_t` audits `read`, so an unaudited `WRITE` on an
+            // `RDWR` socket must still decline to cache `open_state`.
+            set_current_sid(
+                current_task,
+                security_server,
+                b"u:object_r:test_socket_auditallow_t:s0",
+            );
+            let auditallow_socket = create_test_socket(current_task, OpenFlags::RDWR);
+            assert_eq!(check(&auditallow_socket, PermissionFlags::WRITE), Ok(()));
+            assert_eq!(auditallow_socket.security_state.state.open_state.get(), None);
+
+            // Permissive denial: access granted only because SELinux is permissive must not cache
+            // `open_state`, so switching back to enforcing denies subsequent access.
+            security_server.set_enforcing(false);
+            set_current_sid(
+                current_task,
+                security_server,
+                b"u:object_r:test_socket_create_yes_t:s0",
+            );
+            let permissive_socket = create_test_socket(current_task, OpenFlags::RDWR);
+            assert_eq!(check(&permissive_socket, PermissionFlags::WRITE), Ok(()));
+            assert_eq!(permissive_socket.security_state.state.open_state.get(), None);
+            security_server.set_enforcing(true);
+            assert_eq!(check(&permissive_socket, PermissionFlags::WRITE), error!(EACCES));
+
+            // Cross-domain caller: a peer with `read`/`write` access must not populate `open_state`
+            // for a socket created by a domain that lacks `read`/`write`.
+            let cross_domain_socket = create_test_socket(current_task, OpenFlags::RDWR);
+            set_current_sid(current_task, security_server, b"u:object_r:test_socket_peer_rw_t:s0");
+            assert_eq!(check(&cross_domain_socket, PermissionFlags::WRITE), Ok(()));
+            assert_eq!(cross_domain_socket.security_state.state.open_state.get(), None);
+            set_current_sid(
+                current_task,
+                security_server,
+                b"u:object_r:test_socket_create_yes_t:s0",
+            );
+            assert_eq!(check(&cross_domain_socket, PermissionFlags::WRITE), error!(EACCES));
         })
         .await;
     }
