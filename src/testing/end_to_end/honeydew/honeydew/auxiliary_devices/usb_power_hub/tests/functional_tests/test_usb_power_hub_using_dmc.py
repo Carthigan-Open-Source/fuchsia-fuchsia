@@ -13,11 +13,12 @@ import asyncio
 import logging
 
 import fuchsia_base_test
+from honeydew import errors
 from honeydew.auxiliary_devices.usb_power_hub import (
     usb_power_hub,
     usb_power_hub_using_dmc,
 )
-from mobly import expects, test_runner
+from mobly import asserts, expects, test_runner
 
 _LOGGER: logging.Logger = logging.getLogger(__name__)
 
@@ -64,6 +65,21 @@ class UsbPowerHubUsingDmcTest(fuchsia_base_test.FuchsiaBaseTest):
                 self.dut.fastboot.wait_for_fuchsia_mode()
                 await self.dut.wait_for_online()
                 await self.dut.on_device_boot()
+
+    def test_set_usb_role(self) -> None:
+        """Test case for UsbPowerHubUsingDmc.set_usb_role()."""
+        try:
+            self._usb_power_hub.set_usb_role(usb_power_hub.UsbRole.DEBUG)
+        except errors.NotSupportedError as err:
+            asserts.skip(str(err))
+
+        self.dut.usb.before_disconnect()
+        try:
+            self._usb_power_hub.set_usb_role(usb_power_hub.UsbRole.OPEN)
+            self.dut.wait_for_offline()
+        finally:
+            self._usb_power_hub.set_usb_role(usb_power_hub.UsbRole.DEBUG)
+            self.dut.usb.after_connect()
 
 
 if __name__ == "__main__":

@@ -303,6 +303,52 @@ class UsbTests(unittest.TestCase):
         self.mock_health_check.health_check.assert_not_called()
         after_connect_cb.assert_not_called()
 
+    def test_set_role_success(self) -> None:
+        """Verifies set_role() delegates to power_hub.set_usb_role()."""
+        self.usb_obj.set_role(usb_power_hub_interface.UsbRole.HOST)
+        self.mock_power_hub.set_usb_role.assert_called_once_with(
+            usb_power_hub_interface.UsbRole.HOST
+        )
+
+    def test_set_role_without_power_hub_raises_not_supported_error(
+        self,
+    ) -> None:
+        """Verifies set_role() raises NotSupportedError when power_hub is None."""
+        usb_without_hub = usb.USB(
+            device_name=_DEVICE_NAME,
+            ffx=self.mock_ffx,
+            fuchsia_controller=self.mock_fc,
+            reboot_affordance=self.mock_reboot_affordance,
+            device_address_change=self.mock_device_address_change,
+            health_check=self.mock_health_check,
+        )
+        with self.assertRaises(errors.NotSupportedError):
+            usb_without_hub.set_role(usb_power_hub_interface.UsbRole.OPEN)
+
+    def test_set_role_propagates_not_supported_error(self) -> None:
+        """Verifies set_role() propagates NotSupportedError from power_hub."""
+        self.mock_power_hub.set_usb_role.side_effect = errors.NotSupportedError(
+            "unsupported"
+        )
+        with self.assertRaises(errors.NotSupportedError):
+            self.usb_obj.set_role(usb_power_hub_interface.UsbRole.HOST)
+
+    def test_set_role_wraps_usb_power_hub_error(self) -> None:
+        """Verifies set_role() wraps UsbPowerHubError in UsbError."""
+        cause = usb_power_hub_interface.UsbPowerHubError("set_usb_role failed")
+        self.mock_power_hub.set_usb_role.side_effect = cause
+        with self.assertRaises(usb_errors.UsbError) as ctx:
+            self.usb_obj.set_role(usb_power_hub_interface.UsbRole.HOST)
+        self.assertIs(ctx.exception.__cause__, cause)
+
+    def test_set_role_wraps_honeydew_error(self) -> None:
+        """Verifies set_role() wraps HoneydewError in UsbError."""
+        cause = errors.HoneydewTimeoutError("dmc timed out")
+        self.mock_power_hub.set_usb_role.side_effect = cause
+        with self.assertRaises(usb_errors.UsbError) as ctx:
+            self.usb_obj.set_role(usb_power_hub_interface.UsbRole.DEBUG)
+        self.assertIs(ctx.exception.__cause__, cause)
+
     def test_register_and_call_before_disconnect(self) -> None:
         """Verifies before_disconnect() calls notify_intentional_disconnect() and all registered callbacks in order."""
         calls: list[str] = []

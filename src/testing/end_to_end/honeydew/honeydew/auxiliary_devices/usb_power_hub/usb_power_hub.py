@@ -4,12 +4,30 @@
 """Abstract base class for controlling usb power hub hardware."""
 
 import abc
+import enum
 import logging
 from collections.abc import Mapping
 
+from honeydew import errors
 from honeydew.auxiliary_devices import config as aux_config
 
 _LOGGER: logging.Logger = logging.getLogger(__name__)
+
+
+@enum.unique
+class UsbRole(enum.StrEnum):
+    """Hardware-agnostic USB port roles supported by compatible hubs."""
+
+    # Unplugged / open port state (CC, VBUS, and data lines disconnected).
+    OPEN = "open"
+    # Lab debug role with host debug connectivity attached.
+    DEBUG = "debug"
+    # Present a peripheral on the hub so the DUT enters USB Host mode.
+    HOST = "host"
+    # Standard USB Sink role (DUT acts as a USB peripheral with VBUS present).
+    SINK = "sink"
+    # USB Sink role presentation with VBUS disconnected (CC-only attach).
+    VBUSLESS_SINK = "vbusless-sink"
 
 
 class UsbPowerHubError(Exception):
@@ -76,3 +94,19 @@ class UsbPowerHub(abc.ABC):
         Raises:
             UsbPowerHubError: In case of failure.
         """
+
+    def set_usb_role(self, role: UsbRole) -> None:
+        """Sets the USB port role for the device.
+
+        Args:
+            role: Target USB port role.
+
+        Raises:
+            errors.NotSupportedError: If this hub implementation does not
+                support USB role switching or the requested role.
+            UsbPowerHubError: In case of failure.
+        """
+        raise errors.NotSupportedError(
+            f"{type(self).__name__} does not support setting USB role "
+            f"(requested: {role})"
+        )
