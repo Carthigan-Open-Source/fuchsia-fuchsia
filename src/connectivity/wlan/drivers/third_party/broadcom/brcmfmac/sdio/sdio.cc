@@ -3964,6 +3964,43 @@ static const struct brcmf_bus_ops brcmf_sdio_bus_ops = {
     .resume = brcmf_sdio_resume,
 };
 
+// Sets the F2 watermark. From SDIO core revision 15 on, this also lets the chip ask the host to
+// wait between blocks when its receive FIFO is nearly full.
+static zx_status_t brcmf_sdio_set_f2_watermark(struct brcmf_sdio* bus) {
+  zx_status_t err = ZX_OK;
+
+  if (bus->sdio_core->rev < 15) {
+    brcmf_sdiod_func1_wb(bus->sdiodev, SBSDIO_WATERMARK, 8, &err);
+    return err;
+  }
+
+  // The F2 watermark and the busy threshold are both counted in 32-bit words and are normally set
+  // to the size of one block. The registers only have 7 bits for them though, so the 128 words of a
+  // 512 byte block don't fit. For that block size use the vendor recommended values.
+  const uint8_t f2_watermark =
+      bus->blocksize == 512 ? 0x60u : static_cast<uint8_t>(bus->blocksize / 4);
+  const uint8_t mes_watermark = bus->blocksize == 512 ? 0x50u : f2_watermark;
+  const uint8_t mes_busy_ctrl = mes_watermark | 0x80u;
+
+  brcmf_sdiod_func1_wb(bus->sdiodev, SBSDIO_WATERMARK, f2_watermark, &err);
+  if (err != ZX_OK) {
+    return err;
+  }
+
+  uint8_t devctl = brcmf_sdiod_func1_rb(bus->sdiodev, SBSDIO_DEVICE_CTL, &err);
+  if (err != ZX_OK) {
+    return err;
+  }
+  devctl |= 0x10;  // SBSDIO_DEVCTL_F2WM_ENAB
+  brcmf_sdiod_func1_wb(bus->sdiodev, SBSDIO_DEVICE_CTL, devctl, &err);
+  if (err != ZX_OK) {
+    return err;
+  }
+
+  brcmf_sdiod_func1_wb(bus->sdiodev, SBSDIO_FUNC1_MESBUSYCTRL, mes_busy_ctrl, &err);
+  return err;
+}
+
 zx_status_t brcmf_sdio_firmware_callback(brcmf_pub* drvr, const void* firmware,
                                          size_t firmware_size, const void* nvram,
                                          size_t nvram_size) {
@@ -4035,7 +4072,11 @@ zx_status_t brcmf_sdio_firmware_callback(brcmf_pub* drvr, const void* firmware,
     bus->hostintmask = HOSTINTMASK;
     brcmf_sdiod_func1_wl(sdiod, core->base + SD_REG(hostintmask), bus->hostintmask, NULL);
 
-    brcmf_sdiod_func1_wb(sdiodev, SBSDIO_WATERMARK, 8, &err);
+    err = brcmf_sdio_set_f2_watermark(bus);
+    if (err != ZX_OK) {
+      BRCMF_ERR("Failed to set F2 watermark: %s", zx_status_get_string(err));
+      goto release;
+    }
   } else {
     /* Disable F2 again */
     sdio_disable_fn(&sdiodev->sdio_proto_fn2);
