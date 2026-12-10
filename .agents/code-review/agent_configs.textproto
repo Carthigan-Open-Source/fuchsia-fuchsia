@@ -642,6 +642,8 @@ configs: {
   include_filters: {
     project: "fuchsia"
     path_regex: "zircon/.*\\.rs"
+    path_regex: "zircon/.*_ffi\\.(cc|h)"
+    path_regex: "src/lib/(ffl|kalloc|kprint|kstring|ksync|lazy_init|zr)/.*\\.rs"
   }
 }
 
