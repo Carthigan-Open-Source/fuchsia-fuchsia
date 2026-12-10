@@ -2872,15 +2872,36 @@
             ]
         },
         {
+            "name": "SocketTest.ReadAuditAllow",
+            "audit_expectations": [
+                "avc:  granted  { read } for path=\"socket:[1003]\" dev=\"sockfs\" ino=1003 scontext=test_u:test_r:test_socket_recvmsg_t:s0 tcontext=test_u:test_r:test_socket_auditallow_read_t:s0 tclass=unix_stream_socket",
+                "avc:  granted  { read } for scontext=test_u:test_r:test_socket_recvmsg_t:s0 tcontext=test_u:test_r:test_socket_auditallow_read_t:s0 tclass=unix_stream_socket",
+                "avc:  granted  { read } for path=\"socket:[1003]\" dev=\"sockfs\" ino=1003 scontext=test_u:test_r:test_socket_recvmsg_t:s0 tcontext=test_u:test_r:test_socket_auditallow_read_t:s0 tclass=unix_stream_socket",
+                "avc:  granted  { read } for scontext=test_u:test_r:test_socket_recvmsg_t:s0 tcontext=test_u:test_r:test_socket_auditallow_read_t:s0 tclass=unix_stream_socket"
+            ]
+        },
+        {
             "name": "SocketTest.ReadDenied",
             "audit_expectations": [
                 "avc:  denied  { read } for path=\"socket:[923]\" dev=\"sockfs\" ino=923 scontext=test_u:test_r:test_socket_recvmsg_t:s0 tcontext=test_u:test_r:test_socket_recvmsg_no_t:s0 tclass=unix_stream_socket permissive=0"
             ]
         },
         {
+            "name": "SocketTest.RecvmsgAuditAllow",
+            "audit_expectations": [
+                "avc:  granted  { read } for scontext=test_u:test_r:test_socket_recvmsg_t:s0 tcontext=test_u:test_r:test_socket_auditallow_read_t:s0 tclass=unix_stream_socket"
+            ]
+        },
+        {
             "name": "SocketTest.RecvmsgDenied",
             "audit_expectations": [
                 "avc:  denied  { read } for scontext=test_u:test_r:test_socket_recvmsg_t:s0 tcontext=test_u:test_r:test_socket_recvmsg_no_t:s0 tclass=unix_stream_socket permissive=0"
+            ]
+        },
+        {
+            "name": "SocketTest.SendmsgAuditAllow",
+            "audit_expectations": [
+                "avc:  granted  { write } for scontext=test_u:test_r:test_socket_sendmsg_t:s0 tcontext=test_u:test_r:test_socket_auditallow_write_t:s0 tclass=unix_stream_socket"
             ]
         },
         {
@@ -2893,6 +2914,15 @@
             "name": "SocketTest.UnixDomainDatagramConnectDeniedWithoutSendTo",
             "audit_expectations": [
                 "avc:  denied  { sendto } for path=00746573745F756E69785 scontext=test_u:test_r:test_socket_dgram_connect_sender_t:s0 tcontext=test_u:test_r:test_socket_dgram_connect_receiver_t:s0 tclass=unix_dgram_socket permissive=0"
+            ]
+        },
+        {
+            "name": "SocketTest.WriteAuditAllow",
+            "audit_expectations": [
+                "avc:  granted  { write } for path=\"socket:[948]\" dev=\"sockfs\" ino=948 scontext=test_u:test_r:test_socket_sendmsg_t:s0 tcontext=test_u:test_r:test_socket_auditallow_write_t:s0 tclass=unix_stream_socket",
+                "avc:  granted  { write } for scontext=test_u:test_r:test_socket_sendmsg_t:s0 tcontext=test_u:test_r:test_socket_auditallow_write_t:s0 tclass=unix_stream_socket",
+                "avc:  granted  { write } for path=\"socket:[948]\" dev=\"sockfs\" ino=948 scontext=test_u:test_r:test_socket_sendmsg_t:s0 tcontext=test_u:test_r:test_socket_auditallow_write_t:s0 tclass=unix_stream_socket",
+                "avc:  granted  { write } for scontext=test_u:test_r:test_socket_sendmsg_t:s0 tcontext=test_u:test_r:test_socket_auditallow_write_t:s0 tclass=unix_stream_socket"
             ]
         },
         {

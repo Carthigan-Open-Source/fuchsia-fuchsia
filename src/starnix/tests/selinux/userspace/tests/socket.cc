@@ -401,6 +401,39 @@ TEST(SocketTest, WriteDenied) {
   }));
 }
 
+TEST(SocketTest, SendmsgAuditAllow) {
+  auto enforce = ScopedEnforcement::SetEnforcing();
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_socket_sendmsg_t:s0", [&] {
+    auto sockets = ASSERT_RESULT_SUCCESS_AND_RETURN(SocketPairWithLabel(
+        AF_UNIX, SOCK_STREAM, 0, "test_u:test_r:test_socket_auditallow_write_t:s0"));
+
+    char data[] = "y";
+    struct iovec iov[] = {{
+        .iov_base = data,
+        .iov_len = 1,
+    }};
+    struct msghdr msg = {};
+    msg.msg_iov = iov;
+    msg.msg_iovlen = 1;
+
+    EXPECT_THAT(sendmsg(sockets.client_fd(), &msg, 0), SyscallSucceeds());
+  }));
+}
+
+TEST(SocketTest, WriteAuditAllow) {
+  auto enforce = ScopedEnforcement::SetEnforcing();
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_socket_sendmsg_t:s0", [&] {
+    auto sockets = ASSERT_RESULT_SUCCESS_AND_RETURN(SocketPairWithLabel(
+        AF_UNIX, SOCK_STREAM, 0, "test_u:test_r:test_socket_auditallow_write_t:s0"));
+
+    char data[] = "y";
+    // Perform two writes to verify that both the initial and subsequent `write()` calls emit the
+    // expected `auditallow` records rather than suppressing auditing via cached access state.
+    EXPECT_THAT(write(sockets.client_fd(), &data, 1), SyscallSucceeds());
+    EXPECT_THAT(write(sockets.client_fd(), &data, 1), SyscallSucceeds());
+  }));
+}
+
 class NetlinkSocketTest : public ::testing::TestWithParam<netlink_util::NetlinkSocketTestCase> {};
 
 std::string NetlinkSocketTestName(
@@ -581,6 +614,44 @@ TEST(SocketTest, ReadDenied) {
     char data[] = "y";
     ASSERT_THAT(write(sockets.client_fd(), &data, 1), SyscallSucceeds());
     EXPECT_THAT(read(sockets.server_fd(), &data, 1), SyscallFailsWithErrno(EACCES));
+  }));
+}
+
+TEST(SocketTest, RecvmsgAuditAllow) {
+  auto enforce = ScopedEnforcement::SetEnforcing();
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_socket_recvmsg_t:s0", [&] {
+    auto sockets = ASSERT_RESULT_SUCCESS_AND_RETURN(SocketPairWithLabel(
+        AF_UNIX, SOCK_STREAM, 0, "test_u:test_r:test_socket_auditallow_read_t:s0"));
+
+    char data[] = "y";
+    struct iovec iov[] = {{
+        .iov_base = data,
+        .iov_len = 1,
+    }};
+    struct msghdr msg = {};
+    msg.msg_iov = iov;
+    msg.msg_iovlen = 1;
+
+    ASSERT_THAT(sendmsg(sockets.client_fd(), &msg, 0), SyscallSucceeds());
+    EXPECT_THAT(recvmsg(sockets.server_fd(), &msg, 0), SyscallSucceeds());
+  }));
+}
+
+TEST(SocketTest, ReadAuditAllow) {
+  auto enforce = ScopedEnforcement::SetEnforcing();
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_socket_recvmsg_t:s0", [&] {
+    auto sockets = ASSERT_RESULT_SUCCESS_AND_RETURN(SocketPairWithLabel(
+        AF_UNIX, SOCK_STREAM, 0, "test_u:test_r:test_socket_auditallow_read_t:s0"));
+
+    char data[] = "yy";
+    ASSERT_THAT(write(sockets.client_fd(), &data, 2), SyscallSucceeds());
+    // Write on the server end first to ensure an unaudited `write()` does not cache access state
+    // and suppress subsequent `auditallow { read }` records on the same file object.
+    ASSERT_THAT(write(sockets.server_fd(), &data, 1), SyscallSucceeds());
+    // Perform two reads to verify that both the initial and subsequent `read()` calls emit the
+    // expected `auditallow` records rather than suppressing auditing via cached access state.
+    EXPECT_THAT(read(sockets.server_fd(), &data, 1), SyscallSucceeds());
+    EXPECT_THAT(read(sockets.server_fd(), &data, 1), SyscallSucceeds());
   }));
 }
 

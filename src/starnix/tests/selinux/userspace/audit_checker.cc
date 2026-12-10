@@ -633,7 +633,7 @@ bool AuditChecker::CheckAuditExpectations(const std::string& test_name, uint64_t
   if (test_helper::IsStarnix()) {
     // TODO: Introduce an explicit ignore-audit-logs scope so that permissive logs can be compared.
     std::erase_if(expected_logs, [](auto& x) { return x.permissive; });
-    std::erase_if(actual_logs, [](auto& x) { return !x.denied || x.permissive; });
+    std::erase_if(actual_logs, [](auto& x) { return x.permissive; });
   }
 
   // Expectations are generally expected to match in-order, so iterate over the two lists to
