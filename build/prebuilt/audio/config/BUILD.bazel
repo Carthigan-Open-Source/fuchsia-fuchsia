@@ -1,0 +1,44 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@fuchsia_build_info//:args.bzl", "internal_access")
+load("//build/bazel/rules:cipd_prebuilt.bzl", "cipd_prebuilt_file")
+load("//build/bazel/rules/cc:fx_cc_library_headers.bzl", "fx_cc_library_headers")
+
+package(default_applicable_licenses = ["//:license"])
+
+cipd_prebuilt_file(
+    name = "tas2770_config.h",
+    out = "audio/config/tas2770/tas2770_config.h",
+    path = "//prebuilt/audio/config/tas2770/tas2770_config.h",
+    tags = [] if internal_access else ["manual"],
+)
+
+fx_cc_library_headers(
+    name = "tas2770_config",
+    hdrs = [":tas2770_config.h"] if internal_access else [],
+    defines = [
+        "TAS2770_CONFIG_PATH=\\\"audio/config/tas2770/tas2770_config.h\\\"",
+    ] if internal_access else [],
+    include_dir = ".",
+    visibility = ["//src/devices/board/drivers/astro:__pkg__"],
+)
+
+cipd_prebuilt_file(
+    name = "tas5805m_config.h",
+    out = "audio/config/tas5805m_config.h",
+    path = "//prebuilt/audio/config/tas5805m_config.h",
+    tags = [] if internal_access else ["manual"],
+    visibility = ["//src/devices/board/drivers/nelson:__pkg__"],
+)
+
+fx_cc_library_headers(
+    name = "tas5805m_config",
+    hdrs = [":tas5805m_config.h"] if internal_access else [],
+    defines = [
+        "TAS5805M_CONFIG_PATH=\\\"audio/config/tas5805m_config.h\\\"",
+    ] if internal_access else [],
+    include_dir = ".",
+    visibility = ["//src/devices/board/drivers/nelson:__pkg__"],
+)
