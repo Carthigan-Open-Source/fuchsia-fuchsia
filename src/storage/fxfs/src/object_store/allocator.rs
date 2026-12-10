@@ -932,7 +932,7 @@ impl Allocator {
             object_id,
             max_extent_size_bytes,
             tree: LSMTree::new(merge, None),
-            temporary_allocations: SkipListLayer::new(1024),
+            temporary_allocations: SkipListLayer::new(),
             inner: Mutex::new(Inner {
                 info: AllocatorInfo::default(),
                 opened: false,
@@ -2694,7 +2694,7 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_coalescing_iterator() {
-        let skip_list = SkipListLayer::new(100);
+        let skip_list = SkipListLayer::new();
         let items = [
             Item::new(
                 AllocatorKey { device_range: (0..100 * 512).into() },

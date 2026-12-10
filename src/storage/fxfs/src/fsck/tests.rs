@@ -4512,7 +4512,7 @@ async fn test_full_disk(read_only: bool) {
         // Discard the mutable layer which contains mutations associated with the write itself.
         fs.allocator()
             .tree()
-            .set_mutable_layer(crate::lsm_tree::skip_list_layer::SkipListLayer::new(1024));
+            .set_mutable_layer(crate::lsm_tree::skip_list_layer::SkipListLayer::new());
 
         fs.sync(SyncOptions { flush_device: true, ..Default::default() }).await.expect("sync");
 

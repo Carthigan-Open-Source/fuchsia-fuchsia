@@ -490,8 +490,7 @@ impl<'a> Fsck<'a> {
     fn new(options: &'a FsckOptions<'a>) -> Self {
         Fsck {
             options,
-            // TODO(https://fxbug.dev/294067702): fix magic number
-            allocations: SkipListLayer::new(2048),
+            allocations: SkipListLayer::new(),
             errors: AtomicU64::new(0),
             warnings: Mutex::new(Vec::new()),
         }

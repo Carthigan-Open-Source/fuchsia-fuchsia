@@ -22,7 +22,11 @@ use std::collections::BTreeMap;
 use std::ops::Bound;
 use std::ptr::NonNull;
 use std::sync::Arc;
-use std::sync::atomic::{self, AtomicPtr, AtomicU32};
+use std::sync::atomic::{self, AtomicPtr, AtomicU32, AtomicUsize};
+
+// 20 levels provides O(log N) lookups up to ~1M items (~2M with ~4 nodes on the top level) while
+// keeping inline iterator arrays and head pointer lists compact for in-memory layers.
+const MAX_LEVELS: usize = 20;
 
 // Each skip list node contains a variable sized pointer list. The head pointers also exist in the
 // form of a pointer list. Index 0 in the pointer list is the chain with the most elements i.e.
@@ -58,6 +62,10 @@ struct SkipListNode<K, V> {
 pub struct SkipListLayer<K, V> {
     // These are the head pointers for the list.
     pointers: PointerList<K, V>,
+
+    // The maximum number of populated levels (1..=MAX_LEVELS). Grows monotonically on `commit()`,
+    // so bounded seeks and mutations avoid walking empty upper levels.
+    max_level: AtomicUsize,
 
     inner: Mutex<Inner<K, V>>,
 
@@ -131,9 +139,10 @@ impl<K, V> Inner<K, V> {
 }
 
 impl<K, V> SkipListLayer<K, V> {
-    pub fn new(max_item_count: usize) -> Arc<SkipListLayer<K, V>> {
+    pub fn new() -> Arc<SkipListLayer<K, V>> {
         Arc::new(SkipListLayer {
-            pointers: PointerList::new((usize::BITS - max_item_count.leading_zeros()) as usize),
+            pointers: PointerList::new(MAX_LEVELS),
+            max_level: AtomicUsize::new(1),
             inner: Mutex::new(Inner::new()),
             write_lock: Mutex::new(()),
             allocated: AtomicU32::new(0),
@@ -317,8 +326,9 @@ impl<'a, K: OrdUpperBound, V> SkipListLayerIter<'a, K, V> {
         // Some care needs to be taken here because new elements can be inserted atomically, so it
         // is important that the node we return in the iterator is the same node that we performed
         // the last comparison on.
+        let max_level = skip_list.max_level.load(atomic::Ordering::Acquire);
         let mut node = None;
-        for index in (0..skip_list.pointers.len()).rev() {
+        for index in (0..max_level).rev() {
             // Keep iterating along this level until we encounter a key that's >= our search key.
             loop {
                 node = last_pointers.get(index);
@@ -388,7 +398,7 @@ impl<K: Key, V: LayerValue> LayerIterator<K, V> for SkipListLayerIter<'_, K, V> 
     }
 }
 
-type PointerListRefArray<'a, K, V> = Box<[&'a PointerList<K, V>]>;
+type PointerListRefArray<'a, K, V> = [&'a PointerList<K, V>; MAX_LEVELS];
 
 // -- SkipListLayerIterMut --
 
@@ -410,7 +420,10 @@ pub struct SkipListLayerIterMut<'a, K: Key, V: LayerValue> {
     insertion_point: Option<PointerListRefArray<'a, K, V>>,
 
     // These are the nodes that we should point to when we commit.
-    insertion_nodes: PointerList<K, V>,
+    insertion_nodes: [AtomicPtr<SkipListNode<K, V>>; MAX_LEVELS],
+
+    // The highest level populated in `insertion_nodes` during this mutation (0 if none).
+    max_inserted_level: usize,
 
     // Only one write can proceed at a time.  We only need a place to keep the mutex guard, which is
     // why Rust thinks this is unused.
@@ -424,7 +437,7 @@ pub struct SkipListLayerIterMut<'a, K: Key, V: LayerValue> {
 impl<'a, K: Key, V: LayerValue> SkipListLayerIterMut<'a, K, V> {
     pub fn new(skip_list: &'a SkipListLayer<K, V>, bound: std::ops::Bound<&K>) -> Self {
         let write_guard = skip_list.write_lock.lock();
-        let len = skip_list.pointers.len();
+        let max_level = skip_list.max_level.load(atomic::Ordering::Relaxed);
 
         // Start by setting all the previous pointers to the head.
         //
@@ -441,12 +454,15 @@ impl<'a, K: Key, V: LayerValue> SkipListLayerIterMut<'a, K, V> {
         // information, it will be possible to insert an element immediately prior to D and
         // correctly update as many pointers as required (remember a new element will be given a
         // random number of levels).
-        let mut prev_pointers = vec![&skip_list.pointers; len].into_boxed_slice();
+        //
+        // Levels >= `max_level` remain `&skip_list.pointers`, which is already the exact preceding
+        // pointer list if a subsequent `insert()` rolls a taller node.
+        let mut prev_pointers = [&skip_list.pointers; MAX_LEVELS];
         match bound {
             Bound::Unbounded => {}
             Bound::Included(key) => {
                 let pointers = &mut prev_pointers;
-                for index in (0..len).rev() {
+                for index in (0..max_level).rev() {
                     while let Some(node) = pointers[index].get(index) {
                         // Keep iterating along this level until we encounter a key that's >= our
                         // search key.
@@ -472,7 +488,8 @@ impl<'a, K: Key, V: LayerValue> SkipListLayerIterMut<'a, K, V> {
             skip_list,
             prev_pointers,
             insertion_point: None,
-            insertion_nodes: PointerList::new(len),
+            insertion_nodes: [const { AtomicPtr::new(std::ptr::null_mut()) }; MAX_LEVELS],
+            max_inserted_level: 0,
             write_guard,
             item_delta: 0,
         }
@@ -516,22 +533,23 @@ impl<K: Key, V: LayerValue> LayerIteratorMut<K, V> for SkipListLayerIterMut<'_, 
     fn insert(&mut self, item: Item<K, V>) {
         use rand::RngExt as _;
         let mut rng = rand::rng();
-        let max_pointers = self.skip_list.pointers.len();
         // This chooses a random number of pointers such that each level has half the number of
         // pointers of the previous one.
-        let pointer_count = min(1 + rng.random::<u32>().trailing_zeros() as usize, max_pointers);
+        let pointer_count = min(1 + rng.random::<u32>().trailing_zeros() as usize, MAX_LEVELS);
+        self.max_inserted_level = self.max_inserted_level.max(pointer_count);
         let node = Box::leak(self.skip_list.alloc_node(item, pointer_count));
         if self.insertion_point.is_none() {
-            self.insertion_point = Some(self.prev_pointers.clone());
+            self.insertion_point = Some(self.prev_pointers);
         }
-        let node_ptr = node.into();
+        let node_ptr: NonNull<SkipListNode<K, V>> = node.into();
         for i in 0..pointer_count {
             let pointers = self.prev_pointers[i];
             node.pointers.set(i, pointers.get(i));
-            if self.insertion_nodes.get(i).is_none() {
+            let insertion_node = self.insertion_nodes[i].get_mut();
+            if insertion_node.is_null() {
                 // If there's no insertion node at this level, record this node as the node to
                 // switch in when we commit.
-                self.insertion_nodes.set(i, Some(node_ptr));
+                *insertion_node = node_ptr.as_ptr();
             } else {
                 // There's already an insertion node at this level which means that it's part of the
                 // insertion chain, so we can just update the pointers now.
@@ -550,9 +568,9 @@ impl<K: Key, V: LayerValue> LayerIteratorMut<K, V> for SkipListLayerIterMut<'_, 
             // epoch cannot be erased.
             let next = unsafe { next.as_ref() };
             if self.insertion_point.is_none() {
-                self.insertion_point = Some(pointers.clone());
+                self.insertion_point = Some(*pointers);
             }
-            if self.insertion_nodes.get(0).is_none() {
+            if self.insertion_nodes[0].get_mut().is_null() {
                 // If there's no insertion node, then just update the iterator position to point to
                 // the next node, and then when we commit, it'll get erased.
                 pointers[0] = &next.pointers;
@@ -585,7 +603,7 @@ impl<K: Key, V: LayerValue> LayerIteratorMut<K, V> for SkipListLayerIterMut<'_, 
         let maybe_erase = prev_pointers[0].get(0);
 
         // If there are no insertion nodes, then it means that we're only erasing nodes.
-        if self.insertion_nodes.get(0).is_none() {
+        if self.insertion_nodes[0].get_mut().is_null() {
             // Erase all elements between the insertion point and the current element. The
             // pointers for levels > 0 should already have been done, so it's only level 0 we
             // need to worry about.
@@ -594,10 +612,14 @@ impl<K: Key, V: LayerValue> LayerIteratorMut<K, V> for SkipListLayerIterMut<'_, 
             // Switch the pointers over so that the insertion chain is spliced in.  This is safe
             // so long as the bottom pointer is done first because that guarantees the new nodes
             // will be found, just maybe not as efficiently.
-            for i in 0..self.insertion_nodes.len() {
-                if let Some(node) = self.insertion_nodes.get(i) {
+            for (i, node) in self.insertion_nodes[..self.max_inserted_level].iter_mut().enumerate()
+            {
+                if let Some(node) = NonNull::new(*node.get_mut()) {
                     prev_pointers[i].set(i, Some(node));
                 }
+            }
+            if self.max_inserted_level > self.skip_list.max_level.load(atomic::Ordering::Relaxed) {
+                self.skip_list.max_level.store(self.max_inserted_level, atomic::Ordering::Release);
             }
         }
 
@@ -622,7 +644,7 @@ impl<K: Key, V: LayerValue> LayerIteratorMut<K, V> for SkipListLayerIterMut<'_, 
 
 #[cfg(test)]
 mod tests {
-    use super::{SkipListLayer, SkipListLayerIterMut};
+    use super::{MAX_LEVELS, SkipListLayer, SkipListLayerIterMut};
     use crate::lsm_tree::merge::ItemOp::{Discard, Replace};
     use crate::lsm_tree::merge::{MergeLayerIterator, MergeResult};
     use crate::lsm_tree::skip_list_layer::SkipListLayerIter;
@@ -641,6 +663,7 @@ mod tests {
     use fxfs_macros::{FuzzyHash, SerializeKey};
     use std::hash::Hash;
     use std::ops::Bound;
+    use std::sync::atomic;
     use std::time::{Duration, Instant};
 
     #[derive(
@@ -674,7 +697,7 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_key_exists() {
-        let skip_list = SkipListLayer::new(100);
+        let skip_list = SkipListLayer::new();
         skip_list.insert(Item::new(TestKey(1), 1)).expect("insert error");
         skip_list.insert(Item::new(TestKey(3), 3)).expect("insert error");
 
@@ -703,7 +726,7 @@ mod tests {
     #[fuchsia::test]
     async fn test_iteration() {
         // Insert two items and make sure we can iterate back in the correct order.
-        let skip_list = SkipListLayer::new(100);
+        let skip_list = SkipListLayer::new();
         let items = [Item::new(TestKey(1), 1), Item::new(TestKey(2), 2)];
         skip_list.insert(items[1].clone()).expect("insert error");
         skip_list.insert(items[0].clone()).expect("insert error");
@@ -720,7 +743,7 @@ mod tests {
     #[fuchsia::test]
     async fn test_seek_exact() {
         // Seek for an exact match.
-        let skip_list = SkipListLayer::new(100);
+        let skip_list = SkipListLayer::new();
         for i in (0..100).rev() {
             skip_list.insert(Item::new(TestKey(i), i)).expect("insert error");
         }
@@ -737,7 +760,7 @@ mod tests {
     #[fuchsia::test]
     async fn test_seek_lower_bound() {
         // Seek for a non-exact match.
-        let skip_list = SkipListLayer::new(100);
+        let skip_list = SkipListLayer::new();
         for i in (0..100).rev() {
             skip_list.insert(Item::new(TestKey(i * 3), i * 3)).expect("insert error");
         }
@@ -755,7 +778,7 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_replace_or_insert_replaces() {
-        let skip_list = SkipListLayer::new(100);
+        let skip_list = SkipListLayer::new();
         let items = [Item::new(TestKey(1), 1), Item::new(TestKey(2), 2)];
         skip_list.insert(items[1].clone()).expect("insert error");
         skip_list.insert(items[0].clone()).expect("insert error");
@@ -774,7 +797,7 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_replace_or_insert_inserts() {
-        let skip_list = SkipListLayer::new(100);
+        let skip_list = SkipListLayer::new();
         let items = [Item::new(TestKey(1), 1), Item::new(TestKey(2), 2), Item::new(TestKey(3), 3)];
         skip_list.insert(items[2].clone()).expect("insert error");
         skip_list.insert(items[0].clone()).expect("insert error");
@@ -795,7 +818,7 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_erase() {
-        let skip_list = SkipListLayer::new(100);
+        let skip_list = SkipListLayer::new();
         let items = [Item::new(TestKey(1), 1), Item::new(TestKey(2), 2)];
         skip_list.insert(items[1].clone()).expect("insert error");
         skip_list.insert(items[0].clone()).expect("insert error");
@@ -835,7 +858,7 @@ mod tests {
         let mut loops = 0;
         const TARGET_TIME: Duration = Duration::from_millis(500);
         let time = loop {
-            let skip_list = SkipListLayer::new(n as usize);
+            let skip_list = SkipListLayer::new();
             for i in 0..n {
                 skip_list.insert(Item::new(TestKey(i), i)).expect("insert error");
             }
@@ -853,7 +876,7 @@ mod tests {
 
         let seek_count = n;
         n >>= loops / 2; // This should, in theory, result in 50% seek time.
-        let skip_list = SkipListLayer::new(n as usize);
+        let skip_list = SkipListLayer::new();
         for i in 0..n {
             skip_list.insert(Item::new(TestKey(i), i)).expect("insert error");
         }
@@ -880,10 +903,14 @@ mod tests {
     #[fuchsia::test]
     async fn test_large_number_of_items() {
         let item_count = 1000;
-        let skip_list = SkipListLayer::new(1000);
+        let skip_list = SkipListLayer::new();
+        assert_eq!(skip_list.max_level.load(atomic::Ordering::Relaxed), 1);
+        assert!(skip_list.seek(Bound::Included(&TestKey(1))).get().is_none());
         for i in 1..item_count {
             skip_list.insert(Item::new(TestKey(i), 1)).expect("insert error");
         }
+        let max_level = skip_list.max_level.load(atomic::Ordering::Relaxed);
+        assert!(max_level > 1 && max_level <= MAX_LEVELS, "unexpected max_level: {max_level}");
         let mut iter = skip_list.seek(Bound::Included(&TestKey(item_count - 10)));
         for i in item_count - 10..item_count {
             assert_eq!(iter.get().expect("missing item").key, &TestKey(i));
@@ -894,7 +921,7 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_multiple_readers_allowed() {
-        let skip_list = SkipListLayer::new(100);
+        let skip_list = SkipListLayer::new();
         let items = [Item::new(TestKey(1), 1), Item::new(TestKey(2), 2)];
         skip_list.insert(items[1].clone()).expect("insert error");
         skip_list.insert(items[0].clone()).expect("insert error");
@@ -928,7 +955,7 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_merge_into() {
-        let skip_list = SkipListLayer::new(100);
+        let skip_list = SkipListLayer::new();
         skip_list.insert(Item::new(TestKey(1), 1)).expect("insert error");
 
         skip_list.merge_into(Item::new(TestKey(2), 2), &TestKey(1), merge);
@@ -942,7 +969,7 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_two_inserts() {
-        let skip_list = SkipListLayer::new(100);
+        let skip_list = SkipListLayer::new();
         let items = [Item::new(TestKey(1), 1), Item::new(TestKey(2), 2)];
         {
             let mut iter = SkipListLayerIterMut::new(&skip_list, std::ops::Bound::Unbounded);
@@ -960,7 +987,7 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_erase_after_insert() {
-        let skip_list = SkipListLayer::new(100);
+        let skip_list = SkipListLayer::new();
         let items = [Item::new(TestKey(1), 1), Item::new(TestKey(2), 2)];
         skip_list.insert(items[1].clone()).expect("insert error");
         {
@@ -978,7 +1005,7 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_insert_after_erase() {
-        let skip_list = SkipListLayer::new(100);
+        let skip_list = SkipListLayer::new();
         let items = [Item::new(TestKey(1), 1), Item::new(TestKey(2), 2)];
         skip_list.insert(items[1].clone()).expect("insert error");
         {
@@ -996,7 +1023,7 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_insert_erase_insert() {
-        let skip_list = SkipListLayer::new(100);
+        let skip_list = SkipListLayer::new();
         let items = [Item::new(TestKey(1), 1), Item::new(TestKey(2), 2), Item::new(TestKey(3), 3)];
         skip_list.insert(items[0].clone()).expect("insert error");
         {
@@ -1016,7 +1043,7 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_two_erase_erases() {
-        let skip_list = SkipListLayer::new(100);
+        let skip_list = SkipListLayer::new();
         let items = [Item::new(TestKey(1), 1), Item::new(TestKey(2), 2), Item::new(TestKey(3), 3)];
         skip_list.insert(items[0].clone()).expect("insert error");
         skip_list.insert(items[1].clone()).expect("insert error");
@@ -1036,7 +1063,7 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_readers_not_blocked_by_writers() {
-        let skip_list = SkipListLayer::new(100);
+        let skip_list = SkipListLayer::new();
         let items = [Item::new(TestKey(1), 1), Item::new(TestKey(2), 2)];
         skip_list.insert(items[1].clone()).expect("insert error");
 
@@ -1067,7 +1094,7 @@ mod tests {
 
     #[fuchsia::test(threads = 20)]
     async fn test_many_readers_and_writers() {
-        let skip_list = SkipListLayer::new(100);
+        let skip_list = SkipListLayer::new();
         join_all(
             (0..10)
                 .map(|i| {
@@ -1102,7 +1129,7 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_insert_advance_erase() {
-        let skip_list = SkipListLayer::new(100);
+        let skip_list = SkipListLayer::new();
         let items = [Item::new(TestKey(1), 1), Item::new(TestKey(2), 2), Item::new(TestKey(3), 3)];
         skip_list.insert(items[1].clone()).expect("insert error");
         skip_list.insert(items[2].clone()).expect("insert error");
@@ -1130,7 +1157,7 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_seek_excluded() {
-        let skip_list = SkipListLayer::new(100);
+        let skip_list = SkipListLayer::new();
         let items = [Item::new(TestKey(1), 1), Item::new(TestKey(2), 2)];
         skip_list.insert(items[0].clone()).expect("insert error");
         skip_list.insert(items[1].clone()).expect("insert error");
@@ -1142,7 +1169,7 @@ mod tests {
     #[fuchsia::test]
     fn test_insert_race() {
         for _ in 0..1000 {
-            let skip_list = SkipListLayer::new(100);
+            let skip_list = SkipListLayer::new();
             skip_list.insert(Item::new(TestKey(2), 2)).expect("insert error");
 
             let skip_list_clone = skip_list.clone();
@@ -1163,7 +1190,7 @@ mod tests {
 
     #[fuchsia::test]
     fn test_replace_or_insert_multi_thread() {
-        let skip_list = SkipListLayer::new(100);
+        let skip_list = SkipListLayer::new();
         skip_list.insert(Item::new(TestKey(1), 1)).expect("insert error");
         skip_list.insert(Item::new(TestKey(2), 2)).expect("insert error");
         skip_list.insert(Item::new(TestKey(3), 3)).expect("insert error");
