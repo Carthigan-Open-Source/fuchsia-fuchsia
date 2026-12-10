@@ -112,14 +112,15 @@ class NetworkPort : public fdf::WireServer<fuchsia_hardware_network_driver::Netw
       __TA_RELEASE(mutex_);
   void GetPortStatusLocked(fuchsia_hardware_network::PortStatus* out_status) __TA_REQUIRES(mutex_);
 
-  Role role_;
+  Role role_ __TA_GUARDED(mutex_);
   Callbacks& iface_;
   mutable std::mutex mutex_;
-  fdf::WireSharedClient<fuchsia_hardware_network_driver::NetworkDeviceIfc> netdev_ifc_;
+  fdf::WireSharedClient<fuchsia_hardware_network_driver::NetworkDeviceIfc> netdev_ifc_
+      __TA_GUARDED(mutex_);
   const uint8_t port_id_;
   bool online_ __TA_GUARDED(mutex_) = false;
   fit::callback<void(zx_status_t)> on_removed_ __TA_GUARDED(mutex_);
-  fdf_dispatcher_t* dispatcher_ = nullptr;
+  fdf_dispatcher_t* dispatcher_ __TA_GUARDED(mutex_) = nullptr;
   std::optional<fdf::ServerBindingRef<fuchsia_hardware_network_driver::NetworkPort>> port_binding_
       __TA_GUARDED(mutex_);
   std::optional<fdf::ServerBindingRef<fuchsia_hardware_network_driver::MacAddr>> mac_binding_
