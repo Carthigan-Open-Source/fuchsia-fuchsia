@@ -30,6 +30,7 @@
 # SchedulingRecord.__subclasses__() recursively and asserts that no instance
 # has a __dict__.
 
+import collections
 import copy
 import enum
 import sys
@@ -626,6 +627,12 @@ class Process:
         self.threads: list[Thread] = [] if threads is None else threads
 
 
+_EMPTY_NAMES: MappingProxyType[int, str] = MappingProxyType({})
+_EMPTY_SCHEDULING_RECORDS: MappingProxyType[
+    int, Sequence[SchedulingRecord]
+] = MappingProxyType({})
+
+
 class Model:
     """The root of the trace model."""
 
@@ -638,6 +645,48 @@ class Model:
         self.scheduling_records: Mapping[
             int, Sequence[SchedulingRecord]
         ] = scheduling_records
+
+    @classmethod
+    def from_events(
+        cls,
+        events: Sequence[Event],
+        *,
+        process_names: Mapping[int, str] = _EMPTY_NAMES,
+        thread_names: Mapping[int, str] = _EMPTY_NAMES,
+        scheduling_records: Mapping[
+            int, Sequence[SchedulingRecord]
+        ] = _EMPTY_SCHEDULING_RECORDS,
+    ) -> Self:
+        """Constructs a Model by grouping flat events by (pid, tid).
+
+        Processes are sorted by pid and threads within each process are sorted
+        by tid; event order within each thread is preserved.
+        """
+        events_by_thread: collections.defaultdict[
+            tuple[int, int], list[Event]
+        ] = collections.defaultdict(list)
+        for event in events:
+            events_by_thread[(event.pid, event.tid)].append(event)
+
+        threads_by_pid: collections.defaultdict[
+            int, list[Thread]
+        ] = collections.defaultdict(list)
+        for (pid, tid), thread_events in sorted(events_by_thread.items()):
+            threads_by_pid[pid].append(
+                Thread(
+                    tid=tid, name=thread_names.get(tid), events=thread_events
+                )
+            )
+
+        processes = tuple(
+            Process(
+                pid=pid,
+                name=process_names.get(pid),
+                threads=threads,
+            )
+            for pid, threads in sorted(threads_by_pid.items())
+        )
+        return cls(processes, scheduling_records)
 
     def all_events(self) -> Iterator[Event]:
         for process in self.processes:

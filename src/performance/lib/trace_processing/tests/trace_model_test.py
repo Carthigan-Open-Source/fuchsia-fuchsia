@@ -547,3 +547,121 @@ class TraceModelTest(unittest.TestCase):
             ]
         )
         test_utils.assertModelsEqual(self, sliced, expected)
+
+    def test_from_events_default_optional_kwargs(self) -> None:
+        e1 = trace_model.InstantEvent(
+            scope=trace_model.InstantEventScope.THREAD,
+            category="cat",
+            name="p1_t0",
+            start=trace_time.TimePoint(20),
+            pid=1,
+            tid=0,
+        )
+        e2 = trace_model.InstantEvent(
+            scope=trace_model.InstantEventScope.THREAD,
+            category="cat",
+            name="p2_t0",
+            start=trace_time.TimePoint(10),
+            pid=2,
+            tid=0,
+        )
+
+        # Shared tid (0) across distinct pids stays separated by process.
+        model = trace_model.Model.from_events((e2, e1))
+
+        expected = trace_model.Model(
+            (
+                trace_model.Process(
+                    pid=1, threads=[trace_model.Thread(tid=0, events=[e1])]
+                ),
+                trace_model.Process(
+                    pid=2, threads=[trace_model.Thread(tid=0, events=[e2])]
+                ),
+            ),
+            {},
+        )
+        test_utils.assertModelsEqual(self, model, expected)
+
+    def test_from_events_groups_and_sorts(self) -> None:
+        e_p2_t20 = trace_model.InstantEvent(
+            scope=trace_model.InstantEventScope.THREAD,
+            category="cat",
+            name="p2_t20",
+            start=trace_time.TimePoint(10),
+            pid=2,
+            tid=20,
+        )
+        # Deliberately non-monotonic timestamps on (1, 11) to verify input
+        # order is preserved within each thread.
+        e_p1_t11_first = trace_model.InstantEvent(
+            scope=trace_model.InstantEventScope.THREAD,
+            category="cat",
+            name="p1_t11_first",
+            start=trace_time.TimePoint(40),
+            pid=1,
+            tid=11,
+        )
+        e_p1_t10 = trace_model.InstantEvent(
+            scope=trace_model.InstantEventScope.THREAD,
+            category="cat",
+            name="p1_t10",
+            start=trace_time.TimePoint(30),
+            pid=1,
+            tid=10,
+        )
+        e_p1_t11_second = trace_model.InstantEvent(
+            scope=trace_model.InstantEventScope.THREAD,
+            category="cat",
+            name="p1_t11_second",
+            start=trace_time.TimePoint(20),
+            pid=1,
+            tid=11,
+        )
+        sched = {
+            0: (
+                trace_model.Waking(
+                    start=trace_time.TimePoint(5),
+                    tid=10,
+                    prio=1,
+                ),
+            )
+        }
+
+        model = trace_model.Model.from_events(
+            (e_p2_t20, e_p1_t11_first, e_p1_t10, e_p1_t11_second),
+            process_names={1: "proc_one"},
+            thread_names={10: "thread_ten", 20: "thread_twenty"},
+            scheduling_records=sched,
+        )
+
+        expected = trace_model.Model(
+            (
+                trace_model.Process(
+                    pid=1,
+                    name="proc_one",
+                    threads=[
+                        trace_model.Thread(
+                            tid=10, name="thread_ten", events=[e_p1_t10]
+                        ),
+                        trace_model.Thread(
+                            tid=11,
+                            events=[e_p1_t11_first, e_p1_t11_second],
+                        ),
+                    ],
+                ),
+                trace_model.Process(
+                    pid=2,
+                    threads=[
+                        trace_model.Thread(
+                            tid=20, name="thread_twenty", events=[e_p2_t20]
+                        ),
+                    ],
+                ),
+            ),
+            sched,
+        )
+        test_utils.assertModelsEqual(self, model, expected)
+        # assertModelsEqual compares threads by dict key, so check tid order.
+        self.assertEqual(
+            tuple(t.tid for t in model.processes[0].threads), (10, 11)
+        )
