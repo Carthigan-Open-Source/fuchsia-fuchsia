@@ -58,7 +58,7 @@ rustc_library(
         # group("rust-trace-provider-for-rust") in BUILD.gn.
         ":rust-trace-provider",  # @bazel2gn:path_overwrite::rust-trace-provider-for-rust
         "//zircon/system/ulib/trace-engine",
-        "//zircon/system/ulib/trace-provider",
+        "//zircon/system/ulib/trace-provider:trace-provider-so",
     ],
     visibility = ["//:__subpackages__"],
     deps = [

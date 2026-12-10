@@ -206,7 +206,7 @@ rustc_library("trace-provider") {
   link_deps = [
     ":rust-trace-provider-for-rust",
     "//zircon/system/ulib/trace-engine",
-    "//zircon/system/ulib/trace-provider",
+    "//zircon/system/ulib/trace-provider:trace-provider-so",
   ]
   visibility = [ "//*" ]
   deps = [
@@ -224,7 +224,7 @@ if (is_fuchsia) {
     link_deps = [
       ":rust-trace-provider-for-rust",
       "//zircon/system/ulib/trace-engine",
-      "//zircon/system/ulib/trace-provider",
+      "//zircon/system/ulib/trace-provider:trace-provider-so",
     ]
     deps =
         [
