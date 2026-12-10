@@ -493,7 +493,6 @@ impl ReleasedMappings {
         self.doomed.is_empty() && self.doomed_pins.is_empty()
     }
 
-    #[cfg(test)]
     fn len(&self) -> usize {
         self.doomed.len() + self.doomed_pins.len()
     }
@@ -3520,6 +3519,7 @@ impl MemoryManagerState {
         mm: &MemoryManager,
         addr: UserAddress,
         is_write: bool,
+        released_mappings: &mut ReleasedMappings,
     ) -> Result<bool, Error> {
         let Some((mapping_low_addr, mapping_to_grow)) = self.find_growsdown_mapping(addr) else {
             return Ok(false);
@@ -3548,7 +3548,7 @@ impl MemoryManagerState {
             .ok_or_else(|| anyhow!("Invalid growth range"))?;
         // TODO(https://fxbug.dev/571982693): Enforce RLIMIT_STACK on the total grown mapping size.
 
-        let mut released_mappings = ReleasedMappings::default();
+        let before_len = released_mappings.len();
         self.map_anonymous(
             mm,
             DesiredAddress::FixedOverwrite(low_addr),
@@ -3556,12 +3556,13 @@ impl MemoryManagerState {
             mapping_to_grow.flags().access_flags(),
             mapping_to_grow.flags().options(),
             mapping_to_grow.name().to_owned(),
-            &mut released_mappings,
+            released_mappings,
         )?;
-        // We can't have any released mappings because `find_growsdown_mapping` will return None if
-        // the mapping already exists in this range.
-        assert!(
-            released_mappings.is_empty(),
+        // `map_anonymous` must not release any additional mappings because `find_growsdown_mapping`
+        // returns `None` if a mapping already exists in this range.
+        assert_eq!(
+            released_mappings.len(),
+            before_len,
             "expected to not remove mappings by inserting, got {released_mappings:#?}"
         );
         Ok(true)
@@ -6738,53 +6739,61 @@ impl MemoryManager {
         }
 
         if not_present {
-            if !checked_vmar_mapping {
-                let access =
-                    if is_write { MappingAccess::ForWriting } else { MappingAccess::ForReading };
-                let mut state = self.state.write();
-                let mut released_mappings = ReleasedMappings::default();
-                let handled = match state.ensure_range_mapped_in_user_vmar_for_access(
-                    addr,
-                    /* length = */ None,
-                    access,
-                    &self.mapping_context,
-                    &mut released_mappings,
-                ) {
-                    Ok(true) => true,
-                    Ok(false) => {
-                        // If the mapping generation has changed since the last time this thread
-                        // saw it, we return `Handled` to retry the faulting instruction.
-                        // This handles cases where the fault was spurious due to a concurrent
-                        // mapping operation. We update the counter here to ensure we converge and
-                        // don't loop infinitely.
-                        let current_gen = state.mappings.generation;
-                        let old_gen = LAST_SEEN_MAPPING_GENERATION.with(|c| c.replace(current_gen));
-                        current_gen != old_gen
+            let mut state = self.state.write();
+            let mut released_mappings = ReleasedMappings::default();
+            let gen_at_lock = state.mappings.generation;
+            let handled = 'handled: {
+                let mut resolved = false;
+                if !checked_vmar_mapping {
+                    let access = if is_write {
+                        MappingAccess::ForWriting
+                    } else {
+                        MappingAccess::ForReading
+                    };
+                    match state.ensure_range_mapped_in_user_vmar_for_access(
+                        addr,
+                        /* length = */ None,
+                        access,
+                        &self.mapping_context,
+                        &mut released_mappings,
+                    ) {
+                        Ok(mapped) => resolved = mapped,
+                        Err(e) => {
+                            log_error!("Failed to map lazy memory: {e}");
+                            break 'handled false;
+                        }
                     }
-                    Err(e) => {
-                        log_error!("Failed to map lazy memory: {e}");
-                        false
-                    }
-                };
-                released_mappings.finalize(state);
-                if handled {
-                    return ExceptionResult::Handled;
                 }
-            }
-
-            // A page fault may be resolved by extending a growsdown mapping to cover the faulting
-            // address. Mark the exception handled if so. Otherwise let the regular handling proceed.
-
-            // We should only attempt growth on a not-present fault and we should only extend if the
-            // access type matches the protection on the GROWSDOWN mapping.
-            match self.extend_growsdown_mapping_to_address(addr, is_write) {
-                Ok(true) => {
-                    return ExceptionResult::Handled;
+                // A not-present fault on an unmapped page may be resolved by extending a GROWSDOWN
+                // mapping above it. Attempt growth under the same write lock before the
+                // spurious-generation retry check so newly created or concurrently updated address
+                // spaces extend the stack on the first fault without an extra round-trip exception.
+                if !resolved {
+                    resolved = state
+                        .extend_growsdown_mapping_to_address(
+                            self,
+                            addr,
+                            is_write,
+                            &mut released_mappings,
+                        )
+                        .unwrap_or_else(|e| {
+                            log_warn!("Failed to extend GROWSDOWN mapping: {e}");
+                            false
+                        });
                 }
-                Err(e) => {
-                    log_warn!("Error handling page fault: {e}")
+                if checked_vmar_mapping {
+                    break 'handled resolved;
                 }
-                _ => {}
+                // Compare against `gen_at_lock` (captured before our own lazy-map and growth
+                // attempts) while storing the final generation, so a failed attempt that bumped
+                // the generation mid-way cannot look like a concurrent change and loop.
+                let old_gen =
+                    LAST_SEEN_MAPPING_GENERATION.with(|c| c.replace(state.mappings.generation));
+                resolved || old_gen != gen_at_lock
+            };
+            released_mappings.finalize(state);
+            if handled {
+                return ExceptionResult::Handled;
             }
         }
 
@@ -7112,12 +7121,17 @@ impl MemoryManager {
         self.state.read().mappings.len()
     }
 
-    pub fn extend_growsdown_mapping_to_address(
+    fn extend_growsdown_mapping_to_address(
         &self,
         addr: UserAddress,
         is_write: bool,
     ) -> Result<bool, Error> {
-        self.state.write().extend_growsdown_mapping_to_address(self, addr, is_write)
+        let mut state = self.state.write();
+        let mut released_mappings = ReleasedMappings::default();
+        let res =
+            state.extend_growsdown_mapping_to_address(self, addr, is_write, &mut released_mappings);
+        released_mappings.finalize(state);
+        res
     }
 
     pub fn get_total_usage(&self) -> usize {
@@ -9004,6 +9018,26 @@ mod tests {
         .await;
     }
 
+    fn simulate_not_present_fault(
+        target_mm: &Arc<MemoryManager>,
+        addr: UserAddress,
+        is_write: bool,
+    ) -> ExceptionResult {
+        #[cfg(target_arch = "aarch64")]
+        let raw = addr.ptr() as u64 | (0xab << 56);
+        #[cfg(not(target_arch = "aarch64"))]
+        let raw = addr.ptr() as u64;
+        target_mm.handle_page_fault(
+            PageFaultExceptionReport {
+                faulting_address: raw,
+                not_present: true,
+                is_write,
+                is_execute: false,
+            },
+            zx::Status::NOT_FOUND,
+        )
+    }
+
     #[::fuchsia::test]
     async fn test_handle_page_fault_growsdown() {
         spawn_kernel_and_run(async |current_task| {
@@ -9013,29 +9047,10 @@ mod tests {
             let fault_addr = (mapped_addr - *PAGE_SIZE).unwrap();
             assert!(mm.state.read().mappings.get(fault_addr).is_none());
 
-            #[cfg(target_arch = "aarch64")]
-            let raw_faulting_address = fault_addr.ptr() as u64 | (0xab << 56);
-            #[cfg(not(target_arch = "aarch64"))]
-            let raw_faulting_address = fault_addr.ptr() as u64;
-
-            let make_report = || PageFaultExceptionReport {
-                faulting_address: raw_faulting_address,
-                not_present: true,
-                is_write: true,
-                is_execute: false,
-            };
-
-            // The first page fault after `map_memory_growsdown` observes a new mapping generation
-            // and returns `Handled` to retry without extending the mapping yet.
+            // `handle_page_fault` extends a GROWSDOWN mapping on the first fault without burning
+            // a spurious generation-retry round-trip.
             assert!(matches!(
-                mm.handle_page_fault(make_report(), zx::Status::NOT_FOUND),
-                ExceptionResult::Handled
-            ));
-            assert!(mm.state.read().mappings.get(fault_addr).is_none());
-
-            // The retry with an unchanged mapping generation extends the GROWSDOWN mapping.
-            assert!(matches!(
-                mm.handle_page_fault(make_report(), zx::Status::NOT_FOUND),
+                simulate_not_present_fault(&mm, fault_addr, true),
                 ExceptionResult::Handled
             ));
             assert!(mm.state.read().mappings.get(fault_addr).is_some());
@@ -14054,6 +14069,64 @@ mod tests {
                     error!(EFAULT)
                 );
             }
+        })
+        .await;
+    }
+
+    fn count_zx_mappings_in(
+        target_mm: &Arc<MemoryManager>,
+        start: UserAddress,
+        end: UserAddress,
+    ) -> usize {
+        target_mm
+            .mapping_context
+            .user_vmar
+            .maps_vec()
+            .unwrap()
+            .into_iter()
+            .filter(|info| {
+                info.details().as_mapping().is_some()
+                    && info.base < end.ptr()
+                    && info.base + info.size > start.ptr()
+            })
+            .count()
+    }
+
+    #[::fuchsia::test]
+    async fn test_growsdown_fault_ignores_unrelated_generation_bumps_and_coalesces() {
+        spawn_kernel_and_run(async |current_task| {
+            let page_size = *PAGE_SIZE as usize;
+            let mm = current_task.mm().unwrap();
+            let top_page = map_memory_growsdown(&current_task, *PAGE_SIZE);
+            let stack_end = (top_page + page_size).unwrap();
+            current_task.write_memory(top_page, &[0x5a; 8]).unwrap();
+            let initial_count = mm.get_mapping_count();
+
+            let minus1 = (top_page - page_size).unwrap();
+            assert!(matches!(
+                simulate_not_present_fault(&mm, minus1, true),
+                ExceptionResult::Handled
+            ));
+            assert!(mm.state.read().mappings.get(minus1).is_some());
+
+            let unrelated = map_memory(&current_task, UserAddress::default(), *PAGE_SIZE);
+            let minus2 = (top_page - 2 * page_size).unwrap();
+            assert!(matches!(
+                simulate_not_present_fault(&mm, minus2, false),
+                ExceptionResult::Handled
+            ));
+            assert!(mm.state.read().mappings.get(minus2).is_some());
+            mm.unmap(unrelated, page_size).unwrap();
+
+            let minus3 = (top_page - 3 * page_size).unwrap();
+            assert!(matches!(
+                simulate_not_present_fault(&mm, minus3, true),
+                ExceptionResult::Handled
+            ));
+            assert_eq!(mm.state.read().mappings.get(minus3).unwrap().0, &(minus3..stack_end));
+            assert_eq!(mm.get_mapping_count(), initial_count);
+            assert_eq!(count_zx_mappings_in(&mm, minus3, stack_end), 1);
+            assert_eq!(current_task.read_memory_to_vec(top_page, 8).unwrap(), vec![0x5a; 8]);
         })
         .await;
     }
