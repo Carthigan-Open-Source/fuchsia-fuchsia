@@ -5,7 +5,6 @@
 #ifndef SRC_CONNECTIVITY_NETWORK_DRIVERS_NETWORK_DEVICE_DEVICE_RX_QUEUE_H_
 #define SRC_CONNECTIVITY_NETWORK_DRIVERS_NETWORK_DEVICE_DEVICE_RX_QUEUE_H_
 
-#include <lib/sync/cpp/completion.h>
 #include <lib/zx/port.h>
 #include <lib/zx/thread.h>
 #include <lib/zx/timer.h>
@@ -161,7 +160,6 @@ class RxQueue {
 
   zx::port rx_watch_port_;
   fdf::Dispatcher dispatcher_;
-  libsync::Completion dispatcher_shutdown_;
   std::atomic<bool> running_;
 
   static std::atomic<uint32_t> num_instances_;
