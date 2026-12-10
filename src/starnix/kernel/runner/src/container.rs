@@ -753,6 +753,7 @@ async fn get_serial_number() -> Result<String, Error> {
 }
 
 const ANDROID_HARDWARE_DDR_BOOTLOADER_FILE: &str = "androidboot.hardware.ddr";
+const ANDROID_BOOTTIME_BOOTLOADER_FILE: &str = "androidboot.boottime";
 
 /// Name of the bootloader file listing the bootloader devicetree's `/chosen/plat` properties.
 ///
@@ -784,6 +785,17 @@ async fn get_bootloader_file_hardware_ddr(
     else {
         return Ok(None);
     };
+
+    Ok(Some(String::from_utf8(bytes).context("Bootloader file is not valid UTF-8")?))
+}
+
+async fn get_bootloader_file_boottime(items: &fboot::ItemsProxy) -> Result<Option<String>, Error> {
+    let Some(bytes) = read_bootloader_file(items, ANDROID_BOOTTIME_BOOTLOADER_FILE).await? else {
+        return Ok(None);
+    };
+    if bytes.is_empty() {
+        return Ok(None);
+    }
 
     Ok(Some(String::from_utf8(bytes).context("Bootloader file is not valid UTF-8")?))
 }
@@ -903,6 +915,7 @@ async fn create_container(
     let mut bootargs_has_serialno = false;
     let mut bootargs_has_verifiedbootstate = false;
     let mut bootargs_has_hardware_ddr = false;
+    let mut bootargs_has_boottime = false;
     // TODO(https://fxbug.dev/526770691): Newer versions of Android replace the 'androidboot.*'
     // kernel parameters with 'bootconfig'. We should expose this to the container to avoid having
     // to manage 'androidboot.*' parameters here.
@@ -923,6 +936,9 @@ async fn create_container(
                         }
                         if item.starts_with("androidboot.hardware.ddr") {
                             bootargs_has_hardware_ddr = true;
+                        }
+                        if item.starts_with("androidboot.boottime=") {
+                            bootargs_has_boottime = true;
                         }
                         if item.starts_with("androidboot.bootreason") && features.android_bootreason
                         {
@@ -971,6 +987,20 @@ async fn create_container(
                     Ok(None) => {}
                     Err(err) => {
                         log_warn!("Could not get androidboot.hardware.ddr boot item: {err:?}");
+                    }
+                }
+            }
+        }
+        if !bootargs_has_boottime {
+            if let Some(items) = &boot_items {
+                match get_bootloader_file_boottime(items).await {
+                    Ok(Some(boottime)) => {
+                        kernel_cmdline.extend(b" androidboot.boottime=");
+                        kernel_cmdline.extend(boottime.bytes());
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        log_warn!("Could not get androidboot.boottime boot item: {err:?}");
                     }
                 }
             }
@@ -1454,8 +1484,8 @@ async fn serve_task_provider(mut job_requests: TaskProviderRequestStream) -> Res
 mod test {
     use super::{
         CHOSEN_PLAT_BOOTLOADER_FILE, ContainerProgram, TaskSchedulerMapping, UclampRange,
-        get_bootloader_file_chosen_plat, init_remote_block_devices, insert_chosen_plat,
-        load_devicetree, parse_rlimits, wait_for_init_file,
+        get_bootloader_file_boottime, get_bootloader_file_chosen_plat, init_remote_block_devices,
+        insert_chosen_plat, load_devicetree, parse_rlimits, wait_for_init_file,
     };
     use devicetree::{Entry, RawDevicetree};
     use fidl::endpoints::{
@@ -2203,6 +2233,51 @@ mod test {
             panic!("missing file {leaf} in {path:?}");
         };
         range.read(dt).into_owned()
+    }
+
+    #[fuchsia::test]
+    async fn get_bootloader_file_boottime_returns_none_when_absent() {
+        let (items, server) = serve_fake_boot_items(HashMap::new());
+
+        let result = get_bootloader_file_boottime(&items).await.expect("absent item is Ok");
+        assert!(result.is_none());
+        drop(items);
+        assert_eq!(server.await, vec!["androidboot.boottime"]);
+    }
+
+    #[fuchsia::test]
+    async fn get_bootloader_file_boottime_reads_exact_content_size() {
+        let expected = "0BLE:10,1BLL:200,1BLE:400,2BLL:20,2BLE:80,3BLL:0,3BLE:500,SW:1000,KL:15,KD:0,ODT:25,AVB:90,FWL:0";
+        let (items, server) = serve_fake_boot_items(HashMap::from([(
+            "androidboot.boottime",
+            expected.as_bytes().to_vec(),
+        )]));
+
+        let result = get_bootloader_file_boottime(&items).await.expect("read boottime");
+        assert_eq!(result.as_deref(), Some(expected));
+        drop(items);
+        assert_eq!(server.await, vec!["androidboot.boottime"]);
+    }
+
+    #[fuchsia::test]
+    async fn get_bootloader_file_boottime_returns_none_when_empty() {
+        let (items, server) =
+            serve_fake_boot_items(HashMap::from([("androidboot.boottime", vec![])]));
+
+        let result = get_bootloader_file_boottime(&items).await.expect("empty item is Ok");
+        assert!(result.is_none());
+        drop(items);
+        assert_eq!(server.await, vec!["androidboot.boottime"]);
+    }
+
+    #[fuchsia::test]
+    async fn get_bootloader_file_boottime_rejects_invalid_utf8() {
+        let (items, server) =
+            serve_fake_boot_items(HashMap::from([("androidboot.boottime", vec![0xff, 0xfe])]));
+
+        assert!(get_bootloader_file_boottime(&items).await.is_err());
+        drop(items);
+        assert_eq!(server.await, vec!["androidboot.boottime"]);
     }
 
     #[fuchsia::test]
