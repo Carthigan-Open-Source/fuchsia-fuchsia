@@ -23,20 +23,22 @@ use std::sync::Arc;
 use vfs::service;
 
 pub enum FshostShutdownResponder {
-    Lifecycle(
-        // TODO(https://fxbug.dev/333319162): Implement me.
-        #[allow(dead_code)] LifecycleRequestStream,
-    ),
+    /// Holds the `LifecycleRequestStream` open until shutdown is complete; dropping it closes the
+    /// channel to signal to component manager that fshost is ready to terminate.
+    Lifecycle(LifecycleRequestStream),
     Crash(&'static str),
 }
 
 impl FshostShutdownResponder {
-    pub fn close(self) -> Result<(), fidl::Error> {
+    pub fn close(self) {
         match self {
-            FshostShutdownResponder::Lifecycle(_) => {}
+            FshostShutdownResponder::Lifecycle(stream) => {
+                // Dropping the stream closes the Lifecycle channel, signaling that shutdown is
+                // complete.
+                drop(stream);
+            }
             FshostShutdownResponder::Crash(_) => {}
         }
-        Ok(())
     }
 }
 

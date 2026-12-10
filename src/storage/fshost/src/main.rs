@@ -260,7 +260,7 @@ async fn main() -> Result<(), Error> {
 
     // 3. Notify whoever asked for a shutdown that it's complete. After this point, it's possible
     //    the fshost process will be terminated externally.
-    shutdown_responder.close()?;
+    shutdown_responder.close();
 
     if is_crash {
         return Err(anyhow::format_err!("fshost shutting down due to volume crash"));
