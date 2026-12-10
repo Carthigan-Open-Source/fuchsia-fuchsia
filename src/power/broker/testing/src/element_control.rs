@@ -277,16 +277,17 @@ impl FakeElementControl {
     ///
     /// Panics if called outside the context of an active `fuchsia_async` executor.
     pub fn new() -> Self {
-        Self::with_initial_state(None, Vec::new())
+        Self::with_initial_state(fasync::Scope::new(), None, Vec::new())
     }
 
     pub(crate) fn with_initial_state(
+        scope: fasync::Scope,
         initial_status_level: Option<fpb::PowerLevel>,
         initial_dependencies: Vec<RecordedLevelDependency>,
     ) -> Self {
         Self {
             state: Arc::new(fasync::condition::Condition::new(ElementControlState {
-                scope: fasync::Scope::new(),
+                scope,
                 initial_status_level,
                 registered_tokens: Vec::new(),
                 dependencies: initial_dependencies,
