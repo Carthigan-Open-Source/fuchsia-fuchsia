@@ -135,9 +135,9 @@ let log_dir = isolate.log_dir();
 
 ### Default target
 
-Some test frameworks may allocate a device for a test to run. The isolate reads the
-`__FUCHSIA_DEVICE_ADDR__` environment variable and sets it as the default target in the
-configuration.
+Some test frameworks may allocate a device for a test to run. The isolate propagates the
+`__FUCHSIA_DEVICE_ADDR__` environment variable into the isolated environment so `ffx` uses
+it as the default target.
 
 ### Analytics configuration
 
