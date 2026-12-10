@@ -282,7 +282,7 @@ uuid = { version = "1.29.3", features = ["serde", "v4"] }
 valico = "4.0.0"
 vt100 = "0.18.1"
 vte = "0.15"
-walkdir = "2.5.0"
+walkdir = "2.5.1"
 which = "8.0.6"
 winnow = "1.0.5"
 xml = "1.4.0"

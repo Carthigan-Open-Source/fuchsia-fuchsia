@@ -6157,7 +6157,7 @@ dependencies = [
 
 [[package]]
 name = "walkdir"
-version = "2.5.0"
+version = "2.5.1"
 dependencies = [
  "same-file",
  "winapi-util",

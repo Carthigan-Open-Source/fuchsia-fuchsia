@@ -3614,7 +3614,7 @@ alias(
 )
 
 alias(
-    name = "walkdir-2.5.0",
+    name = "walkdir-2.5.1",
     actual = "//third_party/rust_crates/ask2patch/walkdir:walkdir",
     tags = ["manual"],
 )

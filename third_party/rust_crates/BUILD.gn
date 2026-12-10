@@ -2814,11 +2814,11 @@ group("vte-0.15.0") {
 }
 
 group("walkdir") {
-  public_deps = [ ":walkdir-v2_5_0" ]
+  public_deps = [ ":walkdir-v2_5_1" ]
 }
 
-group("walkdir-2.5.0") {
-  public_deps = [ ":walkdir-v2_5_0" ]
+group("walkdir-2.5.1") {
+  public_deps = [ ":walkdir-v2_5_1" ]
 }
 
 group("which") {
@@ -6795,7 +6795,7 @@ rustc_library("criterion-v0_8_2") {
 
   deps = []
   deps += [ ":csv-v1_4_0" ]
-  deps += [ ":walkdir-v2_5_0" ]
+  deps += [ ":walkdir-v2_5_1" ]
   deps += [ ":anes-v0_1_6" ]
   deps += [ ":cast-v0_3_0" ]
   deps += [ ":ciborium-v0_2_2" ]
@@ -14359,7 +14359,7 @@ rustc_library("notify-v8_2_2") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":walkdir-v2_5_0" ]
+  deps += [ ":walkdir-v2_5_1" ]
   deps += [ ":libc-v0_2_191" ]
   deps += [ ":log-v0_4_35" ]
   deps += [ ":notify-types-v2_3_1" ]
@@ -25379,15 +25379,15 @@ rustc_library("wait-timeout-v0_2_1") {
   applicable_licenses = [ ":wait-timeout-v0_2_1.license" ]
 }
 
-license("walkdir-v2_5_0.license") {
+license("walkdir-v2_5_1.license") {
   public_package_name = "walkdir"
   license_files = [ "//third_party/rust_crates/ask2patch/walkdir/LICENSE-MIT" ]
 }
 
-rustc_library("walkdir-v2_5_0") {
+rustc_library("walkdir-v2_5_1") {
   crate_name = "walkdir"
   source_root = "//third_party/rust_crates/ask2patch/walkdir/src/lib.rs"
-  output_name = "walkdir-ecda539c7cb1d284"
+  output_name = "walkdir-ac63d9cd68896074"
   edition = "2018"
   disable_clippy = true
   enforce_source_listing = false
@@ -25403,13 +25403,13 @@ rustc_library("walkdir-v2_5_0") {
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=ecda539c7cb1d284",
-    "-Cextra-filename=-ecda539c7cb1d284",
+    "-Cmetadata=ac63d9cd68896074",
+    "-Cextra-filename=-ac63d9cd68896074",
   ]
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":walkdir-v2_5_0.license" ]
+  applicable_licenses = [ ":walkdir-v2_5_1.license" ]
 }
 
 license("want-v0_3_2.license") {
