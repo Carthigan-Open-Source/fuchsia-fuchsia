@@ -22,7 +22,6 @@ group("tests") {
   deps = [
     ":triage_lib_test($host_toolchain)",
     "build/triage_config_test_runner:tests",
-    "test_data",
   ]
 }
 
