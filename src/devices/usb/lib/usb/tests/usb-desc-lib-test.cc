@@ -2,6 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <algorithm>
+#include <cstddef>
 #include <vector>
 
 #include <usb/usb.h>
@@ -337,42 +339,39 @@ TEST_F(UsbLibTest, TestMultipleInterfaceAssociationDescriptors) {
     usb_interface_assoc_descriptor_t iad2;
     usb_interface_descriptor_t intf;
   } desc = {
-      .iad1 =
-          {
-              .b_length = sizeof(usb_interface_assoc_descriptor_t),
-              .b_descriptor_type =
-                  fidl::ToUnderlying(fdescriptor::DescriptorType::kInterfaceAssociation),
-              .b_first_interface = 0,
-              .b_interface_count = 2,
-              .b_function_class = 1,
-              .b_function_sub_class = 1,
-              .b_function_protocol = 0,
-              .i_function = 0,
-          },
-      .iad2 =
-          {
-              .b_length = sizeof(usb_interface_assoc_descriptor_t),
-              .b_descriptor_type =
-                  fidl::ToUnderlying(fdescriptor::DescriptorType::kInterfaceAssociation),
-              .b_first_interface = 2,
-              .b_interface_count = 2,
-              .b_function_class = 2,
-              .b_function_sub_class = 2,
-              .b_function_protocol = 0,
-              .i_function = 0,
-          },
-      .intf =
-          {
-              .b_length = sizeof(usb_interface_descriptor_t),
-              .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
-              .b_interface_number = 0,
-              .b_alternate_setting = 0,
-              .b_num_endpoints = 0,
-              .b_interface_class = 1,
-              .b_interface_sub_class = 1,
-              .b_interface_protocol = 0,
-              .i_interface = 0,
-          },
+      .iad1 = {
+          .b_length = sizeof(usb_interface_assoc_descriptor_t),
+          .b_descriptor_type =
+              fidl::ToUnderlying(fdescriptor::DescriptorType::kInterfaceAssociation),
+          .b_first_interface = 0,
+          .b_interface_count = 2,
+          .b_function_class = 1,
+          .b_function_sub_class = 1,
+          .b_function_protocol = 0,
+          .i_function = 0,
+      },
+      .iad2 = {
+          .b_length = sizeof(usb_interface_assoc_descriptor_t),
+          .b_descriptor_type =
+              fidl::ToUnderlying(fdescriptor::DescriptorType::kInterfaceAssociation),
+          .b_first_interface = 2,
+          .b_interface_count = 2,
+          .b_function_class = 2,
+          .b_function_sub_class = 2,
+          .b_function_protocol = 0,
+          .i_function = 0,
+      },
+      .intf = {
+          .b_length = sizeof(usb_interface_descriptor_t),
+          .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
+          .b_interface_number = 0,
+          .b_alternate_setting = 0,
+          .b_num_endpoints = 0,
+          .b_interface_class = 1,
+          .b_interface_sub_class = 1,
+          .b_interface_protocol = 0,
+          .i_interface = 0,
+      },
   };
   usb_desc_iter_t iter;
   ASSERT_OK(usb_desc_iter_init_unowned(&desc, sizeof(desc), &iter));
@@ -560,6 +559,107 @@ TEST_F(UsbLibTest, TestUsbDescIterNextSsIsochEpComp) {
   isoch_ep = usb_desc_iter_next_ss_isoch_ep_comp(&iter2);
   ExpectSsIsochEpCompEq(isoch_ep, kTestUsbSsIsochEpCompDescriptor);
   ASSERT_EQ(nullptr, usb_desc_iter_next_ss_isoch_ep_comp(&iter2));
+}
+
+TEST(UsbClaimAdditionalInterfacesTest, StopsBeforeFollowingIad) {
+  struct {
+    usb_interface_descriptor_t intf1;
+    usb_endpoint_descriptor_t ep1;
+    usb_interface_descriptor_t intf1_alt1;
+    usb_endpoint_descriptor_t ep1_alt1;
+    usb_interface_assoc_descriptor_t iad;
+    usb_interface_descriptor_t intf2;
+    usb_endpoint_descriptor_t ep2;
+  } descs = {
+      .intf1 = kTestUsbInterfaceDescriptor,
+      .ep1 = kTestUsbEndpointDescriptor,
+      .intf1_alt1 = kTestUsbInterfaceDescriptor,
+      .ep1_alt1 = kTestUsbEndpointDescriptor,
+      .iad = kTestUsbInterfaceAssocDescriptor,
+      .intf2 = kTestUsbInterfaceDescriptor,
+      .ep2 = kTestUsbEndpointDescriptor,
+  };
+  descs.intf1.b_interface_number = 1;
+  descs.intf1.b_alternate_setting = 0;
+  descs.intf1_alt1.b_interface_number = 1;
+  descs.intf1_alt1.b_alternate_setting = 1;
+  descs.iad.b_first_interface = 2;
+  descs.iad.b_interface_count = 1;
+  descs.intf2.b_interface_number = 2;
+  descs.intf2.b_alternate_setting = 0;
+
+  struct ClaimRecord {
+    uint8_t interface_number;
+    std::vector<uint8_t> bytes;
+  };
+  struct FakeComposite {
+    const uint8_t* desc_bytes;
+    size_t desc_len;
+    zx_status_t claim_status = ZX_OK;
+    std::vector<ClaimRecord> claims;
+  } fake = {
+      .desc_bytes = reinterpret_cast<const uint8_t*>(&descs),
+      .desc_len = sizeof(descs),
+  };
+
+  usb_composite_protocol_ops_t ops = {
+      .get_additional_descriptor_length = [](void* ctx) -> size_t {
+        return static_cast<FakeComposite*>(ctx)->desc_len;
+      },
+      .get_additional_descriptor_list = [](void* ctx, uint8_t* out_desc_list, size_t desc_count,
+                                           size_t* out_desc_actual) -> zx_status_t {
+        auto* state = static_cast<FakeComposite*>(ctx);
+        size_t copy_len = std::min(desc_count, state->desc_len);
+        memcpy(out_desc_list, state->desc_bytes, copy_len);
+        *out_desc_actual = copy_len;
+        return ZX_OK;
+      },
+      .claim_interface = [](void* ctx, const usb_interface_descriptor_t* desc,
+                            uint32_t length) -> zx_status_t {
+        auto* state = static_cast<FakeComposite*>(ctx);
+        const auto* raw = reinterpret_cast<const uint8_t*>(desc);
+        state->claims.push_back(ClaimRecord{
+            .interface_number = desc->b_interface_number,
+            .bytes = std::vector<uint8_t>(raw, raw + length),
+        });
+        return state->claim_status;
+      },
+  };
+  usb_composite_protocol_t proto = {
+      .ops = &ops,
+      .ctx = &fake,
+  };
+
+  auto want_all = [](usb_interface_descriptor_t*, void*) -> bool { return true; };
+  ASSERT_OK(usb_claim_additional_interfaces(&proto, want_all, nullptr));
+
+  ASSERT_EQ(fake.claims.size(), 2u);
+  const size_t expected_intf1_len = offsetof(decltype(descs), iad);
+  EXPECT_EQ(fake.claims[0].interface_number, 1);
+  ASSERT_EQ(fake.claims[0].bytes.size(), expected_intf1_len);
+  EXPECT_BYTES_EQ(fake.claims[0].bytes.data(), &descs.intf1, expected_intf1_len);
+
+  const size_t expected_intf2_len = sizeof(descs) - offsetof(decltype(descs), intf2);
+  EXPECT_EQ(fake.claims[1].interface_number, 2);
+  ASSERT_EQ(fake.claims[1].bytes.size(), expected_intf2_len);
+  EXPECT_BYTES_EQ(fake.claims[1].bytes.data(), &descs.intf2, expected_intf2_len);
+
+  // Returning false from want_interface skips claiming interfaces after the IAD.
+  fake.claims.clear();
+  auto want_only_intf1 = [](usb_interface_descriptor_t* desc, void*) -> bool {
+    return desc->b_interface_number == 1;
+  };
+  ASSERT_OK(usb_claim_additional_interfaces(&proto, want_only_intf1, nullptr));
+  ASSERT_EQ(fake.claims.size(), 1u);
+  EXPECT_EQ(fake.claims[0].interface_number, 1);
+  ASSERT_EQ(fake.claims[0].bytes.size(), expected_intf1_len);
+
+  // A claim_interface error stops claiming further interfaces and returns the error.
+  fake.claims.clear();
+  fake.claim_status = ZX_ERR_ALREADY_BOUND;
+  EXPECT_EQ(usb_claim_additional_interfaces(&proto, want_all, nullptr), ZX_ERR_ALREADY_BOUND);
+  ASSERT_EQ(fake.claims.size(), 1u);
+  EXPECT_EQ(fake.claims[0].interface_number, 1);
 }
 
 }  // namespace

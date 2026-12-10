@@ -47,11 +47,15 @@ __EXPORT zx_status_t usb_claim_additional_interfaces(
 
   usb_interface_descriptor_t* intf = usb_desc_iter_next_interface(&iter, true);
   while (intf != NULL && want_interface(intf, arg)) {
-    // We need to find the start of the next interface to calculate the
-    // total length of the current one.
-    usb_interface_descriptor_t* next = usb_desc_iter_next_interface(&iter, true);
-    // If we're currently on the last interface, next will be NULL.
-    const uint8_t* intf_end = next ? reinterpret_cast<const uint8_t*>(next) : iter.desc_end;
+    // Find the start of the next interface (or its preceding IAD) to calculate the total length of
+    // the current interface.
+    usb_interface_assoc_descriptor_t* assoc = NULL;
+    usb_interface_descriptor_t* next = usb_desc_iter_next_interface_with_assoc(&iter, true, &assoc);
+    // Stop at any intervening IAD, otherwise the next interface, or iter.desc_end on the last
+    // interface.
+    const uint8_t* intf_end = assoc  ? reinterpret_cast<const uint8_t*>(assoc)
+                              : next ? reinterpret_cast<const uint8_t*>(next)
+                                     : iter.desc_end;
     size_t length = intf_end - reinterpret_cast<const uint8_t*>(intf);
 
     ZX_ASSERT(length < UINT32_MAX);
