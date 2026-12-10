@@ -357,7 +357,7 @@ impl ControllerService {
                                 // Process any peer events queued before the filter changes so a
                                 // stale buffered PlaybackPosChanged is not delivered after
                                 // TRACK_POS is enabled.
-                                while let Ok(event) = controller_events.try_recv() {
+                                while let Some(event) = controller_events.try_recv() {
                                     self.process_controller_event(event).await?;
                                 }
                             }

@@ -36,7 +36,10 @@ use crate::peer_manager::TargetDelegate;
 use crate::types::{PeerError as Error, StateChangeListener};
 use fuchsia_bluetooth::profile::avrcp::AvrcpService;
 
-pub use controller::{Controller, ControllerEvent, PositionChangeSubscription};
+pub use controller::{
+    Controller, ControllerEvent, ControllerEventStream, PositionChangeSubscription,
+};
+use controller::{ControllerEventSender, controller_event_channel};
 pub use handlers::ControlChannelHandler;
 pub use handlers::browse_channel::BrowseChannelHandler;
 use inspect::{LoggedCommand, RemotePeerInspect};
@@ -277,7 +280,7 @@ struct RemotePeer {
 
     /// All stream listeners obtained by any `Controller`s around this peer that are listening for
     /// events from this peer.
-    controller_listeners: Vec<mpsc::Sender<ControllerEvent>>,
+    controller_listeners: Vec<ControllerEventSender>,
 
     /// Processes commands received as AVRCP target and holds state for continuations and requested
     /// notifications for the control channel.
@@ -408,20 +411,10 @@ impl RemotePeer {
     }
 
     /// Caches the current value of this controller notification event for future controller event
-    /// listeners and forwards the event to current controller listeners queues.
+    /// listeners and forwards the event to current controller listeners.
     fn handle_new_controller_notification_event(&mut self, event: ControllerEvent) {
         let _ = self.notification_cache.insert(discriminant(&event), event.clone());
-
-        // remove all the dead listeners from the list.
-        self.controller_listeners.retain(|i| !i.is_closed());
-        for sender in self.controller_listeners.iter_mut() {
-            if let Err(send_error) = sender.try_send(event.clone()) {
-                warn!(
-                    "Error sending event to listener for peer {}: {:?}",
-                    self.peer_id, send_error
-                );
-            }
-        }
+        self.controller_listeners.retain(|sender| sender.send(event.clone()));
     }
 
     /// Returns the minimum subscribed `TRACK_POS` interval in seconds (clamped to at least
@@ -1123,19 +1116,15 @@ impl RemotePeerHandle {
         get_supported_events_internal(self.peer.clone())
     }
 
-    /// Adds new controller listener to this remote peer. The controller listener is immediately
-    /// sent the current state of all notification values.
-    pub fn add_control_listener(&self, mut sender: mpsc::Sender<ControllerEvent>) {
+    /// Adds a new controller listener to this remote peer and returns a bounded stream seeded with
+    /// the current state of all cached notification values.
+    pub fn add_control_listener(&self) -> ControllerEventStream {
         let mut peer_guard = self.peer.write();
-        for (_, event) in &peer_guard.notification_cache {
-            if let Err(send_error) = sender.try_send(event.clone()) {
-                warn!(
-                    "Error sending cached event to listener for {}: {:?}",
-                    peer_guard.peer_id, send_error
-                );
-            }
-        }
-        peer_guard.controller_listeners.push(sender)
+        peer_guard.controller_listeners.retain(|sender| !sender.is_closed());
+        let (sender, stream) =
+            controller_event_channel(peer_guard.notification_cache.values().cloned());
+        peer_guard.controller_listeners.push(sender);
+        stream
     }
 
     /// Adds new connection listener to this remote peer.
@@ -1207,6 +1196,7 @@ pub(crate) mod tests {
     use fuchsia_bluetooth::profile::avrcp::{
         AvrcpControllerFeatures, AvrcpProtocolVersion, AvrcpTargetFeatures,
     };
+    use futures::stream::FusedStream;
     use futures::task::Poll;
     use futures::{SinkExt, TryStreamExt};
     use std::pin::pin;
@@ -3996,5 +3986,282 @@ pub(crate) mod tests {
             .expect("send playback status changed");
         let (_status_cmd2, register2) = expect_register_notification(&mut exec, &mut avc_stream);
         assert_eq!(register2.event_id(), &NotificationEventId::EventPlaybackStatusChanged);
+    }
+
+    #[fuchsia::test]
+    fn add_control_listener_delivers_cached_then_live_events() {
+        let mut exec = fasync::TestExecutor::new();
+        let (peer_handle, _target_delegate, _profile_server) = setup_remote_peer(PeerId(1));
+
+        let cached_events = [
+            ControllerEvent::PlaybackStatusChanged(PlaybackStatus::Playing),
+            ControllerEvent::TrackIdChanged(42),
+            ControllerEvent::VolumeChanged(10),
+        ];
+        for event in &cached_events {
+            peer_handle.peer.write().handle_new_controller_notification_event(event.clone());
+        }
+
+        let mut event_stream = peer_handle.get_controller().add_event_listener();
+
+        // Send a live event before draining the cached snapshot.
+        let live_event = ControllerEvent::PlaybackPosChanged(1000);
+        peer_handle.peer.write().handle_new_controller_notification_event(live_event.clone());
+
+        let mut received_cached = Vec::new();
+        for _ in 0..cached_events.len() {
+            let event = exec
+                .run_until_stalled(&mut event_stream.next())
+                .expect("cached event ready")
+                .expect("stream open");
+            received_cached.push(event);
+        }
+        assert_eq!(received_cached.len(), cached_events.len());
+        for expected in &cached_events {
+            assert!(received_cached.contains(expected), "missing cached event {expected:?}");
+        }
+
+        assert_eq!(
+            exec.run_until_stalled(&mut event_stream.next()).expect("live event ready"),
+            Some(live_event)
+        );
+
+        // Verify a parked consumer wakes up when a subsequent live event arrives.
+        let mut next_task = fasync::Task::spawn(async move { event_stream.next().await });
+        exec.run_until_stalled(&mut next_task).expect_pending("waiting for live event");
+        peer_handle
+            .peer
+            .write()
+            .handle_new_controller_notification_event(ControllerEvent::AvailablePlayersChanged);
+        assert_eq!(
+            exec.run_until_stalled(&mut next_task).expect("woken by live event"),
+            Some(ControllerEvent::AvailablePlayersChanged)
+        );
+    }
+
+    #[fuchsia::test]
+    fn parked_controller_listener_handles_multiple_pushes_before_repoll() {
+        let mut exec = fasync::TestExecutor::new();
+        let (peer_handle, _target_delegate, _profile_server) = setup_remote_peer(PeerId(1));
+
+        let mut event_stream = peer_handle.get_controller().add_event_listener();
+        let mut next_task = fasync::Task::spawn(async move {
+            let first = event_stream.next().await;
+            (first, event_stream)
+        });
+        exec.run_until_stalled(&mut next_task).expect_pending("waiting for live event");
+
+        // First push wakes the parked task by taking its stored waker.
+        peer_handle
+            .peer
+            .write()
+            .handle_new_controller_notification_event(ControllerEvent::AvailablePlayersChanged);
+        // Second push before re-polling exercises `waker.take()` returning `None`.
+        peer_handle
+            .peer
+            .write()
+            .handle_new_controller_notification_event(ControllerEvent::VolumeChanged(12));
+
+        let (first, mut event_stream) =
+            exec.run_until_stalled(&mut next_task).expect("woken by live events");
+        assert_eq!(first, Some(ControllerEvent::AvailablePlayersChanged));
+        assert_eq!(
+            exec.run_until_stalled(&mut event_stream.next()).expect("second event ready"),
+            Some(ControllerEvent::VolumeChanged(12))
+        );
+        exec.run_until_stalled(&mut event_stream.next()).expect_pending("all events drained");
+    }
+
+    #[fuchsia::test]
+    fn controller_event_stream_coalesces_per_variant_under_backpressure() {
+        let mut exec = fasync::TestExecutor::new();
+        let (peer_handle, _target_delegate, _profile_server) = setup_remote_peer(PeerId(1));
+
+        let mut event_stream = peer_handle.get_controller().add_event_listener();
+
+        // Enqueue a burst of updates for the same variant alongside a distinct variant without
+        // polling the consumer.
+        peer_handle
+            .peer
+            .write()
+            .handle_new_controller_notification_event(ControllerEvent::PlaybackPosChanged(0));
+        peer_handle
+            .peer
+            .write()
+            .handle_new_controller_notification_event(ControllerEvent::VolumeChanged(42));
+        for pos in 1..=100 {
+            peer_handle
+                .peer
+                .write()
+                .handle_new_controller_notification_event(ControllerEvent::PlaybackPosChanged(pos));
+        }
+
+        // `PlaybackPosChanged` coalesces to the back of the queue with its latest value while
+        // preserving `VolumeChanged` ahead of the newer position updates.
+        assert_eq!(
+            exec.run_until_stalled(&mut event_stream.next()).expect("volume ready"),
+            Some(ControllerEvent::VolumeChanged(42))
+        );
+        assert_eq!(
+            exec.run_until_stalled(&mut event_stream.next()).expect("coalesced pos ready"),
+            Some(ControllerEvent::PlaybackPosChanged(100))
+        );
+        exec.run_until_stalled(&mut event_stream.next()).expect_pending("all events drained");
+
+        // Causal order across variants is preserved: a new position after a track change is
+        // delivered after the track change rather than ahead of it.
+        peer_handle
+            .peer
+            .write()
+            .handle_new_controller_notification_event(ControllerEvent::PlaybackPosChanged(5000));
+        peer_handle
+            .peer
+            .write()
+            .handle_new_controller_notification_event(ControllerEvent::TrackIdChanged(99));
+        peer_handle
+            .peer
+            .write()
+            .handle_new_controller_notification_event(ControllerEvent::PlaybackPosChanged(0));
+        assert_eq!(
+            exec.run_until_stalled(&mut event_stream.next()).expect("track change ready"),
+            Some(ControllerEvent::TrackIdChanged(99))
+        );
+        assert_eq!(
+            exec.run_until_stalled(&mut event_stream.next()).expect("new track position ready"),
+            Some(ControllerEvent::PlaybackPosChanged(0))
+        );
+        exec.run_until_stalled(&mut event_stream.next()).expect_pending("all events drained");
+    }
+
+    #[fuchsia::test]
+    fn stalled_controller_listener_does_not_block_live_listener() {
+        let mut exec = fasync::TestExecutor::new();
+        let (peer_handle, _target_delegate, _profile_server) = setup_remote_peer(PeerId(1));
+
+        let mut stalled_stream = peer_handle.get_controller().add_event_listener();
+        let mut live_stream = peer_handle.get_controller().add_event_listener();
+
+        // Never poll `stalled_stream`; `live_stream` should receive every update immediately.
+        for pos in 0..20 {
+            peer_handle
+                .peer
+                .write()
+                .handle_new_controller_notification_event(ControllerEvent::PlaybackPosChanged(pos));
+            assert_eq!(
+                exec.run_until_stalled(&mut live_stream.next()).expect("live event ready"),
+                Some(ControllerEvent::PlaybackPosChanged(pos))
+            );
+        }
+        peer_handle
+            .peer
+            .write()
+            .handle_new_controller_notification_event(ControllerEvent::VolumeChanged(7));
+        assert_eq!(
+            exec.run_until_stalled(&mut live_stream.next()).expect("live volume ready"),
+            Some(ControllerEvent::VolumeChanged(7))
+        );
+
+        // `stalled_stream` only holds the coalesced latest values for each variant.
+        assert_eq!(
+            exec.run_until_stalled(&mut stalled_stream.next()).expect("stalled pos ready"),
+            Some(ControllerEvent::PlaybackPosChanged(19))
+        );
+        assert_eq!(
+            exec.run_until_stalled(&mut stalled_stream.next()).expect("stalled volume ready"),
+            Some(ControllerEvent::VolumeChanged(7))
+        );
+        exec.run_until_stalled(&mut stalled_stream.next()).expect_pending("stalled drained");
+    }
+
+    #[fuchsia::test]
+    fn dropped_controller_listener_is_pruned_without_affecting_live_listeners() {
+        let mut exec = fasync::TestExecutor::new();
+        let (peer_handle, _target_delegate, _profile_server) = setup_remote_peer(PeerId(1));
+
+        // Dropping a listener before registering the next one prunes it on registration.
+        let dropped_before_register = peer_handle.get_controller().add_event_listener();
+        assert_eq!(peer_handle.peer.read().controller_listeners.len(), 1);
+        drop(dropped_before_register);
+
+        let dropped_stream = peer_handle.get_controller().add_event_listener();
+        assert_eq!(peer_handle.peer.read().controller_listeners.len(), 1);
+        let mut live_stream = peer_handle.get_controller().add_event_listener();
+        assert_eq!(peer_handle.peer.read().controller_listeners.len(), 2);
+
+        drop(dropped_stream);
+        peer_handle
+            .peer
+            .write()
+            .handle_new_controller_notification_event(ControllerEvent::VolumeChanged(11));
+
+        assert_eq!(peer_handle.peer.read().controller_listeners.len(), 1);
+        assert_eq!(
+            exec.run_until_stalled(&mut live_stream.next()).expect("live event ready"),
+            Some(ControllerEvent::VolumeChanged(11))
+        );
+    }
+
+    #[fuchsia::test]
+    fn dropping_remote_peer_drains_pending_events_then_terminates_stream() {
+        let mut exec = fasync::TestExecutor::new();
+        let (peer_handle, _target_delegate, _profile_server) = setup_remote_peer(PeerId(1));
+
+        // Let `state_watcher` start and downgrade its strong `Arc<RwLock<RemotePeer>>` to `Weak`.
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+
+        let mut pending_stream = peer_handle.get_controller().add_event_listener();
+        peer_handle
+            .peer
+            .write()
+            .handle_new_controller_notification_event(ControllerEvent::TrackIdChanged(9));
+        peer_handle
+            .peer
+            .write()
+            .handle_new_controller_notification_event(ControllerEvent::VolumeChanged(3));
+
+        // Attach a second listener, drain its initial cache so it parks, and verify sender drop
+        // wakes it.
+        let mut parked_stream = peer_handle.get_controller().add_event_listener();
+        for _ in 0..2 {
+            let _ = exec
+                .run_until_stalled(&mut parked_stream.next())
+                .expect("cached event ready")
+                .expect("stream open");
+        }
+        let mut parked_task = fasync::Task::spawn(async move {
+            let item = parked_stream.next().await;
+            (item, parked_stream.is_terminated())
+        });
+        exec.run_until_stalled(&mut parked_task).expect_pending("waiting on open peer");
+
+        drop(peer_handle);
+
+        assert_eq!(
+            exec.run_until_stalled(&mut parked_task).expect("woken by peer drop"),
+            (None, true)
+        );
+
+        // `pending_stream` drains its remaining queued events before terminating.
+        assert!(!pending_stream.is_terminated());
+        assert_eq!(
+            exec.run_until_stalled(&mut pending_stream.next()).expect("first pending ready"),
+            Some(ControllerEvent::TrackIdChanged(9))
+        );
+        assert!(!pending_stream.is_terminated());
+        assert_eq!(
+            exec.run_until_stalled(&mut pending_stream.next()).expect("second pending ready"),
+            Some(ControllerEvent::VolumeChanged(3))
+        );
+        assert!(!pending_stream.is_terminated());
+        assert_eq!(
+            exec.run_until_stalled(&mut pending_stream.next()).expect("stream terminated"),
+            None
+        );
+        assert!(pending_stream.is_terminated());
+        assert_eq!(
+            exec.run_until_stalled(&mut pending_stream.next()).expect("fused stream stays done"),
+            None
+        );
+        assert!(pending_stream.is_terminated());
     }
 }
