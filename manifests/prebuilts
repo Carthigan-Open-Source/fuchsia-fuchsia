@@ -731,6 +731,14 @@
              path="prebuilt/third_party/pyrefly/{{.OS}}-{{.Arch}}"
              platforms="linux-amd64,linux-arm64"/>
 
+    <!-- SELinux binary policy compiler, used at build time for Starnix SELinux test policies.
+         Recipe: https://fuchsia.googlesource.com/infra/3pp/+/refs/heads/main/checkpolicy/3pp.pb
+    -->
+    <package name="fuchsia/third_party/3pp/checkpolicy/${platform}"
+             version="version:2@3.12"
+             path="prebuilt/third_party/checkpolicy/{{.OS}}-{{.Arch}}"
+             platforms="linux-amd64,linux-arm64"/>
+
     <!-- Anneal capture toolchain for formal verification, fetched on demand
          by //build/prebuilt/third_party/anneal. Add with
          `jiri init -fetch-optional=formal_verification`.
