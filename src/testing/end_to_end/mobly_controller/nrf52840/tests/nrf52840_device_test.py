@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import termios
+import time
 import unittest
 from typing import cast
 from unittest import mock
@@ -16,6 +17,7 @@ from honeydew.affordances.connectivity.thread.errors import (
     ThreadCommandError,
 )
 from honeydew.affordances.connectivity.thread.types import ThreadRole
+from honeydew.utils import serial_utils
 from nrf52840 import nrf52840_device
 from nrf52840.nrf52840_device import Nrf52840Device
 
@@ -30,6 +32,204 @@ def _make_serial_mock() -> mock.MagicMock:
     )
     serial_mock.is_open = True
     return serial_mock
+
+
+class Nrf52840FactoryResetTests(unittest.TestCase):
+    """Unit tests for Nrf52840Device.factory_reset()."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.mock_serial = _make_serial_mock()
+        self.device = Nrf52840Device(
+            serial_port="/dev/ttyACM0",
+            baudrate=115200,
+            timeout=1.0,
+            serial_conn=self.mock_serial,
+        )
+        time_patcher = mock.patch.object(
+            nrf52840_device, "time", autospec=True, spec_set=True
+        )
+        open_serial_patcher = mock.patch.object(
+            serial_utils,
+            "open_serial",
+            autospec=True,
+            spec_set=True,
+        )
+        self.mock_time = time_patcher.start()
+        self.mock_open_serial = open_serial_patcher.start()
+        self.addCleanup(time_patcher.stop)
+        self.addCleanup(open_serial_patcher.stop)
+        self.mock_time.monotonic.side_effect = time.monotonic
+
+    @staticmethod
+    def _serial_with(readline_side_effect: object) -> mock.MagicMock:
+        conn = _make_serial_mock()
+        conn.readline.side_effect = readline_side_effect
+        return conn
+
+    @staticmethod
+    def _written(conn: mock.MagicMock) -> tuple[str, ...]:
+        return tuple(
+            call.args[0].decode("utf-8").strip()
+            for call in conn.write.call_args_list
+        )
+
+    def test_zephyr_probe_and_usb_reenumeration(self) -> None:
+        self.mock_serial.readline.side_effect = [
+            b"state: command not found\r\n",
+            b"router\r\n",
+            b"Done\r\n",
+        ]
+        self.mock_serial.flush.side_effect = [
+            None,
+            None,
+            termios.error(5, "Input/output error"),
+        ]
+        stale = self._serial_with([b"child\r\n", b"Done\r\n"])
+        flaky = self._serial_with(serial.SerialException("read glitch"))
+        ready = self._serial_with([b"disabled\r\n", b"Done\r\n"])
+        self.mock_open_serial.side_effect = [
+            serial.SerialException("Port missing"),
+            termios.error(5, "Input/output error"),
+            stale,
+            flaky,
+            ready,
+        ]
+
+        self.device.factory_reset(timeout=5.0)
+
+        self.assertIs(self.device._use_ot_prefix, True)
+        self.assertEqual(
+            self._written(self.mock_serial),
+            ("state", "ot state", "ot factoryreset"),
+        )
+        self.mock_serial.close.assert_called_once()
+        stale.close.assert_called_once()
+        flaky.close.assert_called_once()
+        ready.close.assert_not_called()
+        ready.write.assert_called_once_with(b"ot state\r\n")
+        self.assertIs(self.device._serial, ready)
+
+    def test_recovers_from_command_error_on_probe(self) -> None:
+        ready = self._serial_with([b"disabled\r\n", b"Done\r\n"])
+        self.mock_serial.readline.side_effect = [
+            b"state: command not found\r\n",
+            b"Error 13: InvalidState\r\n",
+        ]
+        self.mock_open_serial.return_value = ready
+
+        self.device.factory_reset(timeout=5.0)
+
+        self.assertIs(self.device._use_ot_prefix, True)
+        self.assertEqual(
+            self._written(self.mock_serial),
+            ("state", "ot state", "ot factoryreset"),
+        )
+        self.assertIs(self.device._serial, ready)
+
+    def test_skips_probe_after_unprefixed_cmd_and_reopens_closed_port(
+        self,
+    ) -> None:
+        self.mock_serial.readline.side_effect = [b"child\r\n", b"Done\r\n"]
+        self.assertEqual(self.device.get_role(), ThreadRole.CHILD)
+        self.assertIs(self.device._use_ot_prefix, False)
+
+        self.mock_serial.is_open = False
+        reopened_for_reset = _make_serial_mock()
+        ready = self._serial_with([b"disabled\r\n", b"Done\r\n"])
+        self.mock_open_serial.side_effect = [reopened_for_reset, ready]
+
+        self.device.factory_reset(timeout=5.0)
+
+        self.assertEqual(self._written(reopened_for_reset), ("factoryreset",))
+        reopened_for_reset.close.assert_called_once()
+        ready.write.assert_called_once_with(b"state\r\n")
+        self.assertIs(self.device._serial, ready)
+
+    def test_manual_ot_prefix_command_does_not_skip_probe(self) -> None:
+        ready = self._serial_with([b"disabled\r\n", b"Done\r\n"])
+        self.mock_serial.readline.side_effect = [
+            b"disabled\r\n",
+            b"Done\r\n",
+            b"state: command not found\r\n",
+            b"disabled\r\n",
+            b"Done\r\n",
+        ]
+        self.mock_open_serial.return_value = ready
+
+        self.device.send_ot_cli_command("ot state")
+        self.assertIsNone(self.device._use_ot_prefix)
+
+        self.device.factory_reset(timeout=5.0)
+
+        self.assertIs(self.device._use_ot_prefix, True)
+        self.assertEqual(
+            self._written(self.mock_serial),
+            ("ot state", "state", "ot state", "ot factoryreset"),
+        )
+
+    def test_timeout_clamps_sleep_to_deadline(self) -> None:
+        now = 0.0
+
+        def fake_sleep(seconds: float) -> None:
+            nonlocal now
+            now += seconds
+
+        self.mock_time.monotonic.side_effect = lambda: now
+        self.mock_time.sleep.side_effect = fake_sleep
+        self.mock_open_serial.side_effect = serial.SerialException(
+            "Port never returned"
+        )
+        self.mock_serial.readline.side_effect = [b"disabled\r\n", b"Done\r\n"]
+
+        with self.assertRaises(HoneydewThreadError):
+            self.device.factory_reset(timeout=0.9)
+
+        # Sleeps must clamp strictly to deadline (0.5 settle + 0.25 + 0.15).
+        self.assertAlmostEqual(now, 0.9)
+
+    def test_expired_deadline_does_not_write_factoryreset(self) -> None:
+        self.device._use_ot_prefix = False
+        with self.assertRaises(HoneydewThreadError):
+            self.device.factory_reset(timeout=0.0)
+        self.mock_serial.write.assert_not_called()
+
+        # Also verify when _open_serial() consumes the remaining budget.
+        now = 0.0
+        reopened = _make_serial_mock()
+
+        def fake_open(*_args: object, **_kwargs: object) -> mock.MagicMock:
+            nonlocal now
+            now = 1.0
+            return reopened
+
+        self.mock_time.monotonic.side_effect = lambda: now
+        self.mock_serial.is_open = False
+        self.mock_open_serial.side_effect = fake_open
+
+        with self.assertRaises(HoneydewThreadError):
+            self.device.factory_reset(timeout=1.0)
+        reopened.write.assert_not_called()
+
+    def test_closes_port_on_write_error(self) -> None:
+        self.device._use_ot_prefix = False
+        self.mock_serial.write.side_effect = termios.error(
+            5, "Input/output error"
+        )
+        with self.assertRaises(HoneydewThreadError):
+            self.device.factory_reset(timeout=5.0)
+        self.mock_serial.close.assert_called_once()
+
+    def test_propagates_non_serial_exception_and_closes_reopened_port(
+        self,
+    ) -> None:
+        self.device._use_ot_prefix = False
+        reopened = self._serial_with(_FakeAbortSignal("SIGTERM"))
+        self.mock_open_serial.return_value = reopened
+
+        with self.assertRaises(_FakeAbortSignal):
+            self.device.factory_reset(timeout=5.0)
+        reopened.close.assert_called_once()
 
 
 class Nrf52840DeviceTests(unittest.TestCase):
