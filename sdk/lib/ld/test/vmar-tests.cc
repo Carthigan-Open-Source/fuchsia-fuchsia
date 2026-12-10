@@ -4,9 +4,13 @@
 
 #include <lib/fit/defer.h>
 #include <lib/ld/vmar.h>
+#include <lib/zx/job.h>
+#include <lib/zx/process.h>
 #include <lib/zx/vmar.h>
 #include <zircon/status.h>
 #include <zircon/syscalls.h>
+
+#include <string_view>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -137,13 +141,17 @@ TEST(LdVmarTests, BoundsCalculations) {
     zx_info_vmar_t top = ld::VmarTopHalf(tc.primary, page_size);
     EXPECT_EQ(top.base, tc.expected_top.base);
     EXPECT_EQ(top.len, tc.expected_top.len);
+
+    zx_info_vmar_t quarter = ld::VmarBottomQuarter(tc.primary, page_size);
+    EXPECT_EQ(quarter.base, tc.expected_bottom.base);
+    EXPECT_EQ(quarter.len, tc.expected_bottom.len / 2);
   }
 }
 
 TEST(LdVmarTests, PageAlignmentRounding) {
   const size_t page_size = zx_system_get_page_size();
   // Primary length is 3 pages.
-  // Half length rounded up to nearest page boundary is 2 pages.
+  // Half length rounded up to nearest page boundary is 2 pages; quarter is 1 page.
   const zx_info_vmar_t primary = {
       .base = 1000 * page_size,
       .len = 3 * page_size,
@@ -156,6 +164,61 @@ TEST(LdVmarTests, PageAlignmentRounding) {
   zx_info_vmar_t top = ld::VmarTopHalf(primary, page_size);
   EXPECT_EQ(top.base, primary.base + 2 * page_size);
   EXPECT_EQ(top.len, page_size);
+
+  zx_info_vmar_t quarter = ld::VmarBottomQuarter(primary, page_size);
+  EXPECT_EQ(quarter.base, primary.base);
+  EXPECT_EQ(quarter.len, page_size);
+}
+
+TEST(LdVmarTests, BottomQuarterDoesNotOverlapLoaderTopHalf) {
+  const size_t page_size = zx_system_get_page_size();
+  const auto page_end = [page_size](size_t value) -> size_t {
+    return (value + page_size - 1) & -page_size;
+  };
+
+  constexpr struct {
+    const char* name;
+    uint32_t options;
+  } kProcessModes[] = {
+      {.name = "Normal", .options = 0},
+      {.name = "Shared", .options = ZX_PROCESS_SHARED},
+  };
+
+  for (const auto& mode : kProcessModes) {
+    SCOPED_TRACE(mode.name);
+    zx::process process;
+    zx::vmar root_vmar;
+    constexpr std::string_view kName = "vmar-quarter-test";
+    ASSERT_EQ(zx::process::create(*zx::job::default_job(), kName.data(),
+                                  static_cast<uint32_t>(kName.size()), mode.options, &process,
+                                  &root_vmar),
+              ZX_OK);
+
+    zx_info_vmar_t info;
+    ASSERT_EQ(root_vmar.get_info(ZX_INFO_VMAR, &info, sizeof(info), nullptr, nullptr), ZX_OK);
+
+    // Place a mapping right at the lowest address //src/lib/process_builder
+    // leaves unreserved.  Reserving VmarBottomHalf would collide here on
+    // normal processes because base > 0 shifts base + len/2 past (base + len)/2.
+    const uintptr_t full_aspace_midpoint = page_end((info.base + info.len) / 2);
+    const uintptr_t loader_reserved_end = info.base < full_aspace_midpoint
+                                              ? full_aspace_midpoint
+                                              : info.base + page_end(info.len / 2);
+    ASSERT_GE(loader_reserved_end, info.base);
+    ASSERT_LT(loader_reserved_end, info.base + info.len);
+
+    zx::vmar top_half_marker;
+    zx_vaddr_t marker_addr = 0;
+    ASSERT_EQ(root_vmar.allocate(ZX_VM_SPECIFIC, loader_reserved_end - info.base, page_size,
+                                 &top_half_marker, &marker_addr),
+              ZX_OK);
+    EXPECT_EQ(marker_addr, loader_reserved_end);
+
+    ld::VmarReservation reservation;
+    auto res = reservation.Init(root_vmar.borrow(), info, ld::VmarBottomQuarter(info, page_size),
+                                ZX_VM_CAN_MAP_READ | ZX_VM_CAN_MAP_WRITE);
+    EXPECT_TRUE(res.is_ok()) << zx_status_get_string(res.error_value());
+  }
 }
 
 }  // namespace

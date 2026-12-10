@@ -181,12 +181,15 @@ ld::Debugdata::Deferred PublishProfdata(Diagnostics& diag, zx::unowned_vmar vmar
     return {};
   }
 
-  zx_info_vmar_t bottom = VmarBottomHalf(info, page_size);
+  // TODO(https://fxbug.dev/592339968): Temporarily reserve the bottom quarter
+  // rather than the bottom half so the reservation always fits inside the
+  // program loader's lower-half reservation despite low-address-space offsets.
+  zx_info_vmar_t bottom = VmarBottomQuarter(info, page_size);
 
   VmarReservation reservation;
   auto result = reservation.Init(startup.vmar.borrow(), info, bottom, kReserveVmarFlags);
   if (result.is_error()) [[unlikely]] {
-    diag.SystemError("cannot reserve lower half [", bottom.base, ", ", bottom.base + bottom.len,
+    diag.SystemError("cannot reserve lower quarter [", bottom.base, ", ", bottom.base + bottom.len,
                      ") of root VMAR [", info.base, ", ", info.base + info.len,
                      "): ", elfldltl::ZirconError{result.status_value()});
     return {};
@@ -223,15 +226,19 @@ extern "C" StartLdResult StartLd(zx_handle_t handle, void* vdso) {
   // Read the bootstrap message.
   StartupData startup = ReadBootstrap(zx::unowned_channel{handle});
 
-  // Reserve the bottom half of the root VMAR to force all allocations and
-  // loaded modules into the top half of the address space. This helps
-  // facilitate large allocations to be placed into the bottom half of the
-  // address space for things like sanitizers.
+  // Reserve the bottom quarter of the root VMAR to force all allocations and
+  // loaded modules into the upper three-quarters of the address space. This
+  // helps facilitate large allocations to be placed into the bottom quarter of
+  // the address space for things like sanitizers.
+  //
+  // TODO(https://fxbug.dev/592339968): Temporarily reserve the bottom quarter
+  // rather than the bottom half until the program-loader / startup-linker
+  // reservation contract is unified.
   //
   // The reserve_vmar object's destructor will automatically remove this
   // reservation (by destroying the child VMAR) when it goes out of scope at
   // the end of StartLd, just before returning to start the executable,
-  // ensuring libc has free access to the bottom half of the address space.
+  // ensuring libc has free access to the bottom quarter of the address space.
   VmarReservation reserve_vmar = CreateReservationVmar(startup, bootstrap.page_size());
 
   // Set up the allocators.  These objects hold zx::unowned_vmar copies but do
