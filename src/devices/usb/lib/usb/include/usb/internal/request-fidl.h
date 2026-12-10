@@ -578,25 +578,38 @@ class FidlRequest {
     return ret_status;
   }
 
-  void add_shared_context(std::shared_ptr<void> ctx) { shared_contexts_.push_back(std::move(ctx)); }
-
-  // Retains |ctx| for the lifetime of this in-flight request and caches the resolved virtual
-  // mapping for |vmo_id| so cache/copy helpers remain isolated from replacement clients reusing
-  // |vmo_id|.
-  void add_shared_vmo_context(uint64_t vmo_id, std::shared_ptr<void> ctx, MappedVmo mapped) {
-    add_shared_context(std::move(ctx));
-    if (mapped.addr == 0) {
-      std::erase_if(shared_mapped_vmos_,
-                    [vmo_id](const SharedMappedVmo& entry) { return entry.vmo_id == vmo_id; });
+  void add_shared_context(std::shared_ptr<void> ctx) {
+    if (ctx.use_count() == 0 || FindSharedContextSlot(ctx) != nullptr) {
       return;
     }
-    for (auto& entry : shared_mapped_vmos_) {
-      if (entry.vmo_id == vmo_id) {
-        entry.mapped = mapped;
-        return;
+    if (!primary_shared_context_.has_ctx()) {
+      primary_shared_context_.ctx = std::move(ctx);
+      return;
+    }
+    extra_shared_contexts_.push_back(SharedContextSlot{.ctx = std::move(ctx)});
+  }
+
+  // Retains |ctx| for the lifetime of this in-flight request and caches the resolved virtual
+  // mapping for |vmo_id| inline alongside |ctx| so cache/copy helpers remain pinned and isolated
+  // from VmoId reuse without a second per-request vector allocation.
+  void add_shared_vmo_context(uint64_t vmo_id, std::shared_ptr<void> ctx, MappedVmo mapped) {
+    ClearMappedVmo(vmo_id);
+    if (mapped.addr == 0) {
+      add_shared_context(std::move(ctx));
+      return;
+    }
+    const bool has_ctx = ctx.use_count() != 0;
+    SharedContextSlot* existing = has_ctx ? FindSharedContextSlot(ctx) : nullptr;
+    SharedContextSlot* slot =
+        (existing != nullptr && !existing->mapped_vmo.has_value()) ? existing : nullptr;
+    if (slot == nullptr) {
+      slot = primary_shared_context_.empty() ? &primary_shared_context_
+                                             : &extra_shared_contexts_.emplace_back();
+      if (has_ctx && existing == nullptr) {
+        slot->ctx = std::move(ctx);
       }
     }
-    shared_mapped_vmos_.push_back({vmo_id, mapped});
+    slot->mapped_vmo = SharedMappedVmo{.vmo_id = vmo_id, .mapped = mapped};
   }
 
   void set_origin_generation(uint64_t generation) { origin_generation_ = generation; }
@@ -610,8 +623,8 @@ class FidlRequest {
   const fuchsia_hardware_usb_request::Request& request() const { return request_; }
   // Ensures any removal of `request` is intentional.
   fuchsia_hardware_usb_request::Request take_request() {
-    shared_contexts_.clear();
-    shared_mapped_vmos_.clear();
+    primary_shared_context_.reset();
+    extra_shared_contexts_.clear();
     origin_generation_ = 0;
     _length.reset();
     return std::move(request_);
@@ -684,9 +697,12 @@ class FidlRequest {
   };
 
   zx::result<MappedVmo> ResolveMapped(uint64_t vmo_id, const get_mapped_func_t& get_mapped) const {
-    for (const auto& entry : shared_mapped_vmos_) {
-      if (entry.vmo_id == vmo_id) {
-        return zx::ok(entry.mapped);
+    if (primary_shared_context_.has_mapped_vmo(vmo_id)) {
+      return zx::ok(primary_shared_context_.mapped_vmo->mapped);
+    }
+    for (const auto& entry : extra_shared_contexts_) {
+      if (entry.has_mapped_vmo(vmo_id)) {
+        return zx::ok(entry.mapped_vmo->mapped);
       }
     }
     return get_mapped(vmo_id);
@@ -705,23 +721,66 @@ class FidlRequest {
     return vmo_avail;
   }
 
+  struct SharedMappedVmo {
+    uint64_t vmo_id;
+    MappedVmo mapped;
+  };
+  struct SharedContextSlot {
+    std::shared_ptr<void> ctx;
+    std::optional<SharedMappedVmo> mapped_vmo;
+
+    bool has_ctx() const { return ctx.use_count() != 0; }
+    bool empty() const { return !has_ctx() && !mapped_vmo.has_value(); }
+    bool has_mapped_vmo(uint64_t id) const {
+      return mapped_vmo.has_value() && mapped_vmo->vmo_id == id;
+    }
+    void clear_mapped_vmo(uint64_t id) {
+      if (mapped_vmo.has_value() && mapped_vmo->vmo_id == id) {
+        mapped_vmo.reset();
+      }
+    }
+    void reset() {
+      ctx.reset();
+      mapped_vmo.reset();
+    }
+  };
+
+  static bool SameControlBlock(const std::shared_ptr<void>& a, const std::shared_ptr<void>& b) {
+    return !a.owner_before(b) && !b.owner_before(a);
+  }
+
+  SharedContextSlot* FindSharedContextSlot(const std::shared_ptr<void>& ctx) {
+    if (primary_shared_context_.has_ctx() && SameControlBlock(primary_shared_context_.ctx, ctx)) {
+      return &primary_shared_context_;
+    }
+    for (auto& existing : extra_shared_contexts_) {
+      if (existing.has_ctx() && SameControlBlock(existing.ctx, ctx)) {
+        return &existing;
+      }
+    }
+    return nullptr;
+  }
+
+  void ClearMappedVmo(uint64_t vmo_id) {
+    primary_shared_context_.clear_mapped_vmo(vmo_id);
+    for (auto& entry : extra_shared_contexts_) {
+      entry.clear_mapped_vmo(vmo_id);
+    }
+    std::erase_if(extra_shared_contexts_,
+                  [](const SharedContextSlot& entry) { return entry.empty(); });
+  }
+
   // request_: FIDL request object.
   fuchsia_hardware_usb_request::Request request_;
 
   // _length: Total length saved so calculation doesn't have to be done multiple times.
   mutable std::optional<size_t> _length = std::nullopt;
 
-  // shared_contexts_: Reference-counted external objects (such as registered VMOs) whose lifetime
-  // must extend until this request is released or destroyed.
-  std::vector<std::shared_ptr<void>> shared_contexts_;
-
-  struct SharedMappedVmo {
-    uint64_t vmo_id;
-    MappedVmo mapped;
-  };
-  // shared_mapped_vmos_: Request-scoped virtual mappings captured from the originating binding's
-  // RegisteredVmos so concurrent or replacement clients reusing a VmoId cannot alias this request.
-  std::vector<SharedMappedVmo> shared_mapped_vmos_;
+  // primary_shared_context_ + extra_shared_contexts_: Reference-counted external objects (such as
+  // registered VMOs) and their request-scoped virtual mappings. The first slot is stored inline
+  // to avoid heap allocations on common single-VMO transfers.
+  SharedContextSlot primary_shared_context_;
+  std::vector<SharedContextSlot> extra_shared_contexts_;
 
   // origin_generation_: Monotonic EndpointServer binding generation that accepted this request
   // (0 if constructed outside QueueRequests), so delayed completions or get_iter calls from a

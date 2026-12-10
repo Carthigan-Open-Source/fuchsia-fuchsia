@@ -8,6 +8,7 @@
 #include <lib/zx/vmar.h>
 
 #include <limits>
+#include <memory>
 
 #include <zxtest/zxtest.h>
 
@@ -857,6 +858,183 @@ TEST(RequestFidlTest, ScopedOriginGenerationTest) {
   EXPECT_EQ(usb::internal::ScopedOrigin::Current(), 0u);
   usb::FidlRequest after_outer;
   EXPECT_EQ(after_outer.origin_generation(), 0u);
+}
+
+TEST(RequestFidlTest, SharedContextInlineSlotAndOwnershipDedup) {
+  usb::FidlRequest fidl_request(usb::EndpointType::BULK);
+
+  // Empty shared_ptr (no control block) must be ignored.
+  fidl_request.add_shared_context(std::shared_ptr<void>{});
+
+  // Null-aliased shared_ptr owns owner1's control block despite get() == nullptr.
+  auto owner1 = std::make_shared<int>(1);
+  auto owner2 = std::make_shared<int>(2);
+  std::shared_ptr<void> null_aliased(owner1, nullptr);
+  ASSERT_EQ(null_aliased.get(), nullptr);
+  ASSERT_EQ(owner1.use_count(), 2);
+
+  // Adding null_aliased occupies the primary inline slot; immediately adding owner2 must spill
+  // into extra_shared_contexts_ rather than overwriting the null-aliased primary slot.
+  fidl_request.add_shared_context(null_aliased);
+  EXPECT_EQ(owner1.use_count(), 3);
+
+  fidl_request.add_shared_context(owner2);
+  EXPECT_EQ(owner1.use_count(), 3);
+  EXPECT_EQ(owner2.use_count(), 2);
+
+  // Adding another handle sharing owner1's or owner2's control block must deduplicate.
+  fidl_request.add_shared_context(owner1);
+  fidl_request.add_shared_context(owner2);
+  EXPECT_EQ(owner1.use_count(), 3);
+  EXPECT_EQ(owner2.use_count(), 2);
+
+  // Move construction must preserve both primary and overflow slots.
+  usb::FidlRequest moved_request(std::move(fidl_request));
+  EXPECT_EQ(owner1.use_count(), 3);
+  EXPECT_EQ(owner2.use_count(), 2);
+
+  // take_request() must release all retained contexts and allow clean reuse.
+  auto raw = moved_request.take_request();
+  EXPECT_EQ(owner1.use_count(), 2);
+  EXPECT_EQ(owner2.use_count(), 1);
+
+  *moved_request.operator->() = std::move(raw);
+  moved_request.add_shared_context(owner2);
+  EXPECT_EQ(owner2.use_count(), 2);
+}
+
+TEST(RequestFidlTest, SharedVmoContextInlineMappingLookupAndClear) {
+  std::vector<uint8_t> buf_a(32, 0xAA);
+  std::vector<uint8_t> buf_b(32, 0xBB);
+  std::vector<uint8_t> buf_fallback(32, 0xCC);
+  auto owner_a = std::make_shared<int>(1);
+  auto owner_b = std::make_shared<int>(2);
+
+  usb::FidlRequest req(usb::EndpointType::BULK);
+  req.add_vmo_id(1, 32, 0);
+  req.add_shared_vmo_context(
+      1, owner_a, usb::MappedVmo{reinterpret_cast<zx_vaddr_t>(buf_a.data()), buf_a.size()});
+  EXPECT_EQ(owner_a.use_count(), 2);
+
+  size_t fallback_calls = 0;
+  auto get_mapped = [&](fuchsia_hardware_usb_request::VmoId) -> zx::result<usb::MappedVmo> {
+    ++fallback_calls;
+    return zx::ok(
+        usb::MappedVmo{reinterpret_cast<zx_vaddr_t>(buf_fallback.data()), buf_fallback.size()});
+  };
+
+  // Primary inline slot resolves vmo_id 1 without invoking get_mapped.
+  uint8_t out[32] = {};
+  auto copied = req.CopyFrom(0, out, sizeof(out), get_mapped);
+  ASSERT_EQ(copied.size(), 1u);
+  EXPECT_EQ(copied[0], 32u);
+  EXPECT_EQ(out[0], 0xAA);
+  EXPECT_EQ(fallback_calls, 0u);
+
+  // Overwriting vmo_id 1 with a new context replaces the cached mapping in overflow while retaining
+  // both owners.
+  req.add_shared_vmo_context(
+      1, owner_b, usb::MappedVmo{reinterpret_cast<zx_vaddr_t>(buf_b.data()), buf_b.size()});
+  EXPECT_EQ(owner_a.use_count(), 2);
+  EXPECT_EQ(owner_b.use_count(), 2);
+  copied = req.CopyFrom(0, out, sizeof(out), get_mapped);
+  ASSERT_EQ(copied.size(), 1u);
+  EXPECT_EQ(out[0], 0xBB);
+  EXPECT_EQ(fallback_calls, 0u);
+
+  // Clearing an overflow mapping via mapped.addr == 0 keeps owners retained and falls back to
+  // get_mapped.
+  req.add_shared_vmo_context(1, owner_b, usb::MappedVmo{0, 0});
+  EXPECT_EQ(owner_a.use_count(), 2);
+  EXPECT_EQ(owner_b.use_count(), 2);
+  copied = req.CopyFrom(0, out, sizeof(out), get_mapped);
+  ASSERT_EQ(copied.size(), 1u);
+  EXPECT_EQ(out[0], 0xCC);
+  EXPECT_EQ(fallback_calls, 1u);
+
+  // Re-populate vmo_id 1 before verifying take_request() drops both owners and cached mappings.
+  req.add_shared_vmo_context(
+      1, owner_a, usb::MappedVmo{reinterpret_cast<zx_vaddr_t>(buf_a.data()), buf_a.size()});
+  copied = req.CopyFrom(0, out, sizeof(out), get_mapped);
+  ASSERT_EQ(copied.size(), 1u);
+  EXPECT_EQ(out[0], 0xAA);
+  EXPECT_EQ(fallback_calls, 1u);
+
+  auto raw = req.take_request();
+  EXPECT_EQ(owner_a.use_count(), 1);
+  EXPECT_EQ(owner_b.use_count(), 1);
+
+  *req.operator->() = std::move(raw);
+  copied = req.CopyFrom(0, out, sizeof(out), get_mapped);
+  ASSERT_EQ(copied.size(), 1u);
+  EXPECT_EQ(out[0], 0xCC);
+  EXPECT_EQ(fallback_calls, 2u);
+}
+
+TEST(RequestFidlTest, SharedVmoContextDistinctVmoIdsSameControlBlockAndEmptyCtxOrdering) {
+  std::vector<uint8_t> buf1(16, 0x11);
+  std::vector<uint8_t> buf2(16, 0x22);
+  std::vector<uint8_t> buf3(16, 0x33);
+  std::vector<uint8_t> buf_fallback(16, 0xEE);
+  auto owner = std::make_shared<int>(42);
+  std::shared_ptr<void> aliased_owner(owner, &buf2);
+
+  size_t fallback_calls = 0;
+  auto get_mapped = [&](fuchsia_hardware_usb_request::VmoId) -> zx::result<usb::MappedVmo> {
+    ++fallback_calls;
+    return zx::ok(
+        usb::MappedVmo{reinterpret_cast<zx_vaddr_t>(buf_fallback.data()), buf_fallback.size()});
+  };
+
+  // Empty-context mapping occupies primary; owned VMO 2 spills to overflow. Subsequent
+  // add_shared_context(owner) must see the overflow slot and avoid duplicating the refcount.
+  usb::FidlRequest req(usb::EndpointType::BULK);
+  req.add_vmo_id(1, 16, 0);
+  req.add_vmo_id(2, 16, 0);
+  req.add_vmo_id(3, 16, 0);
+  req.add_shared_vmo_context(1, std::shared_ptr<void>{},
+                             usb::MappedVmo{reinterpret_cast<zx_vaddr_t>(buf1.data()), 16});
+  req.add_shared_vmo_context(2, owner,
+                             usb::MappedVmo{reinterpret_cast<zx_vaddr_t>(buf2.data()), 16});
+  EXPECT_EQ(owner.use_count(), 3);  // owner + aliased_owner + overflow slot
+
+  req.add_shared_context(owner);
+  EXPECT_EQ(owner.use_count(), 3);
+
+  // Adding a third VMO ID sharing the same control block must preserve VMO 2's cached mapping
+  // without retaining a duplicate control block reference.
+  req.add_shared_vmo_context(3, aliased_owner,
+                             usb::MappedVmo{reinterpret_cast<zx_vaddr_t>(buf3.data()), 16});
+  EXPECT_EQ(owner.use_count(), 3);
+
+  std::vector<uint8_t> out(48, 0);
+  auto copied = req.CopyFrom(0, out.data(), out.size(), get_mapped);
+  ASSERT_EQ(copied.size(), 3u);
+  EXPECT_EQ(copied[0], 16u);
+  EXPECT_EQ(copied[1], 16u);
+  EXPECT_EQ(copied[2], 16u);
+  EXPECT_EQ(out[0], 0x11);
+  EXPECT_EQ(out[16], 0x22);
+  EXPECT_EQ(out[32], 0x33);
+  EXPECT_EQ(fallback_calls, 0u);
+
+  // Clearing VMO 1 leaves primary empty; re-registering VMO 1 with owner must deduplicate against
+  // the overflow slot without duplicating owner's refcount, and VMO 3 (which held no ctx in
+  // overflow) can be cleared cleanly.
+  req.add_shared_vmo_context(1, std::shared_ptr<void>{}, usb::MappedVmo{0, 0});
+  req.add_shared_vmo_context(3, std::shared_ptr<void>{}, usb::MappedVmo{0, 0});
+  EXPECT_EQ(owner.use_count(), 3);
+
+  req.add_shared_vmo_context(1, owner,
+                             usb::MappedVmo{reinterpret_cast<zx_vaddr_t>(buf1.data()), 16});
+  EXPECT_EQ(owner.use_count(), 3);
+
+  copied = req.CopyFrom(0, out.data(), out.size(), get_mapped);
+  ASSERT_EQ(copied.size(), 3u);
+  EXPECT_EQ(out[0], 0x11);
+  EXPECT_EQ(out[16], 0x22);
+  EXPECT_EQ(out[32], 0xEE);
+  EXPECT_EQ(fallback_calls, 1u);
 }
 
 }  // namespace
