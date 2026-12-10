@@ -189,17 +189,21 @@ fx_cc_library(
 # variant subdirectory matches get_variant_dest_select_map("@prebuilt_clang//").
 # @bazel2gn:skip
 _DRIVERHOST_LDSVC_CONFIG_DEFINES = select({
-    "@prebuilt_clang//:asan_variant": ['DRIVERHOST_LDSVC_CONFIG="asan"'],
-    "@prebuilt_clang//:asan-sancov_variant": ['DRIVERHOST_LDSVC_CONFIG="asan-sancov"'],
-    "@prebuilt_clang//:asan-ubsan_variant": ['DRIVERHOST_LDSVC_CONFIG="asan-ubsan"'],
-    "@prebuilt_clang//:coverage_variant": ['DRIVERHOST_LDSVC_CONFIG="coverage"'],
-    "@prebuilt_clang//:coverage-rust_variant": ['DRIVERHOST_LDSVC_CONFIG="coverage-rust"'],
-    "@prebuilt_clang//:hwasan_variant": ['DRIVERHOST_LDSVC_CONFIG="hwasan"'],
-    "@prebuilt_clang//:hwasan-ubsan_variant": ['DRIVERHOST_LDSVC_CONFIG="hwasan-ubsan"'],
-    "@prebuilt_clang//:profile_variant": ['DRIVERHOST_LDSVC_CONFIG="profile"'],
-    "@prebuilt_clang//:profile-rust_variant": ['DRIVERHOST_LDSVC_CONFIG="profile-rust"'],
-    "@prebuilt_clang//:ubsan_variant": ['DRIVERHOST_LDSVC_CONFIG="ubsan"'],
-    "@prebuilt_clang//:ubsan-sancov_variant": ['DRIVERHOST_LDSVC_CONFIG="ubsan-sancov"'],
+    "@prebuilt_clang//:asan_variant": ['DRIVERHOST_LDSVC_CONFIG=\\"asan\\"'],
+    "@prebuilt_clang//:asan-sancov_variant": ['DRIVERHOST_LDSVC_CONFIG=\\"asan-sancov\\"'],
+    "@prebuilt_clang//:asan-ubsan_variant": ['DRIVERHOST_LDSVC_CONFIG=\\"asan-ubsan\\"'],
+    "@prebuilt_clang//:coverage_variant": ['DRIVERHOST_LDSVC_CONFIG=\\"coverage\\"'],
+    "@prebuilt_clang//:coverage-cts_variant": ['DRIVERHOST_LDSVC_CONFIG=\\"coverage-cts\\"'],
+    "@prebuilt_clang//:coverage-rust_variant": ['DRIVERHOST_LDSVC_CONFIG=\\"coverage-rust\\"'],
+    "@prebuilt_clang//:heapdump_variant": ['DRIVERHOST_LDSVC_CONFIG=\\"heapdump\\"'],
+    "@prebuilt_clang//:hwasan_variant": ['DRIVERHOST_LDSVC_CONFIG=\\"hwasan\\"'],
+    "@prebuilt_clang//:hwasan-ubsan_variant": ['DRIVERHOST_LDSVC_CONFIG=\\"hwasan-ubsan\\"'],
+    "@prebuilt_clang//:profile_variant": ['DRIVERHOST_LDSVC_CONFIG=\\"profile\\"'],
+    "@prebuilt_clang//:profile-rust_variant": ['DRIVERHOST_LDSVC_CONFIG=\\"profile-rust\\"'],
+    "@prebuilt_clang//:profile-use_variant": ['DRIVERHOST_LDSVC_CONFIG=\\"profile-use\\"'],
+    "@prebuilt_clang//:profile-use-rust_variant": ['DRIVERHOST_LDSVC_CONFIG=\\"profile-use-rust\\"'],
+    "@prebuilt_clang//:ubsan_variant": ['DRIVERHOST_LDSVC_CONFIG=\\"ubsan\\"'],
+    "@prebuilt_clang//:ubsan-sancov_variant": ['DRIVERHOST_LDSVC_CONFIG=\\"ubsan-sancov\\"'],
     "//conditions:default": [],
 })
 
