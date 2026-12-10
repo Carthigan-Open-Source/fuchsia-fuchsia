@@ -570,6 +570,24 @@ configs: {
 }
 
 configs: {
+  id: "fuchsia-netstack-review-linux-conformance"
+  display_name: "Netstack Review: Linux Conformance"
+  description: "Netstack Linux conformance guidelines."
+  automatic: true
+  skills: "src/connectivity/network/.agents/skills/netstack-review-linux-conformance"
+  include_filters: {
+    project: "fuchsia"
+    path_regex: "src/connectivity/network/.*"
+    path_regex: "src/connectivity/lib/.*"
+    path_regex: "src/lib/network/.*"
+  }
+  exclude_filters: {
+    path_regex: "src/connectivity/network/\\.agents/.*"
+    path_regex: "src/connectivity/lib/at-commands/.*"
+  }
+}
+
+configs: {
   id: "fuchsia-netstack-review-tests"
   display_name: "Netstack Review: Tests"
   description: "Netstack test guidelines."
