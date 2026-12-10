@@ -287,6 +287,8 @@ struct HardwareResources {
     bus: Bus,
     quirks: HostQuirks,
     io_coherent_dma: bool,
+    /// Board value for `enable_auto_hibernate`. `Some(false)` turns Auto-Hibernate off.
+    enable_auto_hibernate: Option<bool>,
 }
 
 /// Forwards every `Connect` request on a devfs connector `stream` to `connect_cb`.
@@ -512,6 +514,7 @@ impl UfsDriver {
             bus: Bus::Pdev { interconnect_path },
             quirks: HostQuirks::for_pdev().with_bump_host_tactivate(bump_host_tactivate),
             io_coherent_dma,
+            enable_auto_hibernate: pdev_config.enable_auto_hibernate,
         }))
     }
 
@@ -634,6 +637,7 @@ impl UfsDriver {
             bus: Bus::Pci { device: pci },
             quirks,
             io_coherent_dma: false,
+            enable_auto_hibernate: None,
         })
     }
 
@@ -1079,18 +1083,61 @@ impl UfsDriver {
         }
     }
 
+    /// Combines the product structured config value with the board driver config value.
+    ///
+    /// The board value describes the controller, so it can only turn Auto-Hibernate off. Setting
+    /// it to `true` when the product disables Auto-Hibernate is a configuration conflict and fails
+    /// driver start instead of silently following one of the two.
+    fn resolve_enable_auto_hibernate(
+        product: bool,
+        board: Option<bool>,
+    ) -> Result<bool, zx::Status> {
+        match (product, board) {
+            (_, None) => Ok(product),
+            (_, Some(false)) => {
+                info!("Board driver config disables Auto-Hibernate");
+                Ok(false)
+            }
+            (true, Some(true)) => Ok(true),
+            (false, Some(true)) => {
+                error!(
+                    "Board driver config enables Auto-Hibernate, but \
+                     fuchsia.storage.ufs.EnableAutoHibernate disables it"
+                );
+                Err(zx::Status::INVALID_ARGS)
+            }
+        }
+    }
+
     /// Brings up the controller, link and device, then registers the child nodes. Stops the
     /// controller on failure.
     async fn initialize_with_resources(
         context: &mut DriverContext,
         resources: HardwareResources,
-        config: &ufs_rust_config::Config,
+        mut config: ufs_rust_config::Config,
         runtime_pm_enabled: bool,
         system_suspend_enabled: bool,
     ) -> Result<Self, DriverError> {
         let framework_suspend_enabled = context.has_power_element_args();
-        let HardwareResources { mmio, interrupt, bti, phy_proxy, bus, quirks, io_coherent_dma } =
-            resources;
+        let HardwareResources {
+            mmio,
+            interrupt,
+            bti,
+            phy_proxy,
+            bus,
+            quirks,
+            io_coherent_dma,
+            enable_auto_hibernate,
+        } = resources;
+        // Structured config holds one value for the whole product. Some host controllers miss
+        // transfer completion interrupts in single-doorbell mode while Auto-Hibernate is active,
+        // so the board can turn Auto-Hibernate off for this controller.
+        // TODO(https://fxbug.dev/595385127): Remove the structured config value once
+        // per-controller hardware settings have moved to the per-node driver config.
+        config.enable_auto_hibernate = Self::resolve_enable_auto_hibernate(
+            config.enable_auto_hibernate,
+            enable_auto_hibernate,
+        )?;
         let scope = fasync::Scope::new();
 
         let controller = Arc::new(UfsController::new(mmio));
@@ -1109,7 +1156,7 @@ impl UfsDriver {
             }
         };
         let device_manager = DeviceManager::new(quirks);
-        Self::apply_timeout_config(&processor, config);
+        Self::apply_timeout_config(&processor, &config);
         let power = Arc::new(PowerControl::new(
             device_manager,
             Arc::clone(&processor),
@@ -1170,7 +1217,7 @@ impl UfsDriver {
                 .map_err(|err| DriverError::from(zx::Status::from(err)))?;
             controller.record_inspect(&ufs_node);
             Self::bring_up_device(
-                context, &mut guard, units, config, &processor, &scope, inspector, ufs_node,
+                context, &mut guard, units, &config, &processor, &scope, inspector, ufs_node,
             )
             .await
         }
@@ -1190,7 +1237,7 @@ impl UfsDriver {
         drop(guard);
 
         let power_worker = runtime_pm_enabled.then(|| {
-            let link_idle_timeout = Self::link_idle_timeout_for_config(config);
+            let link_idle_timeout = Self::link_idle_timeout_for_config(&config);
             PowerWorker::spawn(
                 &scope,
                 PowerWorkerParams {
@@ -1412,7 +1459,7 @@ impl Driver for UfsDriver {
         match Self::initialize_with_resources(
             &mut context,
             resources,
-            &config,
+            config,
             runtime_pm_enabled,
             system_suspend_enabled,
         )
@@ -3530,6 +3577,162 @@ mod tests {
             assert_eq!(io_coherent_dma, expected_coherent);
 
             dut.stop_driver().await;
+            scope.cancel().await;
+        }
+    }
+
+    #[fuchsia::test]
+    fn test_resolve_enable_auto_hibernate() {
+        for (product, board, expected) in [
+            (true, None, Ok(true)),
+            (false, None, Ok(false)),
+            (true, Some(false), Ok(false)),
+            (false, Some(false), Ok(false)),
+            (true, Some(true), Ok(true)),
+            (false, Some(true), Err(zx::Status::INVALID_ARGS)),
+        ] {
+            assert_eq!(
+                UfsDriver::resolve_enable_auto_hibernate(product, board),
+                expected,
+                "product={product}, board={board:?}"
+            );
+        }
+    }
+
+    #[fuchsia::test]
+    async fn test_start_pdev_driver_config_enable_auto_hibernate() {
+        use fdf_component::testing::harness::TestHarness;
+        use fidl_fuchsia_driver_metadata as fdr;
+        use fidl_fuchsia_inspect as finspect;
+
+        // The harness passes no structured config, so `take_config` falls back to
+        // `enable_auto_hibernate: true`.
+        for (metadata, expected) in [
+            (Err(zx::Status::NOT_FOUND), true),
+            (
+                Ok(encode_pdev_config(vec![(
+                    "enable_auto_hibernate",
+                    fdr::DictionaryValue::Boolean(false),
+                )])),
+                false,
+            ),
+        ] {
+            let metadata = metadata.map_err(zx::Status::into_raw);
+            let mmio_vmo = Arc::new(zx::Vmo::create(crate::testing::MMIO_SIZE as u64).unwrap());
+            let tree = Arc::new(Mutex::new(None));
+            let tree_srv = Arc::clone(&tree);
+            let hierarchy = Arc::new(Mutex::new(None));
+            let hierarchy_srv = Arc::clone(&hierarchy);
+            let scope = fasync::Scope::new();
+            let inspect_scope = scope.to_handle();
+            let pdev_scope = scope.to_handle();
+            let phy_scope = scope.to_handle();
+
+            let mut service_fs = ServiceFs::new();
+            service_fs
+                .dir("svc")
+                .add_fidl_service(move |mut stream: finspect::InspectSinkRequestStream| {
+                    let tree = Arc::clone(&tree_srv);
+                    inspect_scope.spawn(async move {
+                        while let Some(Ok(req)) = stream.next().await {
+                            if let finspect::InspectSinkRequest::Publish { payload, .. } = req {
+                                *tree.lock() = payload.tree.map(|tree| tree.into_proxy());
+                            }
+                        }
+                    });
+                })
+                .add_fidl_service_instance(
+                    PDEV_INSTANCE,
+                    move |fpdev::ServiceRequest::Device(mut stream)| {
+                        let mmio_vmo = mmio_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
+                        let metadata = metadata.clone();
+                        pdev_scope.spawn(async move {
+                            while let Some(Ok(req)) = stream.next().await {
+                                match req {
+                                    fpdev::DeviceRequest::GetMmioById { responder, .. } => {
+                                        let vmo = mmio_vmo
+                                            .duplicate_handle(zx::Rights::SAME_RIGHTS)
+                                            .unwrap();
+                                        let _ = responder.send(Ok(fpdev::Mmio {
+                                            offset: Some(0),
+                                            size: Some(crate::testing::MMIO_SIZE as u64),
+                                            vmo: Some(vmo),
+                                            ..Default::default()
+                                        }));
+                                    }
+                                    fpdev::DeviceRequest::GetBtiById { responder, .. } => {
+                                        let bti = fake_bti::FakeBti::create().unwrap();
+                                        let handle =
+                                            bti.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
+                                        let _ = responder.send(Ok(handle));
+                                    }
+                                    fpdev::DeviceRequest::GetInterruptById {
+                                        responder, ..
+                                    } => {
+                                        let irq = zx::VirtualInterrupt::create_virtual().unwrap();
+                                        let _ = responder.send(Ok(zx::Interrupt::from(
+                                            zx::NullableHandle::from(irq),
+                                        )));
+                                    }
+                                    fpdev::DeviceRequest::GetMetadata { id, responder } => {
+                                        assert_eq!(id, PDEV_CONFIG_METADATA_ID);
+                                        let _ = responder.send(metadata.as_deref().map_err(|&e| e));
+                                    }
+                                    other => panic!("Unexpected pdev request: {other:?}"),
+                                }
+                            }
+                        });
+                    },
+                )
+                .add_fidl_service_instance(PHY_INSTANCE, move |req: fufs_phy::ServiceRequest| {
+                    if let fufs_phy::ServiceRequest::Phy(mut stream) = req {
+                        let tree = Arc::clone(&tree);
+                        let hierarchy = Arc::clone(&hierarchy_srv);
+                        phy_scope.spawn(async move {
+                            while let Some(Ok(req)) = stream.next().await {
+                                match req {
+                                    fufs_phy::UfsPhyRequest::GetProperties { responder } => {
+                                        let _ = responder.send(&Default::default());
+                                    }
+                                    fufs_phy::UfsPhyRequest::SetPowerState {
+                                        responder, ..
+                                    } => {
+                                        let _ = responder.send(Ok(()));
+                                    }
+                                    fufs_phy::UfsPhyRequest::Init { responder, .. } => {
+                                        // The driver is parked in this call after it recorded
+                                        // the config it runs with.
+                                        assert!(
+                                            wait_async(|| tree.lock().is_some()).await,
+                                            "Inspect tree must be published before PHY Init"
+                                        );
+                                        let tree = tree.lock().take().unwrap();
+                                        let snapshot =
+                                            fuchsia_inspect::reader::read(&tree).await.unwrap();
+                                        *hierarchy.lock() = Some(snapshot);
+                                        let _ = responder
+                                            .send(Err(zx::Status::NOT_SUPPORTED.into_raw()));
+                                    }
+                                    other => panic!("Unexpected UfsPhy request: {other:?}"),
+                                }
+                            }
+                        });
+                    }
+                });
+
+            let mut harness = TestHarness::<UfsDriver>::new().set_driver_incoming(service_fs);
+            let status = harness.start_driver().await.err().expect("start_driver should stop");
+            assert_eq!(status, zx::Status::NOT_SUPPORTED);
+            let hierarchy = hierarchy.lock().take().expect("PHY Init must be reached");
+            diagnostics_assertions::assert_data_tree!(hierarchy, root: contains {
+                ufs: contains {
+                    config: contains {
+                        enable_auto_hibernate: expected,
+                    },
+                },
+            });
+
+            drop(harness);
             scope.cancel().await;
         }
     }
