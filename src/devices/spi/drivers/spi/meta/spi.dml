@@ -42,6 +42,7 @@
             required: [ "channels" ],
         },
         { service: "fuchsia.hardware.spi.TestService" },
+        { devfs_class: "spi" },
     ],
     use: [
         {
