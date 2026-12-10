@@ -2,9 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use bt_rfcomm::frame::mux_commands::RlsError;
 use bt_rfcomm::{DLCI, RfcommError};
-use fidl_fuchsia_bluetooth_rfcomm_test::Status;
 use thiserror::Error;
 
 /// Errors that occur during the usage of the RFCOMM component.
@@ -20,6 +18,8 @@ pub enum Error {
     MultiplexerAlreadyStarted,
     #[error("Multiplexer has not started")]
     MultiplexerNotStarted,
+    #[error("No active RFCOMM session")]
+    NoActiveSession,
     #[error("RFCOMM channel request canceled")]
     Canceled,
     #[error("RFCOMM channel request failed")]
@@ -33,15 +33,5 @@ pub enum Error {
 impl From<RfcommError> for Error {
     fn from(src: RfcommError) -> Self {
         Self::Rfcomm(src)
-    }
-}
-
-/// Converts the `RfcommTest.Status` to the appropriate RlsError or None if there is no error.
-pub fn status_to_rls_error(status: Status) -> Option<RlsError> {
-    match status {
-        Status::Ok => None,
-        Status::OverrunError => Some(RlsError::Overrun),
-        Status::ParityError => Some(RlsError::Parity),
-        Status::FramingError => Some(RlsError::Framing),
     }
 }

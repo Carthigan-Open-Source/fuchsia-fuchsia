@@ -4,14 +4,14 @@
 
 use anyhow::{Error, format_err};
 use bt_rfcomm::ServerChannel;
+use bt_rfcomm::frame::mux_commands::RlsError;
 use detachable_map::{DetachableMap, DetachableWeak};
-use fidl_fuchsia_bluetooth_rfcomm_test::RfcommTestRequest;
 use fuchsia_bluetooth::profile::{SecurityRequirements, security_requirements_satisfied};
 use fuchsia_bluetooth::types::PeerId;
 use futures::FutureExt;
 use futures::future::FusedFuture;
 use futures::lock::Mutex;
-use log::{debug, info, trace, warn};
+use log::{debug, info, trace};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
@@ -22,7 +22,7 @@ use crate::rfcomm::diagnostics::Diagnostics;
 use crate::rfcomm::inspect::{ChannelRegistrationInspect, ClientsInspect, RfcommServerInspect};
 use crate::rfcomm::session::{OutboundChannelFn, Session, SessionRunner};
 use crate::rfcomm::transport::BrEdrChannel;
-use crate::rfcomm::types::{Error as RfcommError, status_to_rls_error};
+use crate::rfcomm::types::Error as RfcommError;
 
 /// Callback invoked to deliver an inbound RFCOMM channel opened by a remote peer.
 ///
@@ -333,35 +333,34 @@ impl<C: BrEdrChannel, D: Diagnostics> RfcommServer<C, D> {
         Ok(SessionFuture::new(runner, detached_session))
     }
 
-    /// Handles a `RfcommTest` FIDL request.
-    pub async fn handle_test_request(&mut self, request: RfcommTestRequest) {
-        info!("Received RFCOMM Test request: {:?}", request);
-        // Note: The test request is a no-op if there is no connected session with the peer.
-        match request {
-            RfcommTestRequest::Disconnect { id, .. } => {
-                let id = id.into();
-                if let Some(session) = self.sessions.get(&id).and_then(|s| s.upgrade()) {
-                    session.close().await;
-                }
-            }
-            RfcommTestRequest::RemoteLineStatus { id, channel_number, status, .. } => {
-                let id = id.into();
-                let server_channel_number = match ServerChannel::try_from(channel_number) {
-                    Ok(sc) => sc,
-                    Err(e) => {
-                        warn!(
-                            "RemoteLineStatus FIDL request with invalid ServerChannel number: {e:?}"
-                        );
-                        return;
-                    }
-                };
-                if let Some(session) = self.sessions.get(&id).and_then(|s| s.upgrade()) {
-                    session
-                        .send_remote_line_status(server_channel_number, status_to_rls_error(status))
-                        .await;
-                }
-            }
-        }
+    /// Requests to close the active RFCOMM session with `peer_id`.
+    /// Returns an error if there is no active session with the peer.
+    pub async fn disconnect_session(&self, peer_id: PeerId) -> Result<(), RfcommError> {
+        let session = self
+            .sessions
+            .get(&peer_id)
+            .and_then(|s| s.upgrade())
+            .ok_or(RfcommError::NoActiveSession)?;
+        session.close().await;
+        Ok(())
+    }
+
+    /// Sends a Remote Line Status command for `server_channel` on the active session with
+    /// `peer_id`.
+    /// Returns an error if there is no active session with the peer.
+    pub async fn send_remote_line_status(
+        &self,
+        peer_id: PeerId,
+        server_channel: ServerChannel,
+        status: Option<RlsError>,
+    ) -> Result<(), RfcommError> {
+        let session = self
+            .sessions
+            .get(&peer_id)
+            .and_then(|s| s.upgrade())
+            .ok_or(RfcommError::NoActiveSession)?;
+        session.send_remote_line_status(server_channel, status).await;
+        Ok(())
     }
 }
 
@@ -386,7 +385,9 @@ mod tests {
     use std::pin::pin;
     use test_case::test_case;
 
-    use crate::rfcomm::test_util::{expect_frame_received_by_peer, inspect, send_peer_frame};
+    use crate::rfcomm::test_util::{
+        expect_frame_received_by_peer, expect_peer_frame, inspect, send_peer_frame,
+    };
 
     fn inbound_channel_relay()
     -> (InboundChannelFn<Channel>, mpsc::UnboundedReceiver<(PeerId, ServerChannel, Channel)>) {
@@ -776,5 +777,123 @@ mod tests {
         let _session_fut2 =
             rfcomm.new_l2cap_connection(id, local2, None).expect("reconnection should succeed");
         assert!(rfcomm.is_active_session(&id));
+    }
+
+    #[fuchsia::test]
+    fn test_disconnect_session_no_active_session() {
+        let (mut exec, rfcomm) = setup_rfcomm_manager();
+        let mut disconnect_fut = pin!(rfcomm.disconnect_session(PeerId(1)));
+        assert_matches!(
+            exec.run_until_stalled(&mut disconnect_fut),
+            Poll::Ready(Err(RfcommError::NoActiveSession))
+        );
+    }
+
+    #[fuchsia::test]
+    fn test_disconnect_session() {
+        let (mut exec, mut rfcomm) = setup_rfcomm_manager();
+        let id = PeerId(1);
+
+        // Start a session and establish the session multiplexer.
+        let (local, mut remote) = create_test_channels(Transport::Socket);
+        let mut session_fut =
+            rfcomm.new_l2cap_connection(id, local, None).expect("new connection should succeed");
+        exec.run_until_stalled(&mut session_fut).expect_pending("session active");
+
+        let sabm = Frame::make_sabm_command(Role::Unassigned, DLCI::MUX_CONTROL_DLCI);
+        send_peer_frame(&mut exec, &mut remote, sabm);
+        exec.run_until_stalled(&mut session_fut).expect_pending("session active");
+        let ua = expect_peer_frame(&mut exec, &mut remote);
+        assert_eq!(ua.dlci, DLCI::MUX_CONTROL_DLCI);
+        assert_eq!(ua.data, FrameData::UnnumberedAcknowledgement);
+
+        // Requesting disconnect sends DISC(0) to the remote peer.
+        let mut disconnect_fut = pin!(rfcomm.disconnect_session(id));
+        assert_matches!(exec.run_until_stalled(&mut disconnect_fut), Poll::Ready(Ok(())));
+        exec.run_until_stalled(&mut session_fut).expect_pending("session awaits DISC ack");
+
+        let disc = expect_peer_frame(&mut exec, &mut remote);
+        assert_eq!(disc.dlci, DLCI::MUX_CONTROL_DLCI);
+        assert_eq!(disc.data, FrameData::Disconnect);
+    }
+
+    #[fuchsia::test]
+    fn test_send_remote_line_status_no_active_session() {
+        let (mut exec, rfcomm) = setup_rfcomm_manager();
+        let server_channel = ServerChannel::try_from(1).unwrap();
+        let mut rls_fut = pin!(rfcomm.send_remote_line_status(
+            PeerId(1),
+            server_channel,
+            Some(RlsError::Overrun)
+        ));
+        assert_matches!(
+            exec.run_until_stalled(&mut rls_fut),
+            Poll::Ready(Err(RfcommError::NoActiveSession))
+        );
+    }
+
+    #[fuchsia::test]
+    fn test_send_remote_line_status() {
+        let (mut exec, mut rfcomm) = setup_rfcomm_manager();
+        let id = PeerId(1);
+
+        // Allocate a server channel for an inbound DLC.
+        let (deliver_fn, mut delivered_channels) = inbound_channel_relay();
+        let server_channel = {
+            let mut fut = pin!(rfcomm.allocate_server_channel(deliver_fn, None));
+            exec.run_until_stalled(&mut fut).expect("ready").expect("server channel")
+        };
+
+        // Start a session, establish the multiplexer, and open the DLC.
+        let (local, mut remote) = create_test_channels(Transport::Socket);
+        let mut session_fut =
+            rfcomm.new_l2cap_connection(id, local, None).expect("new connection should succeed");
+        exec.run_until_stalled(&mut session_fut).expect_pending("session active");
+
+        let mux_sabm = Frame::make_sabm_command(Role::Unassigned, DLCI::MUX_CONTROL_DLCI);
+        send_peer_frame(&mut exec, &mut remote, mux_sabm);
+        exec.run_until_stalled(&mut session_fut).expect_pending("session active");
+        let mux_ua = expect_peer_frame(&mut exec, &mut remote);
+        assert_eq!(mux_ua.data, FrameData::UnnumberedAcknowledgement);
+
+        let user_dlci = server_channel.to_dlci(Role::Responder).unwrap();
+        let user_sabm = Frame::make_sabm_command(Role::Initiator, user_dlci);
+        send_peer_frame(&mut exec, &mut remote, user_sabm);
+        exec.run_until_stalled(&mut session_fut).expect_pending("session active");
+        let user_ua = expect_peer_frame(&mut exec, &mut remote);
+        assert_eq!(user_ua.dlci, user_dlci);
+        assert_eq!(user_ua.data, FrameData::UnnumberedAcknowledgement);
+        // Drain the ModemStatus command sent after establishing the DLC.
+        let msc = expect_peer_frame(&mut exec, &mut remote);
+        assert_matches!(
+            msc.data,
+            FrameData::UnnumberedInfoHeaderCheck(UIHData::Mux(MuxCommand {
+                params: MuxCommandParams::ModemStatus(_),
+                ..
+            }))
+        );
+        let _delivered_channel = assert_matches!(
+            exec.run_until_stalled(&mut delivered_channels.next()),
+            Poll::Ready(Some((_, _, c))) => c
+        );
+
+        // Sending RLS on an active session sends an RLS mux command on DLCI(0).
+        let mut rls_fut =
+            pin!(rfcomm.send_remote_line_status(id, server_channel, Some(RlsError::Overrun)));
+        assert_matches!(exec.run_until_stalled(&mut rls_fut), Poll::Ready(Ok(())));
+        exec.run_until_stalled(&mut session_fut).expect_pending("session active");
+
+        let rls_frame = expect_peer_frame(&mut exec, &mut remote);
+        assert_eq!(rls_frame.dlci, DLCI::MUX_CONTROL_DLCI);
+        assert_eq!(
+            rls_frame.data,
+            FrameData::UnnumberedInfoHeaderCheck(UIHData::Mux(MuxCommand {
+                params: MuxCommandParams::RemoteLineStatus(RemoteLineStatusParams::new(
+                    user_dlci,
+                    Some(RlsError::Overrun),
+                )),
+                command_response: CommandResponse::Command,
+            }))
+        );
     }
 }
