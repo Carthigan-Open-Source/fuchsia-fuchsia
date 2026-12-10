@@ -1,0 +1,56 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+"""STUB: IR lowering, schema emission, and IR-conformance proof emission."""
+
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/vx:lean_library.bzl", "lean_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+# All targets are tagged manual while `//build/prebuilt/third_party/lean` is gated
+# behind the optional `formal_verification` Jiri attribute.
+
+lean_library(
+    name = "lower",
+    src = "Lower.lean",
+    role = "proof",
+    tags = ["manual"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//tools/fidl/fidlgen_curry:__subpackages__"],
+    deps = [
+        "//sdk/vx/tcb/fidl:schema",
+        "//tools/fidl/fidlgen_curry/ir",
+    ],
+)
+
+lean_library(
+    name = "emit_schema",
+    src = "EmitSchema.lean",
+    role = "proof",
+    tags = ["manual"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//tools/fidl/fidlgen_curry:__subpackages__"],
+    deps = [
+        ":lower",
+        "//sdk/vx/tcb/fidl:schema",
+        "//tools/fidl/fidlgen_curry/ir",
+    ],
+)
+
+lean_library(
+    name = "ir_conformance",
+    src = "IrConformance.lean",
+    role = "proof",
+    tags = ["manual"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//tools/fidl/fidlgen_curry:__subpackages__"],
+    deps = [
+        ":emit_schema",
+        ":lower",
+        "//sdk/vx/tcb/fidl:ir",
+        "//sdk/vx/tcb/fidl:schema",
+        "//tools/fidl/fidlgen_curry/ir",
+    ],
+)

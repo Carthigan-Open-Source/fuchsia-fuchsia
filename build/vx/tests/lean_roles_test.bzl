@@ -70,6 +70,11 @@ _VALID_PACKAGE_ROLE_CASES = [
         "src/ProofLib.lean",
         "proof",
     ),
+    # FIDL TCB (`trusted`), FIDL specs (`spec`), and `fidlgen_curry` (`proof`/`test`).
+    ("//sdk/vx/tcb/fidl:wire", "sdk/vx/tcb/fidl", "trusted", "Wire.lean", "trusted"),
+    ("//sdk/vx/specs/fidl:coding_table", "sdk/vx/specs/fidl", "spec", "CodingTable.lean", "spec"),
+    ("//tools/fidl/fidlgen_curry/ir:ir", "tools/fidl/fidlgen_curry/ir", "", "Ir.lean", "proof"),
+    ("//tools/fidl/fidlgen_curry/tests:smoke", "tools/fidl/fidlgen_curry/tests", "", "ArchitectureSmokeTest.lean", "test"),
 ]
 
 _INVALID_PACKAGE_ROLE_CASES = [
@@ -126,6 +131,8 @@ _INVALID_PACKAGE_ROLE_CASES = [
     # `spec` requires a `specs/` segment under an allowed root.
     ("//sdk/vx/vx_core:lib", "sdk/vx/vx_core", "spec", "Lib.lean"),
     ("//tools/foo/specs:s", "tools/foo/specs", "", "S.lean"),
+    ("//tools/fidl/fidlgen_curry/ir:ir", "tools/fidl/fidlgen_curry/ir", "trusted", "Ir.lean"),
+    ("//tools/fidl/fidlgen_curry/ir:ir", "tools/fidl/fidlgen_curry/ir", "spec", "Ir.lean"),
     # Nested role directories are forbidden outside `//build/vx/tests/`.
     ("//sdk/vx/vx_core/specs/proofs:p", "sdk/vx/vx_core/specs/proofs", "", "P.lean"),
     ("//sdk/vx/vx_core/proofs/tests:t", "sdk/vx/vx_core/proofs/tests", "", "T.lean"),

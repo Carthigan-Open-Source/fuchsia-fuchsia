@@ -20,6 +20,7 @@ visibility([
     "//build/vx/...",
     "//sdk/vx/...",
     "//third_party/arm64-semantics",
+    "//tools/fidl/fidlgen_curry/...",
 ])
 
 def _lean_library_impl(ctx):

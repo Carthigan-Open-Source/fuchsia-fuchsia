@@ -23,6 +23,7 @@ load("//build/vx:lean_roles.bzl", "check_lean_role")
 visibility([
     "//build/vx/...",
     "//sdk/vx/...",
+    "//tools/fidl/fidlgen_curry/...",
 ])
 
 def _lean_proof_test_runner_impl(ctx):
