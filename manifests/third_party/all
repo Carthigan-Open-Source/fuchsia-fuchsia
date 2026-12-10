@@ -146,7 +146,7 @@
              gerrithost="https://fuchsia-review.googlesource.com"
              revision="4101822bb8ddea40c4a7ff919f814659170c9216"/>
     <project name="third_party/freetype2"
-             path="third_party/freetype2"
+             path="third_party/freetype2/src"
              remote="https://fuchsia.googlesource.com/third_party/freetype2"
              gerrithost="https://fuchsia-review.googlesource.com"
              revision="377e8abc5949250e296b3f5bc48ba327cc5a544d"/>

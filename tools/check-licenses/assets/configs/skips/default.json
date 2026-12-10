@@ -18,6 +18,13 @@
             "description": "Temporarily disabled to allow for third_party repository moves."
         },
         {
+            "bug": "https://fxbug.dev/594851349",
+            "paths": [
+                "build/secondary/third_party/freetype2"
+            ],
+            "description": "TODO(https://fxbug.dev/594851349): Remove once third_party/freetype2 layout migration completes."
+        },
+        {
             "paths": [
                 "third_party/bazel_vendor/bazel_sdk_in_tree/rules_cc+/third_party",
                 "third_party/bazel_vendor/bazel_sdk_oot/rules_cc+/third_party"
@@ -276,6 +283,13 @@
                 "third_party/pyyaml/src/README.fuchsia"
             ],
             "description": "Skip redundant nested README.fuchsia in submodules so outer project README governs the repository."
+        },
+        {
+            "bug": "https://fxbug.dev/594851349",
+            "paths": [
+                "third_party/freetype2/src/README.fuchsia"
+            ],
+            "description": "TODO(https://fxbug.dev/594851349): Skip redundant nested README.fuchsia while src/ remains on the Fuchsia fork; remove if upstreamed."
         }
     ]
 }
