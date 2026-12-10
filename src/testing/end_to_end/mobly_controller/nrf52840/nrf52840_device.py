@@ -16,16 +16,12 @@ from honeydew.affordances.connectivity.thread.errors import (
 )
 from honeydew.affordances.connectivity.thread.types import ThreadRole
 from honeydew.affordances.connectivity.thread.utils import ot_cli
+from honeydew.utils import serial_utils
 
 _LOGGER: logging.Logger = logging.getLogger(__name__)
 
-_DEFAULT_BAUDRATE = 115200
+_DEFAULT_BAUDRATE = serial_utils.DEFAULT_BAUDRATE
 _DEFAULT_TIMEOUT_SEC = 10.0
-# Per-read timeout for pyserial's select()-backed readline(). Data returns
-# immediately upon '\n'; when idle, readline() unblocks after 200ms so
-# send_ot_cli_command() can check its per-command deadline without
-# busy-waiting.
-_SERIAL_READ_TIMEOUT_SEC = 0.2
 # Strips VT100/ANSI escape sequences (e.g. color codes and line-erase codes)
 # that Zephyr/nRF Connect SDK shells emit on the raw serial wire. Terminal
 # emulators such as picocom hide these automatically, while pyserial returns
@@ -63,10 +59,10 @@ class Nrf52840Device:
         self._serial: serial.Serial = (
             serial_conn
             if serial_conn is not None
-            else serial.Serial(
+            else serial_utils.open_serial(
                 port=serial_port,
                 baudrate=baudrate,
-                timeout=_SERIAL_READ_TIMEOUT_SEC,
+                timeout=serial_utils.DEFAULT_READ_TIMEOUT_SEC,
                 write_timeout=timeout,
             )
         )
@@ -95,7 +91,7 @@ class Nrf52840Device:
             self._serial.reset_input_buffer()
             self._serial.write(f"{wire_cmd}\r\n".encode("utf-8"))
             self._serial.flush()
-        except Exception as err:
+        except serial_utils.SERIAL_ERRORS as err:
             raise HoneydewThreadError(
                 f"Failed to write OT CLI command '{wire_cmd}' on {self.serial_port}: {err}"
             ) from err
@@ -105,10 +101,10 @@ class Nrf52840Device:
         while time.monotonic() < deadline:
             try:
                 # Unblocks immediately on '\n', or returns b"" after
-                # _SERIAL_READ_TIMEOUT_SEC (0.2s) when idle so the loop can
+                # DEFAULT_READ_TIMEOUT_SEC (0.2s) when idle so the loop can
                 # re-check `deadline` without busy-waiting.
                 raw_line = self._serial.readline()
-            except Exception as err:
+            except serial_utils.SERIAL_ERRORS as err:
                 raise HoneydewThreadError(
                     f"Failed reading serial output for '{wire_cmd}' on {self.serial_port}: {err}"
                 ) from err
@@ -146,7 +142,14 @@ class Nrf52840Device:
                     self.serial_port,
                 )
                 self._use_ot_prefix = True
-                return self.send_ot_cli_command(command, timeout=timeout)
+                # Reuse the caller's remaining timeout budget instead of
+                # starting a fresh full timeout, and avoid transmitting a retry
+                # once the deadline has already expired.
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    lines.append(line)
+                    break
+                return self.send_ot_cli_command(command, timeout=remaining)
 
             lines.append(line)
             if line == "Done" or line.startswith("Error "):
