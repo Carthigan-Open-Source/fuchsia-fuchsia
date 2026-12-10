@@ -1372,4 +1372,31 @@ TEST(VmspliceTest, ConcurrentMadviseDontNeedAndVmsplice) {
   worker.join();
 }
 
+TEST(VmspliceTest, DevZeroPrivateMadviseDontNeedPreservesPayload) {
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGESIZE));
+  test_helper::ScopedPipe pipe;
+
+  fbl::unique_fd dev_zero(open("/dev/zero", O_RDWR));
+  ASSERT_TRUE(dev_zero.is_valid()) << strerror(errno);
+
+  auto map = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
+      nullptr, page_size, PROT_READ | PROT_WRITE, MAP_PRIVATE, dev_zero.get(), 0));
+  char* base = static_cast<char*>(map.mapping());
+  std::fill_n(base, page_size, 'D');
+
+  iovec iov = {.iov_base = base, .iov_len = page_size};
+  ASSERT_THAT(vmsplice(pipe.WriteSide().get(), &iov, 1, 0), SyscallSucceedsWithValue(page_size));
+
+  ASSERT_THAT(madvise(base, page_size, MADV_DONTNEED), SyscallSucceeds());
+  volatile char* vbase = base;
+  EXPECT_EQ(vbase[0], '\0');
+  std::fill_n(vbase, page_size, 'Z');
+
+  std::vector<char> out(page_size);
+  ASSERT_THAT(
+      fxl::ReadFileDescriptor(pipe.ReadSide().get(), out.data(), static_cast<ssize_t>(out.size())),
+      SyscallSucceedsWithValue(static_cast<ssize_t>(out.size())));
+  EXPECT_THAT(out, testing::Each('D'));
+}
+
 }  // namespace

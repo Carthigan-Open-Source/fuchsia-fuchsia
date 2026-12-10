@@ -4389,4 +4389,64 @@ TEST(Mremap, SharedZeroOldSizeFixedOverlapAndAdjacent) {
               SyscallResultIsOk());
 }
 
+TEST_F(MMapProcTest, DevZeroPrivateMremapDontUnmapAndForkIsolation) {
+  if (!test_helper::IsStarnix() && !test_helper::IsKernelVersionAtLeast(5, 7)) {
+    GTEST_SKIP() << "MREMAP_DONTUNMAP requires Linux 5.7+";
+  }
+
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+  fbl::unique_fd dev_zero(open("/dev/zero", O_RDWR));
+  ASSERT_TRUE(dev_zero.is_valid()) << strerror(errno);
+
+  auto src_map = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
+      nullptr, page_size, PROT_READ | PROT_WRITE, MAP_PRIVATE, dev_zero.get(), 0));
+  volatile char* src = static_cast<volatile char*>(src_map.mapping());
+  src[0] = 'A';
+
+  auto expect_dev_zero_mapping = [this](void* addr) -> testing::AssertionResult {
+    std::string maps;
+    std::string maps_path = proc_path() + "/self/maps";
+    if (!files::ReadFileToString(maps_path, &maps)) {
+      return testing::AssertionFailure() << "Failed to read " << maps_path;
+    }
+    auto mapping = test_helper::find_memory_mapping(reinterpret_cast<uintptr_t>(addr), maps);
+    if (!mapping.has_value()) {
+      return testing::AssertionFailure() << "Missing mapping for " << addr;
+    }
+    if (mapping->pathname != "/dev/zero") {
+      return testing::AssertionFailure()
+             << "Expected /dev/zero pathname for " << addr << ", got " << mapping->pathname;
+    }
+    return testing::AssertionSuccess();
+  };
+  ASSERT_TRUE(expect_dev_zero_mapping(src_map.mapping()));
+
+  // `MREMAP_DONTUNMAP` on private `/dev/zero` must move the pages to the new mapping and leave
+  // the source as fresh zeroed private memory without VMO aliasing.
+  void* remapped =
+      mremap(src_map.mapping(), page_size, page_size, MREMAP_MAYMOVE | MREMAP_DONTUNMAP, nullptr);
+  ASSERT_NE(remapped, MAP_FAILED) << strerror(errno);
+  auto cleanup_dst = fit::defer([&] { munmap(remapped, page_size); });
+
+  ASSERT_TRUE(expect_dev_zero_mapping(src_map.mapping()));
+  ASSERT_TRUE(expect_dev_zero_mapping(remapped));
+
+  volatile char* dst = static_cast<volatile char*>(remapped);
+  EXPECT_EQ(dst[0], 'A');
+  EXPECT_EQ(src[0], '\0');
+  src[0] = 'B';
+  EXPECT_EQ(dst[0], 'A');
+
+  // Private `/dev/zero` mappings remain copy-on-write across `fork(2)`.
+  test_helper::ForkHelper helper;
+  helper.KillChildrenOnDestroy();
+  helper.RunInForkedProcess([dst] {
+    EXPECT_EQ(dst[0], 'A');
+    dst[0] = 'C';
+    EXPECT_EQ(dst[0], 'C');
+  });
+  EXPECT_TRUE(helper.WaitForChildren());
+  EXPECT_EQ(dst[0], 'A');
+}
+
 }  // namespace
