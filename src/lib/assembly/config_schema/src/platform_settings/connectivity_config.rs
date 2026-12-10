@@ -92,7 +92,7 @@ pub struct PlatformNetworkConfig {
     /// Whether to enable multi-VMO data path for network device sessions in
     /// Netstack3.
     ///
-    /// Defaults to `false` if unspecified.
+    /// Defaults to `true` if unspecified.
     // TODO(https://fxbug.dev/545307151): Remove this flag.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub netstack_multi_vmo: Option<bool>,

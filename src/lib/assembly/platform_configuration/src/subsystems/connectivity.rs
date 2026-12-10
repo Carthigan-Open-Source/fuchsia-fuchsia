@@ -190,7 +190,7 @@ impl DefineSubsystemConfiguration<PlatformConnectivityConfig> for ConnectivitySu
                 "fuchsia.netstack3.MultiVmo",
                 Config::new(
                     ConfigValueType::Bool,
-                    connectivity_config.network.netstack_multi_vmo.unwrap_or(false).into(),
+                    connectivity_config.network.netstack_multi_vmo.unwrap_or(true).into(),
                 ),
             )?;
             builder.set_config_capability(
