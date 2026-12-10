@@ -46,11 +46,11 @@ group("ansi_term-0.12.1") {
 }
 
 group("anyhow") {
-  public_deps = [ ":anyhow-v1_0_104" ]
+  public_deps = [ ":anyhow-v1_0_105" ]
 }
 
-group("anyhow-1.0.104") {
-  public_deps = [ ":anyhow-v1_0_104" ]
+group("anyhow-1.0.105") {
+  public_deps = [ ":anyhow-v1_0_105" ]
 }
 
 group("arbitrary") {
@@ -3414,16 +3414,16 @@ rustc_library("anstyle-v1_0_14") {
   applicable_licenses = [ ":anstyle-v1_0_14.license" ]
 }
 
-license("anyhow-v1_0_104.license") {
+license("anyhow-v1_0_105.license") {
   public_package_name = "anyhow"
   license_files =
-      [ "//third_party/rust_crates/vendor/anyhow-1.0.104/LICENSE-APACHE" ]
+      [ "//third_party/rust_crates/vendor/anyhow-1.0.105/LICENSE-APACHE" ]
 }
 
-rustc_library("anyhow-v1_0_104") {
+rustc_library("anyhow-v1_0_105") {
   crate_name = "anyhow"
-  source_root = "//third_party/rust_crates/vendor/anyhow-1.0.104/src/lib.rs"
-  output_name = "anyhow-9fdba90c77a51119"
+  source_root = "//third_party/rust_crates/vendor/anyhow-1.0.105/src/lib.rs"
+  output_name = "anyhow-c015e5a723d5e08e"
   edition = "2021"
   disable_clippy = true
   enforce_source_listing = false
@@ -3435,8 +3435,8 @@ rustc_library("anyhow-v1_0_104") {
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=9fdba90c77a51119",
-    "-Cextra-filename=-9fdba90c77a51119",
+    "-Cmetadata=c015e5a723d5e08e",
+    "-Cextra-filename=-c015e5a723d5e08e",
     "--cfg=feature=\"default\"",
     "--cfg=feature=\"std\"",
     "--cfg=std_backtrace",
@@ -3444,7 +3444,7 @@ rustc_library("anyhow-v1_0_104") {
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":anyhow-v1_0_104.license" ]
+  applicable_licenses = [ ":anyhow-v1_0_105.license" ]
 }
 
 license("arbitrary-v1_5_0.license") {
@@ -13652,7 +13652,7 @@ rustc_binary("mock-omaha-server.mock-omaha-server-v0_5_0") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":anyhow-v1_0_104" ]
+  deps += [ ":anyhow-v1_0_105" ]
   deps += [ ":argh-v0_1_19" ]
   deps += [ ":derive_builder-v0_20_2" ]
   deps += [ ":hex-v0_4_3" ]
@@ -13709,7 +13709,7 @@ rustc_test("mock-omaha-server.mock-omaha-server-v0_5_0.test") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":anyhow-v1_0_104" ]
+  deps += [ ":anyhow-v1_0_105" ]
   deps += [ ":argh-v0_1_19" ]
   deps += [ ":derive_builder-v0_20_2" ]
   deps += [ ":hex-v0_4_3" ]
@@ -13767,7 +13767,7 @@ rustc_library("mock-omaha-server-v0_5_0") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":anyhow-v1_0_104" ]
+  deps += [ ":anyhow-v1_0_105" ]
   deps += [ ":argh-v0_1_19" ]
   deps += [ ":derive_builder-v0_20_2" ]
   deps += [ ":hex-v0_4_3" ]
@@ -13828,7 +13828,7 @@ rustc_test("mock-omaha-server-v0_5_0.test") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":anyhow-v1_0_104" ]
+  deps += [ ":anyhow-v1_0_105" ]
   deps += [ ":argh-v0_1_19" ]
   deps += [ ":derive_builder-v0_20_2" ]
   deps += [ ":hex-v0_4_3" ]
@@ -14836,7 +14836,7 @@ rustc_library("omaha_client-v0_4_1") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":anyhow-v1_0_104" ]
+  deps += [ ":anyhow-v1_0_105" ]
   deps += [ ":bytes-v1_12_2" ]
   deps += [ ":chrono-v0_4_45" ]
   deps += [ ":ecdsa-v0_17_0" ]
@@ -17179,7 +17179,7 @@ rustc_macro("prost-derive-v0_14_6") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":anyhow-v1_0_104" ]
+  deps += [ ":anyhow-v1_0_105" ]
   deps += [ ":itertools-v0_15_0" ]
   deps += [ ":proc-macro2-v1_0_107" ]
   deps += [ ":quote-v1_0_47" ]
@@ -18710,7 +18710,7 @@ icu_rustc_library("rust_icu_common-v5_8_0") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":anyhow-v1_0_104" ]
+  deps += [ ":anyhow-v1_0_105" ]
   deps += [ ":rust_icu_sys-v5_8_0" ]
   deps += [ ":thiserror-v1_0_69" ]
 
@@ -18958,7 +18958,7 @@ icu_rustc_library("rust_icu_uloc-v5_8_0") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":anyhow-v1_0_104" ]
+  deps += [ ":anyhow-v1_0_105" ]
   deps += [ ":log-v0_4_35" ]
   deps += [ ":paste-v1_0_15($host_toolchain)" ]
   deps += [ ":rust_icu_common-v5_8_0" ]

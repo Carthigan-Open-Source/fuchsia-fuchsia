@@ -321,7 +321,7 @@ _NORMAL_DEPENDENCIES = {
             "aes-gcm": Label("//third_party/rust_crates/vendor/aes-gcm-0.11.1:aes_gcm"),
             "aes-gcm-siv": Label("//third_party/rust_crates/vendor/aes-gcm-siv-0.12.1:aes_gcm_siv"),
             "ansi_term": Label("//third_party/rust_crates/vendor/ansi_term-0.12.1:ansi_term"),
-            "anyhow": Label("//third_party/rust_crates/vendor/anyhow-1.0.104:anyhow"),
+            "anyhow": Label("//third_party/rust_crates/vendor/anyhow-1.0.105:anyhow"),
             "arbitrary": Label("//third_party/rust_crates/vendor/arbitrary-1.5.0:arbitrary"),
             "arc-swap": Label("//third_party/rust_crates/vendor/arc-swap-1.9.5:arc_swap"),
             "argh": Label("//third_party/rust_crates/vendor/argh-0.1.19:argh"),

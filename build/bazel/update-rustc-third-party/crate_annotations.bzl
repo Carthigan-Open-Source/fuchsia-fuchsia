@@ -42,7 +42,7 @@ CRATE_ANNOTATIONS = {
     ],
     "anyhow": [
         crate.annotation(
-            version = "1.0.104",
+            version = "1.0.105",
             gen_build_script = False,
             rustc_flags = [
                 "--cfg=std_backtrace",

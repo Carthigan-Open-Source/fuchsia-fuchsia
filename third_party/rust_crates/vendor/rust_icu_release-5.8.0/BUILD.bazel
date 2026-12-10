@@ -77,6 +77,6 @@ rust_library(
     }),
     version = "5.8.0",
     deps = [
-        "//third_party/rust_crates/vendor/anyhow-1.0.104:anyhow",
+        "//third_party/rust_crates/vendor/anyhow-1.0.105:anyhow",
     ],
 )
