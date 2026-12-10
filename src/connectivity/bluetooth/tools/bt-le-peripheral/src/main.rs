@@ -276,7 +276,6 @@ async fn main() -> Result<(), Error> {
         }),
         scan_response: None,
         mode_hint,
-        connectable: None,
         connection_options: conn_opts,
         ..Default::default()
     };
@@ -461,7 +460,6 @@ mod tests {
             data: None,
             scan_response: None,
             mode_hint: Some(AdvertisingModeHint::Slow),
-            connectable: None,
             connection_options: Some(ConnectionOptions {
                 bondable_mode: Some(true),
                 service_filter: None,
@@ -494,7 +492,6 @@ mod tests {
             data: None,
             scan_response: None,
             mode_hint: Some(AdvertisingModeHint::Slow),
-            connectable: None,
             connection_options: Some(ConnectionOptions {
                 bondable_mode: Some(true),
                 service_filter: None,
