@@ -617,6 +617,7 @@ TEST_F(ConnectTest, GetSignalReportTest_NotConnected) {
 
 TEST_F(ConnectTest, GetSignalReportTest_Connected) {
   Init();
+  InjectTdlsStaInfoUnsupported();
 
   simulation::FakeAp ap(env_.get(), kDefaultBssid, kDefaultSsid, kDefaultChannel,
                         fuchsia_wlan_ieee80211::wire::ChannelBandwidth::kCbw20, 0);
@@ -636,6 +637,47 @@ TEST_F(ConnectTest, GetSignalReportTest_Connected) {
   EXPECT_EQ(conn_report.rssi_dbm(), kDefaultSimFwRssi);
   EXPECT_EQ(conn_report.snr_db(), kDefaultSimFwSnr);
   EXPECT_EQ(conn_report.primary().number, kDefaultChannel.number);
+  EXPECT_EQ(conn_report.tx_rate_500kbps(), kDefaultSimFwTxRate);
+  static_assert(kDefaultSimFwStaInfoRxRateKbps == 72'200);
+  EXPECT_EQ(conn_report.rx_rate_500kbps(), 144u);
+}
+
+TEST_F(ConnectTest, GetSignalReportTest_RxRateUnavailable) {
+  Init();
+  InjectTdlsStaInfoUnsupported();
+
+  simulation::FakeAp ap(env_.get(), kDefaultBssid, kDefaultSsid, kDefaultChannel,
+                        fuchsia_wlan_ieee80211::wire::ChannelBandwidth::kCbw20, 0);
+  ap.EnableBeacon(zx::msec(100));
+
+  const std::vector<uint8_t> alt_sta_info_data = CreatePayloadVector<brcmf_sta_info_le>({
+      .ver = 4,
+      .len = sizeof(brcmf_sta_info_le),
+      .tx_rate = kDefaultSimFwStaInfoTxRateKbps,
+      .rx_rate = 0,
+  });
+  WithSimDevice([&](brcmfmac::SimDevice* device) {
+    brcmf_simdev* sim = device->GetSim();
+    sim->sim_fw->err_inj_.AddErrInjIovar("sta_info", ZX_OK, BCME_OK, client_ifc_.iface_id_,
+                                         &alt_sta_info_data);
+  });
+
+  context_.expected_results.push_front(wlan_ieee80211::StatusCode::kSuccess);
+  fuchsia_wlan_stats::wire::SignalReport signal_report = {};
+
+  env_->ScheduleNotification(std::bind(&ConnectTest::StartConnect, this), zx::msec(10));
+  env_->ScheduleNotification(std::bind(&ConnectTest::GetSignalReport, this, &signal_report),
+                             zx::msec(30));
+
+  env_->Run(kTestDuration);
+
+  ASSERT_TRUE(signal_report.has_connection_signal_report());
+  auto conn_report = signal_report.connection_signal_report();
+  EXPECT_EQ(conn_report.rssi_dbm(), kDefaultSimFwRssi);
+  EXPECT_EQ(conn_report.snr_db(), kDefaultSimFwSnr);
+  EXPECT_EQ(conn_report.primary().number, kDefaultChannel.number);
+  EXPECT_EQ(conn_report.tx_rate_500kbps(), kDefaultSimFwTxRate);
+  EXPECT_FALSE(conn_report.has_rx_rate_500kbps());
 }
 
 // Verify that an SNR too large for the int8_t it is reported in is clamped rather than truncated.

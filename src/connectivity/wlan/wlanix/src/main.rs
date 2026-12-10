@@ -2042,8 +2042,7 @@ async fn handle_supplicant_sta_iface_request<I: IfaceManager, P: PowerManager>(
                             .connection_signal_report
                             .map(|conn| {
                                 let tx_bitrate_mbps = conn.tx_rate_500kbps.unwrap_or(0) / 2;
-                                // TODO(496331508): Rx rate is not sent up in get_signal_report yet.
-                                let rx_bitrate_mbps = 0;
+                                let rx_bitrate_mbps = conn.rx_rate_500kbps.unwrap_or(0) / 2;
                                 let current_rssi_dbm = conn.rssi_dbm.unwrap_or(0) as i32;
 
                                 let frequency_mhz = match (conn.primary, conn.bandwidth) {
@@ -2410,13 +2409,19 @@ async fn handle_nl80211_message<I: IfaceManager, P: PowerManager>(
                         .map(|conn| (conn.tx_total, conn.rx_unicast_total, conn.tx_drop))
                         .unwrap_or((None, None, None));
 
-                    let (rssi, tx_rate) = client_iface
+                    let (rssi, tx_rate_100kbps, rx_rate_100kbps) = client_iface
                         .get_signal_report()
                         .await
                         .ok()
                         .and_then(|report| report.connection_signal_report)
-                        .map(|report| (report.rssi_dbm, report.tx_rate_500kbps.map(|r| r * 5)))
-                        .unwrap_or((None, None));
+                        .map(|report| {
+                            (
+                                report.rssi_dbm,
+                                report.tx_rate_500kbps.map(|r| r * 5),
+                                report.rx_rate_500kbps.map(|r| r * 5),
+                            )
+                        })
+                        .unwrap_or((None, None, None));
 
                     // Signal, tx packets, and rx packets are expected to be present, so if they
                     // are missing use a default value. If the others are not available, do not
@@ -2454,7 +2459,7 @@ async fn handle_nl80211_message<I: IfaceManager, P: PowerManager>(
                         );
                     }
 
-                    if let Some(rate) = tx_rate {
+                    if let Some(rate) = tx_rate_100kbps {
                         attrs.push(Nl80211StaInfoAttr::TxBitrate(vec![
                             Nl80211RateInfoAttr::Bitrate32(rate),
                         ]));
@@ -2463,6 +2468,12 @@ async fn handle_nl80211_message<I: IfaceManager, P: PowerManager>(
                             "Tx rate missing in signal report for GetStation".to_string(),
                             log::Level::Warn,
                         );
+                    }
+
+                    if let Some(rate) = rx_rate_100kbps {
+                        attrs.push(Nl80211StaInfoAttr::RxBitrate(vec![
+                            Nl80211RateInfoAttr::Bitrate32(rate),
+                        ]));
                     }
 
                     responder
@@ -6245,6 +6256,7 @@ mod tests {
             connection_signal_report: Some(fidl_fuchsia_wlan_stats::ConnectionSignalReport {
                 rssi_dbm: Some(-53),
                 tx_rate_500kbps: Some(300),
+                rx_rate_500kbps: Some(144),
                 primary: Some(fidl_fuchsia_wlan_ieee80211::ChannelNumber {
                     band: fidl_fuchsia_wlan_ieee80211::WlanBand::FiveGhz,
                     number: 36,
@@ -6263,8 +6275,23 @@ mod tests {
 
         assert_eq!(result.current_rssi_dbm, Some(-53));
         assert_eq!(result.tx_bitrate_mbps, Some(150)); // 300 / 2
-        assert_eq!(result.rx_bitrate_mbps, Some(0)); // TODO(496331508): Rx rate isn't implemented yet
+        assert_eq!(result.rx_bitrate_mbps, Some(72)); // 144 / 2
         assert_eq!(result.frequency_mhz, Some(5180)); // Channel 36 center freq
+
+        // Also verify behavior when rx_rate_500kbps is None
+        let mock_report_no_rx_rate = fidl_fuchsia_wlan_stats::SignalReport {
+            connection_signal_report: Some(fidl_fuchsia_wlan_stats::ConnectionSignalReport {
+                rssi_dbm: Some(-53),
+                tx_rate_500kbps: Some(300),
+                rx_rate_500kbps: None,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        test.iface_manager.get_client_iface().signal_report.lock().replace(mock_report_no_rx_rate);
+        let result = test.run(&mut exec, sta_iface.get_signal_poll_results()).unwrap().unwrap();
+        assert_eq!(result.tx_bitrate_mbps, Some(150));
+        assert_eq!(result.rx_bitrate_mbps, Some(0));
     }
 
     #[fuchsia::test]
@@ -6483,6 +6510,8 @@ mod tests {
         let rssi = -53;
         let tx_rate_500kbps = 300;
         let expected_tx_bitrate = 1500; // 300 * 5 = 1500
+        let rx_rate_500kbps = 144;
+        let expected_rx_bitrate = 720; // 144 * 5 = 720
 
         // Build stats and signal report for testing iface to use
         {
@@ -6502,6 +6531,7 @@ mod tests {
                 connection_signal_report: Some(fidl_fuchsia_wlan_stats::ConnectionSignalReport {
                     rssi_dbm: Some(rssi),
                     tx_rate_500kbps: Some(tx_rate_500kbps),
+                    rx_rate_500kbps: Some(rx_rate_500kbps),
                     bandwidth: Some(fidl_fuchsia_wlan_ieee80211::ChannelBandwidth::Cbw20),
                     vht_secondary_80_channel: None,
                     ..Default::default()
@@ -6532,6 +6562,40 @@ mod tests {
             rx_packets,
             rssi,
             expected_tx_bitrate,
+            Some(expected_rx_bitrate),
+        );
+
+        // Also verify that NL80211_STA_INFO_RX_BITRATE is omitted when rx_rate_500kbps is None
+        {
+            let client_iface = test.iface_manager.get_client_iface();
+            let signal_report = fidl_fuchsia_wlan_stats::SignalReport {
+                connection_signal_report: Some(fidl_fuchsia_wlan_stats::ConnectionSignalReport {
+                    rssi_dbm: Some(rssi),
+                    tx_rate_500kbps: Some(tx_rate_500kbps),
+                    rx_rate_500kbps: None,
+                    bandwidth: Some(fidl_fuchsia_wlan_ieee80211::ChannelBandwidth::Cbw20),
+                    vht_secondary_80_channel: None,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            client_iface.signal_report.lock().replace(signal_report);
+        }
+        let responses = deserialize(
+            test.run(&mut exec, nl80211.message_v2(&get_station_message)).unwrap().unwrap(),
+        );
+        let message = assert_matches!(
+            &responses[0],
+            fidl_wlanix::Nl80211Message::Message(fidl_wlanix::Message { payload }) => payload
+        );
+        verify_get_station_response(
+            message,
+            tx_packets,
+            tx_failed,
+            rx_packets,
+            rssi,
+            expected_tx_bitrate,
+            None,
         );
     }
 
@@ -6542,6 +6606,7 @@ mod tests {
         expected_rx_packets: u32,
         expected_rssi: i8,
         expected_tx_bitrate: u32,
+        expected_rx_bitrate: Option<u32>,
     ) {
         // Constants are from `crate::nl80211::constants`, which isn't exposed
         // because they aren't meant to be used directly.
@@ -6551,6 +6616,7 @@ mod tests {
         const NL80211_STA_INFO_RX_PACKETS: u16 = 9;
         const NL80211_STA_INFO_TX_PACKETS: u16 = 10;
         const NL80211_STA_INFO_TX_FAILED: u16 = 12;
+        const NL80211_STA_INFO_RX_BITRATE: u16 = 14;
         const NL80211_RATE_INFO_BITRATE32: u16 = 5;
 
         // Verify that the response message type has type STA info.
@@ -6583,6 +6649,16 @@ mod tests {
                         }
                     }
                 }
+                NL80211_STA_INFO_RX_BITRATE => {
+                    let expected_rx =
+                        expected_rx_bitrate.expect("Unexpected NL80211_STA_INFO_RX_BITRATE");
+                    for rate_nla in NlasIterator::new(nla.value()) {
+                        let rate_nla = rate_nla.unwrap();
+                        if rate_nla.kind() == NL80211_RATE_INFO_BITRATE32 {
+                            assert_eq!(parse_u32(rate_nla.value()).unwrap(), expected_rx);
+                        }
+                    }
+                }
                 _ => {
                     panic!("Unexpected NLA kind: {}", nla.kind());
                 }
@@ -6599,12 +6675,16 @@ mod tests {
         assert!(attrs.iter().any(|nla| nla.kind() == NL80211_STA_INFO_RX_PACKETS));
         assert!(attrs.iter().any(|nla| nla.kind() == NL80211_STA_INFO_SIGNAL));
         assert!(attrs.iter().any(|nla| nla.kind() == NL80211_STA_INFO_TX_BITRATE));
+        assert_eq!(
+            attrs.iter().any(|nla| nla.kind() == NL80211_STA_INFO_RX_BITRATE),
+            expected_rx_bitrate.is_some()
+        );
 
         let attr_kinds: HashSet<u16> = NlasIterator::new(sta_info.value())
             .map(|nla| nla.expect("Failed to parse NLA").kind())
             .collect();
 
-        let expected_kinds: HashSet<u16> = [
+        let mut expected_kinds: HashSet<u16> = [
             NL80211_STA_INFO_TX_PACKETS,
             NL80211_STA_INFO_TX_FAILED,
             NL80211_STA_INFO_RX_PACKETS,
@@ -6613,6 +6693,9 @@ mod tests {
         ]
         .into_iter()
         .collect();
+        if expected_rx_bitrate.is_some() {
+            expected_kinds.insert(NL80211_STA_INFO_RX_BITRATE);
+        }
 
         assert_eq!(attr_kinds, expected_kinds);
     }

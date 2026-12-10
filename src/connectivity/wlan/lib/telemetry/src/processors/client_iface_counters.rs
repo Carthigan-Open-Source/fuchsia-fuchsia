@@ -323,6 +323,9 @@ impl<S: InspectSender> ClientIfaceCountersLogger<S> {
             if let Some(tx_rate_500kbps) = report.tx_rate_500kbps {
                 self.signal_time_series.tx_rate_500kbps.fold_or_log_error(tx_rate_500kbps as u64);
             }
+            if let Some(rx_rate_500kbps) = report.rx_rate_500kbps {
+                self.signal_time_series.rx_rate_500kbps.fold_or_log_error(rx_rate_500kbps as u64);
+            }
             if let Some(rssi) = report.rssi_dbm {
                 self.signal_time_series.rssi.fold_or_log_error(rssi as i64);
             }
@@ -626,6 +629,7 @@ impl IfaceCountersTimeSeries {
 struct SignalTimeSeries {
     wlan_channels: InspectedTimeMatrix<u64>,
     tx_rate_500kbps: InspectedTimeMatrix<u64>,
+    rx_rate_500kbps: InspectedTimeMatrix<u64>,
     rssi: InspectedTimeMatrix<i64>,
     snr: InspectedTimeMatrix<i64>,
 }
@@ -654,6 +658,16 @@ impl SignalTimeSeries {
                 }),
             ),
         );
+        let rx_rate_500kbps = client.inspect_time_matrix(
+            "rx_rate_500kbps",
+            TimeMatrix::<_, ConstantSample>::with_statistic(
+                SamplingProfile::default(),
+                ConstantSample::default(),
+                PostAggregation::<ArithmeticMean<u64>, _>::from_transform(|aggregation: f32| {
+                    aggregation.ceil() as u64
+                }),
+            ),
+        );
         let rssi = client.inspect_time_matrix(
             "rssi",
             TimeMatrix::<_, ConstantSample>::with_statistic(
@@ -674,7 +688,7 @@ impl SignalTimeSeries {
                 }),
             ),
         );
-        Self { wlan_channels, tx_rate_500kbps, rssi, snr }
+        Self { wlan_channels, tx_rate_500kbps, rx_rate_500kbps, rssi, snr }
     }
 }
 
@@ -1096,6 +1110,7 @@ mod tests {
                     number: 0,
                 }),
                 tx_rate_500kbps: Some(11),
+                rx_rate_500kbps: Some(22),
                 rssi_dbm: Some(-40),
                 snr_db: Some(25),
                 ..Default::default()
@@ -1117,6 +1132,10 @@ mod tests {
             &[TimeMatrixCall::Fold(Timed::now(11))]
         );
         assert_eq!(
+            &time_matrix_calls.drain::<u64>("rx_rate_500kbps")[..],
+            &[TimeMatrixCall::Fold(Timed::now(22))]
+        );
+        assert_eq!(
             &time_matrix_calls.drain::<i64>("rssi")[..],
             &[TimeMatrixCall::Fold(Timed::now(-40))]
         );
@@ -1124,6 +1143,33 @@ mod tests {
             &time_matrix_calls.drain::<i64>("snr")[..],
             &[TimeMatrixCall::Fold(Timed::now(25))]
         );
+
+        let mut test_fut = pin!(logger.handle_periodic_telemetry());
+        assert_eq!(
+            test_helper.run_and_respond_iface_stats_req(&mut test_fut, Ok(&iface_stats)),
+            Poll::Pending
+        );
+        let signal_report_no_rx_rate = fidl_stats::SignalReport {
+            connection_signal_report: Some(fidl_stats::ConnectionSignalReport {
+                tx_rate_500kbps: Some(11),
+                rx_rate_500kbps: None,
+                rssi_dbm: Some(-40),
+                snr_db: Some(25),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            test_helper
+                .run_and_respond_get_signal_report(&mut test_fut, Ok(&signal_report_no_rx_rate)),
+            Poll::Ready(())
+        );
+        let mut time_matrix_calls = test_helper.mock_time_matrix_client.drain_calls();
+        assert_eq!(
+            &time_matrix_calls.drain::<u64>("tx_rate_500kbps")[..],
+            &[TimeMatrixCall::Fold(Timed::now(11))]
+        );
+        assert!(time_matrix_calls.drain::<u64>("rx_rate_500kbps").is_empty());
 
         let tree = test_helper.get_inspect_data_tree();
         assert_data_tree!(@executor test_helper.exec, tree, root: contains {

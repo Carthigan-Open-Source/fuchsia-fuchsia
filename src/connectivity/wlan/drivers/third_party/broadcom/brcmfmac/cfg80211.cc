@@ -2770,6 +2770,18 @@ static zx_status_t brcmf_get_rssi_snr(net_device* ndev, int8_t* rssi_dbm, int8_t
   return status;
 }
 
+static std::optional<uint32_t> brcmf_get_rx_rate_500kbps(net_device* ndev, const uint8_t* bssid) {
+  struct brcmf_sta_info_le sta_info = {};
+  if (brcmf_cfg80211_get_station(ndev, bssid, &sta_info) != ZX_OK) {
+    return std::nullopt;
+  }
+  // Firmware reports rx_rate in kbps, with 0 meaning that no rx rate is available.
+  if (sta_info.rx_rate == 0) {
+    return std::nullopt;
+  }
+  return sta_info.rx_rate / 500;
+}
+
 static void cfg80211_signal_ind(net_device* ndev) {
   if (ndev == nullptr) {
     BRCMF_WARN("cfg80211_signal_ind called with null ndev");
@@ -2809,14 +2821,10 @@ static void cfg80211_signal_ind(net_device* ndev) {
                    brcmf_fil_get_errstr(fw_err));
       }
 
-      // Query sta_info to obtain Rx rate
-      struct brcmf_sta_info_le sta_info = {};
-      if (brcmf_cfg80211_get_station(ndev, ifp->vif->profile.bssid, &sta_info) == ZX_OK) {
-        // Firmware reports rx_rate in kbps, with 0 meaning that no rx rate is available. Leave the
-        // rx rate unset if it's unavailable.
-        if (sta_info.rx_rate != 0) {
-          builder.rx_rate_500kbps(sta_info.rx_rate / 500);
-        }
+      if (std::optional<uint32_t> rx_rate =
+              brcmf_get_rx_rate_500kbps(ndev, ifp->vif->profile.bssid);
+          rx_rate.has_value()) {
+        builder.rx_rate_500kbps(*rx_rate);
       }
 
       // Store the value in ndev (dumped out when link goes down)
@@ -5960,6 +5968,11 @@ zx_status_t brcmf_if_get_signal_report(net_device* ndev,
   } else {
     BRCMF_INFO("Failed to get rate: %s, fw err %s", zx_status_get_string(status),
                brcmf_fil_get_errstr(fw_err));
+  }
+
+  if (std::optional<uint32_t> rx_rate = brcmf_get_rx_rate_500kbps(ndev, ifp->vif->profile.bssid);
+      rx_rate.has_value()) {
+    connection_signal_report_builder.rx_rate_500kbps(*rx_rate);
   }
 
   const auto channel_info_result = brcmf_get_channel_info(ifp);
