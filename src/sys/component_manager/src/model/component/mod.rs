@@ -51,6 +51,7 @@ use fidl_fuchsia_io as fio;
 use fidl_fuchsia_mem as fmem;
 use fidl_fuchsia_process as fprocess;
 use fuchsia_async as fasync;
+use futures::channel::oneshot;
 use futures::future::{BoxFuture, join_all};
 use futures::lock::{MappedMutexGuard, Mutex, MutexGuard};
 use hooks::{Event, EventPayload, Hooks};
@@ -1053,6 +1054,10 @@ impl ComponentInstance {
     }
 
     /// Binds to the component instance in this instance, starting it if it's not already running.
+    ///
+    /// `execution_controller_task` and `incoming` are discarded if the component is already
+    /// started, or if a concurrent request starts it. Use [`ComponentInstance::start_exclusive`]
+    /// if the caller needs to know when this happens.
     pub async fn start(
         self: &Arc<Self>,
         reason: &StartReason,
@@ -1072,7 +1077,52 @@ impl ComponentInstance {
             StartAction::new(reason.clone(), execution_controller_task, incoming),
         )
         .await?;
+        self.start_eager_children().await
+    }
 
+    /// Starts this component instance, giving it `execution_controller_task` and `incoming`.
+    ///
+    /// Unlike [`ComponentInstance::start`], this fails with
+    /// [`StartActionError::InstanceAlreadyStarted`] if this call does not start the component,
+    /// either because the component is already started or because a concurrent request starts it.
+    /// In that case `execution_controller_task` and `incoming` are discarded.
+    pub async fn start_exclusive(
+        self: &Arc<Self>,
+        reason: &StartReason,
+        execution_controller_task: Option<controller::ExecutionControllerTask>,
+        incoming: IncomingCapabilities,
+    ) -> Result<(), ActionError> {
+        let already_started = || -> ActionError {
+            StartActionError::InstanceAlreadyStarted { moniker: self.moniker.clone() }.into()
+        };
+        {
+            let state = self.lock_state().await;
+            match start::should_return_early(&state, &self.moniker) {
+                Some(Ok(())) => return Err(already_started()),
+                Some(Err(err)) => return Err(err.into()),
+                None => {}
+            }
+        }
+        // Someone else can still start the component after the check above. If their start action
+        // is still registered, ours is deduplicated with it: ours is dropped without running, and
+        // this waits on theirs instead. If theirs finishes before ours runs, ours finds the
+        // component already started. Either way, `started_sender` is dropped without being sent
+        // anything.
+        let (started_sender, mut started_receiver) = oneshot::channel();
+        ActionsManager::register(
+            self.clone(),
+            StartAction::new(reason.clone(), execution_controller_task, incoming)
+                .with_started_sender(started_sender),
+        )
+        .await?;
+        if !matches!(started_receiver.try_recv(), Ok(Some(()))) {
+            return Err(already_started());
+        }
+        self.start_eager_children().await
+    }
+
+    /// Starts the eager children of this component instance, after the instance was started.
+    async fn start_eager_children(self: &Arc<Self>) -> Result<(), ActionError> {
         let eager_children: Vec<_> = {
             let state = self.lock_state().await;
             match *state {
