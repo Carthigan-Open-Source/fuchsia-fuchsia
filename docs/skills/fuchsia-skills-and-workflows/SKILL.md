@@ -102,6 +102,13 @@ Check every new or modified skill against these naming and placement rules:
 1.  **No duplication (DRY):**
     - Do not repeat baseline `//AGENTS.md` instructions (such as basic `fx test`
       usage or general doc navigation) inside skills.
+    - Do not copy or paraphrase canonical in-tree documentation (such as style
+      guides or reference pages under `//docs/` or `//vendor/google/docs/`) into
+      skills or `AGENTS.md`, because duplicated rules drift and contradict each
+      other. Link to the canonical doc, instruct the agent to read it when
+      needed, and keep only the workflow steps and agent-specific execution
+      delta (such as gotchas, tool invocations, or safety invariants) in the
+      skill or `AGENTS.md`.
     - Keep subcommand documentation canonical in one skill and cross-reference
       it rather than maintaining duplicate command tables across sibling skills.
     - Do not duplicate checklists, search tokens, redaction keys, or routing
@@ -232,7 +239,8 @@ When reviewing changes to skills, workflows, or `.agents` configs:
     writing untracked outputs into `$FUCHSIA_DIR`, missing Build -> Lint -> Test
     steps on code-modifying skills, or non-public leaks in `fuchsia.git`.
   - Active `skill_linter` / SHAC errors or substantial DRY duplication across
-    `AGENTS.md`, sibling skills, `references/`, and `workflow.py`.
+    canonical docs, `AGENTS.md`, sibling skills, `references/`, and
+    `workflow.py`.
 - **Flag as `suggestion`:**
   - Minor naming refinements, tightening negative trigger phrasing, extracting
     shared templates, or trimming redundant `README.md` sections.
