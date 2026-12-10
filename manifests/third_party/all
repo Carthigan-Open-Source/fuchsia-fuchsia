@@ -181,10 +181,10 @@
              gerrithost="https://fuchsia-review.googlesource.com"
              revision="82db04bce8cc07e0e2da70b0d6175e537c6e88ae"/>
     <project name="third_party/glfw"
-             path="third_party/glfw"
+             path="third_party/glfw/src"
              remote="https://fuchsia.googlesource.com/third_party/glfw"
              gerrithost="https://fuchsia-review.googlesource.com"
-             revision="6159689235e6ac8a61d575cb05e93ac558622653"/>
+             revision="0a49ef0a00baa3ab520ddc452f0e3b1e099c5589"/>
     <project name="third_party/github.com/ARM-software/HWCPipe"
              path="third_party/github.com/ARM-software/HWCPipe"
              remote="https://fuchsia.googlesource.com/third_party/github.com/ARM-software/HWCPipe"

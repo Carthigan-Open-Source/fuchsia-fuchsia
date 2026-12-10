@@ -187,6 +187,8 @@ tables_generator_tests_*.txt
 /third_party/crashpad/src
 !/third_party/gflags
 /third_party/gflags/src
+!/third_party/glfw
+/third_party/glfw/src
 !/third_party/glog
 /third_party/glog/src
 !/third_party/grpc
