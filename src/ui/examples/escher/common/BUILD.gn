@@ -7,50 +7,6 @@ config("vulkan_no_nodiscard") {
 }
 
 # TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //third_party/glfw:glfw migrate
-static_library("common") {
-  public_deps = [ ":common_base" ]
-}
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //third_party/glfw:glfw migrate
-static_library("common_on_fb") {
-  public_deps = [ ":common_base" ]
-  if (is_fuchsia) {
-    deps = [ ":demo_harness_fuchsia_on_fb" ]
-  }
-}
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //third_party/glfw:glfw migrate
-static_library("common_on_scenic") {
-  public_deps = [ ":common_base" ]
-  if (is_fuchsia) {
-    deps = [ ":demo_harness_fuchsia_on_scenic" ]
-  }
-}
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //third_party/glfw:glfw migrate
-source_set("common_base") {
-  sources = [ "demo_harness.cc" ]
-  deps = [
-    ":demo_base",
-    "//src/lib/files",
-    "//src/lib/fxl",
-    "//third_party/glm",
-    "//third_party/glslang/src:glslang_default_resource_limits_sources",
-    "//third_party/glslang/src:glslang_sources",
-  ]
-  public_deps = [ ":headers" ]
-  libs = [
-    "dl",
-    "pthread",
-  ]
-  include_dirs = [ "//lib" ]
-
-  if (is_linux) {
-    deps += [ ":demo_harness_glfw" ]
-  }
-}
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //third_party/glfw:glfw migrate
 source_set("demo_harness_glfw") {
   visibility = [ ":*" ]
   sources = [
@@ -91,6 +47,57 @@ source_set("demo_harness_glfw") {
 # rerun bazel2gn.
 
 import("//build/tools/bazel2gn/bazel_migration.gni")
+
+static_library("common") {
+  public_deps = [ ":common_base" ]
+}
+
+static_library("common_on_fb") {
+  if (is_fuchsia) {
+    deps = [ ":demo_harness_fuchsia_on_fb" ]
+  } else {
+    deps = []
+  }
+  visibility = [
+    ":*",
+    "//src/ui/examples/escher/rainfall:*",
+  ]
+  public_deps = [ ":common_base" ]
+}
+
+static_library("common_on_scenic") {
+  if (is_fuchsia) {
+    deps = [ ":demo_harness_fuchsia_on_scenic" ]
+  } else {
+    deps = []
+  }
+  visibility = [
+    ":*",
+    "//src/ui/examples/escher/rainfall:*",
+  ]
+  public_deps = [ ":common_base" ]
+}
+
+source_set("common_base") {
+  sources = [ "demo_harness.cc" ]
+  deps = [
+    ":demo_base",
+    "//src/lib/files",
+    "//src/lib/fxl",
+    "//third_party/glm",
+    "//third_party/glslang/src:glslang_default_resource_limits_sources",
+    "//third_party/glslang/src:glslang_sources",
+  ]
+  public_deps = [ ":headers" ]
+  libs = [
+    "dl",
+    "pthread",
+  ]
+  include_dirs = [ "//lib" ]
+  if (is_linux) {
+    deps += [ ":demo_harness_glfw" ]
+  }
+}
 
 source_set("demo_base") {
   sources = [ "demo.cc" ]

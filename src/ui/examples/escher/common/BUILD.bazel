@@ -6,6 +6,75 @@ load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 
 package(default_applicable_licenses = ["//:license"])
 
+exports_files(
+    ["null_executable.cc"],
+    visibility = ["//src/ui/examples/escher/rainfall:__pkg__"],
+)
+
+fx_cc_library(
+    name = "common",
+    # In Bazel, DemoHarness::New() is only implemented on Fuchsia until :demo_harness_glfw
+    # and //third_party/glfw migrate; keep GN unguarded for Linux GN consumers.
+    # @bazel2gn:skip
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [":common_base"],
+)
+
+fx_cc_library(
+    name = "common_on_fb",
+    implementation_deps = select({
+        "@platforms//os:fuchsia": [":demo_harness_fuchsia_on_fb"],
+        "//conditions:default": [],
+    }),
+    # In Bazel, DemoHarness::New() is only implemented on Fuchsia until :demo_harness_glfw
+    # and //third_party/glfw migrate; keep GN unguarded for Linux GN consumers.
+    # @bazel2gn:skip
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/ui/examples/escher/rainfall:__pkg__"],
+    deps = [":common_base"],
+)
+
+fx_cc_library(
+    name = "common_on_scenic",
+    implementation_deps = select({
+        "@platforms//os:fuchsia": [":demo_harness_fuchsia_on_scenic"],
+        "//conditions:default": [],
+    }),
+    # In Bazel, DemoHarness::New() is only implemented on Fuchsia until :demo_harness_glfw
+    # and //third_party/glfw migrate; keep GN unguarded for Linux GN consumers.
+    # @bazel2gn:skip
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/ui/examples/escher/rainfall:__pkg__"],
+    deps = [":common_base"],
+)
+
+# Preserve GN libs, include_dirs, and Linux-only :demo_harness_glfw dep (//third_party/glfw is unmigrated).
+# @bazel2gn:raw_attribute:libs = [ "dl", "pthread" ]
+# @bazel2gn:raw_attribute:include_dirs = [ "//lib" ]
+# @bazel2gn:raw_attribute:if (is_linux) { deps += [ ":demo_harness_glfw" ] }
+fx_cc_library(
+    name = "common_base",
+    srcs = ["demo_harness.cc"],
+    # TODO(https://fxbug.dev/42136089): Bazel enables -Wconversion (-Wimplicit-int-float-conversion)
+    # on demo_harness.cc; skip GN sync because pre-migration GN common_base omitted //build/config:Wno-conversion.
+    # @bazel2gn:skip
+    copts = ["-Wno-conversion"],
+    implementation_deps = [
+        ":demo_base",
+        "//:glm",
+        "//src/lib/files",
+        "//src/lib/fxl",
+        "//third_party/glslang:glslang_default_resource_limits_sources",
+        "//third_party/glslang:glslang_sources",
+    ],
+    # In Bazel, DemoHarness::New() is only implemented on Fuchsia until :demo_harness_glfw
+    # and //third_party/glfw migrate; keep GN unguarded for Linux GN consumers.
+    # @bazel2gn:skip
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [":headers"],
+    alwayslink = True,
+)
+
 # "class Demo" is the base class for all demos that can be run by DemoHarness.
 # Split into a separate source_set so that it can be used in tests that don't
 # use DemoHarness.
