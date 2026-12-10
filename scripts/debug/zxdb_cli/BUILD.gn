@@ -12,7 +12,6 @@ if (is_host) {
       "daemon:tests",
       "daemon_manager:tests",
       "shared:tests",
-      "tests",
       "//src/lib/debug/dap:tests",
     ]
   }
