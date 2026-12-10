@@ -9,6 +9,7 @@
     },
     capabilities: [
         { service: "fuchsia.hardware.power.sensor.Service" },
+        { devfs_class: "power-sensor" },
     ],
     use: [
         {
