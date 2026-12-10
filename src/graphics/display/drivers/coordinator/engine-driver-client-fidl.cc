@@ -14,6 +14,8 @@
 #include <zircon/errors.h>
 #include <zircon/status.h>
 
+#include <utility>
+
 #include "src/graphics/display/drivers/coordinator/fidl-conversion.h"
 #include "src/graphics/display/lib/api-types/cpp/power-mode.h"
 
@@ -30,9 +32,13 @@ EngineDriverClientFidl::EngineDriverClientFidl(
     // aborts at the next call.
     : fidl_engine_(std::move(fidl_engine), dispatcher->get()) {}
 
-EngineDriverClientFidl::~EngineDriverClientFidl() = default;
+EngineDriverClientFidl::~EngineDriverClientFidl() {
+  ZX_DEBUG_ASSERT_MSG(!in_import_image_callback_,
+                      "EngineDriverClient destroyed from an ImportImage() callback");
+}
 
 void EngineDriverClientFidl::ReleaseImage(display::DriverImageId driver_image_id) {
+  ZX_DEBUG_ASSERT_MSG(!in_import_image_callback_, "Engine call from an ImportImage() callback");
   fdf::Arena arena(kArenaTag);
   fidl::OneWayStatus fidl_transport_status =
       fidl_engine_.buffer(arena)->ReleaseImage(driver_image_id.ToFidl());
@@ -42,6 +48,7 @@ void EngineDriverClientFidl::ReleaseImage(display::DriverImageId driver_image_id
 
 zx::result<> EngineDriverClientFidl::ReleaseCapture(
     display::DriverCaptureImageId driver_capture_image_id) {
+  ZX_DEBUG_ASSERT_MSG(!in_import_image_callback_, "Engine call from an ImportImage() callback");
   fdf::Arena arena(kArenaTag);
   fdf::WireUnownedResult<fuchsia_hardware_display_engine::Engine::ReleaseCapture>
       fidl_transport_result =
@@ -59,6 +66,7 @@ zx::result<> EngineDriverClientFidl::ReleaseCapture(
 display::ConfigCheckResult EngineDriverClientFidl::CheckConfiguration(
     const DriverDisplayConfig& driver_display_config,
     std::span<const display::DriverLayer> layers) {
+  ZX_DEBUG_ASSERT_MSG(!in_import_image_callback_, "Engine call from an ImportImage() callback");
   fdf::Arena arena(kArenaTag);
   fuchsia_hardware_display_engine::wire::DisplayConfig fidl_config =
       ToFidlDisplayConfig(driver_display_config, layers, arena);
@@ -79,6 +87,7 @@ display::ConfigCheckResult EngineDriverClientFidl::CheckConfiguration(
 void EngineDriverClientFidl::SubmitConfiguration(const DriverDisplayConfig& driver_display_config,
                                                  std::span<const display::DriverLayer> layers,
                                                  display::DriverConfigStamp config_stamp) {
+  ZX_DEBUG_ASSERT_MSG(!in_import_image_callback_, "Engine call from an ImportImage() callback");
   fdf::Arena arena(kArenaTag);
   fuchsia_hardware_display_engine::wire::DisplayConfig fidl_config =
       ToFidlDisplayConfig(driver_display_config, layers, arena);
@@ -92,6 +101,7 @@ void EngineDriverClientFidl::SubmitConfiguration(const DriverDisplayConfig& driv
 
 display::EngineInfo EngineDriverClientFidl::CompleteCoordinatorConnection(
     fdf::ClientEnd<fuchsia_hardware_display_engine::EngineListener> fidl_listener_client) {
+  ZX_DEBUG_ASSERT_MSG(!in_import_image_callback_, "Engine call from an ImportImage() callback");
   fdf::Arena arena(kArenaTag);
   fdf::WireUnownedResult<fuchsia_hardware_display_engine::Engine::CompleteCoordinatorConnection>
       fidl_transport_result = fidl_engine_.sync().buffer(arena)->CompleteCoordinatorConnection(
@@ -105,6 +115,7 @@ display::EngineInfo EngineDriverClientFidl::CompleteCoordinatorConnection(
 }
 
 void EngineDriverClientFidl::UnsetListener() {
+  ZX_DEBUG_ASSERT_MSG(!in_import_image_callback_, "Engine call from an ImportImage() callback");
   fdf::Arena arena(kArenaTag);
   fidl::OneWayStatus fidl_transport_status = fidl_engine_.buffer(arena)->UnsetListener();
   ZX_ASSERT_MSG(fidl_transport_status.ok(), "FIDL error calling UnsetListener: %s",
@@ -114,6 +125,7 @@ void EngineDriverClientFidl::UnsetListener() {
 zx::result<display::DriverImageId> EngineDriverClientFidl::ImportImage(
     const display::ImageMetadata& image_metadata, display::DriverBufferCollectionId collection_id,
     uint32_t index) {
+  ZX_DEBUG_ASSERT_MSG(!in_import_image_callback_, "Engine call from an ImportImage() callback");
   fdf::Arena arena(kArenaTag);
   fdf::WireUnownedResult<fuchsia_hardware_display_engine::Engine::ImportImage>
       fidl_transport_result = fidl_engine_.sync().buffer(arena)->ImportImage(
@@ -129,8 +141,44 @@ zx::result<display::DriverImageId> EngineDriverClientFidl::ImportImage(
   return zx::ok(display::DriverImageId(fidl_domain_result.value()->image_id.value));
 }
 
+void EngineDriverClientFidl::ImportImage(const display::ImageMetadata& image_metadata,
+                                         display::DriverBufferCollectionId collection_id,
+                                         uint32_t index, ImportImageCallback callback) {
+  ZX_DEBUG_ASSERT_MSG(!in_import_image_callback_, "Engine call from an ImportImage() callback");
+  fdf::Arena arena(kArenaTag);
+  fidl_engine_.buffer(arena)
+      ->ImportImage(image_metadata.ToFidl(), collection_id.ToFidl(), index)
+      // `Then()` does not run the continuation after the client is destroyed,
+      // which implements that half of the `ImportImageCallback` contract. Only
+      // dispatcher shutdown needs handling here. The same rule makes capturing
+      // `this` safe.
+      .Then([this, callback = std::move(callback)](
+                fdf::WireUnownedResult<fuchsia_hardware_display_engine::Engine::ImportImage>&
+                    fidl_transport_result) mutable {
+        if (fidl_transport_result.is_dispatcher_shutdown()) {
+          // The coordinator is shutting down. Nobody is waiting for the result.
+          return;
+        }
+        ZX_ASSERT_MSG(fidl_transport_result.ok(), "FIDL error calling ImportImage: %s",
+                      fidl_transport_result.FormatDescription().c_str());
+
+        fit::result<zx_status_t, fuchsia_hardware_display_engine::wire::EngineImportImageResponse*>&
+            fidl_domain_result = fidl_transport_result.value();
+        // Lets engine methods and the destructor check the callback's
+        // no-reentrancy rule.
+        in_import_image_callback_ = true;
+        if (fidl_domain_result.is_error()) {
+          callback(zx::error(fidl_domain_result.error_value()));
+        } else {
+          callback(zx::ok(display::DriverImageId(fidl_domain_result.value()->image_id.value)));
+        }
+        in_import_image_callback_ = false;
+      });
+}
+
 zx::result<display::DriverCaptureImageId> EngineDriverClientFidl::ImportImageForCapture(
     display::DriverBufferCollectionId collection_id, uint32_t index) {
+  ZX_DEBUG_ASSERT_MSG(!in_import_image_callback_, "Engine call from an ImportImage() callback");
   fdf::Arena arena(kArenaTag);
   fdf::WireUnownedResult<fuchsia_hardware_display_engine::Engine::ImportImageForCapture>
       fidl_transport_result =
@@ -152,6 +200,7 @@ zx::result<display::DriverCaptureImageId> EngineDriverClientFidl::ImportImageFor
 zx::result<> EngineDriverClientFidl::ImportBufferCollection(
     display::DriverBufferCollectionId collection_id,
     fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken> collection_token) {
+  ZX_DEBUG_ASSERT_MSG(!in_import_image_callback_, "Engine call from an ImportImage() callback");
   fdf::Arena arena(kArenaTag);
   fdf::WireUnownedResult<fuchsia_hardware_display_engine::Engine::ImportBufferCollection>
       fidl_transport_result = fidl_engine_.sync().buffer(arena)->ImportBufferCollection(
@@ -168,6 +217,7 @@ zx::result<> EngineDriverClientFidl::ImportBufferCollection(
 
 zx::result<> EngineDriverClientFidl::ReleaseBufferCollection(
     display::DriverBufferCollectionId collection_id) {
+  ZX_DEBUG_ASSERT_MSG(!in_import_image_callback_, "Engine call from an ImportImage() callback");
   fdf::Arena arena(kArenaTag);
   fdf::WireUnownedResult<fuchsia_hardware_display_engine::Engine::ReleaseBufferCollection>
       fidl_transport_result =
@@ -184,6 +234,7 @@ zx::result<> EngineDriverClientFidl::ReleaseBufferCollection(
 
 zx::result<> EngineDriverClientFidl::SetBufferCollectionConstraints(
     const display::ImageBufferUsage& usage, display::DriverBufferCollectionId collection_id) {
+  ZX_DEBUG_ASSERT_MSG(!in_import_image_callback_, "Engine call from an ImportImage() callback");
   fdf::Arena arena(kArenaTag);
   fdf::WireUnownedResult<fuchsia_hardware_display_engine::Engine::SetBufferCollectionConstraints>
       fidl_transport_result = fidl_engine_.sync().buffer(arena)->SetBufferCollectionConstraints(
@@ -200,6 +251,7 @@ zx::result<> EngineDriverClientFidl::SetBufferCollectionConstraints(
 
 zx::result<> EngineDriverClientFidl::StartCapture(
     display::DriverCaptureImageId driver_capture_image_id) {
+  ZX_DEBUG_ASSERT_MSG(!in_import_image_callback_, "Engine call from an ImportImage() callback");
   fdf::Arena arena(kArenaTag);
   fdf::WireUnownedResult<fuchsia_hardware_display_engine::Engine::StartCapture>
       fidl_transport_result =
@@ -216,6 +268,7 @@ zx::result<> EngineDriverClientFidl::StartCapture(
 
 zx::result<> EngineDriverClientFidl::SetDisplayPowerMode(display::DisplayId display_id,
                                                          display::PowerMode power_mode) {
+  ZX_DEBUG_ASSERT_MSG(!in_import_image_callback_, "Engine call from an ImportImage() callback");
   fdf::Arena arena(kArenaTag);
   fdf::WireUnownedResult<fuchsia_hardware_display_engine::Engine::SetDisplayPowerMode>
       set_display_power_mode_result = fidl_engine_.sync().buffer(arena)->SetDisplayPowerMode(
@@ -231,6 +284,7 @@ zx::result<> EngineDriverClientFidl::SetDisplayPowerMode(display::DisplayId disp
 }
 
 zx::result<> EngineDriverClientFidl::SetMinimumRgb(uint8_t minimum_rgb) {
+  ZX_DEBUG_ASSERT_MSG(!in_import_image_callback_, "Engine call from an ImportImage() callback");
   fdf::Arena arena(kArenaTag);
   fdf::WireUnownedResult<fuchsia_hardware_display_engine::Engine::SetMinimumRgb>
       fidl_transport_result = fidl_engine_.sync().buffer(arena)->SetMinimumRgb(minimum_rgb);
@@ -247,6 +301,7 @@ zx::result<> EngineDriverClientFidl::SetMinimumRgb(uint8_t minimum_rgb) {
 void EngineDriverClientFidl::NotifyExpectedPresent(display::DisplayId display_id,
                                                    zx::time_monotonic expected_present_time,
                                                    zx::duration frame_interval) {
+  ZX_DEBUG_ASSERT_MSG(!in_import_image_callback_, "Engine call from an ImportImage() callback");
   fdf::Arena arena(kArenaTag);
   fidl::OneWayStatus fidl_transport_status = fidl_engine_.buffer(arena)->NotifyExpectedPresent(
       display_id.ToFidl(), expected_present_time, frame_interval.get());

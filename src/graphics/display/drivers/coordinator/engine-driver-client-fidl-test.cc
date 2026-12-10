@@ -5,8 +5,13 @@
 #include "src/graphics/display/drivers/coordinator/engine-driver-client-fidl.h"
 
 #include <fidl/fuchsia.hardware.display.types/cpp/wire.h>
+#include <lib/async/cpp/task.h>
 #include <lib/driver/testing/cpp/driver_runtime.h>
 #include <lib/driver/testing/cpp/scoped_global_logger.h>
+#include <lib/fdf/dispatcher.h>
+#include <lib/fit/defer.h>
+#include <lib/fit/function.h>
+#include <lib/sync/cpp/completion.h>
 #include <lib/zx/result.h>
 
 #include <optional>
@@ -15,6 +20,7 @@
 #include <gtest/gtest.h>
 
 #include "src/graphics/display/drivers/coordinator/driver-display-config.h"
+#include "src/graphics/display/drivers/coordinator/testing/deferred-import-image-reply.h"
 #include "src/graphics/display/drivers/coordinator/testing/mock-engine-fidl.h"
 #include "src/graphics/display/lib/api-types/cpp/color-conversion.h"
 #include "src/graphics/display/lib/api-types/cpp/display-id.h"
@@ -34,6 +40,48 @@ class EngineDriverClientFidlTest : public ::testing::Test {
     auto [client, server] = fdf::Endpoints<fuchsia_hardware_display_engine::Engine>::Create();
     fdf::BindServer(engine_dispatcher_->get(), std::move(server), &mock_);
     return std::move(client);
+  }
+
+  // Runs `task` on the client's dispatcher, the way the coordinator uses the
+  // client, and returns after `task` has run.
+  //
+  // Unlike `fdf::RunOnDispatcherSync()`, this checks that the task was posted,
+  // so a failed post fails the test instead of hanging it.
+  void RunOnClientDispatcher(fit::closure task) {
+    bool task_done = false;
+    ASSERT_OK(async::PostTask(driver_runtime_.GetForegroundDispatcher()->async_dispatcher(), [&] {
+      task();
+      task_done = true;
+    }));
+    driver_runtime_.RunUntil([&] { return task_done; });
+  }
+
+  // Calls the asynchronous `ImportImage()` from a task on the client's
+  // dispatcher, and returns the result passed to its callback.
+  //
+  // Once the client's dispatcher is idle, the driver runtime may deliver the
+  // reply on the mock engine's thread. `callback_called` orders the write to
+  // `result` before this method reads it.
+  zx::result<display::DriverImageId> ImportImageOnClientDispatcher(
+      const display::ImageMetadata& image_metadata, display::DriverBufferCollectionId collection_id,
+      uint32_t index) {
+    fdf_dispatcher_t* const client_dispatcher = driver_runtime_.GetForegroundDispatcher()->get();
+    std::optional<zx::result<display::DriverImageId>> result;
+    libsync::Completion callback_called;
+    RunOnClientDispatcher([&] {
+      fidl_client_.ImportImage(image_metadata, collection_id, index,
+                               [&](zx::result<display::DriverImageId> import_result) {
+                                 EXPECT_EQ(fdf_dispatcher_get_current_dispatcher(),
+                                           client_dispatcher);
+                                 EXPECT_FALSE(callback_called.signaled());
+                                 result = import_result;
+                                 callback_called.Signal();
+                               });
+      EXPECT_FALSE(callback_called.signaled());
+    });
+
+    driver_runtime_.RunUntil([&] { return callback_called.signaled(); });
+    return *result;
   }
 
  protected:
@@ -191,6 +239,289 @@ TEST_F(EngineDriverClientFidlTest, ImportImageFailure) {
   zx::result<display::DriverImageId> result =
       fidl_client_.ImportImage(kMetadata, kCollectionId, kIndex);
   EXPECT_STATUS(result, zx::error(ZX_ERR_INVALID_ARGS));
+}
+
+TEST_F(EngineDriverClientFidlTest, ImportImageAsyncSuccess) {
+  static constexpr display::DriverImageId kImageId(1);
+  static constexpr display::DriverBufferCollectionId kCollectionId(2);
+  static constexpr uint32_t kIndex = 3;
+  static constexpr display::ImageMetadata kMetadata = {{
+      .width = 1024,
+      .height = 768,
+      .tiling_type = display::ImageTilingType::kLinear,
+  }};
+
+  mock_.ExpectImportImage(
+      [](fuchsia_hardware_display_engine::wire::EngineImportImageRequest* request,
+         fdf::Arena& arena, testing::MockEngineFidl::ImportImageCompleter::Sync& completer) {
+        EXPECT_EQ(request->image_metadata.dimensions.width,
+                  static_cast<uint32_t>(kMetadata.dimensions().width()));
+        EXPECT_EQ(request->image_metadata.dimensions.height,
+                  static_cast<uint32_t>(kMetadata.dimensions().height()));
+        EXPECT_EQ(display::ImageTilingType(request->image_metadata.tiling_type),
+                  kMetadata.tiling_type());
+        EXPECT_EQ(display::DriverBufferCollectionId(request->buffer_collection_id), kCollectionId);
+        EXPECT_EQ(request->buffer_collection_index, kIndex);
+        completer.buffer(arena).ReplySuccess(kImageId.ToFidl());
+      });
+
+  zx::result<display::DriverImageId> result =
+      ImportImageOnClientDispatcher(kMetadata, kCollectionId, kIndex);
+  ASSERT_OK(result);
+  EXPECT_EQ(result.value(), kImageId);
+}
+
+TEST_F(EngineDriverClientFidlTest, ImportImageAsyncFailure) {
+  static constexpr display::DriverBufferCollectionId kCollectionId(2);
+  static constexpr uint32_t kIndex = 3;
+  static constexpr display::ImageMetadata kMetadata = {{
+      .width = 1024,
+      .height = 768,
+      .tiling_type = display::ImageTilingType::kLinear,
+  }};
+
+  mock_.ExpectImportImage(
+      [](fuchsia_hardware_display_engine::wire::EngineImportImageRequest* request,
+         fdf::Arena& arena, testing::MockEngineFidl::ImportImageCompleter::Sync& completer) {
+        EXPECT_EQ(display::DriverBufferCollectionId(request->buffer_collection_id), kCollectionId);
+        EXPECT_EQ(request->buffer_collection_index, kIndex);
+        completer.buffer(arena).ReplyError(ZX_ERR_SHOULD_WAIT);
+      });
+
+  zx::result<display::DriverImageId> result =
+      ImportImageOnClientDispatcher(kMetadata, kCollectionId, kIndex);
+  EXPECT_STATUS(result, zx::error(ZX_ERR_SHOULD_WAIT));
+}
+
+TEST_F(EngineDriverClientFidlTest, ImportImageAsyncRepliesInAnyOrder) {
+  static constexpr display::DriverImageId kFirstImageId(1);
+  static constexpr display::DriverImageId kSecondImageId(2);
+  static constexpr display::DriverBufferCollectionId kCollectionId(3);
+  static constexpr display::ImageMetadata kMetadata = {{
+      .width = 1024,
+      .height = 768,
+      .tiling_type = display::ImageTilingType::kLinear,
+  }};
+
+  testing::DeferredImportImageReply first_import;
+  testing::DeferredImportImageReply second_import;
+  mock_.ExpectImportImage(first_import.Checker());
+  mock_.ExpectImportImage(second_import.Checker());
+
+  std::optional<zx::result<display::DriverImageId>> first_result;
+  std::optional<zx::result<display::DriverImageId>> second_result;
+  fidl_client_.ImportImage(
+      kMetadata, kCollectionId, /*index=*/0,
+      [&](zx::result<display::DriverImageId> result) { first_result = result; });
+  fidl_client_.ImportImage(
+      kMetadata, kCollectionId, /*index=*/1,
+      [&](zx::result<display::DriverImageId> result) { second_result = result; });
+
+  first_import.WaitUntilReceived();
+  second_import.ReplySuccess(kSecondImageId);
+  driver_runtime_.RunUntil([&] { return second_result.has_value(); });
+  EXPECT_FALSE(first_result.has_value());
+  ASSERT_OK(*second_result);
+  EXPECT_EQ(second_result->value(), kSecondImageId);
+
+  first_import.ReplySuccess(kFirstImageId);
+  driver_runtime_.RunUntil([&] { return first_result.has_value(); });
+  ASSERT_OK(*first_result);
+  EXPECT_EQ(first_result->value(), kFirstImageId);
+}
+
+TEST_F(EngineDriverClientFidlTest, CallsCompleteWhileImportImageAsyncOutstanding) {
+  static constexpr display::DriverImageId kImportedImageId(1);
+  static constexpr display::DriverImageId kReleasedImageId(2);
+  static constexpr display::DriverBufferCollectionId kCollectionId(3);
+  static constexpr display::ImageMetadata kMetadata = {{
+      .width = 1024,
+      .height = 768,
+      .tiling_type = display::ImageTilingType::kLinear,
+  }};
+  static constexpr display::DriverConfigStamp kConfigStamp(4);
+  const display::DriverLayer kLayers[] = {
+      display::DriverLayer({
+          .display_destination = display::Rectangle({.x = 0, .y = 0, .width = 1024, .height = 768}),
+          .image_source = display::Rectangle({.x = 0, .y = 0, .width = 1024, .height = 768}),
+          .image_id = kImportedImageId,
+          .image_metadata = kMetadata,
+          .fallback_color = display::Color({.format = display::PixelFormat::kR8G8B8A8,
+                                            .bytes = {{0xff, 0, 0, 0xff, 0, 0, 0, 0}}}),
+          .alpha_mode = display::AlphaMode::kDisable,
+          .alpha_coefficient = 1.0f,
+          .image_source_transformation = display::CoordinateTransformation::kIdentity,
+      }),
+  };
+  const DriverDisplayConfig kDisplayConfig = {
+      .display_id = display::DisplayId(5),
+      .mode_id = display::ModeId(6),
+      .layer_count = 1,
+  };
+
+  testing::DeferredImportImageReply deferred_import;
+  mock_.ExpectImportImage(deferred_import.Checker());
+  mock_.ExpectCheckConfiguration(
+      [](fuchsia_hardware_display_engine::wire::EngineCheckConfigurationRequest* request,
+         fdf::Arena& arena, testing::MockEngineFidl::CheckConfigurationCompleter::Sync& completer) {
+        completer.buffer(arena).ReplySuccess();
+      });
+  mock_.ExpectSubmitConfiguration(
+      [](fuchsia_hardware_display_engine::wire::EngineSubmitConfigurationRequest* request,
+         fdf::Arena& arena,
+         testing::MockEngineFidl::SubmitConfigurationCompleter::Sync& completer) {
+        EXPECT_EQ(display::DriverConfigStamp(request->config_stamp), kConfigStamp);
+        completer.buffer(arena).Reply();
+      });
+  libsync::Completion release_image_received;
+  mock_.ExpectReleaseImage(
+      [&](fuchsia_hardware_display_engine::wire::EngineReleaseImageRequest* request,
+          fdf::Arena& arena) {
+        EXPECT_EQ(display::DriverImageId(request->image_id), kReleasedImageId);
+        release_image_received.Signal();
+      });
+
+  std::optional<zx::result<display::DriverImageId>> import_result;
+  fidl_client_.ImportImage(
+      kMetadata, kCollectionId, /*index=*/0,
+      [&](zx::result<display::DriverImageId> result) { import_result = result; });
+  deferred_import.WaitUntilReceived();
+
+  EXPECT_EQ(fidl_client_.CheckConfiguration(kDisplayConfig, kLayers),
+            display::ConfigCheckResult::kOk);
+  fidl_client_.SubmitConfiguration(kDisplayConfig, kLayers, kConfigStamp);
+  fidl_client_.ReleaseImage(kReleasedImageId);
+  release_image_received.Wait();
+
+  driver_runtime_.RunUntilIdle();
+  EXPECT_FALSE(import_result.has_value());
+
+  deferred_import.ReplySuccess(kImportedImageId);
+  driver_runtime_.RunUntil([&] { return import_result.has_value(); });
+  ASSERT_OK(*import_result);
+  EXPECT_EQ(import_result->value(), kImportedImageId);
+}
+
+TEST_F(EngineDriverClientFidlTest, ImportImageAsyncReplyArrivesDuringSynchronousCall) {
+  static constexpr display::DriverImageId kImportedImageId(1);
+  static constexpr display::DriverBufferCollectionId kCollectionId(2);
+  static constexpr display::ImageMetadata kMetadata = {{
+      .width = 1024,
+      .height = 768,
+      .tiling_type = display::ImageTilingType::kLinear,
+  }};
+  const display::DriverLayer kLayers[] = {
+      display::DriverLayer({
+          .display_destination = display::Rectangle({.x = 0, .y = 0, .width = 1024, .height = 768}),
+          .image_source = display::Rectangle({.x = 0, .y = 0, .width = 1024, .height = 768}),
+          .image_id = kImportedImageId,
+          .image_metadata = kMetadata,
+          .fallback_color = display::Color({.format = display::PixelFormat::kR8G8B8A8,
+                                            .bytes = {{0xff, 0, 0, 0xff, 0, 0, 0, 0}}}),
+          .alpha_mode = display::AlphaMode::kDisable,
+          .alpha_coefficient = 1.0f,
+          .image_source_transformation = display::CoordinateTransformation::kIdentity,
+      }),
+  };
+  const DriverDisplayConfig kDisplayConfig = {
+      .display_id = display::DisplayId(3),
+      .mode_id = display::ModeId(4),
+      .layer_count = 1,
+  };
+
+  // The mock replies to the import from inside its `CheckConfiguration()`
+  // handler, so the client is known to be blocked in the synchronous call when
+  // the import's reply is written.
+  testing::DeferredImportImageReply deferred_import;
+  mock_.ExpectImportImage(deferred_import.Checker());
+  mock_.ExpectCheckConfiguration(
+      [&](fuchsia_hardware_display_engine::wire::EngineCheckConfigurationRequest* request,
+          fdf::Arena& arena,
+          testing::MockEngineFidl::CheckConfigurationCompleter::Sync& completer) {
+        deferred_import.ReplySuccess(kImportedImageId);
+        completer.buffer(arena).ReplySuccess();
+      });
+
+  // The reply is written on the mock engine's thread while the
+  // `RunOnClientDispatcher()` task occupies the client's dispatcher, so the
+  // driver runtime queues it, and the callback runs on the test thread.
+  std::optional<zx::result<display::DriverImageId>> import_result;
+  RunOnClientDispatcher([&] {
+    fidl_client_.ImportImage(
+        kMetadata, kCollectionId, /*index=*/0,
+        [&](zx::result<display::DriverImageId> result) { import_result = result; });
+    EXPECT_EQ(fidl_client_.CheckConfiguration(kDisplayConfig, kLayers),
+              display::ConfigCheckResult::kOk);
+    EXPECT_FALSE(import_result.has_value());
+  });
+
+  driver_runtime_.RunUntil([&] { return import_result.has_value(); });
+  ASSERT_OK(*import_result);
+  EXPECT_EQ(import_result->value(), kImportedImageId);
+}
+
+TEST_F(EngineDriverClientFidlTest, ImportImageAsyncCallbackDroppedWhenClientDestroyed) {
+  static constexpr display::DriverBufferCollectionId kCollectionId(1);
+  static constexpr display::ImageMetadata kMetadata = {{
+      .width = 1024,
+      .height = 768,
+      .tiling_type = display::ImageTilingType::kLinear,
+  }};
+
+  testing::DeferredImportImageReply deferred_import;
+  mock_.ExpectImportImage(deferred_import.Checker());
+
+  std::optional<EngineDriverClientFidl> fidl_client;
+  fidl_client.emplace(Connect(), driver_runtime_.GetForegroundDispatcher());
+
+  bool callback_called = false;
+  bool callback_destroyed = false;
+  fidl_client->ImportImage(
+      kMetadata, kCollectionId, /*index=*/0,
+      [&, on_destroyed = fit::defer([&] { callback_destroyed = true; })](
+          zx::result<display::DriverImageId> result) { callback_called = true; });
+  deferred_import.WaitUntilReceived();
+
+  fidl_client.reset();
+  driver_runtime_.RunUntilIdle();
+  EXPECT_TRUE(callback_destroyed);
+
+  // The client end is closed, so the reply is dropped.
+  deferred_import.ReplySuccess(display::DriverImageId(2));
+  driver_runtime_.RunUntilIdle();
+  EXPECT_FALSE(callback_called);
+}
+
+TEST_F(EngineDriverClientFidlTest, ImportImageAsyncCallbackDroppedWhenDispatcherShutDown) {
+  static constexpr display::DriverBufferCollectionId kCollectionId(1);
+  static constexpr display::ImageMetadata kMetadata = {{
+      .width = 1024,
+      .height = 768,
+      .tiling_type = display::ImageTilingType::kLinear,
+  }};
+
+  testing::DeferredImportImageReply deferred_import;
+  mock_.ExpectImportImage(deferred_import.Checker());
+
+  bool callback_called = false;
+  bool callback_destroyed = false;
+  fidl_client_.ImportImage(
+      kMetadata, kCollectionId, /*index=*/0,
+      [&, on_destroyed = fit::defer([&] { callback_destroyed = true; })](
+          zx::result<display::DriverImageId> result) { callback_called = true; });
+  deferred_import.WaitUntilReceived();
+
+  // Only shut down the client's dispatcher. The mock engine keeps running, so
+  // the client does not see its peer close.
+  libsync::Completion dispatcher_shut_down;
+  driver_runtime_.ResetForegroundDispatcher([&] { dispatcher_shut_down.Signal(); });
+  ASSERT_TRUE(dispatcher_shut_down.signaled());
+  EXPECT_TRUE(callback_destroyed);
+
+  // The client's binding is torn down, so the reply is dropped.
+  deferred_import.ReplySuccess(display::DriverImageId(2));
+  driver_runtime_.RunUntilIdle();
+  EXPECT_FALSE(callback_called);
 }
 
 TEST_F(EngineDriverClientFidlTest, ImportImageForCaptureSuccess) {

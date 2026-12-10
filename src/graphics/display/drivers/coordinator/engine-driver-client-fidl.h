@@ -68,6 +68,14 @@ class EngineDriverClientFidl : public EngineDriverClient {
   zx::result<display::DriverImageId> ImportImage(const display::ImageMetadata& image_metadata,
                                                  display::DriverBufferCollectionId collection_id,
                                                  uint32_t index) override;
+  // Aborts on any FIDL transport error, like every other method, except for
+  // the dispatcher shutting down, which drops `callback` without calling it.
+  //
+  // The blocking methods assert, in debug builds, that they are not called
+  // from `callback`.
+  void ImportImage(const display::ImageMetadata& image_metadata,
+                   display::DriverBufferCollectionId collection_id, uint32_t index,
+                   ImportImageCallback callback) override;
   zx::result<display::DriverCaptureImageId> ImportImageForCapture(
       display::DriverBufferCollectionId collection_id, uint32_t index) override;
   zx::result<> ImportBufferCollection(
@@ -90,6 +98,9 @@ class EngineDriverClientFidl : public EngineDriverClient {
   // can share one channel. The two kinds of call draw transaction IDs from
   // disjoint ranges.
   fdf::WireClient<fuchsia_hardware_display_engine::Engine> fidl_engine_;
+
+  // True while an `ImportImageCallback` runs.
+  bool in_import_image_callback_ = false;
 };
 
 }  // namespace display_coordinator
