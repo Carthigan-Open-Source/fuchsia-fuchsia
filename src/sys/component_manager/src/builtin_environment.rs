@@ -426,6 +426,14 @@ impl BuiltinEnvironmentBuilder {
 
         let runtime_config = Arc::new(runtime_config);
 
+        // Work that may block on storage runs on the blocking executor, so that it can't stall the
+        // executor that serves capability routing. Unit tests run that work inline instead, so
+        // that tests which run their executor until it stalls observe all of the model's work.
+        #[cfg(not(test))]
+        let blocking_executor = BlockingExecutor::new();
+        #[cfg(test)]
+        let blocking_executor = BlockingExecutor::new_inline();
+
         let top_instance = self.top_instance.unwrap();
         let params = ModelParams {
             root_component_url,
@@ -433,6 +441,7 @@ impl BuiltinEnvironmentBuilder {
             top_instance,
             instance_registry: self.instance_registry,
             inspector,
+            blocking_executor: blocking_executor.clone(),
             #[cfg(test)]
             scope_factory: self.scope_factory,
         };
@@ -460,6 +469,7 @@ impl BuiltinEnvironmentBuilder {
             capability_passthrough,
             self.userboot_payload,
             self.global_scope,
+            blocking_executor,
         )
         .await?)
     }
@@ -515,6 +525,7 @@ impl BuiltinEnvironment {
         capability_passthrough: bool,
         userboot_payload: UserbootPayload,
         scope: ExecutionScope,
+        blocking_executor: BlockingExecutor,
     ) -> Result<BuiltinEnvironment, Error> {
         let debug = runtime_config.debug;
 
@@ -576,14 +587,12 @@ impl BuiltinEnvironment {
         }
 
         // Set up ProcessLauncher if available. Building a process reads from the executable's VMO,
-        // which blocks on storage if the VMO is pager-backed. Processes are therefore built on a
+        // which blocks on storage if the VMO is pager-backed. Processes are therefore built on the
         // blocking executor, so that this can't stall the executor that serves capability routing.
         if runtime_config.use_builtin_process_launcher {
-            let blocking_executor = BlockingExecutor::new();
             root_input_builder.add_builtin_protocol_if_enabled::<fprocess::LauncherMarker>(
                 move |stream| {
-                    let launcher =
-                        ProcessLauncher::with_blocking_scope(blocking_executor.scope().clone());
+                    let launcher = ProcessLauncher::with_blocking_scope(blocking_executor.scope());
                     async move { launcher.serve(stream).await.map_err(|e| format_err!("{:?}", e)) }
                         .boxed()
                 },

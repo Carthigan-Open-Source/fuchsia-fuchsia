@@ -16,6 +16,7 @@
 
 use fuchsia_async as fasync;
 use futures::channel::oneshot;
+use std::future::Future;
 use std::sync::{Arc, mpsc};
 use std::thread;
 
@@ -36,10 +37,16 @@ pub struct BlockingExecutor {
 }
 
 #[derive(Debug)]
-struct Inner {
-    scope: fasync::ScopeHandle,
-    /// Stops the executor when dropped.
-    _shutdown: oneshot::Sender<()>,
+enum Inner {
+    /// Runs tasks on dedicated threads.
+    Dedicated {
+        scope: fasync::ScopeHandle,
+        /// Stops the executor when dropped.
+        _shutdown: oneshot::Sender<()>,
+    },
+    /// Runs tasks on the executor of the task that submits them.
+    #[cfg(test)]
+    Inline,
 }
 
 impl BlockingExecutor {
@@ -71,12 +78,38 @@ impl BlockingExecutor {
             })
             .expect("failed to spawn the blocking executor's thread");
         let scope = scope_receiver.recv().expect("the blocking executor's thread exited early");
-        Self { inner: Arc::new(Inner { scope, _shutdown: shutdown_sender }) }
+        Self { inner: Arc::new(Inner::Dedicated { scope, _shutdown: shutdown_sender }) }
+    }
+
+    /// Returns a `BlockingExecutor` that runs tasks on the executor of the task that submits
+    /// them, rather than on dedicated threads.
+    ///
+    /// Unit tests use this so that tests which run their executor until it stalls observe all of
+    /// the work that the code under test does.
+    #[cfg(test)]
+    pub fn new_inline() -> Self {
+        Self { inner: Arc::new(Inner::Inline) }
     }
 
     /// Returns the scope of the blocking executor. Tasks spawned on it may block on storage.
-    pub fn scope(&self) -> &fasync::ScopeHandle {
-        &self.inner.scope
+    pub fn scope(&self) -> fasync::ScopeHandle {
+        match &*self.inner {
+            Inner::Dedicated { scope, .. } => scope.clone(),
+            #[cfg(test)]
+            Inner::Inline => fasync::EHandle::local().global_scope().clone(),
+        }
+    }
+
+    /// Runs `future` to completion on the blocking executor and returns its output.
+    pub async fn run<T: Send + 'static>(
+        &self,
+        future: impl Future<Output = T> + Send + 'static,
+    ) -> T {
+        match &*self.inner {
+            Inner::Dedicated { scope, .. } => scope.compute(future).await,
+            #[cfg(test)]
+            Inner::Inline => future.await,
+        }
     }
 }
 
@@ -96,7 +129,7 @@ mod tests {
     async fn tasks_run_on_other_threads() {
         let blocking_executor = BlockingExecutor::new();
         let current_thread = thread::current().id();
-        let task_thread = blocking_executor.scope().compute(async { thread::current().id() }).await;
+        let task_thread = blocking_executor.run(async { thread::current().id() }).await;
         assert_ne!(task_thread, current_thread);
     }
 
@@ -107,15 +140,26 @@ mod tests {
         let task_event = event.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
 
         // The task signals USER_0 and then blocks its thread until USER_1 is signaled.
-        let task = blocking_executor.scope().compute(async move {
+        let task = blocking_executor.run(async move {
             task_event.signal(zx::Signals::NONE, zx::Signals::USER_0).unwrap();
             task_event.wait_one(zx::Signals::USER_1, zx::MonotonicInstant::INFINITE).to_result()
         });
 
         // This test's single-threaded executor can only observe USER_0 and then signal USER_1 if
         // the blocked task isn't running on it.
-        fasync::OnSignals::new(&event, zx::Signals::USER_0).await.unwrap();
-        event.signal(zx::Signals::NONE, zx::Signals::USER_1).unwrap();
-        assert!(task.await.unwrap().contains(zx::Signals::USER_1));
+        let release = async {
+            fasync::OnSignals::new(&event, zx::Signals::USER_0).await.unwrap();
+            event.signal(zx::Signals::NONE, zx::Signals::USER_1).unwrap();
+        };
+        let (signals, ()) = futures::join!(task, release);
+        assert!(signals.unwrap().contains(zx::Signals::USER_1));
+    }
+
+    #[fuchsia::test]
+    async fn inline_tasks_run_on_current_thread() {
+        let blocking_executor = BlockingExecutor::new_inline();
+        let current_thread = thread::current().id();
+        let task_thread = blocking_executor.run(async { thread::current().id() }).await;
+        assert_eq!(task_thread, current_thread);
     }
 }

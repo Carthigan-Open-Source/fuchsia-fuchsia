@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+use crate::blocking_executor::BlockingExecutor;
 use crate::framework::capabilities::RemotedRuntimeCapabilities;
 use crate::model::token::InstanceRegistry;
 use ::diagnostics::routing::RoutingErrors;
@@ -34,6 +35,7 @@ pub struct ModelContext {
     pub routing_errors: Arc<RoutingErrors>,
     inspector: Inspector,
     escrow_stats_node: fuchsia_inspect::Node,
+    blocking_executor: BlockingExecutor,
 }
 
 impl ModelContext {
@@ -42,6 +44,7 @@ impl ModelContext {
         runtime_config: Arc<RuntimeConfig>,
         instance_registry: Arc<InstanceRegistry>,
         inspector: Inspector,
+        blocking_executor: BlockingExecutor,
         #[cfg(test)] scope_factory: Option<Box<dyn Fn() -> ExecutionScope + Send + Sync + 'static>>,
     ) -> Result<Self, ModelError> {
         #[cfg(not(test))]
@@ -71,6 +74,7 @@ impl ModelContext {
             extra_framework_capabilities: Mutex::new(HashMap::new()),
             inspector,
             escrow_stats_node,
+            blocking_executor,
         })
     }
 
@@ -82,7 +86,14 @@ impl ModelContext {
             crate::builtin_environment::INSPECTOR_SIZE,
         )
         .clone();
-        Self::new(runtime_config, instance_registry, inspector, None).unwrap()
+        Self::new(
+            runtime_config,
+            instance_registry,
+            inspector,
+            BlockingExecutor::new_inline(),
+            None,
+        )
+        .unwrap()
     }
 
     /// Returns the runtime policy checker for the model.
@@ -120,6 +131,11 @@ impl ModelContext {
 
     pub fn escrow_stats_node(&self) -> fuchsia_inspect::Node {
         self.escrow_stats_node.clone_weak()
+    }
+
+    /// Returns the executor on which to run work that may block on storage.
+    pub fn blocking_executor(&self) -> &BlockingExecutor {
+        &self.blocking_executor
     }
 
     #[cfg(all(test, feature = "src_model_tests"))]
