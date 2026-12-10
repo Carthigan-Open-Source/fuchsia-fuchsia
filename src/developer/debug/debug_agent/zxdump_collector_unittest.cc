@@ -193,8 +193,6 @@ struct ScopedTestChild {
   }
 };
 
-}  // namespace
-
 TEST(ZxdumpCollector, RejectsInvalidAndUnsupportedHandles) {
   zx::socket local, remote;
   ASSERT_EQ(ZX_OK, zx::socket::create(0, &local, &remote));
@@ -456,8 +454,6 @@ TEST(ZxdumpCollector, DumpsJobInSinglePass) {
   EXPECT_TRUE(has_build_id(*dumped2));
 }
 
-namespace {
-
 // The shared address space starts above every restricted address space.
 constexpr uint64_t kTestUserBase = 0x200000;
 constexpr uint64_t kTestSharedBase = 0x400000000000;
@@ -486,8 +482,6 @@ zx_info_vmo_t VmoWithFlags(uint32_t flags, uint32_t cache_policy = ZX_CACHE_POLI
   vmo.cache_policy = cache_policy;
   return vmo;
 }
-
-}  // namespace
 
 TEST(ZxdumpCollector, ClassifiesNormalProcess) {
   // This is also the layout of a Starnix ShadowProcess helper.
@@ -628,18 +622,10 @@ TEST(ZxdumpCollector, ExtractsRestrictedStateAddrsAndSp) {
   zx_thread_state_general_regs_t regs = {};
 #ifdef __aarch64__
   state.sp = 0x11110000;
-  state.x[13] = 0x22220000;
-  state.cpsr = 0;
   EXPECT_EQ(0x11110000u, GetStackPointer(state));
-  state.cpsr = uint32_t{1} << 4u;  // AArch32 M[4]
-  EXPECT_EQ(0x22220000u, GetStackPointer(state));
 
   regs.sp = 0x55550000;
-  regs.r[13] = 0x66660000;
-  regs.cpsr = 0;
   EXPECT_EQ(0x55550000u, GetStackPointer(regs));
-  regs.cpsr = uint64_t{1} << 4u;  // AArch32 M[4]
-  EXPECT_EQ(0x66660000u, GetStackPointer(regs));
 #elifdef __x86_64__
   state.rsp = 0x33330000;
   EXPECT_EQ(0x33330000u, GetStackPointer(state));
@@ -785,5 +771,7 @@ TEST(ZxdumpCollector, PeerClosedSocketReturnsPeerClosed) {
 
   EXPECT_EQ(ZX_ERR_PEER_CLOSED, StreamZxdump(zx::handle(dup.release()), std::move(remote)));
 }
+
+}  // namespace
 
 }  // namespace debug_agent

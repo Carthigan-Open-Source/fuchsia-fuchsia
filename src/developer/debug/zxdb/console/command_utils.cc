@@ -141,14 +141,11 @@ Err StringToTrust(const std::string& s, debug_ipc::StackFrame::Trust* out) {
     *out = debug_ipc::StackFrame::Trust::kSCS;
   } else if (lower == "plt") {
     *out = debug_ipc::StackFrame::Trust::kPLT;
-  } else if (lower == "armehabi") {
-    *out = debug_ipc::StackFrame::Trust::kArmEhAbi;
   } else if (lower == "sigreturn") {
     *out = debug_ipc::StackFrame::Trust::kSigReturn;
   } else {
-    return Err(
-        "Unknown unwinder type \"%s\". Supported types: cfi, fp, scs, plt, armehabi, sigreturn.",
-        s.c_str());
+    return Err("Unknown unwinder type \"%s\". Supported types: cfi, fp, scs, plt, sigreturn.",
+               s.c_str());
   }
   return Err();
 }

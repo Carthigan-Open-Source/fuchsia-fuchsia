@@ -18,7 +18,7 @@ from pydap.models import (
     ThreadsResponseBody,
 )
 
-UnwinderType = Literal["cfi", "fp", "scs", "plt", "armehabi", "sigreturn"]
+UnwinderType = Literal["cfi", "fp", "scs", "plt", "sigreturn"]
 
 
 class ZxdbStackFrame(StackFrame):

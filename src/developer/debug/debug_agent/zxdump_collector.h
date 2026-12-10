@@ -66,7 +66,7 @@ struct ThreadPointers {
 std::unordered_map<zx_koid_t, uint64_t> ExtractRestrictedStateAddrs(
     std::span<const zx_info_maps_t> maps);
 
-// Extracts the stack pointer from general or restricted-mode registers (handling AArch32 on arm64).
+// Extracts the stack pointer from general or restricted-mode registers.
 uint64_t GetStackPointer(const zx_thread_state_general_regs_t& regs);
 uint64_t GetStackPointer(const zx_restricted_state_t& state);
 

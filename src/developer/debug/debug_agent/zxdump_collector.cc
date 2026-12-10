@@ -85,14 +85,9 @@ std::unordered_map<zx_koid_t, uint64_t> ExtractRestrictedStateAddrs(
   return addrs;
 }
 
-#ifdef __aarch64__
-// CPSR/SPSR M[4]: set when a thread is executing in AArch32 mode (SP is in r[13] / x[13]).
-constexpr uint64_t kArm64CpsrArch32Mask = uint64_t{1} << 4u;
-#endif
-
 uint64_t GetStackPointer(const zx_thread_state_general_regs_t& regs) {
 #ifdef __aarch64__
-  return (regs.cpsr & kArm64CpsrArch32Mask) != 0 ? regs.r[13] : regs.sp;
+  return regs.sp;
 #elifdef __x86_64__
   return regs.rsp;
 #elifdef __riscv
@@ -104,7 +99,7 @@ uint64_t GetStackPointer(const zx_thread_state_general_regs_t& regs) {
 
 uint64_t GetStackPointer(const zx_restricted_state_t& state) {
 #ifdef __aarch64__
-  return (state.cpsr & kArm64CpsrArch32Mask) != 0 ? state.x[13] : state.sp;
+  return state.sp;
 #elifdef __x86_64__
   return state.rsp;
 #elifdef __riscv

@@ -11,7 +11,6 @@
 #include "src/developer/debug/debug_agent/process_handle.h"
 #include "src/developer/debug/debug_agent/thread_handle.h"
 #include "src/developer/debug/ipc/unwinder_support.h"
-#include "src/lib/unwinder/arm_ehabi_unwinder.h"
 #include "src/lib/unwinder/cfi_unwinder.h"
 #include "src/lib/unwinder/fp_unwinder.h"
 #include "src/lib/unwinder/platform.h"
@@ -91,15 +90,11 @@ unwinder::Error UnwindStack(const ProcessHandle& process, const ModuleList& modu
       case unwinder::Frame::Trust::kPLT:
         unwinder = std::make_unique<unwinder::PltUnwinder>(module_cache);
         break;
-      case unwinder::Frame::Trust::kArmEhAbi:
-        unwinder = std::make_unique<unwinder::ArmEhAbiUnwinder>(module_cache);
-        break;
       case unwinder::Frame::Trust::kSigReturn:
         unwinder = std::make_unique<unwinder::SigReturnUnwinder>(module_cache);
         break;
       default:
-        FX_NOTREACHED();
-        break;
+        return unwinder::Error("Unsupported unwinder");
     }
 
     FX_CHECK(unwinder);

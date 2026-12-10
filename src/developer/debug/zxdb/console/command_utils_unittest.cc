@@ -27,6 +27,8 @@
 
 namespace zxdb {
 
+namespace {
+
 TEST(CommandUtils, StringToInt) {
   // Leading 0's not allowed.
   int result = 0;
@@ -127,12 +129,10 @@ TEST(CommandUtils, StringToTrust) {
   EXPECT_FALSE(StringToTrust("plt", &trust).has_error());
   EXPECT_EQ(debug_ipc::StackFrame::Trust::kPLT, trust);
 
-  EXPECT_FALSE(StringToTrust("armehabi", &trust).has_error());
-  EXPECT_EQ(debug_ipc::StackFrame::Trust::kArmEhAbi, trust);
-
   EXPECT_FALSE(StringToTrust("sigreturn", &trust).has_error());
   EXPECT_EQ(debug_ipc::StackFrame::Trust::kSigReturn, trust);
 
+  EXPECT_TRUE(StringToTrust("armehabi", &trust).has_error());
   EXPECT_TRUE(StringToTrust("scan", &trust).has_error());
   EXPECT_TRUE(StringToTrust("invalid", &trust).has_error());
 }
@@ -384,5 +384,7 @@ TEST(CommandUtils, FormatAllThreadStacks) {
       event.output.AsString());
   loop.Cleanup();
 }
+
+}  // namespace
 
 }  // namespace zxdb
