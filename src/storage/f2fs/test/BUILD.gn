@@ -108,6 +108,7 @@ fuchsia_unittest_component("f2fs-large-volume-unittest") {
 test("f2fs_slow_unit") {
   sources = [
     "unit/multithreading.cc",
+    "unit/test_env.cc",
     "unit/unit_lib.cc",
   ]
   public = [ "unit/unit_lib.h" ]
