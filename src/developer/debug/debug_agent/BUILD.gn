@@ -268,12 +268,14 @@ static_library("lib") {
   deps += [ "//src/lib/unwinder" ]
   if (is_fuchsia) {
     deps += [
+      "//sdk/lib/async:async-cpp",
       "//sdk/lib/component/incoming/cpp",
       "//sdk/lib/stdcompat",
       "//src/lib/debug:backtrace-request-utils",
       "//src/lib/diagnostics/fidl_log_message_parser",
       "//src/lib/zxdump",
       "//third_party/zstd",
+      "//zircon/system/ulib/sync:sync-cpp",
     ]
   }
   visibility = [
@@ -551,6 +553,7 @@ cc_test_executable("unit_tests") {
       "//src/storage/lib/vfs/cpp",
       "//third_party/zstd",
       "//zircon/system/ulib/fbl",
+      "//zircon/system/ulib/sync:sync-cpp",
     ]
   }
   testonly = true

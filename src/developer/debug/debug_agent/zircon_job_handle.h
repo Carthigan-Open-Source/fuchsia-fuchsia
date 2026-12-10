@@ -5,20 +5,39 @@
 #ifndef SRC_DEVELOPER_DEBUG_DEBUG_AGENT_ZIRCON_JOB_HANDLE_H_
 #define SRC_DEVELOPER_DEBUG_DEBUG_AGENT_ZIRCON_JOB_HANDLE_H_
 
+#include <lib/zx/exception.h>
 #include <lib/zx/job.h>
+#include <zircon/syscalls/exception.h>
+
+#include <memory>
+#include <string>
+#include <vector>
 
 #include "src/developer/debug/debug_agent/job_exception_observer.h"
 #include "src/developer/debug/debug_agent/job_handle.h"
-#include "src/developer/debug/shared/message_loop.h"
-#include "src/developer/debug/shared/zircon_exception_watcher.h"
+#include "src/lib/fxl/memory/weak_ptr.h"
+
+namespace libsync {
+class Completion;
+}  // namespace libsync
 
 namespace debug_agent {
 
-class ZirconJobHandle final : public JobHandle, public debug::ZirconExceptionWatcher {
+// Watches Zircon job exception channels on a shared background dispatcher thread and forwards
+// relevant exceptions back to the main message loop.
+//
+// Self-process exceptions and ignored non-start, non-user events on debugger channels are dropped
+// directly on the watcher thread at default ZX_EXCEPTION_STATE_TRY_NEXT so main-loop stalls
+// cannot block them.
+class ZirconJobHandle final : public JobHandle {
  public:
   explicit ZirconJobHandle(zx::job j);
+  // Duplicates the underlying job handle without copying any active exception watch.
   ZirconJobHandle(const ZirconJobHandle& other);
-  ZirconJobHandle(ZirconJobHandle&& other) = default;
+  ZirconJobHandle& operator=(const ZirconJobHandle&) = delete;
+  ZirconJobHandle(ZirconJobHandle&&) = delete;
+  ZirconJobHandle& operator=(ZirconJobHandle&&) = delete;
+  ~ZirconJobHandle() override;
 
   // JobHandle implementation.
   std::unique_ptr<JobHandle> Duplicate() const override;
@@ -30,16 +49,23 @@ class ZirconJobHandle final : public JobHandle, public debug::ZirconExceptionWat
   debug::Status Attach(JobExceptionObserver* observer, AttachConfig config) override;
 
  private:
-  // ZirconExceptionWatcher implementation.
-  void OnJobException(zx::exception exception_token, zx_exception_info_t exception_info) override;
+  friend class ZirconJobHandleTest;
+
+  class WatcherThread;
+  class WatchState;
+
+  void SetTaskPostedCompletionForTest(libsync::Completion* completion);
+  void OnJobException(zx::exception exception_token, zx_exception_info_t exception_info);
+
+  void StopWatching();
 
   zx_koid_t job_koid_;
   zx::job job_;
 
-  debug::MessageLoop::WatchHandle job_watch_handle_;
+  std::shared_ptr<WatcherThread> watcher_thread_;
+  std::unique_ptr<WatchState> watch_state_;
   JobExceptionObserver* exception_observer_ = nullptr;
-  JobExceptionChannelType exception_channel_type_ = JobExceptionChannelType::kNone;
-  bool catch_exceptions_ = false;
+  fxl::WeakPtrFactory<ZirconJobHandle> weak_factory_;
 };
 
 }  // namespace debug_agent

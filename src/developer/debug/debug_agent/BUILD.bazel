@@ -211,12 +211,14 @@ fx_cc_library(
         "//src/lib/unwinder",
     ] + select({
         "@platforms//os:fuchsia": [
+            "//sdk/lib/async:async-cpp",
             "//sdk/lib/component/incoming/cpp",
             "//sdk/lib/stdcompat",
             "//src/lib/debug:backtrace-request-utils",
             "//src/lib/diagnostics/fidl_log_message_parser",
             "//src/lib/zxdump",
             "//third_party/zstd",
+            "//zircon/system/ulib/sync:sync-cpp",
         ],
         "//conditions:default": [],
     }),
@@ -554,6 +556,7 @@ fx_cc_test_binary(
             "//src/storage/lib/vfs/cpp",
             "//third_party/zstd",
             "//zircon/system/ulib/fbl",
+            "//zircon/system/ulib/sync:sync-cpp",
         ],
         "//conditions:default": [],
     }),

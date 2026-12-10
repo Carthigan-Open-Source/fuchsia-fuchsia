@@ -133,6 +133,18 @@ Callers and implementations must preserve these invariants:
   `false` on `Disconnect()`) and otherwise leave them at
   `ZX_EXCEPTION_STATE_TRY_NEXT`. Process attachment uses the process debugger
   exception channel instead.
+- `ZirconJobHandle` watches all bound job exception channels (`root_job_` and
+  client-attached jobs) on one shared `"job-exceptions"` `async::Loop` thread
+  reference-counted solely on the main `MessageLoop` thread. The watcher thread
+  drops self-process exceptions (for all exception types, including
+  `ZX_EXCP_USER`) and ignored non-start, non-user exceptions on `kDebugger`
+  channels directly at `ZX_EXCEPTION_STATE_TRY_NEXT`, and posts remaining events
+  to `MessageLoop::PostTask` guarded by `WeakPtr`. Detach and destruction
+  synchronously cancel and unbind the channel on the watcher thread and then
+  invalidate weak pointers via `InvalidateWeakPtrs()` so any already-queued
+  tasks drop their `zx::exception` handles at `ZX_EXCEPTION_STATE_TRY_NEXT`.
+  Because self-process exception dropping runs on `"job-exceptions"` itself, a
+  fault raised on the `"job-exceptions"` thread cannot drain itself.
 - `DebuggedJob::OnUnhandledException` ignores exceptions from `debug_agent`'s
   own process, processes already attached via `DebuggedProcess::IsAttached()`,
   exceptions owned by an attached descendant catching job, and in-flight
