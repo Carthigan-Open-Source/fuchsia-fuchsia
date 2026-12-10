@@ -143,6 +143,57 @@ configs: {
 }
 
 configs: {
+  id: "fuchsia-usb-guidelines"
+  display_name: "Fuchsia USB & ADB Guidelines"
+  description: "USB, USB-VSOCK, FFX-over-USB, Type-C/TCPC, PHY, ADB, FunctionFS, and USB/ADB E2E driver and transport guidelines."
+  automatic: true
+  skills: "src/devices/usb/.agents/skills/usb-guidelines"
+  skills: "src/developer/adb/.agents/skills/adb-guidelines"
+  include_filters: {
+    project: "fuchsia"
+    path_regex: "(src|sdk)/(.*/)?(([^/]*[-_.])?(usb|adb)|fusb302|functionfs)[^/]*(/.*)?\\.(c|cc|cpp|h|hpp|rs|fidl|cml|bind|dml|py|gn|gni|bazel|bzl)"
+    path_regex: "src/(devices/block/drivers/ums-function|connectivity/ethernet/drivers/rndis-function)/.*\\.(c|cc|cpp|h|hpp|rs|fidl|cml|bind|dml|py|gn|gni|bazel|bzl)"
+    path_regex: "src/testing/end_to_end/honeydew/honeydew/(transports/(fastboot|ffx)/.*\\.(py|gn)|device_classes/(android_device|tests/functional_tests/test_android_device)\\.py)"
+  }
+  include_filters: {
+    project: "vendor/google"
+    path_regex: "(.*/)?(([^/]*[-_.])?(usb|tcpc)|fusb302)[^/]*(/.*)?\\.(c|cc|cpp|h|hpp|rs|cml|bind|dml|py|gn|gni|bazel|bzl)"
+  }
+  exclude_filters: {
+    path_regex: "(docs|tools|src/tests/end_to_end/power)/.*"
+    path_regex: "src/testing/end_to_end/honeydew/(honeydew/affordances/power|scripts)/.*"
+    path_regex: "(.*/)?\\.agents/.*"
+  }
+}
+
+configs: {
+  id: "fuchsia-usb-review-test-evidence"
+  display_name: "USB and ADB Commit Message Test Evidence"
+  description: "Checks USB, USB-VSOCK, FFX-over-USB, and ADB CL commit messages for on-device or remote E2E verification evidence."
+  automatic: true
+  skills: "src/devices/usb/.agents/skills/usb-review-test-evidence"
+  include_filters: {
+    project: "fuchsia"
+    path_regex: "(src|sdk)/(.*/)?(([^/]*[-_.])?(usb|adb)|fusb302|functionfs)[^/]*(/.*)?\\.(c|cc|cpp|h|hpp|rs|fidl|cml|bind|dml|py|gn|gni|bazel|bzl)"
+    path_regex: "src/(devices/block/drivers/ums-function|connectivity/ethernet/drivers/rndis-function)/.*\\.(c|cc|cpp|h|hpp|rs|fidl|cml|bind|dml|py|gn|gni|bazel|bzl)"
+    path_regex: "src/testing/end_to_end/honeydew/honeydew/(transports/fastboot/.*\\.(py|gn)|device_classes/(android_device|tests/functional_tests/test_android_device)\\.py)"
+  }
+  include_filters: {
+    project: "vendor/google"
+    path_regex: "(.*/)?(([^/]*[-_.])?(usb|tcpc)|fusb302)[^/]*(/.*)?\\.(c|cc|cpp|h|hpp|rs|cml|bind|dml|py|gn|gni|bazel|bzl)"
+  }
+  exclude_filters: {
+    path_regex: "(docs|tools|sdk/banjo|src/tests/end_to_end/power|src/starnix/tests/syscalls)/.*"
+    path_regex: "src/testing/end_to_end/honeydew/(honeydew/affordances/power|scripts)/.*"
+    path_regex: "((sdk|src/(camera|connectivity|firmware|lib|media|testing|ui)|src/developer/(ffx|lib|remote-control)|src/developer/adb/(bin|drivers|testing)|src/devices/(block|power|serial)|src/devices/usb/(bin|drivers|lib|testing|usb-policy)|src/starnix/(modules|tools))/|(.*/)?(drivers|usb/(bin|lib))/)(.*/)?(test|fake[-_]device|test[_-][^/]+|.*[_-](test|unittest|tests)([_-](fixture|harness|helper))?)\\.(c|cc|cpp|h|hpp|rs)"
+    path_regex: "(.*/)?(tests/unit_tests/.*|(drivers|usb/lib)/.*/tests?/.*)|.*/src/tests(\\.rs|/.*)"
+    path_regex: "(src/(devices|developer|starnix)|(.*/)?(([^/]*[-_.])?(usb|tcpc)|fusb302)[^/]*)/(.*/)?testing/.*"
+    path_regex: "src/tests/end_to_end/usb/lib/([^/]*|testusb/.*|zero_function/.*)_test\\.py"
+    path_regex: "(.*/)?\\.agents/.*"
+  }
+}
+
+configs: {
   id: "fuchsia-lacewing-e2e-tests"
   display_name: "Fuchsia Lacewing E2E Test Guidelines"
   description: "Hardware/driver E2E test layering, GN setup gating, FIDL capability discovery, sticky override cleanup, timeouts, deadlines, and cancellations in Lacewing end-to-end tests."
