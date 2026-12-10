@@ -28,7 +28,8 @@ and [`//tools/devshell/README.md`](../README.md).
     sanitization, event builder, and detached background uploader.
 -   [`metadata.py`](metadata.py): Dependency-free readers and formatters for
     shared help text, `BUILTIN_DOCS`, legacy `###` / `####` headers,
-    `fx-optional-features.sh`, and agent environment variables.
+    `fx-optional-features.sh`, `platform.sh` (`PREBUILT_ALL_PATHS`), and agent
+    environment variables.
 -   [`suggestions.py`](suggestions.py): Subcommand discovery and typo
     suggestions when command resolution returns `NOT_FOUND`.
 -   [`helpdoc.py`](helpdoc.py): Standalone Markdown/TOC reference generator
@@ -36,12 +37,16 @@ and [`//tools/devshell/README.md`](../README.md).
 -   [`test_utils.py`](test_utils.py): Shared helpers for `fx_cli` unit tests.
 -   [`fx_builtins/README.md`](fx_builtins/README.md): Cohesive subpackage
     holding all Python `@builtin` subcommands.
--   [`BUILD.bazel`](BUILD.bazel) and [`BUILD.gn`](BUILD.gn): Dual Bazel
-    (`host_py_test`, `fx_script_host_tool`, `:runtime_files`) and GN
-    (`python_host_test`, `python_library`, `host_test_data`) build definitions.
+-   [`BUILD.bazel`](BUILD.bazel): Bazel build and test definitions
+    (`host_py_test`, `fx_script_host_tool`, `:runtime_files`), discovered
+    via `//tools:bazel_tests`.
 -   External touchpoints: [`tools/devshell/helpdoc`](../helpdoc) (standalone
     Python entrypoint backed by `helpdoc.py`), [`scripts/fx`](../../../scripts/fx)
-    (outer shell wrapper and legacy fallback), and
+    (outer shell wrapper, `fx-reentry` fast-path/bash fallback, and legacy
+    fallback), [`tools/devshell/lib/vars.sh`](../lib/vars.sh) (`_fx-metrics-run`
+    direct Python metrics helper and `fx-command-run`/`fx-command-exec`
+    routing via `fx fx-reentry`), [`tools/devshell/build`](../build) (invoked
+    directly by `builder.py` for host-tool builds), and
     `tools/devshell/fx_host_tools.json` (core declarative tool registry).
 
 ## Engineering Constraints & Invariants
@@ -71,14 +76,12 @@ and [`//tools/devshell/README.md`](../README.md).
     -   Keep [`helpdoc.py`](helpdoc.py) standalone without depending on
         `scripts/fx-help.awk`, `tools/devshell/lib/fx-cmd-locator.sh`, or
         `/usr/bin/column`.
-5.  **Dual Bazel and GN test/type-check parity**:
-    -   Wire every new module and test into both [`BUILD.bazel`](BUILD.bazel)
-        (package-private `host_py_test`, explicit file lists, no `glob()`) and
-        [`BUILD.gn`](BUILD.gn) (`python_host_test` for `.pyz` zipapps plus
-        `host_test_data` for staged test data).
+5.  **Bazel test and type-check hygiene**:
+    -   Wire every new module and test into [`BUILD.bazel`](BUILD.bazel)
+        (`host_py_test` with explicit file lists and runfiles `data`, no
+        `glob()`; targets are auto-discovered by `//tools:bazel_tests`).
     -   Keep all modules clean under Bazel `pyrefly_aspect` (enabled by
-        `build/bazel/templates/template.bazelrc`), strict GN Mypy, and SHAC
-        checks.
+        `build/bazel/templates/template.bazelrc`) and SHAC checks.
 6.  **Dual-mode `FX_PYTHON_CLI` parity**:
     -   While legacy shell fallbacks remain, preserve behavior and exit-code
         parity between `FX_PYTHON_CLI=1` and `FX_PYTHON_CLI=0` across self-tests
@@ -107,10 +110,10 @@ Run standard repository formatting and linting per root
     fx bazel test --config=host //tools/devshell/fx_cli/...
     ```
 
--   **GN `.pyz` host tests and strict Mypy**:
+-   **`//tools/...` Bazel host tests via `fx test`**:
 
     ```bash
-    fx gen && fx test --host //tools/devshell/fx_cli
+    fx test --host //tools:bazel_tests
     ```
 
 -   **Ninja docsgen action and devshell self-tests**:
@@ -119,6 +122,9 @@ Run standard repository formatting and linting per root
     fx build //tools/docsgen:invoke_helpdoc
     fx self-test tools/devshell/tests/subcommands/fx_helpdoc_test \
       tools/devshell/tests/fx-internal/metrics_test \
+      tools/devshell/tests/fx-internal/reentry_test \
+      tools/devshell/tests/fx-internal/vars_test \
+      tools/devshell/tests/subcommands/fx_build_test \
       tools/devshell/tests/subcommands/fx_host_tool_test \
       tools/devshell/tests/fx-internal/optional-features_test
     ```
@@ -127,7 +133,7 @@ Run standard repository formatting and linting per root
     `/usr/bin/env -i` (stripping outer `FX_PYTHON_CLI`); dual-mode
     (`FX_PYTHON_CLI=1`/`0`) parity is verified inside individual test scripts
     that set `FX_PYTHON_CLI` per invocation (`fx_registered_host_tool_test`,
-    `metrics_test`, `fx_host_tool_test`, and `main_test.py`).
+    `metrics_test`, `reentry_test`, `fx_host_tool_test`, and `main_test.py`).
 
 ## Documentation Index
 

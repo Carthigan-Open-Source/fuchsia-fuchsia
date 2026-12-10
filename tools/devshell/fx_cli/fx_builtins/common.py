@@ -9,7 +9,6 @@ import dataclasses
 import errno
 import os
 import pathlib
-import platform
 import re
 import shutil
 import signal
@@ -17,7 +16,7 @@ import subprocess
 import sys
 import threading
 import types
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from typing import Callable, TextIO
 
 import builder
@@ -25,9 +24,6 @@ import locator
 import metadata
 import registry
 
-_PLATFORM_ASSIGN_RE = re.compile(r'^readonly\s+([A-Z0-9_]+)="([^"]+)"')
-_PLATFORM_APPEND_RE = re.compile(r'^(PREBUILT_(?:ALL|TOOL)_PATHS)\+="([^"]+)"')
-_PLATFORM_VAR_REF_RE = re.compile(r"\$\{([A-Z0-9_]+)\}")
 _PREBUILT_DEP_SANITIZE_RE = re.compile(r"[^a-zA-Z0-9_]")
 _FX_CONFIG_ASSIGN_RE = re.compile(r"^([A-Z0-9_]+)=(.*)$")
 _METADATA_VAR_REF_RE = re.compile(r"\$\{([^}]*)\}")
@@ -43,44 +39,11 @@ _FORWARDED_SIGNALS = tuple(
     if sig is not None
 )
 
-
-def _parse_platform_vars(
-    text: str,
-    fuchsia_dir: pathlib.Path,
-    host_os: str,
-    host_cpu: str,
-) -> Mapping[str, str]:
-    host_platform = f"{host_os}-{host_cpu}"
-    env_vars: dict[str, str] = {
-        "FUCHSIA_DIR": str(fuchsia_dir),
-        "HOST_OS": host_os,
-        "HOST_CPU": host_cpu,
-        "HOST_PLATFORM": host_platform,
-    }
-    appended: dict[str, list[str]] = {
-        "PREBUILT_ALL_PATHS": [],
-        "PREBUILT_TOOL_PATHS": [],
-    }
-    for raw_line in text.splitlines():
-        line = raw_line.strip()
-        if (m_assign := _PLATFORM_ASSIGN_RE.match(line)) is not None:
-            var_name, val_template = m_assign.groups()
-            if var_name.startswith("PREBUILT_"):
-                env_vars[var_name] = _PLATFORM_VAR_REF_RE.sub(
-                    lambda m: env_vars.get(m.group(1), ""), val_template
-                )
-            continue
-        if (m_append := _PLATFORM_APPEND_RE.match(line)) is not None:
-            var_name, val_template = m_append.groups()
-            appended[var_name].append(
-                _PLATFORM_VAR_REF_RE.sub(
-                    lambda m: env_vars.get(m.group(1), ""), val_template
-                )
-            )
-    for var_name, parts in appended.items():
-        if parts:
-            env_vars[var_name] = "".join(parts)
-    return env_vars
+_EXEC_RESET_SIGNALS: tuple[int, ...] = tuple(
+    sig
+    for name in ("SIGPIPE", "SIGXFZ", "SIGXFSZ")
+    if (sig := getattr(signal, name, None)) is not None
+)
 
 
 def _collect_raw_metadata_values(
@@ -306,6 +269,65 @@ def format_categorized_commands(
 is_text_file = metadata.is_text_file
 
 
+@contextlib.contextmanager
+def reset_exec_signals() -> Iterator[None]:
+    """Reset Python-ignored signals to SIG_DFL across os.exec*, restoring if exec fails."""
+    prev_handlers: dict[
+        int, Callable[[int, types.FrameType | None], object] | int | None
+    ] = {}
+    is_main_thread = threading.current_thread() is threading.main_thread()
+    if is_main_thread:
+        for sig in _EXEC_RESET_SIGNALS:
+            prev_handlers[sig] = signal.getsignal(sig)
+            signal.signal(sig, signal.SIG_DFL)
+    try:
+        yield
+    finally:
+        if is_main_thread:
+            for sig, handler in prev_handlers.items():
+                if handler is not None:
+                    signal.signal(sig, handler)
+
+
+def exec_subprocess(
+    cmd_argv: Sequence[str],
+    *,
+    stderr: TextIO,
+    env: Mapping[str, str] | None = None,
+) -> int:
+    """Replace the current process with cmd_argv, preserving inherited FDs and resetting exec signals."""
+    sys.stdout.flush()
+    stderr.flush()
+    exec_env = dict(env) if env is not None else dict(os.environ)
+    try:
+        with reset_exec_signals():
+            os.execvpe(cmd_argv[0], tuple(cmd_argv), exec_env)
+    except OSError as exc:
+        if exc.errno == errno.ENOEXEC and is_text_file(
+            pathlib.Path(cmd_argv[0])
+        ):
+            resolved_bash = shutil.which("bash")
+            bash_bin = (
+                resolved_bash if resolved_bash is not None else "/bin/bash"
+            )
+            try:
+                with reset_exec_signals():
+                    os.execvpe(bash_bin, (bash_bin, *cmd_argv), exec_env)
+                return 1
+            except FileNotFoundError as bash_exc:
+                fx_error(f"Failed to execute {bash_bin}: {bash_exc}", stderr)
+                return 127
+            except OSError as bash_exc:
+                fx_error(f"Failed to execute {bash_bin}: {bash_exc}", stderr)
+                return 126
+        if isinstance(exc, FileNotFoundError):
+            fx_error(f"Failed to execute {cmd_argv[0]}: {exc}", stderr)
+            return 127
+        fx_error(f"Failed to execute {cmd_argv[0]}: {exc}", stderr)
+        return 126
+    return 1
+
+
 def run_subprocess(
     cmd_argv: Sequence[str],
     *,
@@ -313,6 +335,7 @@ def run_subprocess(
     stderr: TextIO,
     env: Mapping[str, str] | None = None,
     merge_stdout_to_stderr: bool = False,
+    close_fds: bool = True,
 ) -> int:
     """Run cmd_argv as a child process with signal forwarding and optional stream capture."""
     proc: subprocess.Popen[str] | None = None
@@ -351,6 +374,7 @@ def run_subprocess(
                 stderr=popen_stderr,
                 env=env,
                 text=True,
+                close_fds=close_fds,
             )
         except OSError as exc:
             if exc.errno == errno.ENOEXEC and is_text_file(
@@ -366,6 +390,7 @@ def run_subprocess(
                     stderr=popen_stderr,
                     env=env,
                     text=True,
+                    close_fds=close_fds,
                 )
             else:
                 raise
@@ -458,39 +483,8 @@ def run_regenerator(
     return run_subprocess(cmd_argv, stdout=stdout, stderr=stderr)
 
 
-def compute_platform_vars(fuchsia_dir: pathlib.Path) -> Mapping[str, str]:
-    """Compute platform and PREBUILT_* variables from tools/devshell/lib/platform.sh."""
-    host_os = "mac" if sys.platform == "darwin" else "linux"
-    machine = platform.machine()
-    host_cpu = "arm64" if machine in ("aarch64", "arm64") else "x64"
-    text = metadata.read_lib_text(fuchsia_dir, "platform.sh")
-    initial_parsed: Mapping[str, str] = (
-        _parse_platform_vars(text, fuchsia_dir, host_os, host_cpu)
-        if text
-        else {}
-    )
-    if initial_parsed.get("PREBUILT_ALL_PATHS"):
-        parsed = initial_parsed
-    elif fallback_text := metadata.read_lib_text(None, "platform.sh"):
-        fallback_parsed = _parse_platform_vars(
-            fallback_text, fuchsia_dir, host_os, host_cpu
-        )
-        parsed = {**fallback_parsed, **initial_parsed}
-    else:
-        parsed = initial_parsed
-    if not parsed:
-        return {
-            "FUCHSIA_DIR": str(fuchsia_dir),
-            "HOST_OS": host_os,
-            "HOST_CPU": host_cpu,
-            "HOST_PLATFORM": f"{host_os}-{host_cpu}",
-        }
-    return parsed
-
-
-def compute_prebuilt_all_paths(fuchsia_dir: pathlib.Path) -> str:
-    """Compute the colon-separated PREBUILT_ALL_PATHS list from tools/devshell/lib/platform.sh."""
-    return compute_platform_vars(fuchsia_dir).get("PREBUILT_ALL_PATHS", "")
+compute_platform_vars = metadata.compute_platform_vars
+compute_prebuilt_all_paths = metadata.compute_prebuilt_all_paths
 
 
 def ensure_prebuilts(
@@ -771,10 +765,12 @@ def dispatch_subcommand(
     before_execute: Callable[[], None] | None = None,
     on_not_found: Callable[[str, pathlib.Path | None, str | None], int]
     | None = None,
+    exec_process: bool = False,
 ) -> int:
     """Resolve, build/stage if registered, and execute a non-builtin fx subcommand."""
     out = stdout if stdout is not None else sys.stdout
     err = stderr if stderr is not None else sys.stderr
+    use_exec = exec_process and out is sys.stdout and err is sys.stderr
 
     resolved_bdir = resolve_build_dir(fuchsia_dir, build_dir_override)
     valid_bdir = (
@@ -833,9 +829,10 @@ def dispatch_subcommand(
         _apply_registered_path(fuchsia_dir, 1)
         if before_execute is not None:
             before_execute()
-        return run_subprocess(
-            (*resolved_exec.argv, *cmd_args), stdout=out, stderr=err
-        )
+        legacy_argv = (*resolved_exec.argv, *cmd_args)
+        if use_exec:
+            return exec_subprocess(legacy_argv, stderr=err)
+        return run_subprocess(legacy_argv, stdout=out, stderr=err)
 
     if kind == locator.CommandKind.REGISTERED_TARGET and valid_bdir is not None:
         os.environ["FUCHSIA_BUILD_DIR"] = str(valid_bdir)
@@ -889,4 +886,6 @@ def dispatch_subcommand(
         if str(exec_path).endswith(".py")
         else (str(exec_path), *cmd_args)
     )
+    if use_exec:
+        return exec_subprocess(cmd_argv, stderr=err)
     return run_subprocess(cmd_argv, stdout=out, stderr=err)

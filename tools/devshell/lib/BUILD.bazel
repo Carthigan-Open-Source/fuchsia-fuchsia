@@ -41,6 +41,7 @@ filegroup(
         "host_symbolizer.sh",
         "is_invoked_by_agent.sh",
         "metrics.sh",
+        "metrics_custom_report.sh",
         "platform.sh",
         "scm.py",
         "shac_runner.py",

@@ -13,19 +13,21 @@ and [`../AGENTS.md`](../AGENTS.md) for package-wide engineering constraints.
     public symbols for callers (`BUILTINS`, `BuiltinCommand`,
     `LegacyExecError`, `LegacyExecResolution`, `OptionalFeature`,
     `SHORT_USAGE`, `builtin`, `dispatch_subcommand`, `emit_lookup_log`,
-    `run_subprocess`, platform/path/build-dir helpers, and all `run_*`
-    handlers). Intentionally omits `__all__` and keeps `ensure_prebuilts`
-    internal to `common.py`.
+    `exec_subprocess`, `run_subprocess`, platform/path/build-dir helpers, and
+    all `run_*` handlers). Intentionally omits `__all__` and keeps
+    `ensure_prebuilts` internal to `common.py`.
 -   [`common.py`](common.py): Shared built-in registry (`BUILTINS`,
     `BuiltinCommand`, `@builtin`), diagnostic printers (`fx_info`, `fx_warn`,
-    `fx_error`), subprocess runner with signal forwarding (`run_subprocess`),
-    shared non-builtin subcommand dispatcher (`dispatch_subcommand`,
-    `emit_lookup_log`), categorized command formatter
+    `fx_error`), subprocess runners (`exec_subprocess` for FD-preserving process
+    replacement with `ENOEXEC` bash fallback and `run_subprocess` with signal
+    forwarding), shared non-builtin subcommand dispatcher
+    (`dispatch_subcommand`, `emit_lookup_log`), categorized command formatter
     (`format_categorized_commands`), `build/regenerator` runner
-    (`run_regenerator`), `platform.sh` / `PREBUILT_ALL_PATHS` /
-    `ensure_prebuilts` helpers, and legacy `.fx` / script resolution
-    (`resolve_legacy_exec_from_path`). Imports `builder`, `locator`, `metadata`,
-    `registry`.
+    (`run_regenerator`), `ensure_prebuilts`, `metadata` re-exports
+    (`compute_platform_vars`, `compute_prebuilt_all_paths`, `is_text_file`),
+    and legacy `.fx` / script resolution (`resolve_legacy_exec_from_path`).
+    Imports `builder`, `locator`, `metadata`, `registry` (`platform.sh` /
+    `PREBUILT_ALL_PATHS` parsing lives in `../metadata.py`).
 -   [`help.py`](help.py): Implements `fx help` (`run_help`, `SHORT_USAGE`),
     covering short usage, `fx help --full` categorized listings (deduplicating
     registered backing scripts and built-ins), and per-command help lookup.
@@ -119,10 +121,8 @@ needed.
       //tools/devshell/fx_cli:suggestions_test
     ```
 
--   **GN `.pyz` host tests (including strict Mypy)**:
+-   **`//tools/...` Bazel host tests via `fx test`**:
 
     ```bash
-    fx gen && fx test --host //tools/devshell/fx_cli:fx_builtins_test \
-      //tools/devshell/fx_cli:main_test \
-      //tools/devshell/fx_cli:suggestions_test
+    fx test --host //tools:bazel_tests
     ```

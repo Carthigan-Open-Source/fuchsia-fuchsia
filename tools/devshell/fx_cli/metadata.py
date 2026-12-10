@@ -9,7 +9,9 @@ import dataclasses
 import importlib
 import os
 import pathlib
+import platform
 import re
+import sys
 import types
 from collections.abc import Mapping
 from importlib import resources
@@ -24,6 +26,9 @@ except ImportError:
 _FEATURE_SPEC_LINE_RE = re.compile(r'^"([^"|]+)\|(enabled|disabled)\|(.*)"$')
 _HELP_CATEGORY_RE = re.compile(r"^#### +CATEGORY *= *(.*)$")
 _HELP_DEPRECATED_RE = re.compile(r"^#### +DEPRECATED")
+_PLATFORM_ASSIGN_RE = re.compile(r'^readonly\s+([A-Z0-9_]+)="([^"]+)"')
+_PLATFORM_APPEND_RE = re.compile(r'^(PREBUILT_(?:ALL|TOOL)_PATHS)\+="([^"]+)"')
+_PLATFORM_VAR_REF_RE = re.compile(r"\$\{([A-Z0-9_]+)\}")
 
 HELP_HEADER = """\
 Run Fuchsia development commands. Must be run from a directory
@@ -530,3 +535,77 @@ def resolve_build_dir(
         if lines:
             return normalize_build_dir(fuchsia_dir, lines[0])
     return None
+
+
+def _parse_platform_vars(
+    text: str,
+    fuchsia_dir: pathlib.Path,
+    host_os: str,
+    host_cpu: str,
+) -> Mapping[str, str]:
+    host_platform = f"{host_os}-{host_cpu}"
+    env_vars: dict[str, str] = {
+        "FUCHSIA_DIR": str(fuchsia_dir),
+        "HOST_OS": host_os,
+        "HOST_CPU": host_cpu,
+        "HOST_PLATFORM": host_platform,
+    }
+    appended: dict[str, list[str]] = {
+        "PREBUILT_ALL_PATHS": [],
+        "PREBUILT_TOOL_PATHS": [],
+    }
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if (m_assign := _PLATFORM_ASSIGN_RE.match(line)) is not None:
+            var_name, val_template = m_assign.groups()
+            if var_name.startswith("PREBUILT_"):
+                env_vars[var_name] = _PLATFORM_VAR_REF_RE.sub(
+                    lambda m: env_vars.get(m.group(1), ""), val_template
+                )
+            continue
+        if (m_append := _PLATFORM_APPEND_RE.match(line)) is not None:
+            var_name, val_template = m_append.groups()
+            appended[var_name].append(
+                _PLATFORM_VAR_REF_RE.sub(
+                    lambda m: env_vars.get(m.group(1), ""), val_template
+                )
+            )
+    for var_name, parts in appended.items():
+        if parts:
+            env_vars[var_name] = "".join(parts)
+    return env_vars
+
+
+def compute_platform_vars(fuchsia_dir: pathlib.Path) -> Mapping[str, str]:
+    """Compute platform and PREBUILT_* variables from tools/devshell/lib/platform.sh."""
+    host_os = "mac" if sys.platform == "darwin" else "linux"
+    machine = platform.machine()
+    host_cpu = "arm64" if machine in ("aarch64", "arm64") else "x64"
+    text = read_lib_text(fuchsia_dir, "platform.sh")
+    initial_parsed: Mapping[str, str] = (
+        _parse_platform_vars(text, fuchsia_dir, host_os, host_cpu)
+        if text
+        else {}
+    )
+    if initial_parsed.get("PREBUILT_ALL_PATHS"):
+        parsed = initial_parsed
+    elif fallback_text := read_lib_text(None, "platform.sh"):
+        fallback_parsed = _parse_platform_vars(
+            fallback_text, fuchsia_dir, host_os, host_cpu
+        )
+        parsed = {**fallback_parsed, **initial_parsed}
+    else:
+        parsed = initial_parsed
+    if not parsed:
+        return {
+            "FUCHSIA_DIR": str(fuchsia_dir),
+            "HOST_OS": host_os,
+            "HOST_CPU": host_cpu,
+            "HOST_PLATFORM": f"{host_os}-{host_cpu}",
+        }
+    return parsed
+
+
+def compute_prebuilt_all_paths(fuchsia_dir: pathlib.Path) -> str:
+    """Compute the colon-separated PREBUILT_ALL_PATHS list from tools/devshell/lib/platform.sh."""
+    return compute_platform_vars(fuchsia_dir).get("PREBUILT_ALL_PATHS", "")

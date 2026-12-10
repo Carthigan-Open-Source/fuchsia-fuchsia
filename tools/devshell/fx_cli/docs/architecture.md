@@ -13,7 +13,8 @@ must remain decoupled from [`fx_builtins/`](../fx_builtins/README.md).
 -   **Layer 0 (Dependency-free leaves)**:
     -   [`metadata.py`](../metadata.py): No intra-package imports. Provides
         shared help formatting, `BUILTIN_DOCS`, legacy header parsing, optional
-        feature parsing, and agent environment discovery.
+        feature parsing, `platform.sh` / `PREBUILT_ALL_PATHS` parsing, and
+        agent environment discovery.
     -   [`registry.py`](../registry.py): No intra-package imports. Owns
         `fx_host_tools.json` schema validation, loading, merging, and the
         `fx registry` management CLI.
@@ -22,9 +23,10 @@ must remain decoupled from [`fx_builtins/`](../fx_builtins/README.md).
 -   **Layer 1 (Core services)**:
     -   [`locator.py`](../locator.py): Imports `registry`. Implements 5-level
         vendor-first resolution and `PATH` isolation.
-    -   [`builder.py`](../builder.py): Imports `registry` and
-        `build.scripts.lock_utils`. Implements Bazel building, BEP artifact
-        lookup, stamp/manifest verification, lock handling, and atomic staging.
+    -   [`builder.py`](../builder.py): Imports `locator`, `metadata`,
+        `registry`, and `build.scripts.lock_utils`. Implements Bazel building,
+        BEP artifact lookup, stamp/manifest verification, lock handling, and
+        atomic staging.
     -   [`metrics.py`](../metrics.py): Imports `metadata`. Owns analytics
         config I/O, sanitization, event construction, and detached reporting.
     -   [`helpdoc.py`](../helpdoc.py): Imports `metadata` and `registry`. Owns
@@ -49,21 +51,30 @@ must remain decoupled from [`fx_builtins/`](../fx_builtins/README.md).
 ### 1. Front-Door Dispatch (`scripts/fx` -> `main.py`)
 
 1.  [`scripts/fx`](../../../../scripts/fx) locates the checkout root via
-    `.fx-root`, ensures checkout-local execution (auto-syncing plain git clones
-    when applicable), and execs vendored Python (`python3 -S`) on
-    [`main.py`](../main.py) whenever `FX_PYTHON_CLI != 0` and
-    `_FX_LEGACY_FALLBACK != 1`.
-2.  `main.main()` captures `_FX_START_TIME_MICROS`, parses global flags via
-    `parse_global_args`, and applies normalized environment variables via
+    `.fx-root` (or fast-paths direct `fx fx-reentry` calls matching
+    `FUCHSIA_DIR` so nested calls work from any working directory or symlinked
+    checkout without running `fx sync`), ensures checkout-local execution, and
+    execs vendored Python (`python3 -S`) on [`main.py`](../main.py) whenever
+    `FX_PYTHON_CLI != 0` and `_FX_LEGACY_FALLBACK != 1`.
+2.  `main.main()` captures `_FX_START_TIME_MICROS` and parses global flags via
+    `parse_global_args`.
+3.  If the command is `fx-reentry` (including nested `fx-command-run` and
+    `fx-command-exec` calls routed from
+    [`tools/devshell/lib/vars.sh`](../../lib/vars.sh)), `main.py` applies only
+    explicitly passed global flags (preserving symlinked `FUCHSIA_DIR`, caller
+    `FX_ARGV`, and cleared `FX_BUILD_QUIET`) before calling `run_fx_reentry`.
+    `run_fx_reentry` validates `FX_ENTRY_CMD`, dispatches non-`-f` subcommands
+    through `_dispatch_direct_command` (using `fx_builtins.exec_subprocess` /
+    `os.execvpe` when stdio is inherited so process identity and inherited FDs
+    `> 2` such as `/dev/fd/N` survive), and execs `scripts/fx-reentry` for `-f`
+    shell-function calls (or declined built-ins with `_FX_IN_REENTRY_EXEC=1`).
+    Under `FX_PYTHON_CLI=0`, `scripts/fx` handles `fx-reentry` inline without
+    top-level metrics or re-entering `fx`.
+4.  For normal commands, `main.py` applies normalized environment variables via
     `_apply_global_env` (including `FUCHSIA_DIR`, `FUCHSIA_OUT_DIR`,
     `FX_ENTRY_CMD`, optional-feature flags, and quiet defaults for agent
-    invokers).
-3.  If the command is `fx-reentry`, `run_fx_reentry` validates `FX_ENTRY_CMD`,
-    dispatches non-`-f` subcommands directly through `_dispatch_direct_command`,
-    and delegates `-f` shell-function calls to `scripts/fx-reentry` via
-    `fx_builtins.run_subprocess`.
-4.  For normal commands (except `help`), `main.py` checks supported host OS and
-    sandbox constraints, then runs `_dispatch_direct_command` (wrapping it in
+    invokers), checks supported host OS and sandbox constraints (except
+    `help`), then runs `_dispatch_direct_command` (wrapping it in
     `_run_iterative` when `-i` is active):
     -   Built-ins registered in `fx_builtins.BUILTINS` execute directly, except
         `fx vendor <vendor> <cmd>`, which skips the `vendor` built-in and
@@ -105,8 +116,11 @@ must remain decoupled from [`fx_builtins/`](../fx_builtins/README.md).
     deadlock).
 4.  Under the per-tool `BlockingFileLock` (`.stamps/<cmd>.lock`), `builder.py`
     re-checks staleness, coordinates with any concurrent non-ancestor
-    `.build_lock` holder (`_wait_for_active_build`), and invokes
-    `scripts/fx-reentry build --no-checks --no-status --no-resultstore --skip-auth-check --host @<label> -- --experimental_convenience_symlinks=ignore --remote_download_outputs=toplevel --build_event_json_file=<bep>`,
+    `.build_lock` holder (`_wait_for_active_build`), restores
+    `FX_INJECT_PREBUILT_PATHS=1` and `PREBUILT_ALL_PATHS` parsed from
+    `tools/devshell/lib/platform.sh` onto `PATH` via `_build_fx_build_env`,
+    and invokes
+    `tools/devshell/build --no-checks --no-status --no-resultstore --skip-auth-check --host @<label> -- --experimental_convenience_symlinks=ignore --remote_download_outputs=toplevel --build_event_json_file=<bep>`,
     streaming logs to `.bazel_logs/` and TTY progress lines to `stderr`.
 5.  `_find_binary_in_bep` locates the launcher artifact in the BEP JSON stream.
     `_stage_artifacts_atomically` materializes ephemeral symlinks, deduplicates
@@ -124,8 +138,11 @@ must remain decoupled from [`fx_builtins/`](../fx_builtins/README.md).
 2.  `spawn_command_start_metrics` and (after completion)
     `spawn_command_finish_metrics` launch detached background invocations of
     [`metrics.py`](../metrics.py) so network reporting never blocks CLI
-    latency. Subcommand-specific `build`, `test`, and `custom` events reuse the
-    same module CLI and stdlib JSON builders without requiring `jq`.
+    latency. Subcommand callers (`tools/devshell/build`, `tools/devshell/test`,
+    and `tools/devshell/lib/metrics_custom_report.sh`) invoke `metrics.py`
+    directly via `_fx-metrics-run` in `tools/devshell/lib/vars.sh` (including
+    `should-track-test`, `track-build-event`, `track-test-event`, and
+    `track-custom-event`) without sourcing `lib/metrics.sh` or requiring `jq`.
 3.  User-facing management (`fx metrics status|enable|disable`) lives in
     [`fx_builtins/metrics_cmd.py`](../fx_builtins/metrics_cmd.py), calling into
     `metrics.py` without introducing any reverse dependency.

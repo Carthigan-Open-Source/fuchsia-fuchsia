@@ -214,6 +214,96 @@ function check_running_in_agent_sandbox {
   fi
 }
 
+function _fx_try_exec_python_cli {
+  local _host_os _host_cpu _py3_bin _main_py _fuchsia_out_dir
+  case "${OSTYPE:-}" in
+    darwin*) _host_os="mac" ;;
+    *) _host_os="linux" ;;
+  esac
+  case "${MACHTYPE:-}" in
+    aarch64*|arm64*) _host_cpu="arm64" ;;
+    *) _host_cpu="x64" ;;
+  esac
+  _py3_bin="${fuchsia_dir}/prebuilt/third_party/python3/${_host_os}-${_host_cpu}/bin/python3"
+  _main_py="${fuchsia_dir}/tools/devshell/fx_cli/main.py"
+  if [[ -x "${_py3_bin}" && -f "${_main_py}" ]]; then
+    _fuchsia_out_dir="${FUCHSIA_OUT_DIR:-${fuchsia_dir}/out}"
+    if command -v setfattr >/dev/null 2>&1; then
+      { [[ -d "${_fuchsia_out_dir}" ]] || mkdir -p "${_fuchsia_out_dir}"; } 2>/dev/null &&
+        setfattr -n casfs.exclude -v 1 "${_fuchsia_out_dir}" 2>/dev/null || true
+    fi
+    # Clear inherited Python runtime overrides before launching vendored Python
+    # so the Python front door runs cleanly even when fx is invoked from an
+    # external Python environment (e.g. a Bazel py_test or virtualenv).
+    if [[ "${PYTHONHOME:-}:${PYTHONPATH:-}" == *"/_fx_host_tools/"* ]]; then
+      unset PYTHONPATH
+    fi
+    unset PYTHONHOME PYTHONSAFEPATH
+    export PYTHONPYCACHEPREFIX="${PYTHONPYCACHEPREFIX:-${_fuchsia_out_dir}/_build_caches/__pycache__}"
+    export FUCHSIA_DIR="${fuchsia_dir}"
+    export _FX_START_TIME_MICROS="${start_time}"
+    _FX_BASH_VERSION="${BASH_VERSION:-}" _FX_ZSH_VERSION="${ZSH_VERSION:-}" \
+      exec "${_py3_bin}" -S "${_main_py}" "$@"
+  fi
+}
+
+function _fx_maybe_exec_python_cli {
+  if [[ "${_FX_LEGACY_FALLBACK:-0}" == "1" ]]; then
+    unset _FX_LEGACY_FALLBACK
+  else
+    unset _FX_PRE_RESOLVED_CMD _FX_PRE_RESOLVED_KIND _FX_PRE_RESOLVED_VENDOR _FX_PRE_RESOLVED_EXEC _FX_PRE_RESOLVED_MODE
+    if [[ "${FX_PYTHON_CLI:-1}" != "0" ]]; then
+      _fx_try_exec_python_cli "$@"
+    fi
+  fi
+}
+
+function _fx_exec_reentry_bash {
+  if [[ -z "${FX_ENTRY_CMD:-}" ]]; then
+    echo >&2 "ERROR: Attempting to use fx-reentry without FX_ENTRY_CMD set. This could be an entry script defect."
+    exit 1
+  fi
+  if [[ $# -eq 0 ]]; then
+    echo >&2 "ERROR: No command or function specified."
+    exit 1
+  fi
+  if [[ "$1" == "-f" ]]; then
+    if [[ $# -lt 2 ]]; then
+      echo >&2 "ERROR: No command or function specified."
+      exit 1
+    fi
+    exec "${fuchsia_dir}/scripts/fx-reentry" "$@"
+  fi
+  if [[ -z "${lib_vars_sh_sourced:-}" ]]; then
+    # shellcheck disable=SC1090
+    source "${fuchsia_dir}/tools/devshell/lib/vars.sh" || exit $?
+  fi
+  _FX_IN_REENTRY_EXEC=1 _fx-command-exec-direct "$@"
+}
+
+# Fast-path `fx fx-reentry ...` invoked directly against this checkout's
+# `scripts/fx` (for example from `vars.sh`'s `fx-command-run`/`exec`) so
+# nested invocations work even when the caller's cwd is outside FUCHSIA_DIR
+# or inside a symlinked checkout, and never trigger `fx sync` or metrics.
+if [[ "${1:-}" == "fx-reentry" && -n "${FUCHSIA_DIR:-}" && -d "${FUCHSIA_DIR}" ]]; then
+  _reentry_script_dir="$(dirname "$(realpath "${BASH_SOURCE[0]}")")"
+  _reentry_script_root="$(dirname "${_reentry_script_dir}")"
+  _reentry_fuchsia_real="$(realpath "${FUCHSIA_DIR}")"
+  if [[ "${_reentry_script_root}" == "${_reentry_fuchsia_real}" ]]; then
+    fuchsia_dir="${_FX_TEST_FUCHSIA_DIR:-${FUCHSIA_DIR}}"
+    script_dir="${_reentry_script_dir}"
+    unset _reentry_script_dir _reentry_script_root _reentry_fuchsia_real
+    case ":${PATH:-}:" in
+      *":${script_dir}:"*) ;;
+      *) export PATH="${script_dir}${PATH:+:${PATH}}" ;;
+    esac
+    _fx_maybe_exec_python_cli "$@"
+    shift # Remove "fx-reentry".
+    _fx_exec_reentry_bash "$@"
+  fi
+  unset _reentry_script_dir _reentry_script_root _reentry_fuchsia_real
+fi
+
 # LINT.IfChange
 function find_tree_root {
   local parent="$1"
@@ -285,7 +375,7 @@ fi
 # If `fx` is run in a plain OSS fuchsia.git clone without a Jiri checkout,
 # synchronize local dependencies via `fx sync`. _FX_SYNC_RAN lets nested fx
 # invocations and the `fx sync` subcommand itself skip a redundant second run.
-if [[ "${_FX_LEGACY_FALLBACK:-0}" != "1" ]] && [[ -z "${_FX_SYNC_RAN:-}" ]] && [[ -e "${fuchsia_dir}/.git" ]] && [[ ! -e "${fuchsia_dir}/.jiri_root" || -d "${fuchsia_dir}/.fxsync" ]] && [[ -x "${fuchsia_dir}/tools/devshell/sync" ]]; then
+if [[ "${1:-}" != "fx-reentry" ]] && [[ "${_FX_LEGACY_FALLBACK:-0}" != "1" ]] && [[ -z "${_FX_SYNC_RAN:-}" ]] && [[ -e "${fuchsia_dir}/.git" ]] && [[ ! -e "${fuchsia_dir}/.jiri_root" || -d "${fuchsia_dir}/.fxsync" ]] && [[ -x "${fuchsia_dir}/tools/devshell/sync" ]]; then
   "${fuchsia_dir}/tools/devshell/sync" || exit $?
   export _FX_SYNC_RAN=1
 fi
@@ -302,45 +392,7 @@ esac
 # fx_host_tools.json directly; everything else re-execs this script with
 # _FX_LEGACY_FALLBACK=1 (see exec_legacy_fx in main.py) to run the bash
 # dispatcher below.
-if [[ "${_FX_LEGACY_FALLBACK:-0}" != "1" ]]; then
-  unset _FX_PRE_RESOLVED_CMD _FX_PRE_RESOLVED_KIND _FX_PRE_RESOLVED_VENDOR _FX_PRE_RESOLVED_EXEC _FX_PRE_RESOLVED_MODE
-fi
-if [[ "${_FX_LEGACY_FALLBACK:-0}" == "1" ]]; then
-  unset _FX_LEGACY_FALLBACK
-elif [[ "${FX_PYTHON_CLI:-1}" != "0" ]]; then
-  case "${OSTYPE:-}" in
-    darwin*) _host_os="mac" ;;
-    *) _host_os="linux" ;;
-  esac
-  case "${MACHTYPE:-}" in
-    aarch64*|arm64*) _host_cpu="arm64" ;;
-    *) _host_cpu="x64" ;;
-  esac
-  _py3_bin="${fuchsia_dir}/prebuilt/third_party/python3/${_host_os}-${_host_cpu}/bin/python3"
-  _main_py="${fuchsia_dir}/tools/devshell/fx_cli/main.py"
-  unset _host_os _host_cpu
-  if [[ -x "${_py3_bin}" && -f "${_main_py}" ]]; then
-    _fuchsia_out_dir="${FUCHSIA_OUT_DIR:-${fuchsia_dir}/out}"
-    if command -v setfattr >/dev/null 2>&1; then
-      { [[ -d "${_fuchsia_out_dir}" ]] || mkdir -p "${_fuchsia_out_dir}"; } 2>/dev/null &&
-        setfattr -n casfs.exclude -v 1 "${_fuchsia_out_dir}" 2>/dev/null || true
-    fi
-    # Clear inherited Python runtime overrides before launching vendored Python
-    # so the Python front door runs cleanly even when fx is invoked from an
-    # external Python environment (e.g. a Bazel py_test or virtualenv).
-    if [[ "${PYTHONHOME:-}:${PYTHONPATH:-}" == *"/_fx_host_tools/"* ]]; then
-      unset PYTHONPATH
-    fi
-    unset PYTHONHOME PYTHONSAFEPATH
-    export PYTHONPYCACHEPREFIX="${PYTHONPYCACHEPREFIX:-${_fuchsia_out_dir}/_build_caches/__pycache__}"
-    unset _fuchsia_out_dir
-    export FUCHSIA_DIR="${fuchsia_dir}"
-    export _FX_START_TIME_MICROS="${start_time}"
-    _FX_BASH_VERSION="${BASH_VERSION:-}" _FX_ZSH_VERSION="${ZSH_VERSION:-}" \
-      exec "${_py3_bin}" -S "${_main_py}" "$@"
-  fi
-  unset _py3_bin _main_py
-fi
+_fx_maybe_exec_python_cli "$@"
 
 declare -r vars_sh="${fuchsia_dir}/tools/devshell/lib/vars.sh"
 # shellcheck disable=SC1090
@@ -527,6 +579,11 @@ if [[ $# -lt 1 ]]; then
   usage
   fx-error "Missing command name"
   exit 1
+fi
+
+if [[ "$1" == "fx-reentry" ]]; then
+  shift
+  _fx_exec_reentry_bash "$@"
 fi
 
 # Check if we're running in an agent

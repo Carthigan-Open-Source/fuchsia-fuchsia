@@ -44,6 +44,7 @@ BT_FILE_DEPS=(
   "tools/devshell/lib/agents.txt"
   "tools/devshell/lib/platform.sh"
   "tools/devshell/lib/metrics.sh"
+  "tools/devshell/lib/metrics_custom_report.sh"
   "tools/devshell/lib/style.sh"
 )
 
@@ -770,6 +771,46 @@ EOF
   BT_EXPECT_FILE_DOES_NOT_EXIST "${orig_metrics_log}"
   BT_EXPECT_FILE_DOES_NOT_EXIST "${mycurl}.mock_state"
   metrics_log="${orig_metrics_log}"
+}
+
+TEST_metrics_custom_report_and_should_track_test() {
+  local report_script="${BT_TEMP_DIR}/tools/devshell/lib/metrics_custom_report.sh"
+  set_up_environment "N" "N" "2" "1"
+  export HOSTNAME
+  export _METRICS_TESTING_DEBUG_LOG_FILE="${metrics_log}"
+  export _METRICS_DEBUG=1
+
+  # 1. should-track-test exits 0 for internal enabled user, 1 for external or disabled.
+  BT_EXPECT _fx-metrics-run should-track-test --fuchsia-dir="${BT_TEMP_DIR}"
+  local ext_rc=0
+  (
+    HOSTNAME="box.example.com" _fx-metrics-run should-track-test --fuchsia-dir="${BT_TEMP_DIR}"
+  ) || ext_rc=$?
+  BT_EXPECT_EQ "${ext_rc}" "1"
+  set_up_environment "N" "N" "0" "1"
+  export HOSTNAME
+  local disabled_rc=0
+  _fx-metrics-run should-track-test --fuchsia-dir="${BT_TEMP_DIR}" || disabled_rc=$?
+  BT_EXPECT_EQ "${disabled_rc}" "1"
+
+  # 2. metrics_custom_report.sh emits custom event for allowed subcommand even with FD 10 open,
+  #    and exits 1 for disallowed subcommands or missing args.
+  set_up_environment "N" "N" "2" "1"
+  export HOSTNAME
+  rm -f "${metrics_log}"
+  local fd10_file="${BT_TEMP_DIR}/fd10_sink"
+  : > "${fd10_file}"
+  local report_rc=0
+  bash "${report_script}" worktree daily_snapshot '{"at":1.0}' 10>"${fd10_file}" || report_rc=$?
+  BT_EXPECT_EQ "${report_rc}" "0"
+  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${metrics_log}" '"name":"custom"'
+  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${metrics_log}" '"subcommand":"worktree"'
+  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${metrics_log}" '"action":"daily_snapshot"'
+  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${metrics_log}" '"label":"{\\"at\\":1\.0}"'
+  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${metrics_log}" '"shell":{"value":"bash"}'
+
+  BT_EXPECT_FAIL bash "${report_script}" disallowed_subcmd action_name label_val
+  BT_EXPECT_FAIL bash "${report_script}" worktree
 }
 
 BT_RUN_TESTS "$@"

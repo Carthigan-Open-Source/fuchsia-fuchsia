@@ -169,9 +169,6 @@ fx-config-read
 # shellcheck source=/dev/null
 source "${_script_dir}/lib/bazel_utils.sh" || exit $?
 
-# shellcheck source=/dev/null
-source "${_script_dir}/lib/metrics.sh" || exit $?
-
 shopt -s extglob
 
 function print-toolchain-help {
@@ -1095,11 +1092,22 @@ function main {
     fi
 
     declare -r end_time="${EPOCHREALTIME/./}"
-    track-build-event "${start_time}" "${end_time}" "${status}" "${extra_switches[*]}" "${ninja_targets[*]}" "${FUCHSIA_BUILD_DIR}" "${is_no_op}" "${is_clean_build}" "${quiet}" &
+    _fx-metrics-run track-build-event \
+      --fuchsia-dir="${FUCHSIA_DIR}" \
+      --start-time-micros="${start_time}" \
+      --end-time-micros="${end_time}" \
+      --exit-status="${status}" \
+      --ninja-switches="${extra_switches[*]}" \
+      --fuchsia-targets="${ninja_targets[*]}" \
+      --build-dir="${FUCHSIA_BUILD_DIR}" \
+      --is-no-op="${is_no_op:-0}" \
+      --is-clean-build="${is_clean_build:-0}" \
+      --quiet="${quiet:-false}" \
+      </dev/null >/dev/null 2>&1 &
     # In dry-run mode, wait for background tracking to finish so tests and scripts
     # can deterministically inspect tracking events before this process exits.
     if [[ -z "${run_ninja_build}" || "${FX_BUILD_DRY_RUN:-0}" == 1 ]]; then
-      wait "$!"
+      wait "$!" || true
     fi
 
   fi

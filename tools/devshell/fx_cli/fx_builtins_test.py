@@ -5,10 +5,13 @@
 """Unit tests for fx_cli.fx_builtins."""
 
 import dataclasses
+import errno
 import io
 import json
 import os
 import pathlib
+import shutil
+import signal
 import subprocess
 import tempfile
 import unittest
@@ -3114,6 +3117,237 @@ class BuiltinsTest(unittest.TestCase):
                 "Metrics collection disabled at user's request",
                 debug_log.read_text(encoding="utf-8"),
             )
+
+    def test_exec_subprocess_fallbacks_and_errors(self) -> None:
+        text_script = self.fuchsia_dir / "text_script.sh"
+        text_script.write_text("echo hello-from-script\n", encoding="utf-8")
+        binary_file = self.fuchsia_dir / "binary_tool"
+        binary_file.write_bytes(b"\x7fELF\x00\x01\x02")
+
+        # 1. Direct exec passes arguments and custom env cleanly.
+        err_direct = io.StringIO()
+        with mock.patch.object(
+            os, "execvpe", autospec=True, spec_set=True
+        ) as mock_exec:
+            fx_builtins.exec_subprocess(
+                (str(text_script), "--flag"),
+                stderr=err_direct,
+                env={"CUSTOM_VAR": "ok"},
+            )
+        mock_exec.assert_called_once()
+        self.assertEqual(mock_exec.call_args.args[0], str(text_script))
+        self.assertSequenceEqual(
+            mock_exec.call_args.args[1], (str(text_script), "--flag")
+        )
+        self.assertEqual(mock_exec.call_args.args[2], {"CUSTOM_VAR": "ok"})
+        self.assertEqual(err_direct.getvalue(), "")
+
+        # 2. ENOEXEC on a text script falls back to bash (both shutil.which hit and /bin/bash fallback).
+        for resolved_bash, expected_bash in (
+            ("/usr/local/bin/bash", "/usr/local/bin/bash"),
+            (None, "/bin/bash"),
+        ):
+            err_fallback = io.StringIO()
+            with (
+                mock.patch.object(
+                    shutil,
+                    "which",
+                    autospec=True,
+                    spec_set=True,
+                    return_value=resolved_bash,
+                ),
+                mock.patch.object(
+                    os,
+                    "execvpe",
+                    autospec=True,
+                    spec_set=True,
+                    side_effect=(
+                        OSError(errno.ENOEXEC, "Exec format error"),
+                        None,
+                    ),
+                ) as mock_exec_fallback,
+            ):
+                fx_builtins.exec_subprocess(
+                    (str(text_script), "arg1"),
+                    stderr=err_fallback,
+                )
+            self.assertEqual(mock_exec_fallback.call_count, 2)
+            self.assertEqual(
+                mock_exec_fallback.call_args_list[1].args[0], expected_bash
+            )
+            self.assertSequenceEqual(
+                mock_exec_fallback.call_args_list[1].args[1],
+                (expected_bash, str(text_script), "arg1"),
+            )
+            self.assertEqual(err_fallback.getvalue(), "")
+
+        # 3. ENOEXEC bash fallback failures return 127 (FileNotFoundError) and 126 (OSError).
+        for bash_exc, expected_rc in (
+            (FileNotFoundError(errno.ENOENT, "No such bash"), 127),
+            (PermissionError(errno.EACCES, "Permission denied"), 126),
+        ):
+            err_bash_fail = io.StringIO()
+            with (
+                mock.patch.object(
+                    shutil,
+                    "which",
+                    autospec=True,
+                    spec_set=True,
+                    return_value="/custom/bash",
+                ),
+                mock.patch.object(
+                    os,
+                    "execvpe",
+                    autospec=True,
+                    spec_set=True,
+                    side_effect=(
+                        OSError(errno.ENOEXEC, "Exec format error"),
+                        bash_exc,
+                    ),
+                ),
+            ):
+                rc_bash_fail = fx_builtins.exec_subprocess(
+                    (str(text_script),),
+                    stderr=err_bash_fail,
+                )
+            self.assertEqual(rc_bash_fail, expected_rc)
+            self.assertIn(
+                "ERROR: Failed to execute /custom/bash:",
+                err_bash_fail.getvalue(),
+            )
+
+        # 4. ENOEXEC on a non-text binary does not invoke bash and returns 126.
+        err_bin = io.StringIO()
+        with mock.patch.object(
+            os,
+            "execvpe",
+            autospec=True,
+            spec_set=True,
+            side_effect=OSError(errno.ENOEXEC, "Exec format error"),
+        ) as mock_exec_bin:
+            rc_bin = fx_builtins.exec_subprocess(
+                (str(binary_file),),
+                stderr=err_bin,
+            )
+        self.assertEqual(rc_bin, 126)
+        mock_exec_bin.assert_called_once()
+        self.assertIn(
+            f"ERROR: Failed to execute {binary_file}:", err_bin.getvalue()
+        )
+
+        # 5. Direct FileNotFoundError returns 127 and other OSError returns 126.
+        for direct_exc, expected_rc in (
+            (FileNotFoundError(errno.ENOENT, "Not found"), 127),
+            (PermissionError(errno.EACCES, "Denied"), 126),
+        ):
+            err_direct_fail = io.StringIO()
+            with mock.patch.object(
+                os,
+                "execvpe",
+                autospec=True,
+                spec_set=True,
+                side_effect=direct_exc,
+            ):
+                rc_direct_fail = fx_builtins.exec_subprocess(
+                    ("/missing/tool",),
+                    stderr=err_direct_fail,
+                )
+            self.assertEqual(rc_direct_fail, expected_rc)
+            self.assertIn(
+                "ERROR: Failed to execute /missing/tool:",
+                err_direct_fail.getvalue(),
+            )
+
+    def test_exec_subprocess_resets_exec_signals(self) -> None:
+        expected_sigs = tuple(
+            sig
+            for name in ("SIGPIPE", "SIGXFZ", "SIGXFSZ")
+            if (sig := getattr(signal, name, None)) is not None
+        )
+        self.assertIn(signal.SIGPIPE, expected_sigs)
+        orig_handlers = {sig: signal.getsignal(sig) for sig in expected_sigs}
+
+        def _restore_handlers() -> None:
+            for sig, handler in orig_handlers.items():
+                if handler is not None:
+                    signal.signal(sig, handler)
+
+        self.addCleanup(_restore_handlers)
+        for sig in expected_sigs:
+            signal.signal(sig, signal.SIG_IGN)
+
+        text_script = self.fuchsia_dir / "sigpipe_script.sh"
+        text_script.write_text("echo ok\n", encoding="utf-8")
+
+        # 1. Direct os.execvpe observes SIG_DFL and restores SIG_IGN on return.
+        direct_observed: dict[int, object] = {}
+
+        def _record_direct(
+            _file: str, _args: tuple[str, ...], _env: dict[str, str]
+        ) -> None:
+            direct_observed.update(
+                {sig: signal.getsignal(sig) for sig in expected_sigs}
+            )
+
+        err_direct = io.StringIO()
+        with mock.patch.object(
+            os,
+            "execvpe",
+            autospec=True,
+            spec_set=True,
+            side_effect=_record_direct,
+        ) as mock_direct:
+            fx_builtins.exec_subprocess(
+                (str(text_script),),
+                stderr=err_direct,
+            )
+        mock_direct.assert_called_once()
+        for sig in expected_sigs:
+            self.assertEqual(direct_observed[sig], signal.SIG_DFL)
+            self.assertEqual(signal.getsignal(sig), signal.SIG_IGN)
+
+        # 2. Both initial os.execvpe and ENOEXEC bash fallback observe SIG_DFL,
+        #    and handlers are restored after exec failure.
+        fallback_observed: list[dict[int, object]] = []
+
+        def _record_fallback(
+            _file: str, _args: tuple[str, ...], _env: dict[str, str]
+        ) -> None:
+            fallback_observed.append(
+                {sig: signal.getsignal(sig) for sig in expected_sigs}
+            )
+            if len(fallback_observed) == 1:
+                raise OSError(errno.ENOEXEC, "Exec format error")
+            raise PermissionError(errno.EACCES, "Denied")
+
+        err_fallback = io.StringIO()
+        with (
+            mock.patch.object(
+                shutil,
+                "which",
+                autospec=True,
+                spec_set=True,
+                return_value="/custom/bash",
+            ),
+            mock.patch.object(
+                os,
+                "execvpe",
+                autospec=True,
+                spec_set=True,
+                side_effect=_record_fallback,
+            ),
+        ):
+            rc = fx_builtins.exec_subprocess(
+                (str(text_script),),
+                stderr=err_fallback,
+            )
+        self.assertEqual(rc, 126)
+        self.assertEqual(len(fallback_observed), 2)
+        for snapshot in fallback_observed:
+            for sig in expected_sigs:
+                self.assertEqual(snapshot[sig], signal.SIG_DFL)
+        for sig in expected_sigs:
+            self.assertEqual(signal.getsignal(sig), signal.SIG_IGN)
 
 
 if __name__ == "__main__":

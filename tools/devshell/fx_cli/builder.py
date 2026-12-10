@@ -71,6 +71,8 @@ for _candidate_path in _CANDIDATE_PATHS:
             sys.path.append(_import_root_str)
         break
 
+import locator  # noqa: E402
+import metadata  # noqa: E402
 import registry  # noqa: E402
 from build.scripts import lock_utils  # noqa: E402
 
@@ -80,7 +82,7 @@ _ALWAYS_BUILD_MARKER = ".always_build"
 _SOURCES_MANIFEST = "sources.manifest"
 _PACKAGES_MANIFEST = "packages.manifest"
 _HOST_BAZEL_ARGS_REL_PATH = Path("bazel_args/host.json")
-_FX_REENTRY_REL_PATH = Path("scripts/fx-reentry")
+_FX_BUILD_REL_PATH = Path("tools/devshell/build")
 _DEFAULT_BAZEL_TOP_DIR_REL = Path("gen/build/bazel")
 _BAZEL_TOP_DIR_CFG_REL = Path("build/bazel/config/bazel_top_dir")
 _STAGED_HOST_TOOLS_DIR_NAME = "_fx_host_tools"
@@ -105,7 +107,7 @@ _BAZEL_PROGRESS_RE = re.compile(
 # LINT.IfChange(host_tool_building_env)
 _HOST_TOOL_BUILDING_ENV = "_FX_HOST_TOOL_BUILDING"
 # LINT.ThenChange(//build/scripts/main_build.py:host_tool_building_env)
-_FX_REENTRY_STRIP_ENV_KEYS = frozenset(
+_FX_BUILD_STRIP_ENV_KEYS = frozenset(
     {
         "_FX_BUILD_DIR",
         "FX_BUILD_QUIET",
@@ -152,7 +154,8 @@ class BuildContext:
         build_dir: Optional active GN build directory, normalized relative to
             fuchsia_dir when provided; falls back to .fx-build-dir when None.
         env: Read-only environment mapping used for flag resolution, registry
-            logging, and spawning fx-reentry (defaults to a copy of os.environ).
+            logging, and spawning tools/devshell/build (defaults to a copy of
+            os.environ).
         stderr: Output stream for progress, warnings, and errors; injectable
             for unit tests (defaults to sys.stderr).
     """
@@ -175,8 +178,8 @@ class BuildContext:
             )
 
     @property
-    def fx_reentry_script(self) -> Path:
-        return self.fuchsia_dir / _FX_REENTRY_REL_PATH
+    def fx_build_script(self) -> Path:
+        return self.fuchsia_dir / _FX_BUILD_REL_PATH
 
     @property
     def out_dir(self) -> Path:
@@ -929,7 +932,7 @@ def _check_not_recursive_build(
 
     Raises:
         HostToolBuildError: If `_HOST_TOOL_BUILDING_ENV` indicates a parent host
-            tool build is already running via `fx-reentry build`.
+            tool build is already running via `tools/devshell/build`.
     """
     if parent_build := context.env.get(_HOST_TOOL_BUILDING_ENV, "").strip():
         context.emit_registry_action(
@@ -937,7 +940,7 @@ def _check_not_recursive_build(
         )
         msg = (
             f"ERROR: Recursive host tool build detected: cannot build '{cmd_name}' ({target}) "
-            f"while building '{parent_build}' via fx-reentry build.\n"
+            f"while building '{parent_build}' via tools/devshell/build.\n"
             "ERROR: Tools invoked during 'fx build' must remain scripts rather than Bazel-built host tools."
         )
         print(msg, file=context.stderr)
@@ -967,11 +970,11 @@ def _raise_ancestor_build_lock_error(
     raise HostToolBuildError(msg, reported=True)
 
 
-def _build_fx_reentry_env(
+def _build_fx_build_env(
     context: BuildContext,
     cmd_name: str,
 ) -> Mapping[str, str]:
-    """Construct the subprocess environment for invoking `scripts/fx-reentry build`."""
+    """Construct the subprocess environment for invoking `tools/devshell/build`."""
     if context.build_dir is None:
         raise HostToolBuildError("No build directory configured.")
     staged_marker = f"/{_STAGED_HOST_TOOLS_DIR_NAME}/"
@@ -979,19 +982,34 @@ def _build_fx_reentry_env(
         staged_marker in context.env.get(key, "")
         for key in ("PYTHONHOME", "PYTHONPATH")
     ):
-        strip_keys = _FX_REENTRY_STRIP_ENV_KEYS | _STAGED_PYTHON_ENV_KEYS
+        strip_keys = _FX_BUILD_STRIP_ENV_KEYS | _STAGED_PYTHON_ENV_KEYS
     else:
-        strip_keys = _FX_REENTRY_STRIP_ENV_KEYS
-    return {
+        strip_keys = _FX_BUILD_STRIP_ENV_KEYS
+    build_env = {
         **{k: v for k, v in context.env.items() if k not in strip_keys},
         "FUCHSIA_DIR": str(context.fuchsia_dir),
         "FUCHSIA_BUILD_DIR": str(context.build_dir),
         "FX_ENTRY_CMD": context.env.get("FX_ENTRY_CMD") or cmd_name,
+        "FX_INJECT_PREBUILT_PATHS": "1",
         # Internal signaling env var coordinated with the fx bash layers to
         # disable terminal UI initialization during background host tool builds.
         "TUI_ENABLED": "0",
         _HOST_TOOL_BUILDING_ENV: cmd_name,
     }
+    prebuilt_all_paths = context.env.get(
+        "PREBUILT_ALL_PATHS"
+    ) or metadata.compute_prebuilt_all_paths(context.fuchsia_dir)
+    restored_path = locator.compute_isolated_path(
+        inject_prebuilt_paths=1,
+        current_path=context.env.get("PATH", ""),
+        prebuilt_all_paths=prebuilt_all_paths,
+        saved_prebuilt_all_paths=context.env.get(
+            "_FX_SAVED_PREBUILT_ALL_PATHS", ""
+        ),
+    )
+    if "PATH" in context.env or restored_path:
+        build_env["PATH"] = restored_path
+    return build_env
 
 
 def _resolve_bazel_top_dir(fuchsia_dir: Path, build_dir: Path) -> Path:
@@ -1015,14 +1033,14 @@ def _invoke_bazel_build(
     install_dir: Path,
     bep_file: Path,
 ) -> None:
-    """Invoke `scripts/fx-reentry build` for a host tool and stream output to a log."""
-    reentry_script = context.fx_reentry_script
-    if not (reentry_script.is_file() and os.access(reentry_script, os.X_OK)):
-        msg = f"ERROR: Cannot build host tool '{cmd_name}' ({target}): fx-reentry not found at {reentry_script}."
+    """Invoke `tools/devshell/build` for a host tool and stream output to a log."""
+    build_script = context.fx_build_script
+    if not (build_script.is_file() and os.access(build_script, os.X_OK)):
+        msg = f"ERROR: Cannot build host tool '{cmd_name}' ({target}): tools/devshell/build not found at {build_script}."
         print(msg, file=context.stderr)
         raise HostToolBuildError(msg, reported=True)
 
-    build_env = _build_fx_reentry_env(context, cmd_name)
+    build_env = _build_fx_build_env(context, cmd_name)
     log_dir = install_dir / ".bazel_logs"
     log_file = _prune_and_get_log_path(log_dir, cmd_name)
     is_tty = bool(
@@ -1035,8 +1053,7 @@ def _invoke_bazel_build(
         file=context.stderr,
     )
     build_cmd = (
-        str(reentry_script),
-        "build",
+        str(build_script),
         "--no-checks",
         "--no-status",
         "--no-resultstore",

@@ -109,7 +109,7 @@ This document defines the canonical concepts and relationships used across
 -   **Bazel Workspace Modes**:
     -   **Configured build workspace (`$FUCHSIA_BUILD_DIR/gen/build/bazel`)**:
         The active Bazel workspace (configured by `build/bazel/config/bazel_top_dir`
-        after `fx set`), invoked via `scripts/fx-reentry build --host @<label>`
+        after `fx set`), invoked directly via `tools/devshell/build --host @<label>`
         with `--remote_download_outputs=toplevel` and a Build Event Protocol
         (BEP) JSON file for locating built artifacts.
     -   **Fallback pre-`fx set` workspace (`out/_fx_bazel`)**: Target design
@@ -147,13 +147,17 @@ This document defines the canonical concepts and relationships used across
     unmigrated commands retain `FX_INJECT_PREBUILT_PATHS=1`.
 -   **Reentry (`FX_ENTRY_CMD` / `fx fx-reentry`)**: Top-level invocations set
     `FX_ENTRY_CMD` and `FX_ENTRY_ARGS`. Nested invocations through
-    `fx fx-reentry` bypass top-level metrics re-initialization and route direct
-    commands in Python (delegating `-f` shell-function calls to
-    `scripts/fx-reentry`).
+    `fx fx-reentry` (including `fx-command-run` and `fx-command-exec` in
+    `tools/devshell/lib/vars.sh`) bypass top-level metrics re-initialization
+    and `fx sync`, and route direct commands in Python (delegating `-f`
+    shell-function calls to `scripts/fx-reentry` and handling `FX_PYTHON_CLI=0`
+    inline in `scripts/fx`).
 -   **Metrics Engine (`metrics.py`)**: Reads and validates analytics config
     with Python's standard library (requiring no `jq`), emits opt-in notices,
     tracks `FUCHSIA_METRICS_CALL_STACK`, and spawns detached background
-    reporting for command start, finish, build, test, and custom events.
+    reporting for command start, finish, build, test, and custom events
+    (invoked directly from `tools/devshell/build`, `tools/devshell/test`, and
+    `tools/devshell/lib/metrics_custom_report.sh` via `_fx-metrics-run`).
 -   **Helpdoc Generator (`tools/devshell/helpdoc` / `helpdoc.py`)**: Generates
     categorized Markdown pages, `_toc.yaml` trees, optional `.tar.gz` archives,
     and Ninja depfiles for `//tools/docsgen:invoke_helpdoc` directly from

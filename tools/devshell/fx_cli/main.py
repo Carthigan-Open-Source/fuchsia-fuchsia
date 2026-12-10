@@ -151,36 +151,10 @@ def _check_running_in_agent_sandbox(stderr: TextIO) -> bool:
     return True
 
 
-def _apply_global_env(
-    fuchsia_dir: pathlib.Path, parsed: GlobalArgs, argv: Sequence[str]
+def _apply_explicit_global_flags(
+    fuchsia_dir: pathlib.Path, parsed: GlobalArgs
 ) -> None:
-    os.environ["FUCHSIA_DIR"] = str(fuchsia_dir)
-    if not os.environ.get("FUCHSIA_OUT_DIR"):
-        os.environ["FUCHSIA_OUT_DIR"] = str(fuchsia_dir / "out")
-    os.environ.pop("PYTHONHOME", None)
-    os.environ.pop("PYTHONSAFEPATH", None)
-    existing_pythonpath = os.environ.get("PYTHONPATH", "")
-    if existing_pythonpath:
-        if str(fuchsia_dir) not in existing_pythonpath.split(":"):
-            os.environ["PYTHONPATH"] = f"{fuchsia_dir}:{existing_pythonpath}"
-    else:
-        os.environ["PYTHONPATH"] = str(fuchsia_dir)
-    os.environ["FX_CACHE_DIR"] = str(fuchsia_dir / ".fx")
-    debuginfod_urls = os.environ.get("DEBUGINFOD_URLS", "")
-    if _DEBUGINFOD_PUBLIC_URL not in debuginfod_urls:
-        os.environ["DEBUGINFOD_URLS"] = (
-            f"{debuginfod_urls} {_DEBUGINFOD_PUBLIC_URL}"
-            if debuginfod_urls
-            else _DEBUGINFOD_PUBLIC_URL
-        )
-    scripts_dir = str(fuchsia_dir / "scripts")
-    current_path = os.environ.get("PATH", "")
-    path_entries = [p for p in current_path.split(":") if p]
-    if scripts_dir not in path_entries:
-        os.environ["PATH"] = (
-            f"{scripts_dir}:{current_path}" if current_path else scripts_dir
-        )
-
+    """Apply only global flags explicitly passed on the fx command line."""
     if parsed.build_dir is not None:
         os.environ.pop("FUCHSIA_BUILD_DIR", None)
         bdir_clean = parsed.build_dir.rstrip("/")
@@ -191,11 +165,6 @@ def _apply_global_env(
         else:
             os.environ["_FX_BUILD_DIR"] = bdir_clean
             os.environ["FUCHSIA_BUILD_DIR_FROM_FX"] = bdir_clean
-
-    if not os.environ.get("PYTHONPYCACHEPREFIX"):
-        os.environ[
-            "PYTHONPYCACHEPREFIX"
-        ] = f"{os.environ['FUCHSIA_OUT_DIR']}/_build_caches/__pycache__"
 
     if parsed.target_device is not None:
         os.environ.pop("FUCHSIA_DEVICE_ADDR", None)
@@ -230,6 +199,47 @@ def _apply_global_env(
             "0" if mode == "enable" else "1"
         )
 
+    if parsed.invoker is not None:
+        os.environ["FUCHSIA_FX_INVOKER"] = parsed.invoker
+
+
+def _apply_global_env(
+    fuchsia_dir: pathlib.Path, parsed: GlobalArgs, argv: Sequence[str]
+) -> None:
+    os.environ["FUCHSIA_DIR"] = str(fuchsia_dir)
+    if not os.environ.get("FUCHSIA_OUT_DIR"):
+        os.environ["FUCHSIA_OUT_DIR"] = str(fuchsia_dir / "out")
+    os.environ.pop("PYTHONHOME", None)
+    os.environ.pop("PYTHONSAFEPATH", None)
+    existing_pythonpath = os.environ.get("PYTHONPATH", "")
+    if existing_pythonpath:
+        if str(fuchsia_dir) not in existing_pythonpath.split(":"):
+            os.environ["PYTHONPATH"] = f"{fuchsia_dir}:{existing_pythonpath}"
+    else:
+        os.environ["PYTHONPATH"] = str(fuchsia_dir)
+    os.environ["FX_CACHE_DIR"] = str(fuchsia_dir / ".fx")
+    debuginfod_urls = os.environ.get("DEBUGINFOD_URLS", "")
+    if _DEBUGINFOD_PUBLIC_URL not in debuginfod_urls:
+        os.environ["DEBUGINFOD_URLS"] = (
+            f"{debuginfod_urls} {_DEBUGINFOD_PUBLIC_URL}"
+            if debuginfod_urls
+            else _DEBUGINFOD_PUBLIC_URL
+        )
+    scripts_dir = str(fuchsia_dir / "scripts")
+    current_path = os.environ.get("PATH", "")
+    path_entries = [p for p in current_path.split(":") if p]
+    if scripts_dir not in path_entries:
+        os.environ["PATH"] = (
+            f"{scripts_dir}:{current_path}" if current_path else scripts_dir
+        )
+
+    if not os.environ.get("PYTHONPYCACHEPREFIX"):
+        os.environ[
+            "PYTHONPYCACHEPREFIX"
+        ] = f"{os.environ['FUCHSIA_OUT_DIR']}/_build_caches/__pycache__"
+
+    _apply_explicit_global_flags(fuchsia_dir, parsed)
+
     for opt_feat in fx_builtins.load_optional_features_meta(fuchsia_dir):
         disabled_var = f"FUCHSIA_DISABLED_{opt_feat.name}"
         if disabled_var not in os.environ:
@@ -239,9 +249,6 @@ def _apply_global_env(
                 "0" if os.environ[disabled_var] != "1" else "1"
             )
 
-    if parsed.invoker is not None:
-        os.environ["FUCHSIA_FX_INVOKER"] = parsed.invoker
-
     if _is_invoked_by_agent(fuchsia_dir):
         if os.environ.get("FUCHSIA_DEVSHELL_VERBOSITY") != "1":
             os.environ["FX_BUILD_QUIET"] = "1"
@@ -249,9 +256,8 @@ def _apply_global_env(
             os.environ["FUCHSIA_FX_INVOKER"] = "antigravity"
 
     os.environ["FX_ARGV"] = " ".join(argv)
-    if parsed.command_name != "fx-reentry":
-        os.environ["FX_ENTRY_CMD"] = parsed.command_name
-        os.environ["FX_ENTRY_ARGS"] = " ".join(parsed.command_args)
+    os.environ["FX_ENTRY_CMD"] = parsed.command_name
+    os.environ["FX_ENTRY_ARGS"] = " ".join(parsed.command_args)
 
 
 def _drain_inotify_batch(fd: int) -> None:
@@ -345,6 +351,7 @@ def _dispatch_direct_command(
     stdout: TextIO | None = None,
     stderr: TextIO | None = None,
     before_execute: Callable[[], None] | None = None,
+    exec_process: bool = False,
 ) -> int | None:
     """Execute cmd_name directly in Python.
 
@@ -380,6 +387,18 @@ def _dispatch_direct_command(
                 return None
             if before_execute is not None:
                 before_execute()
+            if (
+                exec_process
+                and builtin_cmd.handler is fx_builtins.run_host_tool
+            ):
+                return fx_builtins.run_host_tool(
+                    fuchsia_dir,
+                    cmd_args,
+                    build_dir_override=build_dir_override,
+                    stdout=out,
+                    stderr=err,
+                    exec_process=True,
+                )
             return builtin_cmd.handler(
                 fuchsia_dir,
                 cmd_args,
@@ -420,6 +439,7 @@ def _dispatch_direct_command(
                 stderr=err,
             )
         ),
+        exec_process=exec_process,
     )
 
 
@@ -599,7 +619,8 @@ def exec_legacy_fx(fuchsia_dir: pathlib.Path, argv: Sequence[str]) -> int:
     """
     os.environ["_FX_LEGACY_FALLBACK"] = "1"
     legacy_fx = fuchsia_dir / "scripts" / "fx"
-    os.execv(str(legacy_fx), [str(legacy_fx), *argv])
+    with fx_builtins.reset_exec_signals():
+        os.execv(str(legacy_fx), [str(legacy_fx), *argv])
     return 1
 
 
@@ -607,12 +628,16 @@ def run_fx_reentry(
     fuchsia_dir: pathlib.Path,
     argv: Sequence[str],
     *,
+    build_dir_override: str | None = None,
+    no_build: bool | None = None,
+    force_build: bool | None = None,
     stdout: TextIO | None = None,
     stderr: TextIO | None = None,
 ) -> int:
     """Handle `fx fx-reentry [-f] <cmd> [args...]`."""
     out = stdout if stdout is not None else sys.stdout
     err = stderr if stderr is not None else sys.stderr
+    should_exec = out is sys.stdout and err is sys.stderr
     _clear_pre_resolved_env()
     if not os.environ.get("FX_ENTRY_CMD"):
         print(
@@ -631,8 +656,12 @@ def run_fx_reentry(
             fuchsia_dir,
             argv[0],
             argv[1:],
+            build_dir_override=build_dir_override,
+            no_build=no_build,
+            force_build=force_build,
             stdout=out,
             stderr=err,
+            exec_process=should_exec,
         )
         if rc is not None:
             return rc
@@ -642,8 +671,24 @@ def run_fx_reentry(
 
     reentry_script = fuchsia_dir / "scripts" / "fx-reentry"
     if reentry_script.is_file():
+        reentry_env = (
+            os.environ | {"_FX_IN_REENTRY_EXEC": "1"}
+            if argv[0] != "-f"
+            else None
+        )
+        reentry_argv = (str(reentry_script), *argv)
+        if should_exec:
+            return fx_builtins.exec_subprocess(
+                reentry_argv,
+                stderr=err,
+                env=reentry_env,
+            )
         return fx_builtins.run_subprocess(
-            (str(reentry_script), *argv), stdout=out, stderr=err
+            reentry_argv,
+            stdout=out,
+            stderr=err,
+            env=reentry_env,
+            close_fds=False,
         )
     return 1
 
@@ -669,12 +714,13 @@ def main(
     except ValueError:
         start_time_micros = int(time.time() * 1_000_000)
 
+    env_fdir = (
+        os.environ.get("_FX_TEST_FUCHSIA_DIR")
+        or os.environ.get("FUCHSIA_DIR")
+        or ""
+    )
+    fuchsia_dir_was_none = fuchsia_dir is None
     if fuchsia_dir is None:
-        env_fdir = (
-            os.environ.get("_FX_TEST_FUCHSIA_DIR")
-            or os.environ.get("FUCHSIA_DIR")
-            or ""
-        )
         if env_fdir:
             fuchsia_dir = pathlib.Path(env_fdir).resolve()
         else:
@@ -691,13 +737,26 @@ def main(
         print(msg, file=err)
         return 1
 
+    if parsed.command_name == "fx-reentry":
+        reentry_fdir = (
+            pathlib.Path(env_fdir)
+            if (fuchsia_dir_was_none and env_fdir)
+            else fuchsia_dir
+        )
+        os.environ.setdefault("FUCHSIA_DIR", str(reentry_fdir))
+        _apply_explicit_global_flags(reentry_fdir, parsed)
+        return run_fx_reentry(
+            reentry_fdir,
+            parsed.command_args,
+            build_dir_override=parsed.build_dir,
+            no_build=True if parsed.no_build else None,
+            force_build=True if parsed.force_build else None,
+            stdout=out,
+            stderr=err,
+        )
+
     orig_env = dict(os.environ)
     _apply_global_env(fuchsia_dir, parsed, raw_argv)
-
-    if parsed.command_name == "fx-reentry":
-        return run_fx_reentry(
-            fuchsia_dir, parsed.command_args, stdout=out, stderr=err
-        )
 
     prior_call_stack = os.environ.get("FUCHSIA_METRICS_CALL_STACK", "")
     if parsed.command_name != "help":

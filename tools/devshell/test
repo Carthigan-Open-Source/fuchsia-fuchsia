@@ -18,7 +18,6 @@
 ##                                       example: --test-filter glob1 --test-filter glob2
 
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"/lib/vars.sh || exit $?
-source "$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"/lib/metrics.sh || exit $?
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"/lib/host_symbolizer.sh || exit $?
 fx-config-read
 
@@ -80,8 +79,7 @@ if [[ -n "${log_path_out}" && -s "${log_path_out}" ]]; then
 fi
 
 if [[ -n "${log_file}" && -f "${log_file}" ]]; then
-  metrics-read-config
-  if [[ "${METRICS_LEVEL}" -gt 0 ]] && metrics-is-internal-user; then
+  if _fx-metrics-run should-track-test --fuchsia-dir="${FUCHSIA_DIR}" </dev/null >/dev/null 2>&1; then
     was_aborted=0
     if [[ "${test_status}" -eq 130 || "${test_status}" -eq 143 ]]; then
       was_aborted=1
@@ -93,7 +91,18 @@ if [[ -n "${log_file}" && -f "${log_file}" ]]; then
         if [[ "${stats_json}" =~ \"a\":[[:space:]]*1 ]]; then
           was_aborted=1
         fi
-        track-test-event "${start_time}" "${end_time}" "${test_status}" "${was_aborted}" "${stats_json}" "${FUCHSIA_BUILD_DIR}"
+        _m_build_dir_args=()
+        if [[ -n "${FUCHSIA_BUILD_DIR:-}" ]]; then
+          _m_build_dir_args=(--build-dir="${FUCHSIA_BUILD_DIR}")
+        fi
+        _fx-metrics-run track-test-event \
+          --fuchsia-dir="${FUCHSIA_DIR}" \
+          --start-time-micros="${start_time}" \
+          --end-time-micros="${end_time}" \
+          --exit-status="${test_status}" \
+          --was-aborted="${was_aborted}" \
+          --stats-json="${stats_json}" \
+          ${_m_build_dir_args[@]+"${_m_build_dir_args[@]}"}
       fi
     ) </dev/null >/dev/null 2>&1 &
   else

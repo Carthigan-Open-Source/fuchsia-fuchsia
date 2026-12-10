@@ -54,6 +54,8 @@ BT_FILE_DEPS=(
     "build/scripts/signal_utils.py"
     "build/scripts/top_build_wrap.py"
     # LINT.ThenChange(//build/scripts/main_build.py:main_build_python_imports)
+    "tools/devshell/fx_cli/metadata.py"
+    "tools/devshell/fx_cli/metrics.py"
     "tools/devshell/lib/vars.sh"
     "tools/devshell/lib/is_invoked_by_agent.sh"
     "tools/devshell/lib/agent_session_ids.txt"
@@ -854,28 +856,21 @@ TEST_fx-build-with-bazel-rbe-enabled() {
     BT_EXPECT_FILE_CONTAINS_SUBSTRING stderr.txt "Unsupported Bazel RBE exec strategy: 'invalid'"
 }
 
+_install_mock_metrics_py() {
+    local mock_bin="$1"
+    cat > "${BT_TEMP_DIR}/tools/devshell/fx_cli/metrics.py" <<EOF
+import subprocess
+import sys
+
+raise SystemExit(subprocess.call(["${mock_bin}", *sys.argv[1:]]))
+EOF
+}
+
 TEST_fx-build-produces-build-tracking-events() {
     setup_build_test
 
     track_build_event=$(btf::make_mock_binary track-build-event)
-
-    cat > "${BT_TEMP_DIR}/tools/devshell/lib/metrics.sh.mock_side_effects" <<EOF
-  function metrics-init {
-    echo ""
-  }
-  function track-command-execution {
-    echo ""
-  }
-  function track-feature-status {
-    echo ""
-  }
-  function track-command-finished {
-    echo ""
-  }
-  function track-build-event {
-    "${track_build_event}" "\$@"
-  }
-EOF
+    _install_mock_metrics_py "${track_build_event}"
     setup_build_api_results "//src:foo" "obj/src/foo"
     export FX_BUILD_DRY_RUN=1
     BT_EXPECT "${fx}" build "-j4" //src:foo ">" stdout.txt
@@ -883,79 +878,65 @@ EOF
     BT_EXPECT grep -q "obj/src/foo" stdout.txt
 
     source "${track_build_event}.mock_state"
-    BT_EXPECT_EQ "${#BT_MOCK_ARGS[@]}" "10"
+    BT_EXPECT_EQ "${#BT_MOCK_ARGS[@]}" "12"
     BT_EXPECT_EQ "${BT_MOCK_ARGS[0]}" "${track_build_event}"
-    # [1] is start time (time-dependent)
-    # [2] is end time (time-dependent)
-    BT_EXPECT_EQ "${BT_MOCK_ARGS[3]}" "0"   # status
-    BT_EXPECT_EQ "${BT_MOCK_ARGS[4]}" "-j4"    # extra switches
-    BT_EXPECT_EQ "${BT_MOCK_ARGS[5]}" "obj/src/foo"  # ninja targets
-    BT_EXPECT_EQ "${BT_MOCK_ARGS[6]}" "${TEST_BUILD_DIR}"  # fuchsia build dir
-    # [7] is_no_op (timestamp-dependent)
-    # [8] is_clean_build (timestamp-dependent)
-    BT_EXPECT_EQ "${BT_MOCK_ARGS[9]}" ""  # quiet
+    BT_EXPECT_EQ "${BT_MOCK_ARGS[1]}" "track-build-event"
+    BT_EXPECT_EQ "${BT_MOCK_ARGS[2]}" "--fuchsia-dir=${BT_TEMP_DIR}"
+    # [3] is --start-time-micros=... (time-dependent)
+    # [4] is --end-time-micros=... (time-dependent)
+    BT_EXPECT_EQ "${BT_MOCK_ARGS[5]}" "--exit-status=0"
+    BT_EXPECT_EQ "${BT_MOCK_ARGS[6]}" "--ninja-switches=-j4"
+    BT_EXPECT_EQ "${BT_MOCK_ARGS[7]}" "--fuchsia-targets=obj/src/foo"
+    BT_EXPECT_EQ "${BT_MOCK_ARGS[8]}" "--build-dir=${TEST_BUILD_DIR}"
+    # [9] is --is-no-op=... (timestamp-dependent)
+    # [10] is --is-clean-build=... (timestamp-dependent)
+    BT_EXPECT_EQ "${BT_MOCK_ARGS[11]}" "--quiet=false"
+}
+
+TEST_fx-build-dry-run-defaults-metrics-flags() {
+    setup_build_test
+
+    track_build_event=$(btf::make_mock_binary track-build-event)
+    _install_mock_metrics_py "${track_build_event}"
+    setup_build_api_results "//src:foo" "obj/src/foo"
+    export FX_BUILD_DRY_RUN=1
+    BT_EXPECT "${fx}" build //src:foo -- -n ">" stdout.txt
+    BT_EXPECT grep -q "obj/src/foo" stdout.txt
+
+    source "${track_build_event}.mock_state"
+    BT_EXPECT_EQ "${#BT_MOCK_ARGS[@]}" "12"
+    BT_EXPECT_EQ "${BT_MOCK_ARGS[1]}" "track-build-event"
+    BT_EXPECT_EQ "${BT_MOCK_ARGS[9]}" "--is-no-op=0"
+    BT_EXPECT_EQ "${BT_MOCK_ARGS[10]}" "--is-clean-build=0"
+    BT_EXPECT_EQ "${BT_MOCK_ARGS[11]}" "--quiet=false"
 }
 
 TEST_fx-build-antigravity-quiet-by-default() {
     setup_build_test
 
     track_build_event=$(btf::make_mock_binary track-build-event)
-
-    cat > "${BT_TEMP_DIR}/tools/devshell/lib/metrics.sh.mock_side_effects" <<EOF
-  function metrics-init {
-    echo ""
-  }
-  function track-command-execution {
-    echo ""
-  }
-  function track-feature-status {
-    echo ""
-  }
-  function track-command-finished {
-    echo ""
-  }
-  function track-build-event {
-    "${track_build_event}" "\$@"
-  }
-EOF
+    _install_mock_metrics_py "${track_build_event}"
     setup_build_api_results "//src:foo" "obj/src/foo"
     export FX_BUILD_DRY_RUN=1
     BT_EXPECT ANTIGRAVITY_AGENT=1 "${fx}" build "-j4" //src:foo ">" stdout.txt
     BT_EXPECT grep -q "obj/src/foo" stdout.txt
 
     source "${track_build_event}.mock_state"
-    BT_EXPECT_EQ "${BT_MOCK_ARGS[9]}" "true"  # quiet should be true by default in antigravity
+    BT_EXPECT_EQ "${BT_MOCK_ARGS[11]}" "--quiet=true"  # quiet should be true by default in antigravity
 }
 
 TEST_fx-build-antigravity-verbose-overrides-quiet() {
     setup_build_test
 
     track_build_event=$(btf::make_mock_binary track-build-event)
-
-    cat > "${BT_TEMP_DIR}/tools/devshell/lib/metrics.sh.mock_side_effects" <<EOF
-  function metrics-init {
-    echo ""
-  }
-  function track-command-execution {
-    echo ""
-  }
-  function track-feature-status {
-    echo ""
-  }
-  function track-command-finished {
-    echo ""
-  }
-  function track-build-event {
-    "${track_build_event}" "\$@"
-  }
-EOF
+    _install_mock_metrics_py "${track_build_event}"
     setup_build_api_results "//src:foo" "obj/src/foo"
     export FX_BUILD_DRY_RUN=1
     BT_EXPECT ANTIGRAVITY_AGENT=1 "${fx}" build "-j4" --verbose //src:foo ">" stdout.txt
     BT_EXPECT grep -q "obj/src/foo" stdout.txt
 
     source "${track_build_event}.mock_state"
-    BT_EXPECT_EQ "${BT_MOCK_ARGS[9]}" ""  # quiet should be empty when --verbose is passed
+    BT_EXPECT_EQ "${BT_MOCK_ARGS[11]}" "--quiet=false"  # quiet should be false when --verbose is passed
 }
 
 TEST_fx-build-invokes-fuchsia-workspace-yield() {

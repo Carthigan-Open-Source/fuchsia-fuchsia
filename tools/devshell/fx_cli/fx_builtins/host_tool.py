@@ -292,6 +292,7 @@ def _run_registered_host_tool(
     print_only: bool,
     stdout: TextIO,
     stderr: TextIO,
+    exec_process: bool,
 ) -> int:
     reg_vendor = reg_cmd.vendor if reg_cmd.vendor else None
     reg_target = reg_cmd.target
@@ -398,6 +399,8 @@ def _run_registered_host_tool(
         if str(exec_path).endswith(".py")
         else (str(exec_path), *tool_args)
     )
+    if exec_process and stdout is sys.stdout and stderr is sys.stderr:
+        return common.exec_subprocess(cmd_argv, stderr=stderr, env=child_env)
     return common.run_subprocess(
         cmd_argv, stdout=stdout, stderr=stderr, env=child_env
     )
@@ -415,6 +418,7 @@ def _run_gn_host_tool(
     print_only: bool,
     stdout: TextIO,
     stderr: TextIO,
+    exec_process: bool,
 ) -> int:
     builder.emit_registry_action(
         f"lookup '{toolname}': not in registry; falling back to tool_paths.json",
@@ -507,8 +511,11 @@ def _run_gn_host_tool(
     gn_env = _prepare_host_tool_env(
         fuchsia_dir, build_dir=resolved_bdir, inject_prebuilt_paths=1
     )
+    gn_argv = (str(tool_full_path), *tool_args)
+    if exec_process and stdout is sys.stdout and stderr is sys.stderr:
+        return common.exec_subprocess(gn_argv, stderr=stderr, env=gn_env)
     return common.run_subprocess(
-        (str(tool_full_path), *tool_args),
+        gn_argv,
         stdout=stdout,
         stderr=stderr,
         env=gn_env,
@@ -523,6 +530,7 @@ def run_host_tool(
     build_dir_override: str | None = None,
     stdout: TextIO | None = None,
     stderr: TextIO | None = None,
+    exec_process: bool = False,
 ) -> int:
     """Built-in implementation of `fx host-tool`."""
     out = stdout if stdout is not None else sys.stdout
@@ -610,6 +618,7 @@ def run_host_tool(
             print_only=print_only,
             stdout=out,
             stderr=err,
+            exec_process=exec_process,
         )
 
     return _run_gn_host_tool(
@@ -623,4 +632,5 @@ def run_host_tool(
         print_only=print_only,
         stdout=out,
         stderr=err,
+        exec_process=exec_process,
     )
