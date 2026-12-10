@@ -4,8 +4,6 @@
 
 #include "src/storage/f2fs/test/unit/test_env.h"
 
-#include "src/storage/f2fs/fsck.h"
-
 namespace f2fs {
 namespace {
 
@@ -33,7 +31,9 @@ fbl::RefPtr<VnodeF2fs> OpenChild(Dir &parent, std::string_view name, bool is_dir
 
 F2fsTestEnv::F2fsTestEnv(TestEnvOptions options) : options_(std::move(options)) {
   Format();
-  Mount();
+  if (options_.mount) {
+    Mount();
+  }
 }
 
 F2fsTestEnv::~F2fsTestEnv() {
@@ -90,9 +90,19 @@ void F2fsTestEnv::PowerCut() {
   FileTester::SuddenPowerOff(std::move(fs_), &bc_);
 }
 
-zx_status_t F2fsTestEnv::Fsck() {
+zx_status_t F2fsTestEnv::Fsck(const FsckOptions &options) {
   ZX_ASSERT(!is_mounted() && bc_);
-  return f2fs::Fsck(std::move(bc_), FsckOptions{.repair = false}, &bc_);
+  return f2fs::Fsck(std::move(bc_), options, &bc_);
+}
+
+std::unique_ptr<BcacheMapper> F2fsTestEnv::TakeDevice() {
+  ZX_ASSERT(!is_mounted() && bc_);
+  return std::move(bc_);
+}
+
+void F2fsTestEnv::PutDevice(std::unique_ptr<BcacheMapper> device) {
+  ZX_ASSERT(!is_mounted() && !bc_);
+  bc_ = std::move(device);
 }
 
 OpenVnode<File> F2fsTestEnv::CreateFile(Dir &parent, std::string_view name) {

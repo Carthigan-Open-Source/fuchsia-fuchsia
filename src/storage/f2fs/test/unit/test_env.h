@@ -15,6 +15,7 @@
 #include <gtest/gtest.h>
 
 #include "src/storage/f2fs/f2fs.h"
+#include "src/storage/f2fs/fsck.h"
 #include "src/storage/f2fs/test/unit/unit_lib.h"
 
 namespace f2fs {
@@ -59,12 +60,14 @@ struct TestEnvOptions {
   bool supports_trim = true;
   MkfsOptions mkfs_options;
   MountOptions mount_options;
+  // It mounts f2fs when F2fsTestEnv is created.
+  bool mount = true;
   // It runs fsck on the device when F2fsTestEnv goes out of scope.
   bool fsck_on_exit = true;
 };
 
 // A f2fs instance on a fake block device. It formats the device and mounts f2fs when it is
-// created. It unmounts f2fs and runs fsck when it goes out of scope.
+// created. It unmounts f2fs and runs fsck when it goes out of scope with the device.
 class F2fsTestEnv {
  public:
   explicit F2fsTestEnv(TestEnvOptions options = {});
@@ -82,10 +85,13 @@ class F2fsTestEnv {
   // It unmounts f2fs as if the device lost power. The device keeps only what f2fs wrote.
   void PowerCut();
   // It runs fsck on the device that f2fs does not mount.
-  zx_status_t Fsck();
+  zx_status_t Fsck(const FsckOptions &options = {});
 
   // The block device, which is available while f2fs does not mount it.
   BcacheMapper &device();
+  // It gives the block device away. PutDevice() gets it back.
+  std::unique_ptr<BcacheMapper> TakeDevice();
+  void PutDevice(std::unique_ptr<BcacheMapper> device);
 
   bool is_mounted() const { return static_cast<bool>(fs_); }
   MountOptions &mount_options() { return options_.mount_options; }
