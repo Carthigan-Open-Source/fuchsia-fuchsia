@@ -10,6 +10,8 @@
 #include <lib/zx/result.h>
 #include <lib/zx/time.h>
 
+#include <optional>
+
 #include "src/devices/block/drivers/ufs/transfer_request_processor.h"
 #include "src/devices/block/drivers/ufs/upiu/attributes.h"
 #include "src/devices/block/drivers/ufs/upiu/descriptors.h"
@@ -203,11 +205,17 @@ class DeviceManager {
            runtime_sleep_in_progress_.load(std::memory_order_acquire);
   }
 
-  bool IsResumed() TA_EXCL(power_lock_) {
-    std::lock_guard<std::mutex> lock(power_lock_);
+  std::mutex &power_lock() const TA_RET_CAP(power_lock_) { return power_lock_; }
+
+  bool IsResumedLocked() const TA_REQ(power_lock_) {
     return !suspend_in_progress_ && current_power_mode_ == UfsPowerMode::kActive &&
            current_power_condition_ == scsi::PowerCondition::kActive &&
            current_link_state_ == LinkState::kActive;
+  }
+
+  bool IsResumed() TA_EXCL(power_lock_) {
+    std::lock_guard<std::mutex> lock(power_lock_);
+    return IsResumedLocked();
   }
 
   GeometryDescriptor &GetGeometryDescriptor() { return geometry_descriptor_; }

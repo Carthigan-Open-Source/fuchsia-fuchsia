@@ -160,6 +160,7 @@ class TransferRequestProcessor : public RequestProcessor {
     uint32_t uecdme = 0;
   };
   TimeoutRegisterSnapshot CaptureTimeoutRegisters() TA_REQ(slot_lock_);
+  void RecordStallLocked(RequestSlot &request_slot) TA_REQ(slot_lock_);
   void QuarantineSlotPmtLocked(uint8_t slot_num, RequestSlot &request_slot) TA_REQ(slot_lock_);
 
   zx::result<> FillDescriptorAndSendRequest(

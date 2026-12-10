@@ -57,6 +57,10 @@ class RequestProcessor {
   virtual uint32_t ProcessCompletionOfIoRequests() = 0;
 
   uint8_t GetSlotCount() const { return slot_count_; }
+  uint32_t GetStalledSlotCount() const TA_EXCL(slot_lock_) {
+    std::lock_guard<std::mutex> lock(slot_lock_);
+    return stalled_slot_count_;
+  }
 
   // For testing
   RequestList &GetRequestListLocked() TA_REQ(slot_lock_) { return slots_; }
@@ -110,6 +114,7 @@ class RequestProcessor {
   // Protects slots, slot allocation, and state transitions.
   mutable std::mutex slot_lock_;
   uint32_t allocated_slots_mask_ TA_GUARDED(slot_lock_) = 0;
+  uint32_t stalled_slot_count_ TA_GUARDED(slot_lock_) = 0;
   RequestList slots_ TA_GUARDED(slot_lock_);
   // See BlockSlotAllocation(). ClearSlotLocked() signals |slot_released_| while this is set so the
   // drain wait can make progress. condition_variable_any so that the wait can take slot_lock_

@@ -15,6 +15,7 @@
 #include <lib/async/cpp/wait.h>
 #include <lib/driver/component/cpp/driver_base2.h>
 #include <lib/driver/component/cpp/driver_export2.h>
+#include <lib/driver/component/cpp/health_alert_latch.h>
 #include <lib/driver/power/cpp/suspend.h>
 #include <lib/fdf/cpp/dispatcher.h>
 #include <lib/fzl/vmo-mapper.h>
@@ -27,6 +28,7 @@
 #include <deque>
 #include <mutex>
 #include <span>
+#include <string_view>
 #include <unordered_set>
 
 #include <fbl/array.h>
@@ -68,6 +70,35 @@ constexpr uint8_t kPlaceholderTarget = 0;
 // kResumeRetryInitialDelay and doubles up to kResumeRetryMaxDelay.
 constexpr zx::duration kResumeRetryInitialDelay = zx::sec(1);
 constexpr zx::duration kResumeRetryMaxDelay = zx::sec(30);
+// HealthCondition reason codes reported by Ufs::HealthCheck and fdf::HealthAlertLatch.
+constexpr std::string_view kReasonIoSlotTimeout = "UFS_IO_SLOT_TIMEOUT";
+constexpr std::string_view kReasonResumeFailed = "UFS_RESUME_FAILED";
+constexpr std::string_view kReasonUicLinkLostFatalError = "UFS_UIC_LINK_LOST_FATAL_ERROR";
+constexpr std::string_view kReasonDeviceFatalError = "UFS_DEVICE_FATAL_ERROR";
+constexpr std::string_view kReasonControllerFatalError = "UFS_CONTROLLER_FATAL_ERROR";
+constexpr std::string_view kReasonBusFatalError = "UFS_BUS_FATAL_ERROR";
+constexpr std::string_view kReasonCryptoFatalError = "UFS_CRYPTO_FATAL_ERROR";
+constexpr std::string_view kReasonControllerNotReady = "UFS_CONTROLLER_NOT_READY";
+
+inline constexpr std::string_view kDiagHardwarePoweredOff = "hardware_powered_off";
+inline constexpr std::string_view kDiagIsResumed = "is_resumed";
+inline constexpr std::string_view kDiagPowerLockContended = "power_lock_contended";
+inline constexpr std::string_view kDiagLogicalUnitCount = "logical_unit_count";
+inline constexpr std::string_view kDiagInflightIoCount = "inflight_io_count";
+inline constexpr std::string_view kDiagStalledIoSlotCount = "stalled_io_slot_count";
+inline constexpr std::string_view kDiagPendingCommands = "pending_commands";
+inline constexpr std::string_view kDiagIoTimeoutCount = "io_timeout_count";
+inline constexpr std::string_view kDiagUicErrorCount = "uic_error_count";
+inline constexpr std::string_view kDiagFatalErrorCount = "fatal_error_count";
+inline constexpr std::string_view kDiagResumeFailureCount = "resume_failure_count";
+inline constexpr std::string_view kDiagSuspendFailureCount = "suspend_failure_count";
+inline constexpr std::string_view kDiagResumeRetrying = "resume_retrying";
+inline constexpr std::string_view kDiagHostControllerEnabled = "host_controller_enabled";
+inline constexpr std::string_view kDiagDevicePresent = "device_present";
+inline constexpr std::string_view kDiagUtrListReady = "utr_list_ready";
+inline constexpr std::string_view kDiagAh8Enabled = "ah8_enabled";
+inline constexpr std::string_view kDiagLinkIdle = "link_idle";
+inline constexpr std::string_view kDiagUtrDoorbellMask = "utr_doorbell_mask";
 
 constexpr uint32_t kBlockSize = 4096;
 constexpr uint32_t kSectorSize = 512;
@@ -231,6 +262,36 @@ class Ufs : public fdf::DriverBase2, public fdf_power::Suspendable<Ufs>, public 
   zx::result<> Start(fdf::DriverContext context) override;
 
   void Stop(fdf::StopCompleter completer) override;
+
+  void HealthCheck(fuchsia_driver_framework::HealthCheckRequest request,
+                   HealthCheckCompleter completer) override TA_NO_THREAD_SAFETY_ANALYSIS;
+
+  void RecordIoTimeout() TA_EXCL(health_lock_);
+  void ClearIoTimeout() TA_EXCL(health_lock_);
+  bool HasActiveIoTimeout() const { return has_active_io_timeout_.load(std::memory_order_acquire); }
+  void RecordUicError() TA_EXCL(health_lock_);
+  void RecordFatalError(std::string_view reason_code, std::string_view message)
+      TA_EXCL(health_lock_);
+  uint64_t io_timeout_count() const TA_EXCL(health_lock_) {
+    std::scoped_lock lock(health_lock_);
+    return health_state_.io_timeout_count;
+  }
+  uint64_t uic_error_count() const TA_EXCL(health_lock_) {
+    std::scoped_lock lock(health_lock_);
+    return health_state_.uic_error_count;
+  }
+  uint64_t fatal_error_count() const TA_EXCL(health_lock_) {
+    std::scoped_lock lock(health_lock_);
+    return health_state_.fatal_error_count;
+  }
+  uint64_t resume_failure_count() const TA_EXCL(health_lock_) {
+    std::scoped_lock lock(health_lock_);
+    return health_state_.resume_failure_count;
+  }
+  uint64_t suspend_failure_count() const TA_EXCL(health_lock_) {
+    std::scoped_lock lock(health_lock_);
+    return health_state_.suspend_failure_count;
+  }
 
   // fdf_power::Suspendable. Suspend()/Resume() are driven by Power Broker through the
   // framework-provided ElementRunner (level "off" -> Suspend, "on" -> Resume). The mixin
@@ -466,6 +527,9 @@ class Ufs : public fdf::DriverBase2, public fdf_power::Suspendable<Ufs>, public 
   zx::result<> ConfigureCryptoSlot(uint8_t slot, uint32_t data_unit_size) TA_EXCL(uic_lock_);
 
  private:
+  void RecordResumeFailure() TA_EXCL(health_lock_);
+  void ClearResumeFailed() TA_EXCL(health_lock_);
+  void ClearControllerFaults() TA_EXCL(health_lock_);
   friend class UfsTest;
   friend class RequestProcessor;
 
@@ -547,6 +611,27 @@ class Ufs : public fdf::DriverBase2, public fdf_power::Suspendable<Ufs>, public 
   void OnDispatcherShutdown() TA_EXCL(lock_);
   void FinishStop(fdf::StopCompleter completer) TA_EXCL(lock_);
 
+ private:
+  struct HealthState {
+    uint64_t io_timeout_count = 0;
+    uint64_t uic_error_count = 0;
+    uint64_t fatal_error_count = 0;
+    uint64_t resume_failure_count = 0;
+    uint64_t suspend_failure_count = 0;
+  };
+
+  // Must be declared before worker dispatchers and processors so they outlive
+  // background tasks on ~Ufs() in case initialization fails.
+  // `health_lock_` is acquired after `slot_lock_` (via `RecordIoTimeout()` / `ClearIoTimeout()`)
+  // and held across `health_latch_` updates so `health_state_` and `health_latch_` stay in sync.
+  // Never acquire `slot_lock_`, `uic_lock_`, `ah8_lock_`, or `power_lock_` while holding
+  // `health_lock_`.
+  mutable std::mutex health_lock_;
+  HealthState health_state_ TA_GUARDED(health_lock_);
+  std::atomic<bool> has_active_io_timeout_{false};
+  fdf::HealthAlertLatch health_latch_{*this};
+
+ protected:
   // Dispatcher for processing queued block requests.
   fdf::Dispatcher irq_worker_dispatcher_;
   fdf::Dispatcher io_worker_dispatcher_;
