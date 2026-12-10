@@ -4,17 +4,24 @@
 
 #include "src/connectivity/ethernet/drivers/usb-cdc-ecm/usb-cdc-ecm.h"
 
+#include <fuchsia/hardware/ethernet/cpp/banjo.h>
 #include <lib/async/cpp/task.h>
 #include <lib/driver/compat/cpp/compat.h>
 #include <lib/driver/testing/cpp/driver_test.h>
 #include <lib/driver/testing/cpp/scoped_global_logger.h>
 #include <lib/fit/defer.h>
 #include <lib/sync/completion.h>
+#include <zircon/compiler.h>
+#include <zircon/errors.h>
 #include <zircon/status.h>
 #include <zircon/syscalls.h>
 #include <zircon/time.h>
+#include <zircon/types.h>
 
+#include <array>
 #include <atomic>
+#include <cstddef>
+#include <cstdint>
 #include <deque>
 #include <functional>
 #include <latch>
@@ -26,6 +33,7 @@
 #include <fbl/auto_lock.h>
 #include <fbl/mutex.h>
 #include <gtest/gtest.h>
+#include <usb/usb-request.h>
 
 #include "src/lib/testing/predicates/status.h"
 #include "usb-cdc-ecm-lib.h"
@@ -658,9 +666,21 @@ class FakeUsbParentServer {
     control_out_status_ = status;
   }
 
-  void set_inline_completion_status(std::optional<zx_status_t> status) {
+  void set_inline_completion_status(std::optional<zx_status_t> status,
+                                    std::optional<uint8_t> ep_address = std::nullopt) {
     fbl::AutoLock lock(&mutex_);
     inline_completion_status_ = status;
+    inline_completion_ep_ = ep_address;
+  }
+
+  size_t inline_completion_count() const {
+    fbl::AutoLock lock(&mutex_);
+    return inline_completion_count_;
+  }
+
+  void reset_inline_completion_count() {
+    fbl::AutoLock lock(&mutex_);
+    inline_completion_count_ = 0;
   }
 
   void set_on_cancel_all(std::function<void(uint8_t)> cb) {
@@ -787,12 +807,16 @@ class FakeUsbParentServer {
       } else if (usb_request->header.ep_address == kTestTxEpAddr) {
         self->last_tx_queue_time_ = queued_at;
       }
-      inline_status = self->inline_completion_status_;
+      if (!self->inline_completion_ep_.has_value() ||
+          *self->inline_completion_ep_ == usb_request->header.ep_address) {
+        inline_status = self->inline_completion_status_;
+      }
       if (!inline_status.has_value()) {
         auto& queue = self->QueueForLocked(usb_request->header.ep_address);
         queue.push_back({usb_request, *complete_cb});
         return;
       }
+      self->inline_completion_count_++;
     }
     usb_request_complete(usb_request, *inline_status, 0, complete_cb);
   }
@@ -890,8 +914,11 @@ class FakeUsbParentServer {
   std::optional<zx_instant_mono_t> last_rx_queue_time_ __TA_GUARDED(mutex_);
   std::optional<zx_instant_mono_t> last_tx_queue_time_ __TA_GUARDED(mutex_);
   zx_status_t control_out_status_ __TA_GUARDED(mutex_) = ZX_OK;
-  // When set, UsbRequestQueue() completes each request with this status before returning.
+  // When set, UsbRequestQueue() completes matching requests inline before
+  // returning.
   std::optional<zx_status_t> inline_completion_status_ __TA_GUARDED(mutex_);
+  std::optional<uint8_t> inline_completion_ep_ __TA_GUARDED(mutex_);
+  size_t inline_completion_count_ __TA_GUARDED(mutex_) = 0;
   std::function<void(uint8_t)> on_cancel_all_ __TA_GUARDED(mutex_);
 };
 
@@ -939,6 +966,16 @@ void SendNetworkConnectionNotification(
   }
   usb_request_complete(int_req->req, ZX_OK, sizeof(notif), &int_req->cb);
   driver_test.runtime().RunUntilIdle();
+}
+
+ethernet_ifc_protocol_t StatusHistoryEthernetIfc(std::vector<uint32_t>* status_history) {
+  static constexpr ethernet_ifc_protocol_ops_t kStatusHistoryOps = {
+      .status = [](void* ctx, uint32_t status) {
+        static_cast<std::vector<uint32_t>*>(ctx)->push_back(status);
+      },
+      .recv = [](void* ctx, const uint8_t* data_buffer, size_t data_size, uint32_t flags) {},
+  };
+  return {.ops = &kStatusHistoryOps, .ctx = status_history};
 }
 
 class UsbCdcEcmDriverTest : public ::testing::Test {
@@ -991,10 +1028,23 @@ class UsbCdcEcmDriverTest : public ::testing::Test {
         [&](UsbCdcEcmTestEnvironment& env) { env.usb_server().set_control_out_status(status); });
   }
 
-  void SetInlineCompletionStatus(std::optional<zx_status_t> status) {
+  void SetInlineCompletionStatus(std::optional<zx_status_t> status,
+                                 std::optional<uint8_t> ep_address = std::nullopt) {
     driver_test_.RunInEnvironmentTypeContext([&](UsbCdcEcmTestEnvironment& env) {
-      env.usb_server().set_inline_completion_status(status);
+      env.usb_server().set_inline_completion_status(status, ep_address);
     });
+  }
+
+  size_t InlineCompletionCount() {
+    size_t count = 0;
+    driver_test_.RunInEnvironmentTypeContext(
+        [&](UsbCdcEcmTestEnvironment& env) { count = env.usb_server().inline_completion_count(); });
+    return count;
+  }
+
+  void ResetInlineCompletionCount() {
+    driver_test_.RunInEnvironmentTypeContext(
+        [&](UsbCdcEcmTestEnvironment& env) { env.usb_server().reset_inline_completion_count(); });
   }
 
   void SetOnCancelAll(std::function<void(uint8_t)> cb) {
@@ -1475,10 +1525,16 @@ TEST_F(UsbCdcEcmDriverTest, StopWaitsForInFlightUsbReadComplete) {
     sync_completion_t entered;
     sync_completion_t allow_exit;
     std::atomic<bool> exited{false};
+    std::atomic<size_t> status_count{0};
+    std::atomic<uint32_t> last_status{0};
   } recv_state;
 
   ethernet_ifc_protocol_ops_t ifc_ops = {
-      .status = [](void* ctx, uint32_t status) {},
+      .status = [](void* ctx, uint32_t status) {
+        auto* state = static_cast<BlockingRecvState*>(ctx);
+        state->last_status.store(status, std::memory_order_release);
+        state->status_count.fetch_add(1, std::memory_order_release);
+      },
       .recv = [](void* ctx, const uint8_t* data_buffer, size_t data_size, uint32_t flags) {
         auto* state = static_cast<BlockingRecvState*>(ctx);
         sync_completion_signal(&state->entered);
@@ -1492,6 +1548,8 @@ TEST_F(UsbCdcEcmDriverTest, StopWaitsForInFlightUsbReadComplete) {
   // Go online so RX requests are queued.
   ASSERT_NO_FATAL_FAILURE(SendNetworkConnection(true));
   ASSERT_GT(QueuedCount(kTestRxEpAddr), 0u);
+  ASSERT_EQ(recv_state.status_count.load(std::memory_order_acquire), 2u);
+  ASSERT_EQ(recv_state.last_status.load(std::memory_order_acquire), ETHERNET_STATUS_ONLINE);
 
   auto rx_req = PopRequest(kTestRxEpAddr);
   ASSERT_TRUE(rx_req.has_value());
@@ -1533,6 +1591,8 @@ TEST_F(UsbCdcEcmDriverTest, StopWaitsForInFlightUsbReadComplete) {
   EXPECT_EQ(QueuedCount(kTestRxEpAddr), 0u);
 
   rx_thread.join();
+  EXPECT_EQ(recv_state.status_count.load(std::memory_order_acquire), 2u);
+  EXPECT_EQ(recv_state.last_status.load(std::memory_order_acquire), ETHERNET_STATUS_ONLINE);
 }
 
 TEST(UsbCdcEcmStartTest, StartWithIadSkipsClaimingAdditionalInterfaces) {
@@ -1888,6 +1948,243 @@ TEST(UsbCdcEcmStartTest, UsbWriteCompleteInvalidIncrementsAndCapsTxDelay) {
   stop_eth.call();
   stop_driver.cancel();
   ASSERT_OK(driver_test.StopDriver().status_value());
+}
+
+TEST_F(UsbCdcEcmDriverTest, NetworkConnectionOnlineHandlesInlineCompletionWithoutDeadlock) {
+  // At kTestMtu == kMaxTxBufferSize (32768), the RX pool holds
+  // (1500 * 2048) / 32768 == 93.
+  constexpr size_t kExpectedRxPoolSize = 93u;
+  usb_cdc_ecm::UsbCdcEcm* drv = driver_test().driver();
+  std::vector<uint32_t> status_history;
+  ethernet_ifc_protocol_t ifc = StatusHistoryEthernetIfc(&status_history);
+  auto stop_eth = fit::defer([drv] { drv->EthernetImplStop(); });
+  ASSERT_OK(drv->EthernetImplStart(&ifc));
+  ASSERT_EQ(status_history.size(), 1u);
+  EXPECT_EQ(status_history[0], 0u);
+
+  // Disconnect/cancel inline RX completions during online transition park the
+  // pool without deadlocking, recursing, or flipping the link offline.
+  constexpr std::array kDisconnectInlineStatuses = {
+      ZX_ERR_IO_NOT_PRESENT,
+      ZX_ERR_CANCELED,
+      ZX_ERR_PEER_CLOSED,
+  };
+  for (zx_status_t err : kDisconnectInlineStatuses) {
+    SCOPED_TRACE(zx_status_get_string(err));
+    ResetInlineCompletionCount();
+    SetInlineCompletionStatus(err, kTestRxEpAddr);
+    ASSERT_NO_FATAL_FAILURE(SendNetworkConnection(true));
+    EXPECT_EQ(InlineCompletionCount(), kExpectedRxPoolSize);
+    EXPECT_EQ(QueuedCount(kTestRxEpAddr), 0u);
+    EXPECT_EQ(status_history.back(), ETHERNET_STATUS_ONLINE);
+
+    ASSERT_NO_FATAL_FAILURE(SendNetworkConnection(false));
+    EXPECT_EQ(status_history.back(), 0u);
+  }
+
+  // Non-disconnect inline RX completions that exhaust all RX buffers mark the
+  // link offline so the client is notified and observes a fresh online
+  // transition on the subsequent link-up.
+  constexpr std::array kNonDisconnectInlineStatuses = {
+      ZX_ERR_INVALID_ARGS,
+      ZX_ERR_BAD_STATE,
+      ZX_ERR_IO_REFUSED,
+  };
+  for (zx_status_t err : kNonDisconnectInlineStatuses) {
+    SCOPED_TRACE(zx_status_get_string(err));
+    const size_t prev_count = status_history.size();
+    ResetInlineCompletionCount();
+    SetInlineCompletionStatus(err, kTestRxEpAddr);
+    ASSERT_NO_FATAL_FAILURE(SendNetworkConnection(true));
+    EXPECT_EQ(InlineCompletionCount(), kExpectedRxPoolSize);
+    EXPECT_EQ(QueuedCount(kTestRxEpAddr), 0u);
+    ASSERT_EQ(status_history.size(), prev_count + 2u);
+    EXPECT_EQ(status_history[prev_count], ETHERNET_STATUS_ONLINE);
+    EXPECT_EQ(status_history[prev_count + 1u], 0u);
+  }
+
+  // Clearing the fault and going online re-queues the entire returned RX pool.
+  SetInlineCompletionStatus(std::nullopt);
+  ASSERT_NO_FATAL_FAILURE(SendNetworkConnection(true));
+  EXPECT_EQ(QueuedCount(kTestRxEpAddr), kExpectedRxPoolSize);
+  EXPECT_EQ(status_history.back(), ETHERNET_STATUS_ONLINE);
+}
+
+TEST_F(UsbCdcEcmDriverTest, NetworkConnectionOnlineRearmsParkedRxWhileOnline) {
+  constexpr size_t kExpectedRxPoolSize = 93u;
+  usb_cdc_ecm::UsbCdcEcm* drv = driver_test().driver();
+  std::vector<uint32_t> status_history;
+  ethernet_ifc_protocol_t ifc = StatusHistoryEthernetIfc(&status_history);
+  auto stop_eth = fit::defer([drv] { drv->EthernetImplStop(); });
+  ASSERT_OK(drv->EthernetImplStart(&ifc));
+
+  SetInlineCompletionStatus(ZX_ERR_CANCELED, kTestRxEpAddr);
+  ASSERT_NO_FATAL_FAILURE(SendNetworkConnection(true));
+  EXPECT_EQ(QueuedCount(kTestRxEpAddr), 0u);
+  ASSERT_EQ(status_history.size(), 2u);
+  EXPECT_EQ(status_history.back(), ETHERNET_STATUS_ONLINE);
+
+  // A duplicate online notification while all RX buffers are parked re-arms the
+  // pool without emitting a duplicate online status callback.
+  SetInlineCompletionStatus(std::nullopt);
+  ASSERT_NO_FATAL_FAILURE(SendNetworkConnection(true));
+  EXPECT_EQ(QueuedCount(kTestRxEpAddr), kExpectedRxPoolSize);
+  EXPECT_EQ(status_history.size(), 2u);
+
+  // A duplicate online notification also re-arms a partially parked pool.
+  auto rx_req = PopRequest(kTestRxEpAddr);
+  ASSERT_TRUE(rx_req.has_value());
+  usb_request_complete(rx_req->req, ZX_ERR_BAD_STATE, 0, &rx_req->cb);
+  EXPECT_EQ(QueuedCount(kTestRxEpAddr), kExpectedRxPoolSize - 1);
+  ASSERT_NO_FATAL_FAILURE(SendNetworkConnection(true));
+  EXPECT_EQ(QueuedCount(kTestRxEpAddr), kExpectedRxPoolSize);
+  EXPECT_EQ(status_history.size(), 2u);
+}
+
+TEST_F(UsbCdcEcmDriverTest, UsbReadCompleteParksInlineRequeueErrorAndRecoversOnOk) {
+  constexpr size_t kExpectedRxPoolSize = 93u;
+  usb_cdc_ecm::UsbCdcEcm* drv = driver_test().driver();
+  std::vector<uint32_t> status_history;
+  ethernet_ifc_protocol_t ifc = StatusHistoryEthernetIfc(&status_history);
+  auto stop_eth = fit::defer([drv] { drv->EthernetImplStop(); });
+  ASSERT_OK(drv->EthernetImplStart(&ifc));
+  ASSERT_NO_FATAL_FAILURE(SendNetworkConnection(true));
+  ASSERT_EQ(QueuedCount(kTestRxEpAddr), kExpectedRxPoolSize);
+  ASSERT_EQ(status_history, (std::vector<uint32_t>{0u, ETHERNET_STATUS_ONLINE}));
+
+  auto rx_req = PopRequest(kTestRxEpAddr);
+  ASSERT_TRUE(rx_req.has_value());
+  ResetInlineCompletionCount();
+  SetInlineCompletionStatus(ZX_ERR_INVALID_ARGS, kTestRxEpAddr);
+  usb_request_complete(rx_req->req, ZX_ERR_IO, 0, &rx_req->cb);
+  EXPECT_EQ(InlineCompletionCount(), 1u);
+  EXPECT_EQ(QueuedCount(kTestRxEpAddr), kExpectedRxPoolSize - 1);
+  SetInlineCompletionStatus(std::nullopt);
+
+  // Non-OK completions do not drain parked RX buffers.
+  auto err_req = PopRequest(kTestRxEpAddr);
+  ASSERT_TRUE(err_req.has_value());
+  usb_request_complete(err_req->req, ZX_ERR_IO, 0, &err_req->cb);
+  EXPECT_EQ(QueuedCount(kTestRxEpAddr), kExpectedRxPoolSize - 1);
+
+  // ZX_OK completions while offline do not drain parked RX buffers.
+  ASSERT_NO_FATAL_FAILURE(SendNetworkConnection(false));
+  auto offline_req = PopRequest(kTestRxEpAddr);
+  ASSERT_TRUE(offline_req.has_value());
+  usb_request_complete(offline_req->req, ZX_OK, 0, &offline_req->cb);
+  EXPECT_EQ(QueuedCount(kTestRxEpAddr), kExpectedRxPoolSize - 1);
+
+  // Going online drains the parked buffer, then park one again and verify a
+  // subsequent ZX_OK completion while online re-arms it without a link bounce.
+  ASSERT_NO_FATAL_FAILURE(SendNetworkConnection(true));
+  EXPECT_EQ(QueuedCount(kTestRxEpAddr), kExpectedRxPoolSize);
+  const size_t status_count_before_recovery = status_history.size();
+
+  auto parked_req = PopRequest(kTestRxEpAddr);
+  ASSERT_TRUE(parked_req.has_value());
+  ResetInlineCompletionCount();
+  SetInlineCompletionStatus(ZX_ERR_IO_REFUSED, kTestRxEpAddr);
+  usb_request_complete(parked_req->req, ZX_ERR_IO, 0, &parked_req->cb);
+  EXPECT_EQ(InlineCompletionCount(), 1u);
+  EXPECT_EQ(QueuedCount(kTestRxEpAddr), kExpectedRxPoolSize - 1);
+  SetInlineCompletionStatus(std::nullopt);
+
+  auto ok_req = PopRequest(kTestRxEpAddr);
+  ASSERT_TRUE(ok_req.has_value());
+  usb_request_complete(ok_req->req, ZX_OK, 0, &ok_req->cb);
+  EXPECT_EQ(QueuedCount(kTestRxEpAddr), kExpectedRxPoolSize);
+  EXPECT_EQ(status_history.size(), status_count_before_recovery);
+}
+
+TEST_F(UsbCdcEcmDriverTest, UsbReadCompleteParksAsyncBadStateAndMarksOfflineOnExhaustion) {
+  constexpr size_t kExpectedRxPoolSize = 93u;
+  usb_cdc_ecm::UsbCdcEcm* drv = driver_test().driver();
+  std::vector<uint32_t> status_history;
+  ethernet_ifc_protocol_t ifc = StatusHistoryEthernetIfc(&status_history);
+  auto stop_eth = fit::defer([drv] { drv->EthernetImplStop(); });
+  ASSERT_OK(drv->EthernetImplStart(&ifc));
+  ASSERT_NO_FATAL_FAILURE(SendNetworkConnection(true));
+  ASSERT_EQ(QueuedCount(kTestRxEpAddr), kExpectedRxPoolSize);
+  ASSERT_EQ(status_history, (std::vector<uint32_t>{0u, ETHERNET_STATUS_ONLINE}));
+
+  // Parking all but the last buffer keeps the link online until
+  // rx_requests_in_flight_ hits 0.
+  while (QueuedCount(kTestRxEpAddr) > 1u) {
+    auto rx_req = PopRequest(kTestRxEpAddr);
+    ASSERT_TRUE(rx_req.has_value());
+    usb_request_complete(rx_req->req, ZX_ERR_BAD_STATE, 0, &rx_req->cb);
+  }
+  EXPECT_EQ(QueuedCount(kTestRxEpAddr), 1u);
+  EXPECT_EQ(status_history.size(), 2u);
+
+  // Parking the final in-flight RX buffer exhausts RX and marks the link
+  // offline.
+  auto last_req = PopRequest(kTestRxEpAddr);
+  ASSERT_TRUE(last_req.has_value());
+  usb_request_complete(last_req->req, ZX_ERR_BAD_STATE, 0, &last_req->cb);
+  EXPECT_EQ(QueuedCount(kTestRxEpAddr), 0u);
+  EXPECT_EQ(status_history, (std::vector<uint32_t>{0u, ETHERNET_STATUS_ONLINE, 0u}));
+
+  // A subsequent online notification re-arms the full RX pool directly.
+  ASSERT_NO_FATAL_FAILURE(SendNetworkConnection(true));
+  EXPECT_EQ(QueuedCount(kTestRxEpAddr), kExpectedRxPoolSize);
+  EXPECT_EQ(status_history,
+            (std::vector<uint32_t>{0u, ETHERNET_STATUS_ONLINE, 0u, ETHERNET_STATUS_ONLINE}));
+
+  // Exhausting RX while already offline does not emit a duplicate offline
+  // status.
+  ASSERT_NO_FATAL_FAILURE(SendNetworkConnection(false));
+  const size_t offline_status_count = status_history.size();
+  EXPECT_EQ(status_history.back(), 0u);
+  while (auto remaining = PopRequest(kTestRxEpAddr)) {
+    usb_request_complete(remaining->req, ZX_ERR_BAD_STATE, 0, &remaining->cb);
+  }
+  EXPECT_EQ(QueuedCount(kTestRxEpAddr), 0u);
+  EXPECT_EQ(status_history.size(), offline_status_count);
+
+  // Exhausting RX with no Ethernet client attached safely flips online_ false.
+  stop_eth.call();
+  ASSERT_NO_FATAL_FAILURE(SendNetworkConnection(true));
+  ASSERT_EQ(QueuedCount(kTestRxEpAddr), kExpectedRxPoolSize);
+  while (auto remaining = PopRequest(kTestRxEpAddr)) {
+    usb_request_complete(remaining->req, ZX_ERR_BAD_STATE, 0, &remaining->cb);
+  }
+  EXPECT_EQ(QueuedCount(kTestRxEpAddr), 0u);
+  const size_t detached_status_count = status_history.size();
+  auto stop_eth_again = fit::defer([drv] { drv->EthernetImplStop(); });
+  ASSERT_OK(drv->EthernetImplStart(&ifc));
+  ASSERT_EQ(status_history.size(), detached_status_count + 1u);
+  EXPECT_EQ(status_history.back(), 0u);
+  ASSERT_NO_FATAL_FAILURE(SendNetworkConnection(true));
+  EXPECT_EQ(QueuedCount(kTestRxEpAddr), kExpectedRxPoolSize);
+  ASSERT_EQ(status_history.size(), detached_status_count + 2u);
+  EXPECT_EQ(status_history.back(), ETHERNET_STATUS_ONLINE);
+}
+
+TEST_F(UsbCdcEcmDriverTest, NetworkConnectionBounceWithEmptyRxPoolBalancesRequeues) {
+  constexpr size_t kExpectedRxPoolSize = 93u;
+  usb_cdc_ecm::UsbCdcEcm* drv = driver_test().driver();
+  std::vector<uint32_t> status_history;
+  ethernet_ifc_protocol_t ifc = StatusHistoryEthernetIfc(&status_history);
+  auto stop_eth = fit::defer([drv] { drv->EthernetImplStop(); });
+  ASSERT_OK(drv->EthernetImplStart(&ifc));
+
+  ASSERT_NO_FATAL_FAILURE(SendNetworkConnection(true));
+  ASSERT_EQ(QueuedCount(kTestRxEpAddr), kExpectedRxPoolSize);
+
+  // Bounce offline -> online while every RX buffer is already in flight
+  // (rx_request_pool_ empty) and verify StopDriver() completes without hanging
+  // on an unbalanced rx_requeues_in_progress_ counter.
+  ASSERT_NO_FATAL_FAILURE(SendNetworkConnection(false));
+  ASSERT_NO_FATAL_FAILURE(SendNetworkConnection(true));
+  EXPECT_EQ(QueuedCount(kTestRxEpAddr), kExpectedRxPoolSize);
+  EXPECT_EQ(status_history,
+            (std::vector<uint32_t>{0u, ETHERNET_STATUS_ONLINE, 0u, ETHERNET_STATUS_ONLINE}));
+
+  stop_eth.call();
+  driver_started_ = false;
+  ASSERT_OK(driver_test().StopDriver().status_value());
+  EXPECT_EQ(QueuedCount(kTestRxEpAddr), 0u);
 }
 
 }  // namespace
