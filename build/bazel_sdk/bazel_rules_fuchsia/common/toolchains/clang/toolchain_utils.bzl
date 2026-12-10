@@ -402,8 +402,8 @@ def compute_clang_features(
         ),
     )
     # LINT.ThenChange(
-    #   //build/config/BUILD.gn:optimize_coverage,
-    #   //build/config/profile/BUILD.gn:coverage,
+    #   //build/config/BUILD.gn:optimize_coverage |
+    #   //build/config/profile/BUILD.gn:coverage
     # )
 
     coverage_cts_flag_sets = [
@@ -561,8 +561,8 @@ def compute_clang_features(
         flag_sets = coverage_rust_flag_sets,
     )
     # LINT.ThenChange(
-    #   //build/config/BUILD.gn:optimize_coverage,
-    #   //build/config/profile/BUILD.gn:rust_coverage,
+    #   //build/config/BUILD.gn:optimize_coverage |
+    #   //build/config/profile/BUILD.gn:rust_coverage
     # )
 
     # LINT.IfChange(profile)
@@ -636,8 +636,8 @@ def compute_clang_features(
         ),
     )
     # LINT.ThenChange(
-    #   //build/config/BUILD.gn:optimize_profile,
-    #   //build/config/profile/BUILD.gn:profile,
+    #   //build/config/BUILD.gn:optimize_profile |
+    #   //build/config/profile/BUILD.gn:profile
     # )
 
     # LINT.IfChange(profile_rust)
@@ -699,8 +699,8 @@ def compute_clang_features(
         flag_sets = profile_rust_flag_sets,
     )
     # LINT.ThenChange(
-    #   //build/config/BUILD.gn:optimize_profile,
-    #   //build/config/profile/BUILD.gn:rust_profile,
+    #   //build/config/BUILD.gn:optimize_profile |
+    #   //build/config/profile/BUILD.gn:rust_profile
     # )
 
     # LINT.IfChange(profile_use)

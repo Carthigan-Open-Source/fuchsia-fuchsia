@@ -10,7 +10,6 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-# LINT.IfChange(variant_removed_common_configs)
 # Maps default GN config labels removed by `toolchain_variant.remove_common_configs`
 # in //build/config/BUILDCONFIG.gn to the Bazel `variant_features` condition that
 # omits them from `@fuchsia_build_info//default_build_flags` while keeping the
@@ -19,14 +18,14 @@ from typing import Any
 # apply `-fno-rtti` and `--icf=all`).
 _VARIANT_REMOVED_COMMON_CONFIGS = types.MappingProxyType(
     {
+        # LINT.IfChange(fuzzer_removed_common_configs)
         "//build/config:icf": "@@//build/bazel/config/variant_features:fuzzer_true",
+        # LINT.ThenChange(//build/config/BUILDCONFIG.gn:fuzzer_remove_common_configs)
+        # LINT.IfChange(ubsan_removed_common_configs)
         "//build/config:no_rtti": "@@//build/bazel/config/variant_features:ubsan_true",
+        # LINT.ThenChange(//build/config/BUILDCONFIG.gn:ubsan)
     }
 )
-# LINT.ThenChange(
-#     //build/config/BUILDCONFIG.gn:fuzzer_remove_common_configs,
-#     //build/config/BUILDCONFIG.gn:ubsan,
-# )
 
 
 # LINT.IfChange(DefaultBuildFlagsSet)

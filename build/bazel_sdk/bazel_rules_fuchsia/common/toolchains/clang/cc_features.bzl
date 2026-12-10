@@ -514,10 +514,7 @@ def get_default_compile_flags_feature(
                     flag_group(flags = ["-Wa,--mrelax-relocations=yes"]),
                 ] if (target_cpu == "x64" and target_os in ("fuchsia", "linux")) else [],
             ),
-            # LINT.ThenChange(
-            #     //build/config/BUILD.bazel:clang_defaults,
-            #     //build/config/BUILD.gn:clang_defaults,
-            # )
+            # LINT.ThenChange(//build/config/BUILD.gn:clang_defaults)
         ] + ([] if use_default_build_flags else [
             # Apply -fno-rtti unless ubsan is enabled (UBSan's vptr check
             # requires RTTI; matches GN _ubsan_remove_common_configs and

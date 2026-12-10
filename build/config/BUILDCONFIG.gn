@@ -225,7 +225,7 @@ _hwasan_variant = {
 # LINT.IfChange(fuzzer_remove_common_configs)
 _fuzzer_remove_common_configs = [ "//build/config:icf" ]
 
-# LINT.ThenChange(//build/bazel/scripts/bazel_build_flags.py:variant_removed_common_configs)
+# LINT.ThenChange(//build/bazel/scripts/bazel_build_flags.py:fuzzer_removed_common_configs)
 
 # Disable warnings about symbols that will be provided by compiler runtimes.
 _fuzzer_remove_shared_configs = [ "//build/config:symbol_no_undefined" ]
@@ -245,7 +245,7 @@ _fuzzer_remove_shared_configs = [ "//build/config:symbol_no_undefined" ]
 # LINT.IfChange(ubsan)
 _ubsan_remove_common_configs = [ "//build/config:no_rtti" ]
 
-# LINT.ThenChange(//build/bazel/scripts/bazel_build_flags.py:variant_removed_common_configs)
+# LINT.ThenChange(//build/bazel/scripts/bazel_build_flags.py:ubsan_removed_common_configs)
 
 declare_args() {
   # List of variants that will form the basis for variant toolchains.

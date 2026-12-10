@@ -62,10 +62,7 @@ IN_TREE_DEFAULT_WARNINGS_CFLAGS = (
         "-Wimplicit-fallthrough",
     ] + _BASE_WARNINGS_CFLAGS_SUFFIX
 )
-# LINT.ThenChange(
-#     //build/config/BUILD.bazel:default_warnings,
-#     //build/config/BUILD.gn:default_warnings,
-# )
+# LINT.ThenChange(//build/config/BUILD.gn:default_warnings)
 
 # LINT.IfChange(thread_safety_annotations)
 THREAD_SAFETY_DEFINES = [
@@ -81,12 +78,9 @@ THREAD_SAFETY_CFLAGS = [
     "-Wno-unknown-warning-option",
     "-Wno-thread-safety-reference-return",
 ]
-# LINT.ThenChange(
-#     //build/config/BUILD.bazel:thread_safety_annotations,
-#     //build/config/BUILD.gn:thread_safety_annotations,
-# )
+# LINT.ThenChange(//build/config/BUILD.gn:thread_safety_annotations)
 
-# LINT.IfChange(cpu_baseline)
+# LINT.IfChange(x64_baseline)
 # C/C++ flags of the Fuchsia x86-64 platform baseline (cflags only, as in GN).
 X64_BASELINE_CFLAGS = [
     "-march=x86-64-v2",
@@ -98,16 +92,13 @@ X64_BASELINE_CFLAGS = [
 X64_MITIGATE_SKYLAKE_JCC_CFLAGS = [
     "-mbranches-within-32B-boundaries",
 ]
+# LINT.ThenChange(//build/config/x64/BUILD.gn:x64_baseline)
 
+# LINT.IfChange(arm64_baseline)
 # C/C++ flags of the Fuchsia AArch64 platform baseline, used for both
 # compiling and linking (c_family_flags in GN).
 ARM64_BASELINE_C_FAMILY_FLAGS = [
     "-mtune=generic",
     "-march=armv8-a+simd+crc+crypto",
 ]
-# LINT.ThenChange(
-#     //build/config/arm64/BUILD.bazel:arm64_configs,
-#     //build/config/arm64/BUILD.gn:arm64_configs,
-#     //build/config/x64/BUILD.bazel:x64_configs,
-#     //build/config/x64/BUILD.gn:x64_configs,
-# )
+# LINT.ThenChange(//build/config/arm64/BUILD.gn:arm64_baseline)

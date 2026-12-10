@@ -27,7 +27,6 @@ load(
 
 # This feature should only be enabled by one of the features below
 # and will drop the optimization level and raise the debug info detail.
-# LINT.IfChange(clang_sanitizer)
 def _get_clang_sanitizer_feature(use_default_build_flags = False):
     """Define the common clang_sanitizer feature implied by all sanitizer features."""
 
@@ -39,13 +38,16 @@ def _get_clang_sanitizer_feature(use_default_build_flags = False):
             name = "clang_sanitizer",
         )
 
+    # LINT.IfChange(clang_sanitizer_frame_pointers)
     # Frame pointers are required for sanitizers to capture stack traces on
     # allocations and errors (matching //build/config:frame_pointers).
     frame_pointer_flags = [
         "-fno-omit-frame-pointer",
         "-momit-leaf-frame-pointer",
     ]
+    # LINT.ThenChange(//build/config/BUILD.gn:frame_pointers)
 
+    # LINT.IfChange(clang_sanitizer_optimize)
     compile_flags = frame_pointer_flags + [
         "-O1",
         "-g3",
@@ -53,6 +55,7 @@ def _get_clang_sanitizer_feature(use_default_build_flags = False):
     link_flags = frame_pointer_flags + [
         "-O1",
     ]
+    # LINT.ThenChange(//build/config/BUILD.gn:optimize_sanitizer)
 
     return feature(
         name = "clang_sanitizer",
@@ -75,11 +78,6 @@ def _get_clang_sanitizer_feature(use_default_build_flags = False):
             ),
         ],
     )
-
-# LINT.ThenChange(
-#   //build/config/BUILD.gn:frame_pointers,
-#   //build/config/BUILD.gn:optimize_sanitizer,
-# )
 
 def _sanitizer_mode_feature(
         name,

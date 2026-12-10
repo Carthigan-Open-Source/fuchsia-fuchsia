@@ -10,7 +10,7 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-# LINT.IfChange(arm64_configs)
+# LINT.IfChange(arm64_baseline)
 
 # Platform baseline.
 # This tracks the minimum hardware requirements for Fuchsia on AArch64.
@@ -28,6 +28,9 @@ compiler_build_flags(
     rustflags = ["-Ctarget-feature=+crc,+aes,+sha2"],
     visibility = ["//visibility:public"],
 )
+# LINT.ThenChange(BUILD.gn:arm64_baseline)
+
+# LINT.IfChange(arm64_configs)
 
 # These are aspects of the Fuchsia ABI distinct from available CPU features.
 # They are required regardless of the specific target CPU features.
@@ -100,7 +103,4 @@ compiler_build_flags(
     visibility = ["//visibility:public"],
 )
 
-# LINT.ThenChange(
-#     BUILD.gn:arm64_configs,
-#     //build/bazel_sdk/fuchsia_rules_common/build_flags/default_flag_values.bzl:cpu_baseline,
-# )
+# LINT.ThenChange(BUILD.gn:arm64_configs)

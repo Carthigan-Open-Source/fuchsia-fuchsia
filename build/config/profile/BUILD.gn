@@ -287,8 +287,8 @@ variant("coverage-rust") {
 }
 
 # LINT.ThenChange(
-#   BUILD.bazel:coverage_rust,
-#   //build/bazel_sdk/bazel_rules_fuchsia/common/toolchains/clang/toolchain_utils.bzl:coverage_rust,
+#   BUILD.bazel:coverage_rust |
+#   //build/bazel_sdk/bazel_rules_fuchsia/common/toolchains/clang/toolchain_utils.bzl:coverage_rust
 # )
 
 # LINT.IfChange(profile)
@@ -336,8 +336,8 @@ variant("profile-rust") {
 }
 
 # LINT.ThenChange(
-#   BUILD.bazel:profile_rust,
-#   //build/bazel_sdk/bazel_rules_fuchsia/common/toolchains/clang/toolchain_utils.bzl:profile_rust,
+#   BUILD.bazel:profile_rust |
+#   //build/bazel_sdk/bazel_rules_fuchsia/common/toolchains/clang/toolchain_utils.bzl:profile_rust
 # )
 
 # Enable PGO-optimized build that uses a profile.

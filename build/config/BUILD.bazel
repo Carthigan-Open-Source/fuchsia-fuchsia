@@ -200,7 +200,12 @@ compiler_build_flags(
     # linker_flags = [ "--no-undefined" ],
     visibility = ["@fuchsia_build_info//:__subpackages__"],
 )
+# LINT.ThenChange(
+#   BUILD.gn:symbol_no_undefined,
+#   //build/bazel_sdk/bazel_rules_fuchsia/common/toolchains/clang/cc_features.bzl:symbol_no_undefined,
+# )
 
+# LINT.IfChange(symbol_allow_undefined)
 # Allow undefined symbols when linking shared libraries, overriding the default
 # -Wl,--no-undefined injected by the C++ toolchain configuration.
 compiler_build_flags(
@@ -212,10 +217,7 @@ compiler_build_flags(
     visibility = ["//visibility:public"],
 )
 
-# LINT.ThenChange(
-#   BUILD.gn:symbol_no_undefined,
-#   //build/bazel_sdk/bazel_rules_fuchsia/common/toolchains/clang/cc_features.bzl:symbol_no_undefined,
-# )
+# LINT.ThenChange(BUILD.gn:symbol_allow_undefined)
 # NOTE: In Bazel, -fPIC vs -fPIE is controlled by the C++ toolchain's `pic`
 # feature rather than response files. See //build/bazel/BAZEL_PIE_VS_PIC.md.
 # LINT.IfChange(shared_library_config)
@@ -317,10 +319,7 @@ build_flags(
     defines = THREAD_SAFETY_DEFINES,
     visibility = ["//visibility:public"],
 )
-# LINT.ThenChange(
-#     BUILD.gn:thread_safety_annotations,
-#     //build/bazel_sdk/fuchsia_rules_common/build_flags/default_flag_values.bzl:thread_safety_annotations,
-# )
+# LINT.ThenChange(BUILD.gn:thread_safety_annotations)
 
 # LINT.IfChange(libcpp_remove_transitive_includes)
 build_flags(
@@ -532,7 +531,12 @@ build_flags(
     rustflags = ["-Cforce-frame-pointers"],
     visibility = ["//visibility:public"],
 )
+# LINT.ThenChange(
+#   BUILD.gn:frame_pointers,
+#   //build/bazel_sdk/bazel_rules_fuchsia/common/toolchains/clang/sanitizer.bzl:clang_sanitizer_frame_pointers,
+# )
 
+# LINT.IfChange(no_frame_pointers)
 # NOTE: This assumes zircon_toolchain == false in Bazel.
 build_flags(
     name = "no_frame_pointers",
@@ -542,10 +546,7 @@ build_flags(
     # force it for non-release.
     visibility = ["//visibility:public"],
 )
-# LINT.ThenChange(
-#   BUILD.gn:frame_pointers,
-#   //build/bazel_sdk/bazel_rules_fuchsia/common/toolchains/clang/sanitizer.bzl:clang_sanitizer,
-# )
+# LINT.ThenChange(BUILD.gn:no_frame_pointers)
 
 # LINT.IfChange(default_frame_pointers)
 config_setting(
@@ -994,10 +995,7 @@ build_flags(
     }),
     visibility = ["//visibility:public"],
 )
-# LINT.ThenChange(
-#     BUILD.gn:clang_defaults,
-#     //build/bazel_sdk/bazel_rules_fuchsia/common/toolchains/clang/cc_features.bzl:clang_defaults,
-# )
+# LINT.ThenChange(BUILD.gn:clang_defaults)
 
 # LINT.IfChange(embed_bitcode)
 build_flags(
@@ -1157,10 +1155,7 @@ build_flags(
     ],
     visibility = ["//visibility:public"],
 )
-# LINT.ThenChange(
-#     BUILD.gn:default_warnings,
-#     //build/bazel_sdk/fuchsia_rules_common/build_flags/default_flag_values.bzl:default_warnings,
-# )
+# LINT.ThenChange(BUILD.gn:default_warnings)
 
 # LINT.IfChange(werror)
 # NOTE: This assumes is_pecoff == false in Bazel.

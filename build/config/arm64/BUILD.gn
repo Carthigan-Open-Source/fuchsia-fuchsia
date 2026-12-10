@@ -4,7 +4,7 @@
 
 import("//build/config/compiler_config.gni")
 
-# LINT.IfChange(arm64_configs)
+# LINT.IfChange(arm64_baseline)
 
 # Platform baseline.
 # This tracks the minimum hardware requirements for Fuchsia on AArch64.
@@ -38,6 +38,13 @@ compiler_config("arm64") {
     c_family_flags += [ "-march=armv8-a+crc" ]
   }
 }
+
+# LINT.ThenChange(
+#     BUILD.bazel:arm64_baseline |
+#     //build/bazel_sdk/fuchsia_rules_common/build_flags/default_flag_values.bzl:arm64_baseline
+# )
+
+# LINT.IfChange(arm64_configs)
 
 # These are aspects of the Fuchsia ABI distinct from available CPU features.
 # They are required regardless of the specific target CPU features.
@@ -103,7 +110,4 @@ compiler_config("fix-cortex-a53-835769") {
   cflags = [ "-mfix-cortex-a53-835769" ]
   rust_target_features = [ "+fix-cortex-a53-835769" ]
 }
-# LINT.ThenChange(
-#     BUILD.bazel:arm64_configs,
-#     //build/bazel_sdk/fuchsia_rules_common/build_flags/default_flag_values.bzl:cpu_baseline,
-# )
+# LINT.ThenChange(BUILD.bazel:arm64_configs)
