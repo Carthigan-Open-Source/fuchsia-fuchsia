@@ -131,17 +131,27 @@ async fn test_min_freq_aggregation_snapping_and_lease_liveness() {
     puppet.write_sysfs(&soft_min, "921000").await.unwrap();
     assert_eq!(puppet.read_sysfs(&format!("{DEVFREQ_DIR}/min_freq")).await.unwrap(), "921000000");
 
+    // Backend INTERNAL/TIMED_OUT faults propagate without mutating the committed vote.
+    backend.set_clock_speed_fault(FaultMode::Internal);
+    assert_eq!(puppet.write_sysfs(&soft_min, "806000").await, Err(libc::EIO));
+    assert_eq!(puppet.read_sysfs(&soft_min).await.unwrap(), "921000000");
+    assert_eq!(backend.live_lease_count(), 1);
+    backend.set_clock_speed_fault(FaultMode::TimedOut);
+    assert_eq!(puppet.write_sysfs(&soft_min, "864000").await, Err(libc::ETIMEDOUT));
+    assert_eq!(puppet.read_sysfs(&soft_min).await.unwrap(), "921000000");
+    assert_eq!(backend.live_lease_count(), 1);
+    backend.set_clock_speed_fault(FaultMode::None);
+
     puppet.write_sysfs(&soft_min, "0").await.unwrap();
     assert_eq!(puppet.read_sysfs(&format!("{DEVFREQ_DIR}/min_freq")).await.unwrap(), "576000000");
     assert_eq!(backend.live_lease_count(), 1);
 
-    // Backend INTERNAL fault propagates as EIO and tears down the active lease.
-    backend.set_clock_speed_fault(FaultMode::Internal);
-    assert_eq!(puppet.write_sysfs(&soft_min, "806000").await, Err(libc::EIO));
+    puppet.write_sysfs(&ph_min, "0").await.unwrap();
+    assert_eq!(puppet.read_sysfs(&format!("{DEVFREQ_DIR}/min_freq")).await.unwrap(), "0");
     assert_eq!(backend.live_lease_count(), 0);
     assert_eq!(
         backend.clock_speed_calls(),
-        vec![576_000_000, 921_000_000, 576_000_000, 806_000_000]
+        vec![576_000_000, 921_000_000, 806_000_000, 864_000_000, 576_000_000]
     );
 
     puppet.exit_clean().await;
@@ -164,24 +174,29 @@ async fn test_max_freq_aggregation_snapping_and_handle_liveness() {
     assert_eq!(puppet.read_sysfs(&format!("{DEVFREQ_DIR}/max_freq")).await.unwrap(), "448000000");
     assert_eq!(puppet.read_sysfs(&format!("{DEVFREQ_DIR}/cur_freq")).await.unwrap(), "448000000");
 
+    backend.set_clock_limit_fault(FaultMode::Internal);
+    assert_eq!(puppet.write_sysfs(&therm_max, "396000").await, Err(libc::EIO));
+    assert_eq!(puppet.read_sysfs(&therm_max).await.unwrap(), "448000000");
+    assert_eq!(backend.live_limit_count(), 1);
+    assert_eq!(backend.live_lease_count(), 1);
+    backend.set_clock_limit_fault(FaultMode::TimedOut);
+    assert_eq!(puppet.write_sysfs(&therm_max, "396000").await, Err(libc::ETIMEDOUT));
+    assert_eq!(puppet.read_sysfs(&therm_max).await.unwrap(), "448000000");
+    assert_eq!(backend.live_limit_count(), 1);
+    assert_eq!(backend.live_lease_count(), 1);
+    backend.set_clock_limit_fault(FaultMode::None);
+
     puppet.write_sysfs(&therm_max, "0").await.unwrap();
     puppet.write_sysfs(&ph_max, "0").await.unwrap();
     assert_eq!(puppet.read_sysfs(&format!("{DEVFREQ_DIR}/max_freq")).await.unwrap(), "1094000000");
     assert_eq!(backend.live_limit_count(), 0);
     puppet.write_sysfs(&ph_min, "0").await.unwrap();
     assert_eq!(backend.live_lease_count(), 0);
-
-    // Re-arm a limit, then verify backend INTERNAL fault returns EIO and drops the active handle.
-    puppet.write_sysfs(&ph_max, "576000").await.unwrap();
-    assert_eq!(backend.live_limit_count(), 1);
-    backend.set_clock_limit_fault(FaultMode::Internal);
-    assert_eq!(puppet.write_sysfs(&therm_max, "396000").await, Err(libc::EIO));
-    assert_eq!(backend.live_limit_count(), 0);
     assert_eq!(
         backend.clock_limit_calls(),
-        vec![921_000_000, 448_000_000, 921_000_000, 576_000_000, 396_000_000]
+        vec![921_000_000, 448_000_000, 396_000_000, 396_000_000, 921_000_000]
     );
-    assert_eq!(backend.total_limit_count(), 4);
+    assert_eq!(backend.total_limit_count(), 3);
 
     puppet.exit_clean().await;
 }
