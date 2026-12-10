@@ -25,6 +25,9 @@ from honeydew.transports.serial import serial as serial_interface
 from honeydew.utils import common, host_shell, properties
 
 _FASTBOOT_PATH_ENV_VAR = "HONEYDEW_FASTBOOT_OVERRIDE"
+# Hold power off long enough for power rails and supply capacitors to discharge
+# so the target performs a clean cold reset before serial fastboot entry.
+_POWER_OFF_SLEEP_SECS = 15.0
 
 _FASTBOOT_CMDS: dict[str, list[str]] = {
     "REBOOT_TO_FUCHSIA_MODE": ["reboot"],
@@ -147,7 +150,9 @@ class Fastboot(transport.Transport):
             timeout: Maximum time in seconds for the whole operation. If None
                 (default), no time limit is applied. Note that when `use_serial`
                 is True, `power_switch` and `serial_transport.send` calls are
-                not individually bounded by this timeout.
+                not individually bounded by this timeout, and power cycling waits
+                15s between power_off and power_on (so timeouts <= 15s fail
+                immediately).
 
         Raises:
             FuchsiaStateError: Invalid state to perform this operation.
@@ -484,7 +489,7 @@ class Fastboot(transport.Transport):
             f"Timed out after {timeout} seconds while booting "
             f"'{self._device_name}' into fastboot mode using serial"
         )
-        if timeout is not None and timeout <= 0:
+        if timeout is not None and timeout <= _POWER_OFF_SLEEP_SECS:
             raise errors.HoneydewTimeoutError(timeout_message)
 
         deadline: float | None = (
@@ -498,6 +503,17 @@ class Fastboot(transport.Transport):
 
         _LOGGER.info("Powering off %s...", self._device_name)
         power_switch.power_off()
+
+        # Wait between power off and power on so power rails and supply
+        # capacitors fully discharge; without this delay, infra/DMC runs have
+        # left targets powered on and missed serial fastboot keystrokes.
+        _LOGGER.info(
+            "Waiting %.1fs after powering off %s so power rails discharge "
+            "before powering on...",
+            _POWER_OFF_SLEEP_SECS,
+            self._device_name,
+        )
+        time.sleep(_POWER_OFF_SLEEP_SECS)
 
         _LOGGER.info("Powering on %s...", self._device_name)
         power_switch.power_on()
