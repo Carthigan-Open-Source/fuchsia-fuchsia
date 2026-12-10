@@ -261,6 +261,10 @@ fuchsia_driver_dml("ufs-rust-pdev-dml") {
   driver_name = "ufs-rust-pdev"
 }
 
+fuchsia_driver_dml_rust_parser("ufs_rust_pdev_metadata") {
+  dml_label = ":ufs-rust-pdev-dml"
+}
+
 fuchsia_driver_component("ufs-rust-pdev") {
   dml_label = ":ufs-rust-pdev-dml"
   deps = [
@@ -423,6 +427,7 @@ fuchsia_rust_driver("ufs_rust") {
   edition = "2024"
   deps = [
     ":ufs_rust_config",
+    ":ufs_rust_pdev_metadata",
     "//sdk/fidl/fuchsia.device.fs:fuchsia.device.fs_rust",
     "//sdk/fidl/fuchsia.hardware.block.volume:fuchsia.hardware.block.volume_rust",
     "//sdk/fidl/fuchsia.hardware.bootslot:fuchsia.hardware.bootslot_rust",
@@ -491,6 +496,7 @@ if (is_fuchsia) {
     edition = "2024"
     deps = [
              ":ufs_rust_config",
+             ":ufs_rust_pdev_metadata",
              "//sdk/fidl/fuchsia.device.fs:fuchsia.device.fs_rust",
              "//sdk/fidl/fuchsia.hardware.block.volume:fuchsia.hardware.block.volume_rust",
              "//sdk/fidl/fuchsia.hardware.bootslot:fuchsia.hardware.bootslot_rust",
@@ -528,6 +534,7 @@ if (is_fuchsia) {
              "//third_party/rust_crates:zerocopy",
            ] + [
              "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_rust_next",
+             "//sdk/fidl/fuchsia.driver.metadata:fuchsia.driver.metadata_rust",
              "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
              "//sdk/fidl/fuchsia.mem:fuchsia.mem_rust",
              "//sdk/lib/driver/fake-bti/rust",

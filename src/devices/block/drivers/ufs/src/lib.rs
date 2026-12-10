@@ -182,6 +182,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{Builder, JoinHandle};
 
+/// Metadata identifier for the per-node DML `driver_config` declared in `meta/ufs-rust-pdev.dml`.
+const PDEV_CONFIG_METADATA_ID: &str = "fuchsia.hardware.ufs.Config";
+
 /// Register access type of the production driver: the mapped MMIO VMO of the host controller.
 pub type DriverMmio = MmioRegion<VmoMemory>;
 
@@ -283,6 +286,7 @@ struct HardwareResources {
     phy_proxy: Option<fufs_phy::UfsPhyProxy>,
     bus: Bus,
     quirks: HostQuirks,
+    io_coherent_dma: bool,
 }
 
 /// Forwards every `Connect` request on a devfs connector `stream` to `connect_cb`.
@@ -483,6 +487,8 @@ impl UfsDriver {
         let mmio = map_mmio(vmo, offset, size)?;
         let bti = check_fidl("GetBtiById", pdev.get_bti_by_id(0).await)?;
         let interrupt = check_fidl("GetInterruptById", pdev.get_interrupt_by_id(0, 0).await)?;
+        let pdev_config = Self::read_pdev_config(&pdev).await?;
+        let io_coherent_dma = pdev_config.io_coherent_dma.unwrap_or(false);
 
         let phy_proxy = context
             .incoming
@@ -504,7 +510,31 @@ impl UfsDriver {
             phy_proxy,
             bus: Bus::Pdev { interconnect_path },
             quirks: HostQuirks::for_pdev(),
+            io_coherent_dma,
         }))
+    }
+
+    /// Reads optional per-node `fuchsia.hardware.ufs.Config` DML `driver_config` metadata from
+    /// the platform device. Absent metadata (`NOT_FOUND`) returns defaults; any other transport,
+    /// platform-device, or strict schema parse error fails driver start.
+    async fn read_pdev_config(
+        pdev: &fpdev::DeviceProxy,
+    ) -> Result<ufs_rust_pdev_metadata::Config, DriverError> {
+        let bytes = match pdev.get_metadata(PDEV_CONFIG_METADATA_ID).await {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(raw)) if zx::Status::err_from_raw(raw) == zx::Status::NOT_FOUND => {
+                return Ok(ufs_rust_pdev_metadata::Config::default());
+            }
+            result => check_fidl("GetMetadata", result)?,
+        };
+        ufs_rust_pdev_metadata::Config::parse_bytes_strict(&bytes).map_err(|err| {
+            error!(
+                id = PDEV_CONFIG_METADATA_ID,
+                err:%;
+                "Failed to parse UFS driver_config metadata"
+            );
+            zx::Status::INVALID_ARGS.into()
+        })
     }
 
     /// Votes for the operational interconnect bandwidth. The `ufs-interconnect` parent is
@@ -602,6 +632,7 @@ impl UfsDriver {
             phy_proxy: None,
             bus: Bus::Pci { device: pci },
             quirks,
+            io_coherent_dma: false,
         })
     }
 
@@ -1057,11 +1088,18 @@ impl UfsDriver {
         system_suspend_enabled: bool,
     ) -> Result<Self, DriverError> {
         let framework_suspend_enabled = context.has_power_element_args();
-        let HardwareResources { mmio, interrupt, bti, phy_proxy, bus, quirks } = resources;
+        let HardwareResources { mmio, interrupt, bti, phy_proxy, bus, quirks, io_coherent_dma } =
+            resources;
         let scope = fasync::Scope::new();
 
         let controller = Arc::new(UfsController::new(mmio));
-        let processor = match TransferRequestProcessor::new(&bti, Arc::clone(&controller)) {
+        let descriptor_cache_policy =
+            if io_coherent_dma { zx::CachePolicy::Cached } else { zx::CachePolicy::UnCached };
+        let processor = match TransferRequestProcessor::new_with_cache_policy(
+            &bti,
+            Arc::clone(&controller),
+            descriptor_cache_policy,
+        ) {
             Ok(processor) => Arc::new(processor),
             Err(status) => {
                 error!(status:%; "Failed to create transfer request processor");
@@ -3091,6 +3129,10 @@ mod tests {
                                         zx::NullableHandle::from(irq),
                                     )));
                                 }
+                                fpdev::DeviceRequest::GetMetadata { id, responder } => {
+                                    assert_eq!(id, PDEV_CONFIG_METADATA_ID);
+                                    let _ = responder.send(Err(zx::Status::NOT_FOUND.into_raw()));
+                                }
                                 other => panic!("Unexpected pdev request: {other:?}"),
                             }
                         }
@@ -3140,6 +3182,158 @@ mod tests {
 
         drop(harness);
         scope.cancel().await;
+    }
+
+    fn encode_pdev_config(
+        entries: Vec<(&str, fidl_fuchsia_driver_metadata::DictionaryValue)>,
+    ) -> Vec<u8> {
+        use fidl_fuchsia_driver_metadata as fdr;
+        let dict = fdr::Dictionary {
+            entries: Some(
+                entries
+                    .into_iter()
+                    .map(|(key, value)| fdr::DictionaryEntry { key: key.to_string(), value })
+                    .collect(),
+            ),
+            ..Default::default()
+        };
+        fidl::persist(&dict).unwrap()
+    }
+
+    #[fuchsia::test]
+    async fn test_start_pdev_driver_config_io_coherent_dma() {
+        use fdf_component::testing::harness::TestHarness;
+        use fidl_fuchsia_driver_metadata as fdr;
+
+        // Verify a FIDL transport error on GetMetadata is propagated.
+        let (closed_pdev, server_end) = fidl::endpoints::create_proxy::<fpdev::DeviceMarker>();
+        drop(server_end);
+        assert!(UfsDriver::read_pdev_config(&closed_pdev).await.is_err());
+
+        for (metadata, expected_status, expected_policy) in [
+            (
+                Err(zx::Status::NOT_FOUND),
+                zx::Status::NOT_SUPPORTED,
+                Some(zx::CachePolicy::UnCached),
+            ),
+            (
+                Ok(encode_pdev_config(vec![])),
+                zx::Status::NOT_SUPPORTED,
+                Some(zx::CachePolicy::UnCached),
+            ),
+            (
+                Ok(encode_pdev_config(vec![(
+                    "io_coherent_dma",
+                    fdr::DictionaryValue::Boolean(true),
+                )])),
+                zx::Status::NOT_SUPPORTED,
+                Some(zx::CachePolicy::Cached),
+            ),
+            (Err(zx::Status::IO), zx::Status::IO, None),
+            (Ok(vec![0xff, 0x00, 0x01]), zx::Status::INVALID_ARGS, None),
+            (
+                Ok(encode_pdev_config(vec![("unknown_key", fdr::DictionaryValue::Boolean(true))])),
+                zx::Status::INVALID_ARGS,
+                None,
+            ),
+        ] {
+            let mmio_vmo = Arc::new(zx::Vmo::create(crate::testing::MMIO_SIZE as u64).unwrap());
+            let bti = Arc::new(fake_bti::FakeBti::create().unwrap());
+            let bti_for_pdev = Arc::clone(&bti);
+            let bti_for_phy = Arc::clone(&bti);
+            let observed_policy = Arc::new(Mutex::new(None));
+            let observed_policy_srv = Arc::clone(&observed_policy);
+            let metadata = metadata.map_err(zx::Status::into_raw);
+            let scope = fasync::Scope::new();
+            let pdev_scope = scope.to_handle();
+            let phy_scope = scope.to_handle();
+
+            let mut service_fs = ServiceFs::new();
+            service_fs
+                .dir("svc")
+                .add_fidl_service_instance(
+                    PDEV_INSTANCE,
+                    move |fpdev::ServiceRequest::Device(mut stream)| {
+                        let mmio_vmo = mmio_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
+                        let bti = Arc::clone(&bti_for_pdev);
+                        let metadata = metadata.clone();
+                        pdev_scope.spawn(async move {
+                            while let Some(Ok(req)) = stream.next().await {
+                                match req {
+                                    fpdev::DeviceRequest::GetMmioById { responder, .. } => {
+                                        let vmo = mmio_vmo
+                                            .duplicate_handle(zx::Rights::SAME_RIGHTS)
+                                            .unwrap();
+                                        let _ = responder.send(Ok(fpdev::Mmio {
+                                            offset: Some(0),
+                                            size: Some(crate::testing::MMIO_SIZE as u64),
+                                            vmo: Some(vmo),
+                                            ..Default::default()
+                                        }));
+                                    }
+                                    fpdev::DeviceRequest::GetBtiById { responder, .. } => {
+                                        let handle =
+                                            bti.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
+                                        let _ = responder.send(Ok(handle));
+                                    }
+                                    fpdev::DeviceRequest::GetInterruptById {
+                                        responder, ..
+                                    } => {
+                                        let irq = zx::VirtualInterrupt::create_virtual().unwrap();
+                                        let _ = responder.send(Ok(zx::Interrupt::from(
+                                            zx::NullableHandle::from(irq),
+                                        )));
+                                    }
+                                    fpdev::DeviceRequest::GetMetadata { id, responder } => {
+                                        assert_eq!(id, PDEV_CONFIG_METADATA_ID);
+                                        let _ = responder.send(metadata.as_deref().map_err(|&e| e));
+                                    }
+                                    other => panic!("Unexpected pdev request: {other:?}"),
+                                }
+                            }
+                        });
+                    },
+                )
+                .add_fidl_service_instance(PHY_INSTANCE, move |req: fufs_phy::ServiceRequest| {
+                    if let fufs_phy::ServiceRequest::Phy(mut stream) = req {
+                        let bti = Arc::clone(&bti_for_phy);
+                        let observed_policy = Arc::clone(&observed_policy_srv);
+                        phy_scope.spawn(async move {
+                            while let Some(Ok(req)) = stream.next().await {
+                                match req {
+                                    fufs_phy::UfsPhyRequest::GetProperties { responder } => {
+                                        let _ = responder.send(&Default::default());
+                                    }
+                                    fufs_phy::UfsPhyRequest::SetPowerState {
+                                        responder, ..
+                                    } => {
+                                        let _ = responder.send(Ok(()));
+                                    }
+                                    fufs_phy::UfsPhyRequest::Init { responder, .. } => {
+                                        let pinned = bti.get_pinned_vmo();
+                                        let (vmo, _) = pinned
+                                            .find_phys(fake_bti::FakeBti::phys_addr())
+                                            .expect("descriptor VMO must be pinned");
+                                        *observed_policy.lock() =
+                                            Some(vmo.info().unwrap().cache_policy());
+                                        let _ = responder
+                                            .send(Err(zx::Status::NOT_SUPPORTED.into_raw()));
+                                    }
+                                    other => panic!("Unexpected UfsPhy request: {other:?}"),
+                                }
+                            }
+                        });
+                    }
+                });
+
+            let mut harness = TestHarness::<UfsDriver>::new().set_driver_incoming(service_fs);
+            let status = harness.start_driver().await.err().expect("start_driver should stop");
+            assert_eq!(status, expected_status);
+            assert_eq!(*observed_policy.lock(), expected_policy);
+
+            drop(harness);
+            scope.cancel().await;
+        }
     }
 
     #[fuchsia::test]

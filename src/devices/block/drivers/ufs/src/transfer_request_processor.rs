@@ -225,6 +225,9 @@ impl ReadBack {
         if self.length == 0 {
             return Ok(());
         }
+        // TODO(https://fxbug.dev/595324786): Skip client data-VMO cache clean-invalidate when
+        // `io_coherent_dma` is enabled (safe to keep for now since client data VMOs are
+        // page-aligned).
         self.vmo.op_range(zx::VmoOp::CACHE_CLEAN_INVALIDATE, self.offset, u64::from(self.length))
     }
 }
@@ -677,14 +680,33 @@ impl<M: Mmio> fmt::Debug for TransferRequestProcessor<M> {
 }
 
 impl<M: Mmio> TransferRequestProcessor<M> {
-    /// Creates a processor with [`SDB_SLOTS`] UCD slots; [`ADMIN_SLOT`] is reserved as the admin
-    /// slot.
+    /// Creates a processor with [`SDB_SLOTS`] uncached UCD slots; [`ADMIN_SLOT`] is reserved as
+    /// the admin slot.
     ///
     /// # Errors
     ///
     /// Returns the DMA allocation or handle duplication error.
+    #[cfg(test)]
     pub fn new(bti: &zx::Bti, controller: Arc<UfsController<M>>) -> Result<Self, zx::Status> {
-        let request_list = RequestList::new(bti, SDB_SLOTS as u8)?;
+        Self::new_with_cache_policy(bti, controller, zx::CachePolicy::UnCached)
+    }
+
+    /// Creates a processor with [`SDB_SLOTS`] UCD slots mapped with `descriptor_cache_policy`;
+    /// [`ADMIN_SLOT`] is reserved as the admin slot.
+    ///
+    /// [`zx::CachePolicy::Cached`] must only be passed when host-controller DMA is
+    /// hardware-coherent with CPU caches.
+    ///
+    /// # Errors
+    ///
+    /// Returns the DMA allocation or handle duplication error.
+    pub fn new_with_cache_policy(
+        bti: &zx::Bti,
+        controller: Arc<UfsController<M>>,
+        descriptor_cache_policy: zx::CachePolicy,
+    ) -> Result<Self, zx::Status> {
+        let request_list =
+            RequestList::new_with_cache_policy(bti, SDB_SLOTS as u8, descriptor_cache_policy)?;
 
         Ok(Self {
             bti: bti.duplicate_handle(zx::Rights::SAME_RIGHTS)?,
@@ -1317,6 +1339,9 @@ impl<M: Mmio> TransferRequestProcessor<M> {
                     return Err(e);
                 }
             }
+            // TODO(https://fxbug.dev/595324786): Skip client data-VMO cache maintenance when
+            // `io_coherent_dma` is enabled (safe to keep for now since client data VMOs are
+            // page-aligned).
             let cache_op = match data.direction {
                 TransferDirection::Read => zx::VmoOp::CACHE_CLEAN_INVALIDATE,
                 TransferDirection::Write => zx::VmoOp::CACHE_CLEAN,
@@ -1910,9 +1935,15 @@ impl<M: Mmio> TransferRequestProcessor<M> {
         Ok(response)
     }
 
-    /// Reads the transfer doorbell register (`UTRLDBR`).
+    /// Reads the transfer doorbell register (`UTRLDBR`), issuing a read barrier so subsequent
+    /// descriptor loads cannot be ordered ahead of the doorbell read.
     fn read_doorbell(&self) -> u32 {
-        self.controller.with_mmio(|mmio| UtrListDoorBellReg::read(mmio).door_bell())
+        self.controller.with_mmio(|mmio| {
+            let doorbell = UtrListDoorBellReg::read(mmio).door_bell();
+            // Ensure the MMIO status read completes before reading host memory descriptors.
+            mmio.read_barrier();
+            doorbell
+        })
     }
 
     /// Reads a slot's `OCS`, re-reading while it is still `Invalid` in case the controller's
@@ -1929,6 +1960,7 @@ impl<M: Mmio> TransferRequestProcessor<M> {
                 break;
             }
             spin_loop();
+            self.controller.with_mmio(|mmio| mmio.read_barrier());
             ocs = read();
         }
         ocs
@@ -2236,9 +2268,8 @@ impl<M: Mmio> TransferRequestProcessor<M> {
         self.send_admin_scsi_command(lun, ScsiOpcode::build_test_unit_ready_cdb()).await
     }
 
-    /// Sends standard SCSI `INQUIRY` (36 bytes) on the admin slot using `ADMIN_SLOT`'s uncached
-    /// inline UCD buffer, retrying transient SCSI statuses identically to
-    /// [`Self::send_admin_scsi_command`].
+    /// Sends standard SCSI `INQUIRY` (36 bytes) on the admin slot using `ADMIN_SLOT`'s inline UCD
+    /// buffer, retrying transient SCSI statuses identically to [`Self::send_admin_scsi_command`].
     ///
     /// Returns [`UfsError::IoError`] if the response underflows the entire allocation length so an
     /// empty transfer cannot be mistaken for a direct-access block device (`0x00`).
@@ -3179,6 +3210,122 @@ mod tests {
         assert_eq!(fut.await, Err(UfsError::Timeout));
         assert!(!slot_pinned(&processor, ADMIN_SLOT));
         assert_eq!(slot_state(&processor, ADMIN_SLOT), SlotState::Timeout);
+    }
+
+    #[fuchsia::test]
+    async fn test_cached_transfer_descriptors_admin_and_io() {
+        let (_default_mmio, default_processor) = create_test_processor();
+        assert_eq!(
+            default_processor.request_list().lock().io_buffer().cache_policy(),
+            zx::CachePolicy::UnCached
+        );
+
+        let bti = fake_bti::FakeBti::create().expect("Failed to create fake bti");
+        let mmio_vmo = zx::Vmo::create(crate::testing::MMIO_SIZE as u64).unwrap();
+        mmio_vmo
+            .write(
+                &crate::testing::fake_ufs::HCS_ACTIVE_LINK.to_le_bytes(),
+                HostControllerStatusReg::OFFSET as u64,
+            )
+            .unwrap();
+        let controller =
+            Arc::new(UfsController::new(FakeMmio::new(&mmio_vmo, crate::testing::MMIO_SIZE)));
+        let processor = Arc::new(
+            TransferRequestProcessor::new_with_cache_policy(
+                &bti,
+                controller,
+                zx::CachePolicy::Cached,
+            )
+            .expect("Failed to create cached TransferRequestProcessor"),
+        );
+        processor.init().unwrap();
+        {
+            let list = processor.request_list().lock();
+            assert_eq!(list.io_buffer().cache_policy(), zx::CachePolicy::Cached);
+            assert_eq!(
+                list.slot(0).unwrap().command_descriptor_io.cache_policy(),
+                zx::CachePolicy::Cached
+            );
+            assert_eq!(
+                list.slot(ADMIN_SLOT).unwrap().command_descriptor_io.cache_policy(),
+                zx::CachePolicy::Cached
+            );
+        }
+
+        let mut utp = fake_utp(&mmio_vmo, &processor);
+        let expected_inquiry = InquiryData {
+            peripheral_device_type: scsi::PERIPHERAL_DEVICE_TYPE_DIRECT_ACCESS,
+            vendor_id: *b"FUCHSIA ",
+            product_id: *b"UFS MOCK DEVICE ",
+            ..Default::default()
+        };
+        let unmap_payload = [0x55u8; 24];
+
+        let hardware = thread::spawn(move || {
+            // 1. Admin Query on ADMIN_SLOT.
+            crate::testing::answer_admin_query_val(&mut utp, QueryOpcode::ReadAttribute, 1, 0x42);
+
+            // 2. Admin INQUIRY (inline DeviceToHost read tail) on ADMIN_SLOT.
+            assert!(utp.wait_for_doorbell(ADMIN_SLOT));
+            let inq_cmd: CommandUpiu = utp.request(ADMIN_SLOT);
+            assert_eq!(inq_cmd.cdb[0], ScsiOpcode::Inquiry as u8);
+            utp.write_ucd(ADMIN_SLOT, INLINE_DATA_OFFSET, expected_inquiry.as_bytes());
+            utp.complete(ADMIN_SLOT, scsi_response(ADMIN_SLOT, 0).as_bytes(), OCS_SUCCESS);
+
+            // 3. Inline HostToDevice write (UNMAP).
+            let slot = wait_for_any_doorbell(&utp);
+            assert_eq!(utp.read_ucd(slot, INLINE_DATA_OFFSET, unmap_payload.len()), unmap_payload);
+            utp.complete(slot, scsi_response(slot, 0).as_bytes(), OCS_SUCCESS);
+
+            // 4. Concurrent READ(10) and WRITE(10) on adjacent UTRD slots (sharing a 64-byte line).
+            assert!(wait_until(|| utp.doorbell().count_ones() == 2));
+            let mask = utp.doorbell();
+            for s in 0..2u8 {
+                assert_ne!(mask & (1 << s), 0);
+                let cmd: CommandUpiu = utp.request(s);
+                assert!(
+                    cmd.cdb[0] == ScsiOpcode::Read10 as u8
+                        || cmd.cdb[0] == ScsiOpcode::Write10 as u8
+                );
+                utp.complete(s, scsi_response(s, 0).as_bytes(), OCS_SUCCESS);
+            }
+        });
+
+        let query_resp = processor
+            .send_query_upiu(&QueryUpiu::new(QueryOpcode::ReadAttribute, 1, 0, 0))
+            .await
+            .unwrap();
+        assert_eq!(query_resp.value.get(), 0x42);
+
+        assert_eq!(processor.send_admin_inquiry(0).await.unwrap(), expected_inquiry);
+
+        let (unmap_cb, unmap_rx) = io_callback();
+        processor.submit_io(
+            0,
+            ScsiOpcode::build_unmap_cdb(unmap_payload.len() as u16),
+            Some(DataTransfer::inline_write(&unmap_payload)),
+            unmap_cb,
+        );
+        assert_eq!(unmap_rx.await.unwrap().io_status(), Ok(()));
+
+        let data_vmo = Arc::new(zx::Vmo::create(PAGE_SIZE).unwrap());
+        let (read_cb, read_rx) = io_callback();
+        let (write_cb, write_rx) = io_callback();
+        processor.submit_io(
+            0,
+            ScsiOpcode::build_read_10_cdb(0, 1),
+            Some(DataTransfer::read(Arc::clone(&data_vmo), 0, PAGE_SIZE as u32)),
+            read_cb,
+        );
+        processor.submit_io(
+            0,
+            ScsiOpcode::build_write_10_cdb(1, 1),
+            Some(DataTransfer::write(data_vmo, 0, PAGE_SIZE as u32)),
+            write_cb,
+        );
+        assert_eq!(read_rx.await.unwrap().io_status(), Ok(()));
+        assert_eq!(write_rx.await.unwrap().io_status(), Ok(()));
+        hardware.join().unwrap();
     }
 
     #[fuchsia::test]

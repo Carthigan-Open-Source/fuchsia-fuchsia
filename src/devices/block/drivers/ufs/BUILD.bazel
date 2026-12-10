@@ -18,6 +18,7 @@ load(
 )
 load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
 load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:dml_parser_rust_library.bzl", "dml_parser_rust_library")
 load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
 load("//build/bazel/rules/drivers:rust_driver.bzl", "rust_driver")
 load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
@@ -233,6 +234,11 @@ dml_outputs(
     includes = ["meta/ufs-rust.shard.cml"],
 )
 
+dml_parser_rust_library(
+    name = "ufs_rust_pdev_metadata",
+    dml = ":ufs-rust-pdev-dml",
+)
+
 driver_component(
     name = "ufs-rust-pdev",
     dml = ":ufs-rust-pdev-dml",
@@ -437,6 +443,7 @@ rust_driver(
     edition = "2024",
     deps = [
         ":ufs_rust_config",
+        ":ufs_rust_pdev_metadata",
         "//sdk/fidl/fuchsia.device.fs:fuchsia.device.fs_rust",
         "//sdk/fidl/fuchsia.hardware.block.volume:fuchsia.hardware.block.volume_rust",
         "//sdk/fidl/fuchsia.hardware.bootslot:fuchsia.hardware.bootslot_rust",
@@ -485,6 +492,7 @@ rustc_test(
     target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
         "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_rust_next",
+        "//sdk/fidl/fuchsia.driver.metadata:fuchsia.driver.metadata_rust",
         "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
         "//sdk/fidl/fuchsia.mem:fuchsia.mem_rust",
         "//sdk/lib/driver/fake-bti/rust",

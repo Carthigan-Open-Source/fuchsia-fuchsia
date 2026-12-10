@@ -318,6 +318,7 @@ impl RequestSlot {
 ///
 /// Dropping the list never unpins: pages the controller might still access are quarantined by
 /// the kernel. See [`crate::power::PowerGuard::quiesce`].
+/// Any future Task Management Request List (UTMRD) must inherit the same `descriptor_cache_policy`.
 #[derive(Debug)]
 pub struct RequestList {
     /// UTP Transfer Request List (`UTRL`) DMA buffer of [`TransferRequestDescriptor`]s.
@@ -353,25 +354,45 @@ pub struct RequestList {
 }
 
 impl RequestList {
-    /// Allocates a list of `slot_count` UTRDs and their UCDs.
+    /// Allocates an uncached list of `slot_count` UTRDs and their UCDs.
     ///
     /// # Errors
     ///
     /// Returns `INVALID_ARGS` if `slot_count` is 0 or above [`MAX_REQUEST_LIST_SIZE`], or the
     /// DMA allocation error.
+    #[cfg(test)]
     pub fn new(bti: &zx::Bti, slot_count: u8) -> Result<Self, zx::Status> {
+        Self::new_with_cache_policy(bti, slot_count, zx::CachePolicy::UnCached)
+    }
+
+    /// Allocates a list of `slot_count` UTRDs and their UCDs using `cache_policy`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `INVALID_ARGS` if `slot_count` is 0 or above [`MAX_REQUEST_LIST_SIZE`], or the
+    /// DMA allocation error.
+    pub fn new_with_cache_policy(
+        bti: &zx::Bti,
+        slot_count: u8,
+        cache_policy: zx::CachePolicy,
+    ) -> Result<Self, zx::Status> {
         if slot_count == 0 || slot_count > MAX_REQUEST_LIST_SIZE {
             return Err(zx::Status::INVALID_ARGS);
         }
-        let io_buffer = ContiguousDmaBuffer::new(
+        let io_buffer = ContiguousDmaBuffer::new_with_cache_policy(
             bti,
             slot_count as usize * size_of::<TransferRequestDescriptor>(),
+            cache_policy,
         )?;
         let mut request_slots = Vec::with_capacity(slot_count as usize);
         for _ in 0..slot_count {
             request_slots.push(RequestSlot {
                 state: SlotState::Free,
-                command_descriptor_io: ContiguousDmaBuffer::new(bti, UTP_COMMAND_DESCRIPTOR_SIZE)?,
+                command_descriptor_io: ContiguousDmaBuffer::new_with_cache_policy(
+                    bti,
+                    UTP_COMMAND_DESCRIPTOR_SIZE,
+                    cache_policy,
+                )?,
                 completion: None,
                 read_back: None,
                 scsi_opcode: 0,
@@ -691,12 +712,32 @@ mod tests {
         let bti = FakeBti::create().expect("Failed to create fake bti");
         let list = RequestList::new(&bti, 32).expect("Failed to create RequestList");
         assert_eq!(list.slot_count(), 32);
+        assert_eq!(list.io_buffer().cache_policy(), zx::CachePolicy::UnCached);
         let slot = list.slot(0).unwrap();
         assert_eq!(slot.state, SlotState::Free);
         assert_eq!(slot.command_descriptor_io.size(), 8192);
+        assert_eq!(slot.command_descriptor_io.cache_policy(), zx::CachePolicy::UnCached);
         assert_eq!(list.slot(32).unwrap_err(), UfsError::InvalidSlot(32));
 
         assert!(RequestList::new(&bti, 0).is_err());
         assert!(RequestList::new(&bti, 65).is_err());
+    }
+
+    #[fuchsia::test]
+    fn test_request_list_cached_descriptors() {
+        let bti = FakeBti::create().expect("Failed to create fake bti");
+        let mut list = RequestList::new_with_cache_policy(&bti, 4, zx::CachePolicy::Cached)
+            .expect("Failed to create cached RequestList");
+        assert_eq!(list.io_buffer().cache_policy(), zx::CachePolicy::Cached);
+        for slot in 0..4 {
+            assert_eq!(
+                list.slot(slot).unwrap().command_descriptor_io.cache_policy(),
+                zx::CachePolicy::Cached
+            );
+        }
+        // SAFETY: Descriptor physical addresses were never programmed into a controller.
+        unsafe {
+            list.unpin_all_descriptors(|status| panic!("unexpected unpin error: {status}"));
+        }
     }
 }
