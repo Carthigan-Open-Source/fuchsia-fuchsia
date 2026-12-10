@@ -73,7 +73,7 @@
     <project name="third_party/android.googlesource.com/platform/packages/modules/Bluetooth"
              path="third_party/android/platform/packages/modules/Bluetooth/src"
              remote="https://fuchsia.googlesource.com/third_party/android.googlesource.com/platform/packages/modules/Bluetooth"
-             revision="4eb3c74a4af627363e356eec8c615ea5c4815063"/>
+             revision="e0984755a97f669905a2f0e52dc085c975ead7b4"/>
     <project name="third_party/android.googlesource.com/platform/system/core"
              path="third_party/android/platform/system/core"
              remote="https://fuchsia.googlesource.com/third_party/android.googlesource.com/platform/system/core"
