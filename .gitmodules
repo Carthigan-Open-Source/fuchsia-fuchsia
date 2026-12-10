@@ -88,11 +88,6 @@
 	url = https://fuchsia.googlesource.com/third_party/github.com/fmtlib/fmt
 	name = third_party/fmtlib
 	ignore = all
-[submodule "third_party/freetype2"]
-	path = third_party/freetype2
-	url = https://fuchsia.googlesource.com/third_party/freetype2
-	name = third_party/freetype2
-	ignore = all
 [submodule "third_party/github.com/ARM-software/HWCPipe"]
 	path = third_party/github.com/ARM-software/HWCPipe
 	url = https://fuchsia.googlesource.com/third_party/github.com/ARM-software/HWCPipe
@@ -727,4 +722,9 @@
 	path = third_party/android/platform/bootable/libbootloader/src
 	url = https://fuchsia.googlesource.com/third_party/android.googlesource.com/platform/bootable/libbootloader
 	name = third_party/android.googlesource.com/platform/bootable/libbootloader
+	ignore = all
+[submodule "third_party/freetype2/src"]
+	path = third_party/freetype2/src
+	url = https://fuchsia.googlesource.com/third_party/freetype2
+	name = third_party/freetype2
 	ignore = all
