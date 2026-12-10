@@ -17,6 +17,7 @@
 
 #include <array>
 #include <atomic>
+#include <bitset>
 #include <memory>
 #include <optional>
 #include <string>
@@ -265,12 +266,22 @@ class UsbInterface : public ddk::UsbProtocol<UsbInterface>,
   using ActiveEndpointOffsetsArray = std::array<std::optional<size_t>, USB_MAX_EPS>;
 
   bool ContainsInterface(uint8_t interface_id) const;
+  // Returns the bitset of currently owned interfaces (empty once removed).
+  std::bitset<UINT8_MAX + 1> OwnedInterfaces() const;
   // Returns true if |ep_address| is a valid non-zero endpoint belonging to any interface
   // (including alternate settings) owned by this UsbInterface.
   bool ContainsEndpoint(uint8_t ep_address) const;
   zx_status_t CheckInterfaceAccess(uint8_t interface_id) const;
   // Must be called with the composite's lock held.
   zx_status_t SetAltSetting(uint8_t interface_id, uint8_t alt_setting);
+
+  // Helpers called by UsbComposite::ClaimInterface() under the composite lock so buffer
+  // allocation succeeds before target removal and descriptor installation commits atomically.
+  ActiveEndpointOffsetsArray ActiveEndpointOffsets() const;
+  zx::result<fbl::Array<uint8_t>> AllocateClaimedDescriptorsBuffer(size_t copy_length) const;
+  void CommitClaimedDescriptors(fbl::Array<uint8_t> new_descriptors,
+                                const usb_interface_descriptor_t* desc, size_t copy_length,
+                                const ActiveEndpointOffsetsArray& active_endpoint_offsets);
 
   inline uint8_t usb_class() const { return usb_class_; }
   inline uint8_t usb_subclass() const { return usb_subclass_; }
@@ -292,6 +303,12 @@ class UsbInterface : public ddk::UsbProtocol<UsbInterface>,
   void RecordOwnedEndpoints();
   zx_status_t ValidateControlRequest(uint8_t request_type, uint8_t request, uint16_t value,
                                      uint16_t index) const;
+  struct ValidatedClaim {
+    const usb_interface_descriptor_t* desc;
+    size_t length;
+  };
+  zx::result<ValidatedClaim> ValidateClaimedDescriptors(const usb_interface_descriptor_t* desc,
+                                                        uint32_t length) const;
 
   // Called when |controller_| is closed by the driver framework.
   void OnControllerClosed(async_dispatcher_t* dispatcher, async::WaitBase* wait, zx_status_t status,
@@ -347,10 +364,6 @@ class UsbInterface : public ddk::UsbProtocol<UsbInterface>,
   // Set by SetController(). Written and read by AsyncRemove() with the composite's lock held, since
   // AsyncRemove() may be called from the child driver's threads.
   fidl::ClientEnd<fuchsia_driver_framework::NodeController> controller_;
-
-  // Set by AsyncRemove(), so that SetController() can remove a node whose removal was requested
-  // before its controller was set. Guarded by the composite's lock.
-  bool remove_requested_ = false;
 
   // Signaled when the node controller channel is closed, which means the child node was removed.
   // Declared after |controller_| so the wait is cancelled before the channel is closed.

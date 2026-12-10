@@ -4,192 +4,18 @@
 
 #include "src/devices/usb/drivers/usb-composite/usb-composite.h"
 
-#include <lib/driver/compat/cpp/device_server.h>
-#include <lib/driver/testing/cpp/driver_test.h>
-#include <lib/zx/time.h>
-
 #include <string>
 #include <vector>
 
-#include <fbl/auto_lock.h>
 #include <usb/descriptors.h>
 #include <zxtest/zxtest.h>
 
-#include "src/devices/usb/drivers/usb-composite/test-helper.h"
+#include "src/devices/usb/drivers/usb-composite/usb-composite-test-fixture.h"
 #include "src/devices/usb/drivers/usb-composite/usb-interface.h"
 
 namespace fdescriptor = fuchsia_hardware_usb_descriptor;
 
 namespace usb_composite {
-
-// Serves |usb_| and |fidl_usb_| to the driver as its parent's Banjo and FIDL USB protocols.
-class Environment : public fdf_testing::Environment {
- public:
-  zx::result<> Serve(fdf::OutgoingDirectory& to_driver_vfs) override {
-    async_dispatcher_t* dispatcher = fdf::Dispatcher::GetCurrent()->async_dispatcher();
-    compat::DeviceServer::BanjoConfig config{ZX_PROTOCOL_USB};
-    config.callbacks[ZX_PROTOCOL_USB] = [this]() {
-      return compat::DeviceServer::GenericProtocol{
-          .ops = usb_.GetProto()->ops,
-          .ctx = usb_.GetProto()->ctx,
-      };
-    };
-    device_server_.Initialize(component::kDefaultInstance, std::nullopt, std::move(config));
-    zx_status_t status = device_server_.Serve(dispatcher, &to_driver_vfs);
-    if (status != ZX_OK) {
-      return zx::error(status);
-    }
-    return to_driver_vfs.AddService<fuchsia_hardware_usb::UsbService>(
-        fuchsia_hardware_usb::UsbService::InstanceHandler({
-            .device = fidl_usb_.CreateHandler(dispatcher),
-        }));
-  }
-
-  MockUsb& usb() { return usb_; }
-  FakeUsbFidlServer& fidl_usb() { return fidl_usb_; }
-
- private:
-  MockUsb usb_;
-  FakeUsbFidlServer fidl_usb_;
-  compat::DeviceServer device_server_;
-};
-
-class TestConfig final {
- public:
-  using DriverType = UsbComposite;
-  using EnvironmentType = Environment;
-};
-
-// The name of the node that UsbComposite parents its interfaces to. It is the device id returned by
-// the parent, formatted as "%03d".
-constexpr char kCompositeNodeName[] = "010";
-
-// UsbCompositeTest is templated on the configuration descriptor data used for the test,
-// UsbCompositeTest<&kDescriptors> will set up a test fixture with a USB protocol client that
-// implements GetDescriptors and GetDescriptorsLength for the provided kDescriptors.
-template <auto* descriptors>
-class UsbCompositeTest : public zxtest::Test {
- public:
-  void SetUp() override {
-    driver_test_.RunInEnvironmentTypeContext([this](Environment& env) {
-      MockUsb& usb = env.usb();
-      usb.ExpectGetDeviceDescriptor(usb_device_descriptor_t{
-          .b_length = sizeof(usb_device_descriptor_t),
-          .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kDevice),
-          .bcd_usb = 0,
-          .b_device_class = 12,
-          .b_device_sub_class = 14,
-          .b_device_protocol = 16,
-          .b_max_packet_size0 = 5,
-          .id_vendor = 9,
-          .id_product = 8,
-          .bcd_device = 7,
-          .i_manufacturer = 6,
-          .i_product = 5,
-          .i_serial_number = 0x12,
-          .b_num_configurations = 1,
-      });
-      usb.ExpectGetConfiguration(5);
-      usb.ExpectGetConfigurationDescriptorLength(ZX_OK, 5, sizeof(*descriptors));
-      usb.ExpectGetConfigurationDescriptor(
-          ZX_OK, 5,
-          std::vector<uint8_t>(
-              reinterpret_cast<const uint8_t*>(descriptors),
-              reinterpret_cast<const uint8_t*>(descriptors) + sizeof(*descriptors)));
-      usb.ExpectGetDeviceId(10);
-      ExpectConfigureEndpoints(usb);
-    });
-    ASSERT_OK(driver_test_.StartDriver());
-  }
-
-  void TearDown() override { EXPECT_OK(driver_test_.StopDriver()); }
-
-  struct init_test_expected_values_t {
-    std::string name;
-    size_t length;
-    const uint8_t* start;
-  };
-  void InitTest(std::vector<init_test_expected_values_t> expected) {
-    driver_test_.RunInNodeContext([&](fdf_testing::TestNode& node) {
-      ASSERT_EQ(node.children().size(), 1u);
-      ASSERT_TRUE(node.children().contains(kCompositeNodeName));
-      fdf_testing::TestNode::ChildrenMap& interfaces =
-          node.children().at(kCompositeNodeName).children();
-      EXPECT_EQ(interfaces.size(), expected.size());
-      for (const auto& e : expected) {
-        EXPECT_TRUE(interfaces.contains(e.name), "Missing child node %s", e.name.c_str());
-      }
-    });
-
-    // Interfaces are stored in the order they were published.
-    driver_test_.RunInDriverContext([&](UsbComposite& driver) {
-      std::vector<UsbInterface*> interfaces;
-      {
-        fbl::AutoLock _(&driver.lock_);
-        ASSERT_EQ(driver.interfaces_.size(), expected.size());
-        interfaces.reserve(driver.interfaces_.size());
-        for (const auto& intf : driver.interfaces_) {
-          interfaces.push_back(intf.get());
-        }
-      }
-      for (size_t i = 0; i < expected.size(); i++) {
-        UsbInterface* intf = interfaces[i];
-        ASSERT_EQ(intf->UsbGetDescriptorsLength(), expected[i].length);
-        std::vector<uint8_t> desc(expected[i].length);
-        size_t actual;
-        intf->UsbGetDescriptors(desc.data(), desc.size(), &actual);
-        EXPECT_EQ(actual, desc.size());
-        EXPECT_BYTES_EQ(expected[i].start, desc.data(), desc.size());
-      }
-    });
-  }
-
-  void SetClaimed(uint8_t interface_id) {
-    driver_test_.RunInDriverContext([interface_id](UsbComposite& driver) {
-      fbl::AutoLock _(&driver.lock_);
-      driver.interface_statuses_[interface_id] = UsbComposite::InterfaceStatus::CLAIMED;
-    });
-  }
-
-  static UsbInterface* GetInterface(UsbComposite& driver, uint8_t interface_id) {
-    fbl::AutoLock _(&driver.lock_);
-    return driver.GetInterfaceById(interface_id);
-  }
-
-  // Waits until the child node |name| has been removed and the driver has destroyed the
-  // corresponding interface.
-  void WaitForInterfaceRemoved(const std::string& name) {
-    while (true) {
-      bool node_present = driver_test_.RunInNodeContext<bool>([&](fdf_testing::TestNode& node) {
-        auto composite = node.children().find(kCompositeNodeName);
-        if (composite == node.children().end()) {
-          return false;
-        }
-        return composite->second.children().contains(name);
-      });
-      bool removal_pending = driver_test_.RunInDriverContext<bool>([](UsbComposite& driver) {
-        fbl::AutoLock _(&driver.lock_);
-        return !driver.removed_interfaces_.empty();
-      });
-      if (!node_present && !removal_pending) {
-        return;
-      }
-      zx::nanosleep(zx::deadline_after(zx::msec(1)));
-    }
-  }
-
-  // Runs |task| with the parent's mock USB protocol.
-  void WithUsb(fit::callback<void(MockUsb&)> task) {
-    driver_test_.RunInEnvironmentTypeContext(
-        [task = std::move(task)](Environment& env) mutable { task(env.usb()); });
-  }
-
- protected:
-  fdf_testing::BackgroundDriverTest<TestConfig> driver_test_;
-
- private:
-  void ExpectConfigureEndpoints(MockUsb& usb);
-};
 
 constexpr struct interface_config_t {
   usb_configuration_descriptor_t config;
@@ -383,12 +209,23 @@ TEST_F(NoAssociationCompositeTest, InitTest) {
 }
 
 TEST_F(NoAssociationCompositeTest, ClaimInterfaceTest) {
+  constexpr uint32_t kInterface2Len = static_cast<uint32_t>(
+      offsetof(interface_config_t, interface3) - offsetof(interface_config_t, interface2));
   driver_test_.RunInDriverContext([](UsbComposite& driver) {
-    // GetInterfaceById failed
-    EXPECT_EQ(driver.ClaimInterface(3), ZX_ERR_INVALID_ARGS);
+    UsbInterface* intf0 = GetInterface(driver, 0);
+    ASSERT_NOT_NULL(intf0);
+
+    // Null claimant or unknown interface fails.
+    EXPECT_EQ(driver.ClaimInterface(2, nullptr, &kTestInterface.interface3,
+                                    sizeof(kTestInterface.interface3)),
+              ZX_ERR_INVALID_ARGS);
+    EXPECT_EQ(driver.ClaimInterface(3, intf0, &kTestInterface.interface3,
+                                    sizeof(kTestInterface.interface3)),
+              ZX_ERR_INVALID_ARGS);
 
     // Success
-    EXPECT_OK(driver.ClaimInterface(2));
+    EXPECT_OK(driver.ClaimInterface(2, intf0, &kTestInterface.interface3,
+                                    sizeof(kTestInterface.interface3)));
   });
   // Claiming an interface that has a child node removes that node, after which the interface is
   // destroyed.
@@ -396,8 +233,70 @@ TEST_F(NoAssociationCompositeTest, ClaimInterfaceTest) {
 
   // Already claimed.
   SetClaimed(1);
-  driver_test_.RunInDriverContext(
-      [](UsbComposite& driver) { EXPECT_EQ(driver.ClaimInterface(1), ZX_ERR_ALREADY_BOUND); });
+  driver_test_.RunInDriverContext([&](UsbComposite& driver) {
+    UsbInterface* intf0 = GetInterface(driver, 0);
+    ASSERT_NOT_NULL(intf0);
+    EXPECT_EQ(driver.ClaimInterface(1, intf0, &kTestInterface.interface2, kInterface2Len),
+              ZX_ERR_ALREADY_BOUND);
+  });
+}
+
+TEST_F(NoAssociationCompositeTest, ClaimInterfaceWhileAvailableTest) {
+  // Simulate a claim arriving while PublishInterface() is in flight for interface 2 (status is
+  // still AVAILABLE rather than CHILD_DEVICE). ClaimInterface() must remove the target (ifc-002)
+  // and leave the claimant (ifc-000) active and owning both interfaces.
+  SetAvailable(2);
+  driver_test_.RunInDriverContext([](UsbComposite& driver) {
+    UsbInterface* intf0 = GetInterface(driver, 0);
+    ASSERT_NOT_NULL(intf0);
+
+    EXPECT_OK(intf0->UsbCompositeClaimInterface(&kTestInterface.interface3,
+                                                sizeof(kTestInterface.interface3)));
+    EXPECT_EQ(GetInterface(driver, 0), intf0);
+    EXPECT_EQ(GetInterface(driver, 2), intf0);
+    EXPECT_TRUE(intf0->ContainsInterface(0));
+    EXPECT_TRUE(intf0->ContainsInterface(2));
+  });
+  WaitForInterfaceRemoved("ifc-002");
+}
+
+TEST_F(NoAssociationCompositeTest, ClaimInterfacePreservesNonZeroAltEndpointsTest) {
+  constexpr uint32_t kInterface2Len = static_cast<uint32_t>(
+      offsetof(interface_config_t, interface3) - offsetof(interface_config_t, interface2));
+
+  // Switch interface 1 from alt 0 (ep2_1) to alt 1 (ep2_alt1_1) before interface 0 claims it.
+  WithUsb([](MockUsb& usb) {
+    usb.ExpectEnableEndpoint(ZX_OK, kTestInterface.ep2_alt1_1, {}, true);
+    usb.ExpectEnableEndpoint(ZX_OK, kTestInterface.ep2_1, {}, false);
+    usb.ExpectControlOut(ZX_OK, kStandardInterfaceOut,
+                         fidl::ToUnderlying(fdescriptor::StandardRequest::kSetInterface), 1, 1,
+                         ZX_TIME_INFINITE, std::vector<uint8_t>{});
+  });
+  driver_test_.RunInDriverContext([](UsbComposite& driver) {
+    UsbInterface* intf0 = GetInterface(driver, 0);
+    UsbInterface* intf1 = GetInterface(driver, 1);
+    ASSERT_NOT_NULL(intf0);
+    ASSERT_NOT_NULL(intf1);
+
+    EXPECT_OK(intf1->UsbSetInterface(1, 1));
+    EXPECT_OK(intf0->UsbCompositeClaimInterface(&kTestInterface.interface2, kInterface2Len));
+  });
+  WaitForInterfaceRemoved("ifc-001");
+
+  // Switching claimed interface 1 back to alt 0 must disable ep2_alt1_1 and re-enable ep2_1.
+  WithUsb([](MockUsb& usb) {
+    usb.ExpectEnableEndpoint(ZX_OK, kTestInterface.ep2_alt1_1, {}, false);
+    usb.ExpectEnableEndpoint(ZX_OK, kTestInterface.ep2_1, {}, true);
+    usb.ExpectControlOut(ZX_OK, kStandardInterfaceOut,
+                         fidl::ToUnderlying(fdescriptor::StandardRequest::kSetInterface), 0, 1,
+                         ZX_TIME_INFINITE, std::vector<uint8_t>{});
+  });
+  driver_test_.RunInDriverContext([](UsbComposite& driver) {
+    UsbInterface* intf0 = GetInterface(driver, 0);
+    ASSERT_NOT_NULL(intf0);
+    EXPECT_OK(intf0->UsbSetInterface(1, 0));
+  });
+  WithUsb([](MockUsb& usb) { usb.VerifyAndClear(); });
 }
 
 TEST_F(NoAssociationCompositeTest, SetInterfaceTest) {
@@ -583,9 +482,37 @@ TEST_F(NoAssociationCompositeTest, AccessControlTest) {
                                   fidl::ToUnderlying(fdescriptor::StandardRequest::kGetDescriptor),
                                   0x0100, 0, ZX_TIME_INFINITE, nullptr, 0, &actual),
               ZX_ERR_IO_NOT_PRESENT);
+
+    // Direct composite calls from the revoked interface cannot reconfigure the new owner or
+    // claim and orphan another active interface.
     EXPECT_EQ(driver.SetInterface(1, 1, intf1), ZX_ERR_IO_NOT_PRESENT);
+    EXPECT_EQ(driver.ClaimInterface(2, intf1, &kTestInterface.interface3,
+                                    sizeof(kTestInterface.interface3)),
+              ZX_ERR_IO_NOT_PRESENT);
+    UsbInterface* intf2 = GetInterface(driver, 2);
+    ASSERT_NOT_NULL(intf2);
+
+    // Another sibling cannot claim ifc-000's primary interface after ifc-000 has claimed
+    // interface 1, which would tear down ifc-000 and orphan interface 1.
+    constexpr uint32_t kInterface1Len = static_cast<uint32_t>(
+        offsetof(interface_config_t, interface2) - offsetof(interface_config_t, interface1));
+    EXPECT_EQ(intf2->UsbCompositeClaimInterface(&kTestInterface.interface1, kInterface1Len),
+              ZX_ERR_ALREADY_BOUND);
+    EXPECT_TRUE(intf0->ContainsInterface(0));
+    EXPECT_TRUE(intf0->ContainsInterface(1));
   });
   WaitForInterfaceRemoved("ifc-001");
+
+  // Switching alt setting on the newly claimed interface 1 via ifc-000 properly disables alt-0
+  // endpoint 0x82 and enables alt-1 endpoint 0x01.
+  WithUsb([](MockUsb& usb) {
+    usb.ExpectEnableEndpoint(ZX_OK, kTestInterface.ep2_alt1_1, {}, true);
+    usb.ExpectEnableEndpoint(ZX_OK, kTestInterface.ep2_1, {}, false);
+    usb.ExpectControlOut(ZX_OK, kStandardInterfaceOut,
+                         fidl::ToUnderlying(fdescriptor::StandardRequest::kSetInterface), 1, 1,
+                         ZX_TIME_INFINITE, std::vector<uint8_t>{});
+  });
+  EXPECT_TRUE(client->SetInterface({1, 1}).is_ok());
 }
 
 constexpr struct assoc_config_t {
@@ -781,6 +708,37 @@ TEST_F(AssociationCompositeTest, InitTest) {
           .length = sizeof(kTestAssociation.interface3),
           .start = reinterpret_cast<const uint8_t*>(&kTestAssociation.interface3),
       },
+  });
+}
+
+TEST_F(AssociationCompositeTest, AccessControlAndIadClaimTest) {
+  // Interfaces belonging to an IAD cannot be claimed by another interface.
+  driver_test_.RunInDriverContext([](UsbComposite& driver) {
+    UsbInterface* asc0 = GetInterface(driver, 0);
+    UsbInterface* intf2 = GetInterface(driver, 2);
+    ASSERT_NOT_NULL(asc0);
+    ASSERT_NOT_NULL(intf2);
+
+    // asc-000 owns interfaces 0 and 1 and their endpoints, but not interface 2.
+    EXPECT_TRUE(asc0->ContainsInterface(0));
+    EXPECT_TRUE(asc0->ContainsInterface(1));
+    EXPECT_FALSE(asc0->ContainsInterface(2));
+    EXPECT_TRUE(asc0->ContainsEndpoint(0x81));
+    EXPECT_TRUE(asc0->ContainsEndpoint(0x02));
+    EXPECT_TRUE(asc0->ContainsEndpoint(0x85));
+    EXPECT_TRUE(asc0->ContainsEndpoint(0x03));
+    EXPECT_TRUE(asc0->ContainsEndpoint(0x82));
+    EXPECT_TRUE(asc0->ContainsEndpoint(0x01));
+
+    // ifc-002 cannot claim interface 0 or 1 from asc-000.
+    constexpr uint32_t kInterface1Len = static_cast<uint32_t>(offsetof(assoc_config_t, interface2) -
+                                                              offsetof(assoc_config_t, interface1));
+    constexpr uint32_t kInterface2Len = static_cast<uint32_t>(offsetof(assoc_config_t, interface3) -
+                                                              offsetof(assoc_config_t, interface2));
+    EXPECT_EQ(intf2->UsbCompositeClaimInterface(&kTestAssociation.interface1, kInterface1Len),
+              ZX_ERR_ALREADY_BOUND);
+    EXPECT_EQ(intf2->UsbCompositeClaimInterface(&kTestAssociation.interface2, kInterface2Len),
+              ZX_ERR_ALREADY_BOUND);
   });
 }
 
@@ -1111,6 +1069,216 @@ TEST_F(ExtendedAssociationCompositeTest, InitTest) {
           .start = reinterpret_cast<const uint8_t*>(&kTestExtendedAssociation.interface2),
       },
   });
+}
+
+constexpr struct interface_followed_by_iad_config_t {
+  usb_configuration_descriptor_t config;
+  usb_interface_descriptor_t interface0;
+  usb_interface_descriptor_t interface1;
+  usb_endpoint_descriptor_t ep1;
+  usb_interface_assoc_descriptor_t association;
+  usb_interface_descriptor_t interface2;
+  usb_endpoint_descriptor_t ep2;
+} kTestInterfaceFollowedByIad = {
+    .config = {
+        .b_length = sizeof(usb_configuration_descriptor_t),
+        .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kConfiguration),
+        .w_total_length = sizeof(interface_followed_by_iad_config_t),
+        .b_num_interfaces = 3,
+        .b_configuration_value = 0,
+        .i_configuration = 0,
+        .bm_attributes =
+            fdescriptor::kConfigurationReserved7 | fdescriptor::kConfigurationSelfPowered,
+        .b_max_power = 4,
+    },
+    .interface0 = {
+        .b_length = sizeof(usb_interface_descriptor_t),
+        .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
+        .b_interface_number = 0,
+        .b_alternate_setting = 0,
+        .b_num_endpoints = 0,
+        .b_interface_class = 2,
+        .b_interface_sub_class = 6,
+        .b_interface_protocol = 0,
+        .i_interface = 0,
+    },
+    .interface1 = {
+        .b_length = sizeof(usb_interface_descriptor_t),
+        .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
+        .b_interface_number = 1,
+        .b_alternate_setting = 0,
+        .b_num_endpoints = 1,
+        .b_interface_class = 10,
+        .b_interface_sub_class = 0,
+        .b_interface_protocol = 0,
+        .i_interface = 0,
+    },
+    .ep1 = {
+        .b_length = sizeof(usb_endpoint_descriptor_t),
+        .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
+        .b_endpoint_address = 0x82,
+        .bm_attributes = 2,
+        .w_max_packet_size = 512,
+        .b_interval = 0,
+    },
+    .association = {
+        .b_length = sizeof(usb_interface_assoc_descriptor_t),
+        .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterfaceAssociation),
+        .b_first_interface = 2,
+        .b_interface_count = 1,
+        .b_function_class = 1,
+        .b_function_sub_class = 0,
+        .b_function_protocol = 0,
+        .i_function = 0,
+    },
+    .interface2 = {
+        .b_length = sizeof(usb_interface_descriptor_t),
+        .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
+        .b_interface_number = 2,
+        .b_alternate_setting = 0,
+        .b_num_endpoints = 1,
+        .b_interface_class = 1,
+        .b_interface_sub_class = 0,
+        .b_interface_protocol = 0,
+        .i_interface = 0,
+    },
+    .ep2 = {
+        .b_length = sizeof(usb_endpoint_descriptor_t),
+        .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
+        .b_endpoint_address = 0x83,
+        .bm_attributes = 2,
+        .w_max_packet_size = 512,
+        .b_interval = 0,
+    },
+};
+
+using InterfaceFollowedByIadCompositeTest = UsbCompositeTest<&kTestInterfaceFollowedByIad>;
+
+template <>
+void InterfaceFollowedByIadCompositeTest::ExpectConfigureEndpoints(MockUsb& usb) {
+  usb.ExpectEnableEndpoint(ZX_OK, kTestInterfaceFollowedByIad.ep1, {}, true);
+  usb.ExpectEnableEndpoint(ZX_OK, kTestInterfaceFollowedByIad.ep2, {}, true);
+}
+
+TEST_F(InterfaceFollowedByIadCompositeTest, TrailingIadClaimValidationTest) {
+  constexpr uint32_t kInterface1ExactLen =
+      static_cast<uint32_t>(offsetof(interface_followed_by_iad_config_t, association) -
+                            offsetof(interface_followed_by_iad_config_t, interface1));
+  constexpr uint32_t kInterface1WithTrailingIadLen =
+      static_cast<uint32_t>(offsetof(interface_followed_by_iad_config_t, interface2) -
+                            offsetof(interface_followed_by_iad_config_t, interface1));
+  constexpr uint32_t kInterface1WithSiblingLen =
+      static_cast<uint32_t>(sizeof(interface_followed_by_iad_config_t) -
+                            offsetof(interface_followed_by_iad_config_t, interface1));
+
+  driver_test_.RunInDriverContext([](UsbComposite& driver) {
+    UsbInterface* intf0 = GetInterface(driver, 0);
+    ASSERT_NOT_NULL(intf0);
+    const size_t initial_len = intf0->UsbGetDescriptorsLength();
+    EXPECT_EQ(initial_len, sizeof(kTestInterfaceFollowedByIad.interface0));
+
+    // Trailing bytes - including sibling interfaces, truncated descriptors, or a following IAD
+    // header - are rejected.
+    EXPECT_EQ(intf0->UsbCompositeClaimInterface(&kTestInterfaceFollowedByIad.interface1,
+                                                kInterface1WithSiblingLen),
+              ZX_ERR_INVALID_ARGS);
+    EXPECT_EQ(intf0->UsbCompositeClaimInterface(&kTestInterfaceFollowedByIad.interface1,
+                                                kInterface1ExactLen + 1),
+              ZX_ERR_INVALID_ARGS);
+    EXPECT_EQ(intf0->UsbCompositeClaimInterface(&kTestInterfaceFollowedByIad.interface1,
+                                                kInterface1WithTrailingIadLen),
+              ZX_ERR_INVALID_ARGS);
+    EXPECT_FALSE(intf0->ContainsInterface(1));
+    EXPECT_NOT_NULL(GetInterface(driver, 1));
+
+    // usb_claim_additional_interfaces() stops before the following IAD and succeeds with exact
+    // length validation.
+    usb_composite_protocol_ops_t comp_ops = {
+        .get_additional_descriptor_length = [](void* ctx) -> size_t {
+          return static_cast<UsbInterface*>(ctx)->UsbCompositeGetAdditionalDescriptorLength();
+        },
+        .get_additional_descriptor_list = [](void* ctx, uint8_t* out_desc_list, size_t desc_count,
+                                             size_t* out_desc_actual) -> zx_status_t {
+          return static_cast<UsbInterface*>(ctx)->UsbCompositeGetAdditionalDescriptorList(
+              out_desc_list, desc_count, out_desc_actual);
+        },
+        .claim_interface = [](void* ctx, const usb_interface_descriptor_t* desc,
+                              uint32_t length) -> zx_status_t {
+          return static_cast<UsbInterface*>(ctx)->UsbCompositeClaimInterface(desc, length);
+        },
+    };
+    usb_composite_protocol_t comp = {.ops = &comp_ops, .ctx = intf0};
+    auto want_intf1 = [](usb_interface_descriptor_t* desc, void*) -> bool {
+      return desc->b_interface_number == 1;
+    };
+    EXPECT_OK(usb_claim_additional_interfaces(&comp, want_intf1, nullptr));
+    EXPECT_TRUE(intf0->ContainsInterface(1));
+    EXPECT_TRUE(intf0->ContainsEndpoint(0x82));
+    EXPECT_FALSE(intf0->ContainsInterface(2));
+    EXPECT_FALSE(intf0->ContainsEndpoint(0x83));
+    EXPECT_EQ(intf0->UsbGetDescriptorsLength(), initial_len + kInterface1ExactLen);
+  });
+  WaitForInterfaceRemoved("ifc-001");
+}
+
+constexpr struct max_interface_id_config_t {
+  usb_configuration_descriptor_t config;
+  usb_interface_descriptor_t interface0;
+  usb_interface_descriptor_t interface255;
+} kTestMaxInterfaceId = {
+    .config = {
+        .b_length = sizeof(usb_configuration_descriptor_t),
+        .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kConfiguration),
+        .w_total_length = sizeof(max_interface_id_config_t),
+        .b_num_interfaces = 2,
+        .b_configuration_value = 0,
+        .i_configuration = 0,
+        .bm_attributes =
+            fdescriptor::kConfigurationReserved7 | fdescriptor::kConfigurationSelfPowered,
+        .b_max_power = 4,
+    },
+    .interface0 = {
+        .b_length = sizeof(usb_interface_descriptor_t),
+        .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
+        .b_interface_number = 0,
+        .b_alternate_setting = 0,
+        .b_num_endpoints = 0,
+        .b_interface_class = 2,
+        .b_interface_sub_class = 6,
+        .b_interface_protocol = 0,
+        .i_interface = 0,
+    },
+    .interface255 = {
+        .b_length = sizeof(usb_interface_descriptor_t),
+        .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
+        .b_interface_number = UINT8_MAX,
+        .b_alternate_setting = 0,
+        .b_num_endpoints = 0,
+        .b_interface_class = 10,
+        .b_interface_sub_class = 0,
+        .b_interface_protocol = 0,
+        .i_interface = 0,
+    },
+};
+
+using MaxInterfaceIdCompositeTest = UsbCompositeTest<&kTestMaxInterfaceId>;
+
+template <>
+void MaxInterfaceIdCompositeTest::ExpectConfigureEndpoints(MockUsb& usb) {}
+
+TEST_F(MaxInterfaceIdCompositeTest, ClaimInterface255Test) {
+  driver_test_.RunInDriverContext([](UsbComposite& driver) {
+    UsbInterface* intf0 = GetInterface(driver, 0);
+    UsbInterface* intf255 = GetInterface(driver, UINT8_MAX);
+    ASSERT_NOT_NULL(intf0);
+    ASSERT_NOT_NULL(intf255);
+
+    EXPECT_OK(intf0->UsbCompositeClaimInterface(&kTestMaxInterfaceId.interface255,
+                                                sizeof(kTestMaxInterfaceId.interface255)));
+    EXPECT_TRUE(intf0->ContainsInterface(UINT8_MAX));
+    EXPECT_FALSE(intf255->ContainsInterface(UINT8_MAX));
+  });
+  WaitForInterfaceRemoved("ifc-255");
 }
 
 }  // namespace usb_composite

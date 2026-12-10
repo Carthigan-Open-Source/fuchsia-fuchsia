@@ -49,10 +49,24 @@ zx_status_t UsbComposite::GetAdditionalDescriptorList(uint8_t last_interface_id,
 
 std::queue<uint8_t> expect_claim_interface_;
 void ExpectClaimInterface(uint8_t interface_id) { expect_claim_interface_.push(interface_id); }
-zx_status_t UsbComposite::ClaimInterface(uint8_t interface_id) {
+zx_status_t UsbComposite::ClaimInterface(uint8_t interface_id, UsbInterface* claimant,
+                                         const usb_interface_descriptor_t* desc,
+                                         size_t copy_length) {
+  EXPECT_NOT_NULL(claimant);
+  EXPECT_NOT_NULL(desc);
+  // Forwarded descriptor slice must point inside the immutable configuration descriptor buffer.
+  const auto* desc_bytes = reinterpret_cast<const uint8_t*>(desc);
+  EXPECT_GE(desc_bytes, config_desc_.data());
+  EXPECT_LE(desc_bytes + copy_length, config_desc_.data() + config_desc_.size());
   EXPECT_GT(expect_claim_interface_.size(), 0);
   EXPECT_EQ(expect_claim_interface_.front(), interface_id);
   expect_claim_interface_.pop();
+  zx::result<fbl::Array<uint8_t>> allocated =
+      claimant->AllocateClaimedDescriptorsBuffer(copy_length);
+  if (allocated.is_error()) {
+    return allocated.error_value();
+  }
+  claimant->CommitClaimedDescriptors(std::move(*allocated), desc, copy_length, {});
   return ZX_OK;
 }
 
@@ -104,6 +118,15 @@ class UsbInterfaceTest : public zxtest::Test {
 
   void SetConfigDesc(uint8_t* config_desc, size_t config_length) {
     composite_->config_desc_.reset(config_desc, config_length);
+  }
+
+  template <typename T>
+  void SetConfigDesc(const T& config_desc) {
+    fbl::AllocChecker ac;
+    auto* raw_config = new (&ac) uint8_t[sizeof(T)];
+    ASSERT_TRUE(ac.check());
+    memcpy(raw_config, &config_desc, sizeof(T));
+    SetConfigDesc(raw_config, sizeof(T));
   }
 
   uint8_t last_interface_id() { return dut_->last_interface_id_.load(std::memory_order_acquire); }
@@ -976,6 +999,153 @@ TEST_F(NoAssociationInterfaceTest, AccessControlTest) {
   }
 }
 
+TEST_F(NoAssociationInterfaceTest, ClaimInterfaceTest) {
+  InitTest();
+
+  // Null or truncated descriptors are rejected.
+  EXPECT_EQ(composite_client_.ClaimInterface(nullptr, 0), ZX_ERR_INVALID_ARGS);
+  usb_interface_descriptor_t short_desc = {
+      .b_length = sizeof(usb_interface_descriptor_t),
+      .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
+      .b_interface_number = 1,
+      .b_alternate_setting = 0,
+  };
+  EXPECT_EQ(composite_client_.ClaimInterface(&short_desc, sizeof(short_desc) - 1),
+            ZX_ERR_INVALID_ARGS);
+  {
+    usb_interface_descriptor_t bad = short_desc;
+    bad.b_length = sizeof(usb_interface_descriptor_t) - 1;
+    EXPECT_EQ(composite_client_.ClaimInterface(&bad, sizeof(bad)), ZX_ERR_INVALID_ARGS);
+
+    bad = short_desc;
+    bad.b_length = sizeof(usb_interface_descriptor_t) + 1;
+    EXPECT_EQ(composite_client_.ClaimInterface(&bad, sizeof(bad)), ZX_ERR_INVALID_ARGS);
+
+    bad = short_desc;
+    bad.b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint);
+    EXPECT_EQ(composite_client_.ClaimInterface(&bad, sizeof(bad)), ZX_ERR_INVALID_ARGS);
+
+    bad = short_desc;
+    bad.b_alternate_setting = 1;
+    EXPECT_EQ(composite_client_.ClaimInterface(&bad, sizeof(bad)), ZX_ERR_INVALID_ARGS);
+  }
+
+  // Claiming fails closed if the composite has no configuration descriptor loaded.
+  EXPECT_EQ(composite_client_.ClaimInterface(&short_desc, sizeof(short_desc)), ZX_ERR_INTERNAL);
+
+  // Populate the composite's configuration descriptor with interface 0 (kTestInterface),
+  // interface 1 (with endpoint 0x84), and interface 2.
+  struct __PACKED claim_config_t {
+    usb_configuration_descriptor_t config;
+    decltype(kTestInterface) intf0;
+    usb_interface_descriptor_t intf1;
+    usb_endpoint_descriptor_t intf1_ep;
+    usb_interface_descriptor_t intf2;
+  };
+  claim_config_t config_storage = {
+      .config = {
+          .b_length = sizeof(usb_configuration_descriptor_t),
+          .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kConfiguration),
+          .w_total_length = sizeof(claim_config_t),
+          .b_num_interfaces = 3,
+          .b_configuration_value = 0,
+          .i_configuration = 0,
+          .bm_attributes = 2,
+          .b_max_power = 4,
+      },
+      .intf0 = kTestInterface,
+      .intf1 = {
+          .b_length = sizeof(usb_interface_descriptor_t),
+          .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
+          .b_interface_number = 1,
+          .b_alternate_setting = 0,
+          .b_num_endpoints = 1,
+          .b_interface_class = 1,
+          .b_interface_sub_class = 2,
+          .b_interface_protocol = 3,
+          .i_interface = 4,
+      },
+      .intf1_ep = {
+          .b_length = sizeof(usb_endpoint_descriptor_t),
+          .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
+          .b_endpoint_address = 0x84,
+          .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
+          .w_max_packet_size = 512,
+      },
+      .intf2 = {
+          .b_length = sizeof(usb_interface_descriptor_t),
+          .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
+          .b_interface_number = 2,
+          .b_alternate_setting = 0,
+          .b_num_endpoints = 0,
+      },
+  };
+  SetConfigDesc(config_storage);
+
+  // Claiming an interface already owned by this UsbInterface is rejected.
+  usb_interface_descriptor_t self_desc = kTestInterface.interface;
+  EXPECT_EQ(composite_client_.ClaimInterface(&self_desc, sizeof(self_desc)), ZX_ERR_ALREADY_BOUND);
+
+  // Claiming an interface number absent from config_desc_ is rejected.
+  usb_interface_descriptor_t absent_desc = config_storage.intf2;
+  absent_desc.b_interface_number = 9;
+  EXPECT_EQ(composite_client_.ClaimInterface(&absent_desc, sizeof(absent_desc)),
+            ZX_ERR_INVALID_ARGS);
+
+  // Truncating an interface slice before its endpoint descriptors is rejected.
+  EXPECT_EQ(
+      composite_client_.ClaimInterface(&config_storage.intf1, sizeof(usb_interface_descriptor_t)),
+      ZX_ERR_INVALID_ARGS);
+
+  // Smuggling a second interface number inside a claimed descriptor block is rejected.
+  constexpr uint32_t kIntf1AndIntf2Len =
+      static_cast<uint32_t>(sizeof(claim_config_t) - offsetof(claim_config_t, intf1));
+  EXPECT_EQ(composite_client_.ClaimInterface(&config_storage.intf1, kIntf1AndIntf2Len),
+            ZX_ERR_INVALID_ARGS);
+
+  // Forging a different endpoint address for interface 1 is rejected.
+  struct __PACKED {
+    usb_interface_descriptor_t intf1;
+    usb_endpoint_descriptor_t ep;
+  } forged = {
+      .intf1 = config_storage.intf1,
+      .ep = config_storage.intf1_ep,
+  };
+  forged.ep.b_endpoint_address = 0x85;
+  EXPECT_EQ(composite_client_.ClaimInterface(&forged.intf1, sizeof(forged)), ZX_ERR_INVALID_ARGS);
+
+  // Legitimate claim with endpoints appends descriptors, updates last_interface_id, grants access
+  // to those endpoints, and keeps existing active_endpoints_ valid across reallocation.
+  constexpr uint32_t kIntf1Len =
+      static_cast<uint32_t>(offsetof(claim_config_t, intf2) - offsetof(claim_config_t, intf1));
+  ExpectClaimInterface(1);
+  EXPECT_OK(composite_client_.ClaimInterface(&config_storage.intf1, kIntf1Len));
+  EXPECT_EQ(last_interface_id(), 1);
+  EXPECT_TRUE(dut_->ContainsInterface(1));
+  EXPECT_TRUE(dut_->ContainsEndpoint(0x84));
+  EXPECT_EQ(usb_client_.GetDescriptorsLength(), sizeof(kTestInterface) + kIntf1Len);
+  uint8_t desc[sizeof(kTestInterface) + kIntf1Len];
+  size_t actual;
+  usb_client_.GetDescriptors(desc, sizeof(desc), &actual);
+  EXPECT_EQ(actual, sizeof(desc));
+  EXPECT_BYTES_EQ(desc, &kTestInterface, sizeof(kTestInterface));
+  EXPECT_BYTES_EQ(desc + sizeof(kTestInterface), &config_storage.intf1, kIntf1Len);
+
+  // Switching alt setting on interface 0 still disables ep1/ep2 cleanly across reallocation.
+  usb_.ExpectEnableEndpoint(ZX_OK, kTestInterface.ep2, {}, false);
+  usb_.ExpectEnableEndpoint(ZX_OK, kTestInterface.ep1_alt1, {}, true);
+  usb_.ExpectEnableEndpoint(ZX_OK, kTestInterface.ep1, {}, false);
+  usb_.ExpectControlOut(ZX_OK, kStandardInterfaceOut,
+                        fidl::ToUnderlying(fdescriptor::StandardRequest::kSetInterface), 1, 0,
+                        ZX_TIME_INFINITE, std::vector<uint8_t>{});
+  EXPECT_OK(dut_->SetAltSetting(0, 1));
+
+  // Once marked for removal, ClaimInterface() fails immediately with ZX_ERR_IO_NOT_PRESENT.
+  dut_->AsyncRemove();
+  EXPECT_EQ(composite_client_.ClaimInterface(&config_storage.intf2, sizeof(config_storage.intf2)),
+            ZX_ERR_IO_NOT_PRESENT);
+}
+
 TEST_F(NoAssociationInterfaceTest, GetDescriptorsTest) {
   InitTest();
 
@@ -1013,64 +1183,38 @@ TEST_F(NoAssociationInterfaceTest, GetAdditionalDescriptorsTest) {
 TEST_F(NoAssociationInterfaceTest, GetAdditionalDescriptorsLengthTest) {
   InitTest();
 
-  fbl::AllocChecker ac;
-  uint16_t size = sizeof(usb_configuration_descriptor_t) + sizeof(kTestInterface) +
-                  sizeof(usb_interface_info_descriptor_t);
-  auto additional_intf_desc = new (&ac) uint8_t[size];
-  EXPECT_TRUE(ac.check());
-  auto* config = reinterpret_cast<usb_configuration_descriptor_t*>(additional_intf_desc);
-  config->b_length = sizeof(usb_configuration_descriptor_t);
-  config->b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kConfiguration);
-  config->w_total_length = size;
-  config->b_num_interfaces = 2;
-  config->b_configuration_value = 0;
-  config->i_configuration = 0;
-  config->bm_attributes = 2;
-  config->b_max_power = 4;
-  memcpy(additional_intf_desc + sizeof(usb_configuration_descriptor_t), &kTestInterface,
-         sizeof(kTestInterface));
-  auto* additional_intf = reinterpret_cast<usb_interface_info_descriptor_t*>(
-      additional_intf_desc + sizeof(usb_configuration_descriptor_t) + sizeof(kTestInterface));
-  additional_intf->b_length = sizeof(usb_interface_info_descriptor_t);
-  additional_intf->b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface);
-  additional_intf->b_interface_number = 1;
-  additional_intf->b_alternate_setting = 0;
-  additional_intf->b_num_endpoints = 0;
-  additional_intf->b_interface_class = 3;
-  additional_intf->b_interface_sub_class = 2;
-  additional_intf->b_interface_protocol = 1;
-  additional_intf->i_interface = 1;
-  SetConfigDesc(additional_intf_desc, size);
+  struct __PACKED {
+    usb_configuration_descriptor_t config;
+    decltype(kTestInterface) intf0;
+    usb_interface_info_descriptor_t additional_intf;
+  } config_storage = {
+      .config = {
+          .b_length = sizeof(usb_configuration_descriptor_t),
+          .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kConfiguration),
+          .w_total_length = sizeof(config_storage),
+          .b_num_interfaces = 2,
+          .b_configuration_value = 0,
+          .i_configuration = 0,
+          .bm_attributes = 2,
+          .b_max_power = 4,
+      },
+      .intf0 = kTestInterface,
+      .additional_intf = {
+          .b_length = sizeof(usb_interface_info_descriptor_t),
+          .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
+          .b_interface_number = 1,
+          .b_alternate_setting = 0,
+          .b_num_endpoints = 0,
+          .b_interface_class = 3,
+          .b_interface_sub_class = 2,
+          .b_interface_protocol = 1,
+          .i_interface = 1,
+      },
+  };
+  SetConfigDesc(config_storage);
 
   EXPECT_EQ(composite_client_.GetAdditionalDescriptorLength(),
             sizeof(usb_interface_info_descriptor_t));
-}
-
-TEST_F(NoAssociationInterfaceTest, ClaimInterfaceTest) {
-  InitTest();
-
-  ExpectClaimInterface(1);
-  usb_interface_descriptor_t interface_desc = {
-      .b_length = sizeof(usb_interface_descriptor_t),
-      .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
-      .b_interface_number = 1,
-      .b_alternate_setting = 0,
-      .b_num_endpoints = 3,
-      .b_interface_class = 1,
-      .b_interface_sub_class = 2,
-      .b_interface_protocol = 3,
-      .i_interface = 4,
-  };
-  EXPECT_OK(composite_client_.ClaimInterface(&interface_desc, sizeof(interface_desc)));
-
-  EXPECT_EQ(last_interface_id(), 1);
-  EXPECT_EQ(usb_client_.GetDescriptorsLength(), sizeof(kTestInterface) + sizeof(interface_desc));
-  uint8_t desc[sizeof(kTestInterface) + sizeof(interface_desc)];
-  size_t actual;
-  usb_client_.GetDescriptors(desc, sizeof(desc), &actual);
-  EXPECT_EQ(actual, sizeof(desc));
-  EXPECT_BYTES_EQ(desc, &kTestInterface, sizeof(kTestInterface));
-  EXPECT_BYTES_EQ(desc + sizeof(kTestInterface), &interface_desc, sizeof(interface_desc));
 }
 
 TEST_F(NoAssociationInterfaceTest, ContainsInterfaceTest) {

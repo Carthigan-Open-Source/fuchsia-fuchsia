@@ -11,6 +11,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <zircon/assert.h>
+
+#include <algorithm>
+#include <bit>
 
 #include <fbl/alloc_checker.h>
 #include <fbl/auto_lock.h>
@@ -219,7 +223,7 @@ zx_status_t UsbInterface::SetController(
     // The destructor removes the node, since |controller_| is valid.
     return status;
   }
-  if (remove_requested_) {
+  if (removed_.load(std::memory_order_acquire)) {
     // AsyncRemove() was called before the controller was available.
     AsyncRemove();
   }
@@ -228,7 +232,6 @@ zx_status_t UsbInterface::SetController(
 
 void UsbInterface::AsyncRemove() {
   removed_.store(true, std::memory_order_release);
-  remove_requested_ = true;
   if (!controller_.is_valid()) {
     // SetController() will request the removal.
     return;
@@ -620,12 +623,12 @@ void UsbInterface::UsbGetDescriptors(uint8_t* out_descs_buffer, size_t descs_siz
 
 size_t UsbInterface::UsbCompositeGetAdditionalDescriptorLength() {
   const uint8_t last_interface_id = last_interface_id_.load(std::memory_order_acquire);
-  auto* config = composite_->GetConfigurationDescriptor();
-  if (!config) {
+  const std::span<const uint8_t> config_bytes = composite_->GetConfigurationDescriptorBytes();
+  if (config_bytes.empty()) {
     return 0;
   }
-  usb::UnownedInterfaceList intf_list(const_cast<usb_configuration_descriptor_t*>(config),
-                                      le16toh(config->w_total_length), true);
+  usb::UnownedInterfaceList intf_list(const_cast<uint8_t*>(config_bytes.data()),
+                                      config_bytes.size(), true);
   for (const auto& intf : intf_list) {
     if (!intf.descriptor()) {
       fdf::error("Malformed USB descriptor detected!");
@@ -634,8 +637,9 @@ size_t UsbInterface::UsbCompositeGetAdditionalDescriptorLength() {
     // We are only interested in descriptors past the last stored descriptor
     // for the current interface.
     if (intf.descriptor()->b_interface_number > last_interface_id) {
-      return le16toh(config->w_total_length) -
-             (reinterpret_cast<uintptr_t>(intf.descriptor()) - reinterpret_cast<uintptr_t>(config));
+      const size_t offset =
+          reinterpret_cast<const uint8_t*>(intf.descriptor()) - config_bytes.data();
+      return config_bytes.size() - offset;
     }
   }
   return 0;
@@ -667,30 +671,120 @@ uint64_t UsbInterface::UsbGetCurrentFrame() { return usb_.GetCurrentFrame(); }
 
 size_t UsbInterface::UsbGetRequestSize() { return usb_.GetRequestSize(); }
 
-zx_status_t UsbInterface::UsbCompositeClaimInterface(const usb_interface_descriptor_t* desc,
-                                                     uint32_t length) {
-  auto status = composite_->ClaimInterface(desc->b_interface_number);
-  if (status != ZX_OK) {
-    return status;
+zx::result<UsbInterface::ValidatedClaim> UsbInterface::ValidateClaimedDescriptors(
+    const usb_interface_descriptor_t* desc, uint32_t length) const {
+  if (desc == nullptr || length < sizeof(usb_interface_descriptor_t)) {
+    return zx::error(ZX_ERR_INVALID_ARGS);
   }
-  // Copy claimed interface descriptors to end of descriptor array.
-  fbl::AutoLock lock(composite_->lock());
+  const usb_interface_descriptor_t header = *desc;
+  if (header.b_length < sizeof(usb_interface_descriptor_t) || header.b_length > length ||
+      header.b_descriptor_type != fdescriptor::DescriptorType::kInterface ||
+      header.b_alternate_setting != 0) {
+    return zx::error(ZX_ERR_INVALID_ARGS);
+  }
+
+  const uint8_t target_interface = header.b_interface_number;
+  if (removed_.load(std::memory_order_acquire)) {
+    return zx::error(ZX_ERR_IO_NOT_PRESENT);
+  }
+  if (IsOwnedInterface(target_interface)) {
+    return zx::error(ZX_ERR_ALREADY_BOUND);
+  }
+
+  const std::span<const uint8_t> config_bytes = composite_->GetConfigurationDescriptorBytes();
+  if (config_bytes.empty()) {
+    return zx::error(ZX_ERR_INTERNAL);
+  }
+
+  const uint8_t* config_end = config_bytes.data() + config_bytes.size();
+  const usb_interface_descriptor_t* authentic_desc = nullptr;
+  size_t authentic_len = 0;
+
+  usb::UnownedInterfaceList intf_list(const_cast<uint8_t*>(config_bytes.data()),
+                                      config_bytes.size(), /*skip_alt=*/true);
+  for (const auto& intf : intf_list) {
+    if (intf.descriptor()->b_interface_number == target_interface) {
+      authentic_desc = intf.descriptor();
+      authentic_len = intf.length(true);
+      break;
+    }
+  }
+  if (authentic_desc == nullptr) {
+    fdf::warn("ClaimInterface rejected: interface {} not found in configuration descriptor",
+              target_interface);
+    return zx::error(ZX_ERR_INVALID_ARGS);
+  }
+
+  const uint8_t* authentic_bytes = reinterpret_cast<const uint8_t*>(authentic_desc);
+  const size_t remaining = static_cast<size_t>(config_end - authentic_bytes);
+  if (length != authentic_len || length > remaining) {
+    fdf::warn("ClaimInterface rejected for interface {}: length {} does not match authentic {}",
+              target_interface, length, authentic_len);
+    return zx::error(ZX_ERR_INVALID_ARGS);
+  }
+  if (memcmp(desc, authentic_bytes, length) != 0) {
+    fdf::warn("ClaimInterface rejected for interface {}: descriptor bytes mismatch configuration",
+              target_interface);
+    return zx::error(ZX_ERR_INVALID_ARGS);
+  }
+
+  return zx::ok(ValidatedClaim{.desc = authentic_desc, .length = authentic_len});
+}
+
+UsbInterface::ActiveEndpointOffsetsArray UsbInterface::ActiveEndpointOffsets() const {
+  return active_endpoints_;
+}
+
+zx::result<fbl::Array<uint8_t>> UsbInterface::AllocateClaimedDescriptorsBuffer(
+    size_t copy_length) const {
+  ZX_DEBUG_ASSERT(!removed_.load(std::memory_order_acquire));
   fbl::AllocChecker ac;
-  size_t old_length = descriptors_.size();
-  size_t new_length = old_length + length;
+  const size_t new_length = descriptors_.size() + copy_length;
   auto* new_descriptors = new (&ac) uint8_t[new_length];
   if (!ac.check()) {
-    return ZX_ERR_NO_MEMORY;
+    return zx::error(ZX_ERR_NO_MEMORY);
   }
-  memcpy(new_descriptors, descriptors_.data(), old_length);
-  memcpy(new_descriptors + old_length, desc, length);
-  descriptors_.reset(new_descriptors, new_length);
+  return zx::ok(fbl::Array<uint8_t>(new_descriptors, new_length));
+}
 
+void UsbInterface::CommitClaimedDescriptors(
+    fbl::Array<uint8_t> new_descriptors, const usb_interface_descriptor_t* desc, size_t copy_length,
+    const ActiveEndpointOffsetsArray& active_endpoint_offsets) {
+  const size_t old_length = descriptors_.size();
+  ZX_DEBUG_ASSERT(new_descriptors.size() == old_length + copy_length);
+
+  uint8_t* new_base = new_descriptors.data();
+  const uint8_t* old_base = descriptors_.data();
+  if (old_length > 0) {
+    memcpy(new_base, old_base, old_length);
+  }
+  if (copy_length > 0) {
+    memcpy(new_base + old_length, desc, copy_length);
+  }
+
+  descriptors_ = std::move(new_descriptors);
   if (desc->b_interface_number > last_interface_id_.load(std::memory_order_relaxed)) {
     last_interface_id_.store(desc->b_interface_number, std::memory_order_release);
   }
+
+  for (size_t i = 0; i < active_endpoint_offsets.size(); ++i) {
+    const std::optional<size_t> offset = active_endpoint_offsets[i];
+    if (offset.has_value() && copy_length >= sizeof(usb_endpoint_descriptor_t) &&
+        *offset <= copy_length - sizeof(usb_endpoint_descriptor_t)) {
+      active_endpoints_[i] = old_length + *offset;
+    }
+  }
   RecordOwnedEndpoints();
-  return ZX_OK;
+}
+
+zx_status_t UsbInterface::UsbCompositeClaimInterface(const usb_interface_descriptor_t* desc,
+                                                     uint32_t length) {
+  zx::result<ValidatedClaim> validated = ValidateClaimedDescriptors(desc, length);
+  if (validated.is_error()) {
+    return validated.error_value();
+  }
+  return composite_->ClaimInterface(validated->desc->b_interface_number, this, validated->desc,
+                                    validated->length);
 }
 
 bool UsbInterface::IsOwnedInterface(uint8_t interface_id) const {
@@ -727,6 +821,22 @@ zx_status_t UsbInterface::CheckEndpointOrEp0Access(uint8_t ep_address) const {
 
 bool UsbInterface::ContainsInterface(uint8_t interface_id) const {
   return CheckInterfaceAccess(interface_id) == ZX_OK;
+}
+
+std::bitset<UINT8_MAX + 1> UsbInterface::OwnedInterfaces() const {
+  if (removed_.load(std::memory_order_acquire)) {
+    return {};
+  }
+  std::bitset<UINT8_MAX + 1> result;
+  for (size_t word = 0; word < owned_interfaces_.size(); ++word) {
+    uint64_t mask = owned_interfaces_[word].load(std::memory_order_acquire);
+    while (mask != 0) {
+      const unsigned bit = static_cast<unsigned>(std::countr_zero(mask));
+      result.set((word * 64) + bit);
+      mask &= mask - 1;
+    }
+  }
+  return result;
 }
 
 bool UsbInterface::ContainsEndpoint(uint8_t ep_address) const {

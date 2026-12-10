@@ -146,6 +146,7 @@ fuchsia_unittest_package("usb-interface-test") {
 cc_test_executable("usb-composite-test-bin") {
   sources = [
     "test-helper.h",
+    "usb-composite-test-fixture.h",
     "usb-composite-test.cc",
     "usb-composite.cc",
     "usb-composite.h",
@@ -192,6 +193,7 @@ cc_test_executable("usb-composite-error-test-bin") {
   sources = [
     "test-helper.h",
     "usb-composite-error-test.cc",
+    "usb-composite-test-fixture.h",
     "usb-composite.cc",
     "usb-composite.h",
     "usb-interface.cc",
@@ -211,6 +213,7 @@ cc_test_executable("usb-composite-error-test-bin") {
     "//sdk/lib/driver/component/cpp",
     "//sdk/lib/driver/logging/cpp",
     "//sdk/lib/driver/outgoing/cpp",
+    "//sdk/lib/driver/testing/cpp",
     "//sdk/lib/driver/testing/cpp:scoped_global_logger",
     "//src/devices/bin/driver_runtime",
     "//src/devices/bind/fuchsia:fuchsia_cpp",
