@@ -418,6 +418,7 @@ source_set("hack_filesystem") {
   public = [ "fs/hack_filesystem.h" ]
   visibility = [
     ":*",
+    "//src/ui/bin/system_monitor:*",
     "//src/ui/examples/escher/common:*",
     "//src/ui/lib/escher/*",
     "//src/ui/tools/paper_shader_compiler:*",
