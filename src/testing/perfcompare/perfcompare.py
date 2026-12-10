@@ -136,8 +136,18 @@ def FormatConfidenceInterval(value: float, offset: float) -> str:
     )
 
 
+def _ValidateAlpha(alpha: float, name: str = "alpha") -> None:
+    if not (0.0 < alpha < 1.0):
+        raise AssertionError(
+            "%s must be strictly between 0 and 1, got %r" % (name, alpha)
+        )
+
+
 class Stats(object):
-    def __init__(self, values: Sequence[float], unit: str):
+    def __init__(
+        self, values: Sequence[float], unit: str, alpha: float = ALPHA
+    ):
+        _ValidateAlpha(alpha)
         self.unit = unit
         self.sample_size = len(values)
         mean, stddev = MeanAndStddev(values)
@@ -149,7 +159,7 @@ class Stats(object):
             self.interval = None
         else:
             self._offset = (
-                -stats.t_ppf(ALPHA / 2, self.sample_size - 1)
+                -stats.t_ppf(alpha / 2, self.sample_size - 1)
                 * stddev
                 / math.sqrt(self.sample_size)
             )
@@ -250,7 +260,9 @@ def UnitBiggerIsBetter(unit: str) -> bool:
 def StatsFromBootDatasets(
     boot_datasets: Iterable[SingleBootDataset],
     metrics_filter: Set[str] | None = None,
+    alpha: float = ALPHA,
 ) -> dict[str, Stats]:
+    _ValidateAlpha(alpha)
     # Mapping from test names to lists of values.
     results_map = {}
     # Mapping from test names to sets of strings (for units of measurement).
@@ -268,7 +280,7 @@ def StatsFromBootDatasets(
         for label, values in results_for_boot.items():
             results_map.setdefault(label, []).append(Mean(values))
     return {
-        name: Stats(values, FormatUnit(units_map[name]))
+        name: Stats(values, FormatUnit(units_map[name]), alpha=alpha)
         for name, values in results_map.items()
     }
 
@@ -276,10 +288,12 @@ def StatsFromBootDatasets(
 def StatsFromMultiBootDataset(
     multi_boot_dataset: MultiBootDataset,
     metrics_filter: Set[str] | None = None,
+    alpha: float = ALPHA,
 ) -> dict[str, Stats]:
     return StatsFromBootDatasets(
         multi_boot_dataset.GetBootDatasets(),
         metrics_filter=metrics_filter,
+        alpha=alpha,
     )
 
 
@@ -406,7 +420,10 @@ def ComparePerf(
     out_fh: TextIO,
     expected_sample_size: int | None = None,
     metrics_filter_path: str | None = None,
+    alpha: float = ALPHA,
 ) -> None:
+    _ValidateAlpha(alpha, name="--alpha")
+
     metrics_filter = (
         _LoadMetricsFilter(metrics_filter_path)
         if metrics_filter_path is not None
@@ -416,6 +433,7 @@ def ComparePerf(
         StatsFromMultiBootDataset(
             MultiBootDataset(dir_path),
             metrics_filter=metrics_filter,
+            alpha=alpha,
         )
         for dir_path in results_dirs
     ]
@@ -424,6 +442,11 @@ def ComparePerf(
     labels = set()
     for results_map in results_maps:
         labels.update(results_map.keys())
+
+    out_fh.write(
+        "Confidence level used for confidence intervals: %g%% (alpha=%g)\n"
+        % ((1 - alpha) * 100, alpha)
+    )
 
     if metrics_filter is not None:
         out_fh.write(
@@ -637,6 +660,16 @@ def Main(
         " with '#' are ignored)."
         " When provided, only metrics in the filter are compared.",
     )
+    subparser.add_argument(
+        "--alpha",
+        type=float,
+        default=ALPHA,
+        help="The alpha value (one minus the confidence level) to use when"
+        " calculating confidence intervals. This is the probability that the"
+        " dataset's confidence interval misses the true mean when the"
+        " underlying population follows a normal distribution"
+        " (default: %(default)s).",
+    )
     subparser.add_argument("results_dir", nargs="+")
     subparser.set_defaults(
         # pyrefly: ignore[implicit-any-lambda]
@@ -645,6 +678,7 @@ def Main(
             out_fh,
             expected_sample_size=args.expected_sample_size,
             metrics_filter_path=args.metrics_filter,
+            alpha=args.alpha,
         )
     )
 
