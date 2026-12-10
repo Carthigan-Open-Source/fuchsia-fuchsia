@@ -475,14 +475,18 @@ zx_status_t brcmf_c_preinit_dcmds(struct brcmf_if* ifp) {
               brcmf_fil_get_errstr(fw_err));
     goto done;
   } else {
+    if (strnlen((char*)buf, sizeof(buf)) == sizeof(buf)) {
+      BRCMF_ERR("Firmware version is not NUL-terminated, truncating");
+      buf[sizeof(buf) - 1] = '\0';
+    }
     /* Print fw version info */
     BRCMF_INFO("Firmware version = %s", buf);
     ptr = (char*)buf;
     strsep(&ptr, "\n");
 
     /* locate firmware version number for ethtool */
-    ptr = strrchr((char*)buf, ' ') + 1;
-    strlcpy(drvr->fwver, ptr, sizeof(drvr->fwver));
+    ptr = strrchr((char*)buf, ' ');
+    strlcpy(drvr->fwver, ptr != nullptr ? ptr + 1 : (char*)buf, sizeof(drvr->fwver));
   }
 
   /* Query for 'clmver' to get CLM version info from firmware */
