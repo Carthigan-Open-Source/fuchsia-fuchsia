@@ -646,6 +646,7 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::composite_helper::get_driver_url;
     use crate::composite_node_spec_manager::strip_parents_from_spec;
     use crate::resolved_driver::{DeviceCategoryDef, DriverPackageType};
     use crate::test_common::*;
@@ -660,9 +661,15 @@ mod tests {
     use fidl_fuchsia_driver_index as fdi;
     use fidl_fuchsia_io as fio;
     use fidl_fuchsia_mem as fmem;
+    use fidl_fuchsia_pkg_ext::BlobId;
     use fuchsia_component::server::ServiceObj;
     use std::cell::Cell;
     use std::collections::HashMap;
+
+    const TEST_COMPOSITE_SPEC_NAME: &str = "test_spec";
+    const TEST_COMPOSITE_NODE_ID: u32 = 1;
+    const TEST_COMPOSITE_MATCH_KEY: &str = "device";
+    const TEST_COMPOSITE_MATCH_VALUE: &str = "target";
 
     fn create_driver_info(
         url: String,
@@ -4370,5 +4377,452 @@ mod tests {
             },
             () = test_task => {},
         }
+    }
+
+    fn make_test_composite_driver(url: &str, package_type: DriverPackageType) -> ResolvedDriver {
+        let bind_rules = CompositeBindRules {
+            device_name: "test_composite".to_string(),
+            symbol_table: HashMap::new(),
+            primary_parent: CompositeParent {
+                name: "primary".to_string(),
+                instructions: vec![make_abort_ne_symbinst(
+                    Symbol::Key(TEST_COMPOSITE_MATCH_KEY.to_string(), ValueType::Str),
+                    Symbol::StringValue(TEST_COMPOSITE_MATCH_VALUE.to_string()),
+                )],
+            },
+            additional_parents: vec![],
+            optional_parents: vec![],
+            enable_debug: false,
+        };
+        let bytecode = CompiledBindRules::CompositeBind(bind_rules).encode_to_bytecode().unwrap();
+        ResolvedDriver {
+            component_url: cm_types::Url::new(url).unwrap(),
+            bind_rules: DecodedRules::new(bytecode).unwrap(),
+            bind_bytecode: vec![],
+            colocate: false,
+            device_categories: vec![],
+            fallback: false,
+            package_type,
+            package_hash: None,
+            is_dfv2: Some(true),
+            disabled: false,
+        }
+    }
+
+    fn make_test_composite_spec() -> fdf::CompositeNodeSpec {
+        make_composite_spec(
+            TEST_COMPOSITE_SPEC_NAME,
+            vec![make_parent_spec(
+                vec![make_accept(
+                    "node_id",
+                    fdf::NodePropertyValue::IntValue(TEST_COMPOSITE_NODE_ID),
+                )],
+                vec![make_property(
+                    TEST_COMPOSITE_MATCH_KEY,
+                    fdf::NodePropertyValue::StringValue(TEST_COMPOSITE_MATCH_VALUE.to_string()),
+                )],
+            )],
+        )
+    }
+
+    async fn matched_composite_driver(
+        index_proxy: &fdi::DriverIndexProxy,
+    ) -> Option<fdf::CompositeDriverMatch> {
+        let match_args = fdi::MatchDriverArgs {
+            properties: Some(vec![make_property(
+                "node_id",
+                fdf::NodePropertyValue::IntValue(TEST_COMPOSITE_NODE_ID),
+            )]),
+            ..Default::default()
+        };
+        match index_proxy.match_driver(&match_args).await.unwrap().unwrap() {
+            fdi::MatchDriverResult::CompositeParents(parents) => {
+                assert_eq!(parents.len(), 1);
+                parents[0].composite.as_ref().unwrap().matched_driver.clone()
+            }
+            other => panic!("Expected CompositeParents, got {:?}", other),
+        }
+    }
+
+    async fn matched_composite_driver_url(index_proxy: &fdi::DriverIndexProxy) -> Option<String> {
+        matched_composite_driver(index_proxy).await.map(|matched| get_driver_url(&matched))
+    }
+
+    async fn matched_composite_driver_info(
+        index_proxy: &fdi::DriverIndexProxy,
+    ) -> Option<fdf::DriverInfo> {
+        matched_composite_driver(index_proxy)
+            .await
+            .and_then(|matched| matched.composite_driver)
+            .and_then(|composite_driver| composite_driver.driver_info)
+    }
+
+    async fn execute_driver_index_and_development_test<F, Fut>(index: Rc<Indexer>, test: F)
+    where
+        F: FnOnce(fdi::DriverIndexProxy, fdi::DevelopmentManagerProxy) -> Fut,
+        Fut: Future<Output = ()>,
+    {
+        let (index_proxy, index_stream) =
+            fidl::endpoints::create_proxy_and_stream::<fdi::DriverIndexMarker>();
+        let (development_proxy, development_stream) =
+            fidl::endpoints::create_proxy_and_stream::<fdi::DevelopmentManagerMarker>();
+
+        let index_task = run_index_server(index.clone(), index_stream).fuse();
+        let development_task = run_driver_development_server(index, development_stream).fuse();
+        let test_task = test(index_proxy, development_proxy).fuse();
+
+        futures::pin_mut!(index_task, development_task, test_task);
+        futures::select! {
+            result = index_task => {
+                panic!("Index task finished: {:?}", result);
+            },
+            result = development_task => {
+                panic!("Development task finished: {:?}", result);
+            },
+            () = test_task => {},
+        }
+    }
+
+    #[fuchsia::test]
+    async fn test_enable_driver_rematches_composite_node_spec() {
+        const DRIVER_URL: &str = "fuchsia-boot:///#meta/composite_driver.cm";
+
+        let boot_driver = make_test_composite_driver(DRIVER_URL, DriverPackageType::Boot);
+        let index = Rc::new(Indexer::new(vec![boot_driver], BaseRepo::Resolved(vec![]), false));
+
+        execute_driver_index_and_development_test(
+            index,
+            |index_proxy, development_proxy| async move {
+                assert_eq!(
+                    Ok(()),
+                    index_proxy.add_composite_node_spec(&make_test_composite_spec()).await.unwrap()
+                );
+                assert_eq!(
+                    Some(DRIVER_URL.to_string()),
+                    matched_composite_driver_url(&index_proxy).await
+                );
+
+                assert_eq!(
+                    Ok(()),
+                    development_proxy.disable_driver(DRIVER_URL, None).await.unwrap()
+                );
+                assert_eq!(
+                    Ok(()),
+                    development_proxy.rebind_composites_with_driver(DRIVER_URL).await.unwrap()
+                );
+                assert_eq!(None, matched_composite_driver_url(&index_proxy).await);
+
+                assert_eq!(
+                    Ok(()),
+                    development_proxy.enable_driver(DRIVER_URL, None).await.unwrap()
+                );
+                assert_eq!(
+                    Some(DRIVER_URL.to_string()),
+                    matched_composite_driver_url(&index_proxy).await
+                );
+            },
+        )
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn test_enable_driver_matches_composite_node_spec_added_while_disabled() {
+        const DRIVER_URL: &str = "fuchsia-pkg://fuchsia.com/pkg#meta/base_composite.cm";
+
+        let base_driver = ResolvedDriver {
+            disabled: true,
+            ..make_test_composite_driver(DRIVER_URL, DriverPackageType::Base)
+        };
+        let index = Rc::new(Indexer::new(vec![], BaseRepo::Resolved(vec![base_driver]), false));
+
+        execute_driver_index_and_development_test(
+            index,
+            |index_proxy, development_proxy| async move {
+                assert_eq!(
+                    Ok(()),
+                    index_proxy.add_composite_node_spec(&make_test_composite_spec()).await.unwrap()
+                );
+                assert_eq!(None, matched_composite_driver_url(&index_proxy).await);
+
+                assert_eq!(
+                    Ok(()),
+                    development_proxy.enable_driver(DRIVER_URL, None).await.unwrap()
+                );
+                assert_eq!(
+                    Some(DRIVER_URL.to_string()),
+                    matched_composite_driver_url(&index_proxy).await
+                );
+            },
+        )
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn test_enable_driver_does_not_override_already_matched_spec() {
+        const PRIMARY_DRIVER_URL: &str = "fuchsia-boot:///#meta/primary_composite.cm";
+        const FALLBACK_DRIVER_URL: &str =
+            "fuchsia-pkg://fuchsia.com/pkg#meta/fallback_composite.cm";
+
+        let primary_driver =
+            make_test_composite_driver(PRIMARY_DRIVER_URL, DriverPackageType::Boot);
+        let fallback_driver = ResolvedDriver {
+            fallback: true,
+            ..make_test_composite_driver(FALLBACK_DRIVER_URL, DriverPackageType::Base)
+        };
+        let index = Rc::new(Indexer::new(
+            vec![primary_driver],
+            BaseRepo::Resolved(vec![fallback_driver]),
+            false,
+        ));
+
+        execute_driver_index_and_development_test(
+            index,
+            |index_proxy, development_proxy| async move {
+                assert_eq!(
+                    Ok(()),
+                    index_proxy.add_composite_node_spec(&make_test_composite_spec()).await.unwrap()
+                );
+                assert_eq!(
+                    Some(PRIMARY_DRIVER_URL.to_string()),
+                    matched_composite_driver_url(&index_proxy).await
+                );
+
+                assert_eq!(
+                    Ok(()),
+                    development_proxy.disable_driver(PRIMARY_DRIVER_URL, None).await.unwrap()
+                );
+                assert_eq!(
+                    Ok(()),
+                    development_proxy
+                        .rebind_composites_with_driver(PRIMARY_DRIVER_URL)
+                        .await
+                        .unwrap()
+                );
+                assert_eq!(
+                    Some(FALLBACK_DRIVER_URL.to_string()),
+                    matched_composite_driver_url(&index_proxy).await
+                );
+
+                // Re-enabling the higher-priority driver must not overwrite an already-matched
+                // spec.
+                assert_eq!(
+                    Ok(()),
+                    development_proxy.enable_driver(PRIMARY_DRIVER_URL, None).await.unwrap()
+                );
+                assert_eq!(
+                    Some(FALLBACK_DRIVER_URL.to_string()),
+                    matched_composite_driver_url(&index_proxy).await
+                );
+            },
+        )
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn test_enable_driver_respects_delayed_fallback_until_base_loaded() {
+        const BOOT_FALLBACK_URL: &str = "fuchsia-boot:///#meta/boot_fallback_composite.cm";
+
+        let disabled_boot_fallback = ResolvedDriver {
+            fallback: true,
+            disabled: true,
+            ..make_test_composite_driver(BOOT_FALLBACK_URL, DriverPackageType::Boot)
+        };
+        let index =
+            Rc::new(Indexer::new(vec![disabled_boot_fallback], BaseRepo::NotResolved, true));
+
+        execute_driver_index_and_development_test(
+            index.clone(),
+            |index_proxy, development_proxy| async move {
+                assert_eq!(
+                    Ok(()),
+                    index_proxy.add_composite_node_spec(&make_test_composite_spec()).await.unwrap()
+                );
+                assert_eq!(None, matched_composite_driver_url(&index_proxy).await);
+
+                // Enabling the boot fallback while base drivers are not resolved must not offer it
+                // prematurely.
+                assert_eq!(
+                    Ok(()),
+                    development_proxy.enable_driver(BOOT_FALLBACK_URL, None).await.unwrap()
+                );
+                assert_eq!(None, matched_composite_driver_url(&index_proxy).await);
+
+                // Once base drivers load, the enabled boot fallback is offered to unmatched specs.
+                index.load_base_repo(vec![]);
+                assert_eq!(
+                    Some(BOOT_FALLBACK_URL.to_string()),
+                    matched_composite_driver_url(&index_proxy).await
+                );
+            },
+        )
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn test_enable_driver_package_hash_filtering_and_ephemeral_driver() {
+        const EPHEMERAL_DRIVER_URL: &str =
+            "fuchsia-pkg://fuchsia.com/ephemeral#meta/ephemeral_composite.cm";
+        const MATCHING_HASH_BYTE: u8 = 0x11;
+        const WRONG_HASH_BYTE: u8 = 0x22;
+
+        let matching_hash = BlobId::from([MATCHING_HASH_BYTE; fuchsia_hash::HASH_SIZE]);
+        let wrong_hash = BlobId::from([WRONG_HASH_BYTE; fuchsia_hash::HASH_SIZE]);
+        let ephemeral_driver = ResolvedDriver {
+            disabled: true,
+            package_hash: Some(matching_hash),
+            ..make_test_composite_driver(EPHEMERAL_DRIVER_URL, DriverPackageType::Universe)
+        };
+        let index = Rc::new(Indexer::new(vec![], BaseRepo::Resolved(vec![]), false));
+        index
+            .ephemeral_drivers
+            .borrow_mut()
+            .insert(ephemeral_driver.component_url.clone(), ephemeral_driver);
+
+        execute_driver_index_and_development_test(
+            index,
+            |index_proxy, development_proxy| async move {
+                assert_eq!(
+                    Ok(()),
+                    index_proxy.add_composite_node_spec(&make_test_composite_spec()).await.unwrap()
+                );
+                assert_eq!(None, matched_composite_driver_url(&index_proxy).await);
+
+                let wrong_hash_string = wrong_hash.to_string();
+                let matching_hash_string = matching_hash.to_string();
+
+                assert_eq!(
+                    Err(Status::NOT_FOUND.into_raw()),
+                    development_proxy
+                        .enable_driver(EPHEMERAL_DRIVER_URL, Some(wrong_hash_string.as_str()))
+                        .await
+                        .unwrap()
+                );
+                assert_eq!(None, matched_composite_driver_url(&index_proxy).await);
+
+                assert_eq!(
+                    Ok(()),
+                    development_proxy
+                        .enable_driver(EPHEMERAL_DRIVER_URL, Some(matching_hash_string.as_str()))
+                        .await
+                        .unwrap()
+                );
+                assert_eq!(
+                    Some(EPHEMERAL_DRIVER_URL.to_string()),
+                    matched_composite_driver_url(&index_proxy).await
+                );
+
+                // Enabling an already-enabled driver returns NOT_FOUND.
+                assert_eq!(
+                    Err(Status::NOT_FOUND.into_raw()),
+                    development_proxy
+                        .enable_driver(EPHEMERAL_DRIVER_URL, Some(matching_hash_string.as_str()))
+                        .await
+                        .unwrap()
+                );
+            },
+        )
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn test_enable_driver_matches_only_requested_package_hash() {
+        const DRIVER_URL: &str = "fuchsia-pkg://fuchsia.com/pkg#meta/shared_composite.cm";
+        const BOOT_HASH_BYTE: u8 = 0x11;
+        const BASE_HASH_BYTE: u8 = 0x22;
+
+        let boot_hash = BlobId::from([BOOT_HASH_BYTE; fuchsia_hash::HASH_SIZE]);
+        let base_hash = BlobId::from([BASE_HASH_BYTE; fuchsia_hash::HASH_SIZE]);
+
+        let boot_driver = ResolvedDriver {
+            package_hash: Some(boot_hash),
+            ..make_test_composite_driver(DRIVER_URL, DriverPackageType::Boot)
+        };
+        let base_driver = ResolvedDriver {
+            disabled: true,
+            package_hash: Some(base_hash),
+            ..make_test_composite_driver(DRIVER_URL, DriverPackageType::Base)
+        };
+        let index =
+            Rc::new(Indexer::new(vec![boot_driver], BaseRepo::Resolved(vec![base_driver]), false));
+
+        execute_driver_index_and_development_test(
+            index,
+            |index_proxy, development_proxy| async move {
+                assert_eq!(
+                    Ok(()),
+                    index_proxy.add_composite_node_spec(&make_test_composite_spec()).await.unwrap()
+                );
+                let initial_match = matched_composite_driver_info(&index_proxy).await.unwrap();
+                assert_eq!(initial_match.url.as_deref(), Some(DRIVER_URL));
+                assert_eq!(initial_match.package_type, Some(fdf::DriverPackageType::Boot));
+
+                // Unmatch the spec while keeping the higher-priority boot driver enabled.
+                assert_eq!(
+                    Ok(()),
+                    index_proxy
+                        .rebind_composite_node_spec(TEST_COMPOSITE_SPEC_NAME, Some("unrelated.cm"))
+                        .await
+                        .unwrap()
+                );
+                assert_eq!(None, matched_composite_driver_url(&index_proxy).await);
+
+                // Enabling specifically the base package hash must offer only that driver, not the
+                // already-enabled boot driver sharing the same URL.
+                let base_hash_string = base_hash.to_string();
+                assert_eq!(
+                    Ok(()),
+                    development_proxy
+                        .enable_driver(DRIVER_URL, Some(base_hash_string.as_str()))
+                        .await
+                        .unwrap()
+                );
+                let matched_after_enable =
+                    matched_composite_driver_info(&index_proxy).await.unwrap();
+                assert_eq!(matched_after_enable.url.as_deref(), Some(DRIVER_URL));
+                assert_eq!(matched_after_enable.package_type, Some(fdf::DriverPackageType::Base));
+            },
+        )
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn test_enable_driver_respects_driver_priority_order() {
+        const DRIVER_URL: &str = "fuchsia-pkg://fuchsia.com/pkg#meta/shared_composite.cm";
+
+        let boot_fallback_driver = ResolvedDriver {
+            fallback: true,
+            disabled: true,
+            ..make_test_composite_driver(DRIVER_URL, DriverPackageType::Boot)
+        };
+        let base_non_fallback_driver = ResolvedDriver {
+            disabled: true,
+            ..make_test_composite_driver(DRIVER_URL, DriverPackageType::Base)
+        };
+        let index = Rc::new(Indexer::new(
+            vec![boot_fallback_driver],
+            BaseRepo::Resolved(vec![base_non_fallback_driver]),
+            false,
+        ));
+
+        execute_driver_index_and_development_test(
+            index,
+            |index_proxy, development_proxy| async move {
+                assert_eq!(
+                    Ok(()),
+                    index_proxy.add_composite_node_spec(&make_test_composite_spec()).await.unwrap()
+                );
+                assert_eq!(None, matched_composite_driver_url(&index_proxy).await);
+
+                assert_eq!(
+                    Ok(()),
+                    development_proxy.enable_driver(DRIVER_URL, None).await.unwrap()
+                );
+                let matched_driver = matched_composite_driver_info(&index_proxy).await.unwrap();
+                assert_eq!(matched_driver.url.as_deref(), Some(DRIVER_URL));
+                assert_eq!(matched_driver.package_type, Some(fdf::DriverPackageType::Base));
+                assert_eq!(matched_driver.is_fallback, Some(false));
+            },
+        )
+        .await;
     }
 }
