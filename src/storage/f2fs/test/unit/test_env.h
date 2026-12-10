@@ -142,8 +142,10 @@ class F2fsTest : public testing::Test {
 // A fixture for the tests that work on a file in the root directory.
 class F2fsFileTest : public F2fsTest {
  protected:
+  static constexpr std::string_view kFileName = "file";
+
   explicit F2fsFileTest(TestEnvOptions options = {})
-      : F2fsTest(std::move(options)), file_(env_.CreateFile(root(), "file")) {}
+      : F2fsTest(std::move(options)), file_(env_.CreateFile(root(), kFileName)) {}
 
   File &file() { return *file_; }
 

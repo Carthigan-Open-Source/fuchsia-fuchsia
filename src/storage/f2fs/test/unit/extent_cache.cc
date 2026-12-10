@@ -8,64 +8,24 @@
 
 #include "safemath/safe_conversions.h"
 #include "src/storage/f2fs/f2fs.h"
+#include "src/storage/f2fs/test/unit/test_env.h"
 #include "src/storage/lib/block_client/cpp/fake_block_device.h"
 #include "unit_lib.h"
 
 namespace f2fs {
 namespace {
 
-class ExtentCacheTest : public F2fsFakeDevTestFixture {
- public:
-  ExtentCacheTest() : F2fsFakeDevTestFixture() {}
-
-  void SetUp() override {
-    F2fsFakeDevTestFixture::SetUp();
-
-    zx::result test_file = root_dir_->Create("test", fs::CreationType::kFile);
-    ASSERT_TRUE(test_file.is_ok()) << test_file.status_string();
-    file_ = fbl::RefPtr<File>::Downcast(*std::move(test_file));
-  }
-
-  void TearDown() override {
-    ASSERT_EQ(file_->Close(), ZX_OK);
-    file_ = nullptr;
-
-    F2fsFakeDevTestFixture::TearDown();
-  }
-
- protected:
-  fbl::RefPtr<File> file_;
-};
+using ExtentCacheTest = F2fsFileTest;
 
 TEST(ExtentCacheMountFlagTest, MountFlag) {
-  std::unique_ptr<BcacheMapper> bc;
-  FileTester::MkfsOnFakeDevWithOptions(&bc, MkfsOptions{});
-
-  std::unique_ptr<F2fs> fs;
-  MountOptions options{};
   // Disable Extent Cache
-  ASSERT_EQ(options.SetValue(MountOption::kReadExtentCache, 0), ZX_OK);
-  async::Loop loop(&kAsyncLoopConfigAttachToCurrentThread);
+  F2fsTestEnv env(TestEnvOptions{}.SetMountOption(MountOption::kReadExtentCache, 0));
+  ASSERT_TRUE(env.fs().IsValid());
 
-  FileTester::MountWithOptions(loop.dispatcher(), options, &bc, &fs);
-  ASSERT_TRUE(fs->IsValid());
+  OpenVnode<File> test_file = env.CreateFile(env.root(), "test");
+  ASSERT_TRUE(test_file);
 
-  fbl::RefPtr<VnodeF2fs> root;
-  FileTester::CreateRoot(fs.get(), &root);
-
-  fbl::RefPtr<Dir> root_dir = fbl::RefPtr<Dir>::Downcast(std::move(root));
-
-  zx::result test_file = root_dir->Create("test", fs::CreationType::kFile);
-  ASSERT_TRUE(test_file.is_ok()) << test_file.status_string();
-  fbl::RefPtr<File> file = fbl::RefPtr<File>::Downcast(*std::move(test_file));
-
-  ASSERT_EQ(file->ExtentCacheAvailable(), false);
-
-  ASSERT_EQ(file->Close(), ZX_OK);
-  file = nullptr;
-  ASSERT_EQ(root_dir->Close(), ZX_OK);
-  root_dir = nullptr;
-  FileTester::Unmount(std::move(fs), &bc);
+  ASSERT_EQ(test_file->ExtentCacheAvailable(), false);
 }
 
 TEST_F(ExtentCacheTest, VnodeFlag) {
@@ -89,7 +49,7 @@ TEST_F(ExtentCacheTest, UpdateExtentCache) {
 
   auto path_or = file_->GetNodePath(0);
   ASSERT_TRUE(path_or.is_ok());
-  auto page_or = fs_->GetNodeManager().GetLockedDnodePage(*path_or, file_->IsDir());
+  auto page_or = fs().GetNodeManager().GetLockedDnodePage(*path_or, file_->IsDir());
   ASSERT_TRUE(page_or.is_ok());
 
   ASSERT_EQ(extent_info->blk_addr, page_or.value().GetPage<NodePage>().GetBlockAddr(0));
@@ -103,7 +63,7 @@ TEST_F(ExtentCacheTest, UpdateExtentCache) {
 }
 
 TEST_F(ExtentCacheTest, LookupExtentCache) TA_NO_THREAD_SAFETY_ANALYSIS {
-  DisableFsck();
+  env_.DisableFsck();
 
   constexpr pgoff_t kTestPgOff = 10;
   constexpr block_t kTestBlkaddr = 30;
@@ -143,19 +103,11 @@ TEST_F(ExtentCacheTest, Remount) {
   }
 
   // Remount
-  DisableFsck();
-  ASSERT_EQ(file_->Close(), ZX_OK);
-  file_ = nullptr;
-  ASSERT_EQ(root_dir_->Close(), ZX_OK);
-  root_dir_ = nullptr;
-  FileTester::Unmount(std::move(fs_), &bc_);
-  fbl::RefPtr<VnodeF2fs> root;
-  FileTester::MountWithOptions(loop_.dispatcher(), mount_options_, &bc_, &fs_);
-  FileTester::CreateRoot(fs_.get(), &root);
-  root_dir_ = fbl::RefPtr<Dir>::Downcast(std::move(root));
-  fbl::RefPtr<fs::Vnode> test_file;
-  FileTester::Lookup(root_dir_.get(), "test", &test_file);
-  file_ = fbl::RefPtr<File>::Downcast(std::move(test_file));
+  env_.DisableFsck();
+  file_.Close();
+  env_.Remount();
+  file_ = env_.OpenFile(root(), kFileName);
+  ASSERT_TRUE(file_);
 
   // Check if extent information is preserved
   auto extent_info = file_->GetExtentTree().LookupExtent(0);
@@ -165,7 +117,7 @@ TEST_F(ExtentCacheTest, Remount) {
 
   auto path_or = file_->GetNodePath(0);
   ASSERT_TRUE(path_or.is_ok());
-  auto page_or = fs_->GetNodeManager().GetLockedDnodePage(*path_or, file_->IsDir());
+  auto page_or = fs().GetNodeManager().GetLockedDnodePage(*path_or, file_->IsDir());
   ASSERT_TRUE(page_or.is_ok());
 
   ASSERT_EQ(extent_info->blk_addr, page_or.value().GetPage<NodePage>().GetBlockAddr(0));
@@ -203,7 +155,7 @@ TEST_F(ExtentCacheTest, SplitAndMerge) TA_NO_THREAD_SAFETY_ANALYSIS {
     // front
     auto path_or = file_->GetNodePath(0);
     ASSERT_TRUE(path_or.is_ok());
-    auto page_or = fs_->GetNodeManager().GetLockedDnodePage(*path_or, file_->IsDir());
+    auto page_or = fs().GetNodeManager().GetLockedDnodePage(*path_or, file_->IsDir());
     ASSERT_TRUE(page_or.is_ok());
 
     start_blkaddr = page_or.value().GetPage<NodePage>().GetBlockAddr(0);
@@ -252,7 +204,7 @@ TEST_F(ExtentCacheTest, GcConsistency) {
   {
     auto path_or = file_->GetNodePath(0);
     ASSERT_TRUE(path_or.is_ok());
-    auto page_or = fs_->GetNodeManager().GetLockedDnodePage(*path_or, file_->IsDir());
+    auto page_or = fs().GetNodeManager().GetLockedDnodePage(*path_or, file_->IsDir());
     ASSERT_TRUE(page_or.is_ok());
     blkaddr_before = page_or.value().GetPage<NodePage>().GetBlockAddr(0);
 
@@ -266,20 +218,20 @@ TEST_F(ExtentCacheTest, GcConsistency) {
   // Trigger GC
   {
     // To allow the foreground GC to move the block, we need to change the curseg
-    fs_->GetSegmentManager().AllocateNewSegments();
-    auto segno = fs_->GetSegmentManager().GetSegmentNumber(blkaddr_before);
+    fs().GetSegmentManager().AllocateNewSegments();
+    auto segno = fs().GetSegmentManager().GetSegmentNumber(blkaddr_before);
 
     fbl::RefPtr<Page> sum_page;
     {
       LockedPage locked_sum_page;
-      fs_->GetSegmentManager().GetSumPage(segno, &locked_sum_page);
+      fs().GetSegmentManager().GetSumPage(segno, &locked_sum_page);
       sum_page = locked_sum_page.release();
     }
 
     SummaryBlock *sum_blk = sum_page->GetAddress<SummaryBlock>();
     ASSERT_EQ(GetSumType((&sum_blk->footer)), kSumTypeData);
 
-    ASSERT_EQ(GcTester::GcDataSegment(fs_->GetSegmentManager(), *sum_blk, segno, GcType::kFgGc),
+    ASSERT_EQ(GcTester::GcDataSegment(fs().GetSegmentManager(), *sum_blk, segno, GcType::kFgGc),
               ZX_OK);
   }
 
@@ -287,7 +239,7 @@ TEST_F(ExtentCacheTest, GcConsistency) {
   {
     auto path_or = file_->GetNodePath(0);
     ASSERT_TRUE(path_or.is_ok());
-    auto page_or = fs_->GetNodeManager().GetLockedDnodePage(*path_or, file_->IsDir());
+    auto page_or = fs().GetNodeManager().GetLockedDnodePage(*path_or, file_->IsDir());
     ASSERT_TRUE(page_or.is_ok());
     blkaddr_after = page_or.value().GetPage<NodePage>().GetBlockAddr(0);
     ASSERT_NE(blkaddr_before, blkaddr_after);
@@ -315,7 +267,7 @@ TEST_F(ExtentCacheTest, RecoveryConsistency) {
   {
     auto path_or = file_->GetNodePath(0);
     ASSERT_TRUE(path_or.is_ok());
-    auto page_or = fs_->GetNodeManager().GetLockedDnodePage(*path_or, file_->IsDir());
+    auto page_or = fs().GetNodeManager().GetLockedDnodePage(*path_or, file_->IsDir());
     ASSERT_TRUE(page_or.is_ok());
     blkaddr_before_modify = page_or.value().GetPage<NodePage>().GetBlockAddr(0);
 
@@ -327,10 +279,10 @@ TEST_F(ExtentCacheTest, RecoveryConsistency) {
   }
 
   // Write Checkpoint (update largest extent info to disk)
-  fs_->SyncFs(false);
+  fs().SyncFs(false);
 
   // Rewrite data and fsync. It should change the block address of the data.
-  uint64_t pre_checkpoint_ver = fs_->GetSuperblockInfo().GetCheckpoint().checkpoint_ver;
+  uint64_t pre_checkpoint_ver = fs().GetSuperblockInfo().GetCheckpoint().checkpoint_ver;
   for (uint32_t i = 0; i < kNumPage; ++i) {
     size_t out_actual;
     FileTester::Write(file_.get(), buf, kBlockSize, i * kBlockSize, &out_actual);
@@ -340,14 +292,14 @@ TEST_F(ExtentCacheTest, RecoveryConsistency) {
   ASSERT_EQ(file_->SyncFile(false), ZX_OK);
 
   // Checkpoint should not be performed.
-  uint64_t curr_checkpoint_ver = fs_->GetSuperblockInfo().GetCheckpoint().checkpoint_ver;
+  uint64_t curr_checkpoint_ver = fs().GetSuperblockInfo().GetCheckpoint().checkpoint_ver;
   ASSERT_EQ(pre_checkpoint_ver, curr_checkpoint_ver);
 
   // Check extent cache after modify
   {
     auto path_or = file_->GetNodePath(0);
     ASSERT_TRUE(path_or.is_ok());
-    auto page_or = fs_->GetNodeManager().GetLockedDnodePage(*path_or, file_->IsDir());
+    auto page_or = fs().GetNodeManager().GetLockedDnodePage(*path_or, file_->IsDir());
     ASSERT_TRUE(page_or.is_ok());
     blkaddr_after_modify = page_or.value().GetPage<NodePage>().GetBlockAddr(0);
     ASSERT_NE(blkaddr_before_modify, blkaddr_after_modify);
@@ -360,23 +312,15 @@ TEST_F(ExtentCacheTest, RecoveryConsistency) {
   }
 
   // SPO
-  ASSERT_EQ(file_->Close(), ZX_OK);
-  file_ = nullptr;
-  ASSERT_EQ(root_dir_->Close(), ZX_OK);
-  root_dir_ = nullptr;
-  FileTester::SuddenPowerOff(std::move(fs_), &bc_);
+  file_.Close();
+  env_.PowerCut();
 
   // Remount without roll-forward recovery
-  MountOptions options{};
-  ASSERT_EQ(options.SetValue(MountOption::kDisableRollForward, 1), ZX_OK);
-  FileTester::MountWithOptions(loop_.dispatcher(), options, &bc_, &fs_);
-  fbl::RefPtr<VnodeF2fs> root;
-  FileTester::CreateRoot(fs_.get(), &root);
-  root_dir_ = fbl::RefPtr<Dir>::Downcast(std::move(root));
-  fbl::RefPtr<fs::Vnode> test_file;
-  FileTester::Lookup(root_dir_.get(), "test", &test_file);
-  file_ = fbl::RefPtr<File>::Downcast(std::move(test_file));
-  curr_checkpoint_ver = fs_->GetSuperblockInfo().GetCheckpoint().checkpoint_ver;
+  ASSERT_EQ(env_.mount_options().SetValue(MountOption::kDisableRollForward, 1), ZX_OK);
+  env_.Mount();
+  file_ = env_.OpenFile(root(), kFileName);
+  ASSERT_TRUE(file_);
+  curr_checkpoint_ver = fs().GetSuperblockInfo().GetCheckpoint().checkpoint_ver;
   ASSERT_EQ(pre_checkpoint_ver, curr_checkpoint_ver);
 
   // Check extent cache withouth recovery. The largest extent info should not be updated.
@@ -389,20 +333,15 @@ TEST_F(ExtentCacheTest, RecoveryConsistency) {
   }
 
   // SPO
-  ASSERT_EQ(file_->Close(), ZX_OK);
-  file_ = nullptr;
-  ASSERT_EQ(root_dir_->Close(), ZX_OK);
-  root_dir_ = nullptr;
-  FileTester::SuddenPowerOff(std::move(fs_), &bc_);
+  file_.Close();
+  env_.PowerCut();
 
   // Remount with roll-forward recovery
-  ASSERT_EQ(options.SetValue(MountOption::kDisableRollForward, 0), ZX_OK);
-  FileTester::MountWithOptions(loop_.dispatcher(), options, &bc_, &fs_);
-  FileTester::CreateRoot(fs_.get(), &root);
-  root_dir_ = fbl::RefPtr<Dir>::Downcast(std::move(root));
-  FileTester::Lookup(root_dir_.get(), "test", &test_file);
-  file_ = fbl::RefPtr<File>::Downcast(std::move(test_file));
-  curr_checkpoint_ver = fs_->GetSuperblockInfo().GetCheckpoint().checkpoint_ver;
+  ASSERT_EQ(env_.mount_options().SetValue(MountOption::kDisableRollForward, 0), ZX_OK);
+  env_.Mount();
+  file_ = env_.OpenFile(root(), kFileName);
+  ASSERT_TRUE(file_);
+  curr_checkpoint_ver = fs().GetSuperblockInfo().GetCheckpoint().checkpoint_ver;
   ASSERT_EQ(pre_checkpoint_ver + 1, curr_checkpoint_ver);
 
   // Check extent cache after recovery

@@ -74,7 +74,7 @@ TEST(OrphanInode, RecoverOrphanInode) {
   }
 }
 
-using OrphanTest = F2fsFakeDevTestFixture;
+using OrphanTest = F2fsTest;
 
 TEST_F(OrphanTest, VnodeSet) {
   uint32_t inode_count = 100;
@@ -82,30 +82,30 @@ TEST_F(OrphanTest, VnodeSet) {
   std::iota(inos.begin(), inos.end(), 0);
 
   for (auto ino : inos) {
-    fs_->AddToVnodeSet(VnodeSet::kOrphan, ino);
+    fs().AddToVnodeSet(VnodeSet::kOrphan, ino);
   }
-  ASSERT_EQ(fs_->GetVnodeSetSize(VnodeSet::kOrphan), inode_count);
+  ASSERT_EQ(fs().GetVnodeSetSize(VnodeSet::kOrphan), inode_count);
 
   // Duplicate ino insertion
-  fs_->AddToVnodeSet(VnodeSet::kOrphan, 1);
-  fs_->AddToVnodeSet(VnodeSet::kOrphan, 2);
-  fs_->AddToVnodeSet(VnodeSet::kOrphan, 3);
-  fs_->AddToVnodeSet(VnodeSet::kOrphan, 4);
-  ASSERT_EQ(fs_->GetVnodeSetSize(VnodeSet::kOrphan), inode_count);
+  fs().AddToVnodeSet(VnodeSet::kOrphan, 1);
+  fs().AddToVnodeSet(VnodeSet::kOrphan, 2);
+  fs().AddToVnodeSet(VnodeSet::kOrphan, 3);
+  fs().AddToVnodeSet(VnodeSet::kOrphan, 4);
+  ASSERT_EQ(fs().GetVnodeSetSize(VnodeSet::kOrphan), inode_count);
 
-  fs_->RemoveFromVnodeSet(VnodeSet::kOrphan, 10);
-  ASSERT_EQ(fs_->GetVnodeSetSize(VnodeSet::kOrphan), inode_count - 1);
+  fs().RemoveFromVnodeSet(VnodeSet::kOrphan, 10);
+  ASSERT_EQ(fs().GetVnodeSetSize(VnodeSet::kOrphan), inode_count - 1);
 
-  ASSERT_FALSE(fs_->FindVnodeSet(VnodeSet::kOrphan, 10));
-  ASSERT_TRUE(fs_->FindVnodeSet(VnodeSet::kOrphan, 11));
-  fs_->AddToVnodeSet(VnodeSet::kOrphan, 10);
+  ASSERT_FALSE(fs().FindVnodeSet(VnodeSet::kOrphan, 10));
+  ASSERT_TRUE(fs().FindVnodeSet(VnodeSet::kOrphan, 11));
+  fs().AddToVnodeSet(VnodeSet::kOrphan, 10);
 
   std::vector<uint32_t> tmp_inos;
-  fs_->ForAllVnodeSet(VnodeSet::kOrphan, [&tmp_inos](nid_t ino) { tmp_inos.push_back(ino); });
+  fs().ForAllVnodeSet(VnodeSet::kOrphan, [&tmp_inos](nid_t ino) { tmp_inos.push_back(ino); });
   ASSERT_TRUE(std::equal(inos.begin(), inos.end(), tmp_inos.begin()));
 
   for (auto ino : inos) {
-    fs_->RemoveFromVnodeSet(VnodeSet::kOrphan, ino);
+    fs().RemoveFromVnodeSet(VnodeSet::kOrphan, ino);
   }
 }
 
