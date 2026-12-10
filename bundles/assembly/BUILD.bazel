@@ -5024,7 +5024,7 @@ assembly_resources_directory(
         "//build/prebuilt/third_party/tzres:meta_zones",
         "//build/prebuilt/third_party/tzres:timezone_types",
         "//build/prebuilt/third_party/tzres:zoneinfo64",
-        "@gn_targets//src/lib/icu/tzdata:revision",
+        "//src/lib/icu/tzdata:revision",
 
         # Diagnostics sampler resources.
         "@gn_targets//src/diagnostics/config/sampler:default-config",
