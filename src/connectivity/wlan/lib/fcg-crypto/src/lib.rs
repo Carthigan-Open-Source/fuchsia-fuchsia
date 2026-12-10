@@ -5,6 +5,7 @@
 #![deny(clippy::let_underscore_future)]
 #![deny(clippy::let_underscore_must_use)]
 #![cfg_attr(test, allow(clippy::let_underscore_must_use))]
+#![deny(clippy::undocumented_unsafe_blocks)]
 
 //! Library containing:
 //! - Finite Cyclic Group (FCG) cryptographic operations.

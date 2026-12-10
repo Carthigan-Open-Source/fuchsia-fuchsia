@@ -15,6 +15,7 @@
 #![cfg_attr(test, allow(clippy::unreachable))]
 #![warn(clippy::unimplemented)]
 #![cfg_attr(test, allow(clippy::unimplemented))]
+#![deny(clippy::undocumented_unsafe_blocks)]
 
 mod device;
 mod device_watch;

@@ -319,29 +319,49 @@ impl DeviceOps for Device {
         ethernet_tx: EthernetTx,
         wlan_rx: WlanRx,
     ) -> Result<fidl::Channel, zx::Status> {
-        // Safety: These calls are safe because `ethernet_tx` and
-        // `wlan_rx` will outlive all uses of the constructed
-        // `FfiEthernetTx` and `FfiWlanRx` across the FFI boundary. This includes
-        // during unbind when the C++ portion of wlansoftmac will
-        // ensure no additional calls will be made through
-        // `FfiEthernetTx` and `FfiWlanRx` after unbind begins.
-        let mut ffi_ethernet_tx = unsafe { ethernet_tx.to_ffi() };
-        let mut ffi_wlan_rx = unsafe { wlan_rx.to_ffi() };
+        // Reject a second `start` so the FFI contexts handed to C++ by the first call are
+        // never dropped by overwriting `self.ethernet_tx` or `self.wlan_rx` (C++
+        // `SoftmacBridge::Start` does not enforce `ZX_ERR_ALREADY_BOUND` itself).
+        if self.ethernet_tx.is_some() || self.wlan_rx.is_some() {
+            return Err(zx::Status::ALREADY_BOUND);
+        }
 
-        // Re-bind `ffi_ethernet_tx` and `ffi_wlan_rx` to exclusive references that stay in scope across the
-        // await. The exclusive references guarantees the consumer of the references across the FIDL
-        // hop is the only accessor and that the references are valid during the await.
-        let ffi_ethernet_tx = &mut ffi_ethernet_tx;
-        let ffi_wlan_rx = &mut ffi_wlan_rx;
+        // TODO(https://fxbug.dev/587510557): Gate `SoftmacIfcBridge` callbacks explicitly
+        // before `Device` drops `ethernet_tx` and `wlan_rx`. Today Rust sends the
+        // `StopBridgedDriver` reply and then drops `Device` before C++ handles that reply
+        // and destroys `SoftmacIfcBridge`, and error paths during or after `Start` can drop
+        // `Device` while `SoftmacIfcBridge` is still live (`SoftmacBridge::Start` installs
+        // `softmac_ifc_bridge_` before forwarding `WlanSoftmac::Start` and leaves it set on
+        // error). In both cases C++ can still call `FfiEthernetTx::transfer` or
+        // `FfiWlanRx::transfer` with a dangling context. Also require `Send + Sync` on
+        // `EthernetTxEventSender`/`WlanRxEventSender` (and make `EthernetTxEvent` soundly `Send`
+        // so `DriverEventSink` satisfies those bounds).
+        // SAFETY: (Partial; see TODO above.) `EthernetTx::to_ffi` and `WlanRx::to_ffi` return
+        // pointers to pinned heap allocations (`Pin<Box<FfiEthernetTxCtx>>` and
+        // `Pin<Box<FfiWlanRxCtx>>`) that remain at stable addresses when moved into
+        // `self.ethernet_tx` and `self.wlan_rx` below, and the `ALREADY_BOUND` check above keeps
+        // both fields write-once for the life of `self` (`Device`). This does not yet ensure the
+        // contexts outlive C++ use on the teardown and startup-error paths noted in the TODO
+        // above. C++ calls `transfer` on its driver dispatcher concurrently with the Rust
+        // executor; this assumes the boxed `EthernetTxEventSender` and `WlanRxEventSender`
+        // (`DriverEventSink` in production) are safe to call `unbounded_send` on across threads,
+        // even though `wlan-ffi-transport` does not require `Send + Sync` on those traits.
+        let (ffi_ethernet_tx, ffi_wlan_rx) = unsafe { (ethernet_tx.to_ffi(), wlan_rx.to_ffi()) };
 
         self.ethernet_tx = Some(ethernet_tx);
         self.wlan_rx = Some(wlan_rx);
 
+        // `ffi_ethernet_tx` and `ffi_wlan_rx` are owned locals of this `async fn`, so they
+        // stay live in the future's frame across `.await`, and nothing else references
+        // them until `SoftmacBridge::Start` copies both structs and replies.
+        // TODO(https://fxbug.dev/587510557): Passing local addresses across an async FIDL
+        // call assumes the `start` future is never dropped while `WlanSoftmacBridge::Start`
+        // is in flight on the C++ dispatcher.
         self.wlan_softmac_bridge_proxy
             .start(
                 ifc_bridge,
-                ffi_ethernet_tx as *mut FfiEthernetTx as u64,
-                ffi_wlan_rx as *mut FfiWlanRx as u64,
+                &ffi_ethernet_tx as *const FfiEthernetTx as u64,
+                &ffi_wlan_rx as *const FfiWlanRx as u64,
             )
             .await
             .map_err(|error| {
@@ -374,11 +394,6 @@ impl DeviceOps for Device {
         });
         wtrace::duration!("Device::send_data_frame");
 
-        let (arena, mut buffer) = ArenaStaticBox::into_raw(buffer);
-
-        // Safety: buffer points to a valid allocation of a slice, and arena remains
-        // is always in scope while buffer is in use.
-        let buffer = unsafe { buffer.as_mut() };
         if buffer.len() < REQUIRED_WLAN_HEADER_LEN {
             let status = zx::Status::BUFFER_TOO_SMALL;
             if !async_id_provided {
@@ -397,7 +412,6 @@ impl DeviceOps for Device {
         }
         let peer_addr: MacAddr = {
             let mut peer_addr = [0u8; 6];
-            // Safety: buffer is points to a slice of sufficient length
             peer_addr.copy_from_slice(&buffer[PEER_ADDR_OFFSET..PEER_ADDR_OFFSET + 6]);
             peer_addr.into()
         };
@@ -405,6 +419,7 @@ impl DeviceOps for Device {
 
         let tx_info = wlan_common::tx_vector::TxVector::from_idx(tx_vector_idx)
             .to_fidl_tx_info(tx_flags, self.minstrel.is_some());
+        let (arena, buffer) = ArenaStaticBox::into_raw(buffer);
         let packet_address = Some(buffer.as_ptr() as *mut u8 as u64);
         let packet_size = Some(buffer.len() as u64);
 

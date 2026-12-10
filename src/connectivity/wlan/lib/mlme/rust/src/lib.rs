@@ -5,6 +5,7 @@
 #![deny(clippy::let_underscore_future)]
 #![deny(clippy::let_underscore_must_use)]
 #![cfg_attr(test, allow(clippy::let_underscore_must_use))]
+#![deny(clippy::undocumented_unsafe_blocks)]
 
 //! This crate implements IEEE Std 802.11-2016 MLME as a library for hardware that supports
 //! SoftMAC. This is distinct from FullMAC, which is implemented by drivers and firmware. The
@@ -356,8 +357,25 @@ async fn main_loop_impl<T: MlmeImpl>(
                     }
                     DriverEvent::EthernetTxEvent(EthernetTxEvent { bytes, async_id, borrowed_operation }) => {
                         wtrace::duration!("DriverEvent::EthernetTxEvent");
-                        let bytes: &[u8] = unsafe { &*bytes.as_ptr() };
-                        match mlme_impl.handle_eth_frame_tx(&bytes[..], async_id) {
+                        let tx_result = {
+                            // TODO(https://fxbug.dev/587510557): Seal `EthernetTxEvent`'s public
+                            // fields, check `packet_size <= isize::MAX`, stop forming `&mut [u8]`
+                            // over `const` netbufs in `wlan-ffi-transport`, and drain in-flight
+                            // `EthernetTx` ops on `EthernetImplStop` (or copy frame bytes out of
+                            // the shared VMO before `QueueTx` returns) so `NetdeviceMigration::Stop`
+                            // cannot reclaim or unmap the backing VMO before MLME reads `bytes`.
+                            // SAFETY: (Partial; see TODO above.) Assuming this `EthernetTxEvent`
+                            // was constructed by `EthernetTx::ethernet_tx_transfer` from a valid
+                            // `eth::BorrowedOperation<>` (`<= isize::MAX` bytes) that has not been
+                            // reclaimed via `EthernetImpl.Stop()` or mutated concurrently in its
+                            // shared VMO, `bytes` is a non-null, aligned slice pointer to
+                            // initialized memory that remains valid until `borrowed_operation`
+                            // completes (via `reply` or `Drop`) after `bytes` goes out of scope at
+                            // the end of this block.
+                            let bytes: &[u8] = unsafe { &*bytes.as_ptr() };
+                            mlme_impl.handle_eth_frame_tx(bytes, async_id)
+                        };
+                        match tx_result {
                             Ok(()) => borrowed_operation.reply(Ok(())),
                             Err(e) => {
                                 // TODO(https://fxbug.dev/42121991): Keep a counter of these failures.
