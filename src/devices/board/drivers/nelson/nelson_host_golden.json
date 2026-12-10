@@ -223,7 +223,11 @@
     },
     {
         "drivers": [
-            "fuchsia-pkg://fuchsia.com/aml-nna#meta/aml-nna.cm",
+            "fuchsia-pkg://fuchsia.com/aml-nna#meta/aml-nna.cm"
+        ]
+    },
+    {
+        "drivers": [
             "fuchsia-pkg://fuchsia.com/msd-vsi-vip#meta/msd_vsi.cm"
         ]
     },

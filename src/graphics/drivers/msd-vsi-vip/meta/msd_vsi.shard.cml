@@ -5,7 +5,7 @@
     include: [ "driver/platform-device.shard.cml" ],
     program: {
         bind: "meta/bind/msd_vsi.bindbc",
-        colocate: "true",
+        colocate: "false",
         default_dispatcher_opts: [ "allow_sync_calls" ],
         allowed_scheduler_roles: [ "fuchsia.graphics.drivers.msd-vsi-vip.device" ],
     },
