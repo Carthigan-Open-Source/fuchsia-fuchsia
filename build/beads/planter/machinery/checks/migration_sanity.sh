@@ -8316,6 +8316,45 @@ for pkg_dir in sorted(candidate_dirs):
                         post_targets_have_gn_callers = True
                         break
 
+            # Detect whether a migrated GN package still has GN consumers either
+            # directly from outside the file or via same-file GN wrappers (such as
+            # a directory-default `group(...)`) that have external GN callers.
+            def _gn_pkg_needed_in_gn(pkg_d, target_n):
+                if _gn_pkg_has_external_gn_callers(pkg_d, target_n):
+                    return True
+                frontier = [target_n]
+                seen = {target_n}
+                while frontier:
+                    cur = frontier.pop()
+                    ref_pats = [
+                        re.compile(
+                            r'"(?::|//'
+                            + re.escape(pkg_d)
+                            + r":)"
+                            + re.escape(cur)
+                            + r'(?:"|\()'
+                        )
+                    ]
+                    if cur == os.path.basename(pkg_d):
+                        ref_pats.append(
+                            re.compile(r'"//' + re.escape(pkg_d) + r'(?:"|\()')
+                        )
+                    for other_n, (other_t, _, other_b) in gn_info[
+                        "pre_targets"
+                    ].items():
+                        if other_n in seen or other_n in dup_gn_pkg_names:
+                            continue
+                        clean_b = re.sub(r"#[^\n]*", "", other_b)
+                        if not any(p.search(clean_b) for p in ref_pats):
+                            continue
+                        if other_t != "group" or _gn_pkg_has_external_gn_callers(
+                            pkg_d, other_n
+                        ):
+                            return True
+                        seen.add(other_n)
+                        frontier.append(other_n)
+                return False
+
             for gname, (gtmpl, gline, gbody) in sorted(gn_info["pre_targets"].items()):
                 is_dup_pkg = gname in dup_gn_pkg_names
                 is_dup_bin = (
@@ -8339,7 +8378,7 @@ for pkg_dir in sorted(candidate_dirs):
                     )
                 )
                 if (is_dup_pkg or is_dup_bin) and not has_blocked_assembled_fx_pkg:
-                    if gtmpl in ("fuchsia_package", "fuchsia_package_with_single_component") and _gn_pkg_has_external_gn_callers(pkg_dir, gname):
+                    if gtmpl in ("fuchsia_package", "fuchsia_package_with_single_component") and _gn_pkg_needed_in_gn(pkg_dir, gname):
                         drop_sentinel_note = (
                             f", delete the `## BAZEL2GN SENTINEL` section and generated targets "
                             f"below it in '{gn_rel}' (nothing in GN uses them once "

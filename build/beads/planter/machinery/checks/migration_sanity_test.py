@@ -1767,5 +1767,47 @@ class GnAttrParityAreaSuiteGuardTest(unittest.TestCase):
         )
 
 
+class MigrationSanitySameFileGroupWrapperTest(unittest.TestCase):
+    def test_wrapped_gn_pkg_with_external_caller_gets_bazel_fuchsia_package_hint(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = _init_repo(
+                tmpdir,
+                {
+                    "examples/parent/BUILD.gn": HEADER
+                    + 'group("parent") {\n  deps = [ "sub" ]\n}\n',
+                    "examples/parent/sub/BUILD.gn": HEADER
+                    + 'group("sub") {\n  deps = [ ":pkg" ]\n}\n\n'
+                    + 'fuchsia_package("pkg") {\n'
+                    + '  package_name = "pkg"\n'
+                    + "}\n",
+                },
+            )
+            _write_file(
+                tmpdir,
+                "examples/parent/sub/BUILD.bazel",
+                HEADER
+                + 'load("//build/bazel/rules:defs.bzl", "fx_package")\n\n'
+                + 'fx_package(\n    name = "pkg",\n)\n',
+            )
+            findings = _run_migration_sanity(
+                tmpdir,
+                base,
+                "examples/parent/sub",
+                ["examples/parent/sub/BUILD.bazel"],
+            )
+            dup_hits = [
+                f
+                for f in findings
+                if f.get("category") == "duplicate_gn_fuchsia_package"
+            ]
+            self.assertEqual(len(dup_hits), 1, findings)
+            self.assertIn(
+                'bazel_fuchsia_package("pkg")',
+                str(dup_hits[0].get("remediation", "")),
+            )
+
+
 if __name__ == "__main__":
     unittest.main()
