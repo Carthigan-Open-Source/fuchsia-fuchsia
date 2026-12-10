@@ -31,10 +31,6 @@ rustc_library(
     ],
 )
 
-# Needs reviewer attention (bazel2gn skip): agent is listed in
-# tests_migrated_ffx_libraries, so this test is only run in Bazel and a GN
-# copy would never run in presubmit.
-# @bazel2gn:skip
 host_rustc_test(
     name = "ffx_agent_lib_test",
     crate = ":lib",
