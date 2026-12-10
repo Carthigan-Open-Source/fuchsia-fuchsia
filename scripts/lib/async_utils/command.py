@@ -223,7 +223,7 @@ class AsyncCommand:
                     stdin=input_pipe,
                     env=process_env,
                     cwd=cwd,
-                    preexec_fn=os.setpgrp,  # To support killing by pgid.
+                    process_group=0,  # To support killing by pgid.
                 )
 
             base_command = None
@@ -246,7 +246,7 @@ class AsyncCommand:
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
                     stdin=read_pipe,
-                    preexec_fn=os.setpgrp,  # To support killing by pgid.
+                    process_group=0,  # To support killing by pgid.
                 )
                 if input_bytes is not None and base_command.stdin is not None:
                     input_writer = _InputWriter(input_bytes, base_command.stdin)
