@@ -252,6 +252,10 @@ void Recorder::Disconnect() {
     singleton.store(nullptr, std::memory_order_release);
   }
 
+  if (socket_.is_valid()) {
+    socket_.set_disposition(ZX_SOCKET_DISPOSITION_WRITE_DISABLED, 0);
+  }
+
   {
     fbl::AutoLock lock(&lock_);
     client_ = {};
@@ -293,6 +297,20 @@ void Recorder::MaybeRecordAllocation(void* address, size_t size) {
 }
 
 #if FUCHSIA_API_LEVEL_AT_LEAST(NEXT)
+zx_status_t Recorder::SignalPeerLossy() {
+  // Store `peer_signaled_` only after `signal_peer` succeeds (release/acquire)
+  // so callers can rely on `ZX_USER_SIGNAL_0` already being latched before
+  // `Disconnect()` disables socket writes.
+  if (peer_signaled_.load(std::memory_order_acquire)) {
+    return ZX_OK;
+  }
+  zx_status_t status = socket_.signal_peer(0, ZX_USER_SIGNAL_0);
+  if (status == ZX_OK) {
+    peer_signaled_.store(true, std::memory_order_release);
+  }
+  return status;
+}
+
 template <typename BuildDatagram>
 bool Recorder::SendSocketDatagram(BuildDatagram&& build_datagram) {
   __UNINITIALIZED fidl::Arena<kMaxDatagramMetadataBytes> arena;
@@ -302,20 +320,19 @@ bool Recorder::SendSocketDatagram(BuildDatagram&& build_datagram) {
   ZX_DEBUG_ASSERT_MSG(encoded.is_ok(), ": failed to persist SamplerDatagram: %s",
                       encoded.error_value().status_string());
   if (encoded.is_error()) {
+    SignalPeerLossy();
+    Disconnect();
     return false;
   }
   zx_status_t status = socket_.write(0, encoded->data(), encoded->size(), nullptr);
   if (status == ZX_OK) {
     return true;
   }
+  if (status == ZX_ERR_SHOULD_WAIT) {
+    status = SignalPeerLossy();
+  }
   if (status == ZX_ERR_PEER_CLOSED) {
     Disconnect();
-  } else if (status == ZX_ERR_SHOULD_WAIT) {
-    if (!peer_signaled_.exchange(true, std::memory_order_relaxed)) {
-      if (socket_.signal_peer(0, ZX_USER_SIGNAL_0) == ZX_ERR_PEER_CLOSED) {
-        Disconnect();
-      }
-    }
   }
   return false;
 }

@@ -111,6 +111,8 @@ class Recorder {
   // profiler.
   void ForgetAllocation(void *address) __TA_EXCLUDES(&lock_);
 #if FUCHSIA_API_LEVEL_AT_LEAST(NEXT)
+  // Latches `ZX_USER_SIGNAL_0` on the peer socket to mark the profile lossy.
+  zx_status_t SignalPeerLossy();
   // Encodes a wire `SamplerDatagram` in place on the stack and writes it to
   // `socket_`. Returns `true` if the datagram was written.
   template <typename BuildDatagram>

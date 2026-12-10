@@ -721,6 +721,34 @@ TEST(RecorderTest, DynamicBackpressureAdaptsToSocketOccupancy) {
   EXPECT_EQ(recorder.GetSamplingIntervalBytes(),
             memory_sampler::Recorder::kDefaultSamplingIntervalBytes);
 }
+
+TEST(RecorderTest, DisconnectDisablesSocketWrites) {
+  async::Loop loop(&kAsyncLoopConfigNeverAttachToThread);
+  async_dispatcher_t* dispatcher = loop.dispatcher();
+  auto endpoints = fidl::CreateEndpoints<fuchsia_memory_sampler::Sampler>();
+  SamplerImpl sampler{dispatcher, std::move(endpoints->server)};
+
+  auto recorder = memory_sampler::Recorder::CreateRecorderForTesting(
+      fidl::SyncClient{std::move(endpoints->client)}, AlwaysSample);
+
+  loop.RunUntilIdle();
+  ASSERT_TRUE(sampler.socket().is_valid());
+
+  recorder.MaybeRecordAllocation(kTestAddress, kTestSize);
+  recorder.Disconnect();
+  EXPECT_TRUE(recorder.is_disabled());
+
+  // Queued datagrams written before `Disconnect()` remain readable.
+  std::vector<uint8_t> datagram = ReadDatagram(sampler.socket());
+  ASSERT_FALSE(datagram.empty());
+  VerifyAllocationDatagram(datagram, kTestAddress, kTestSize);
+
+  // Once drained, the server end observes `ZX_ERR_BAD_STATE` (EOF) rather than
+  // `ZX_ERR_SHOULD_WAIT`, allowing `memory_sampler` to finalize the session.
+  uint8_t byte = 0;
+  size_t actual = 0;
+  EXPECT_EQ(sampler.socket().read(0, &byte, sizeof(byte), &actual), ZX_ERR_BAD_STATE);
+}
 #endif
 
 }  // namespace
