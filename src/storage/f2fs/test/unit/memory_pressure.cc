@@ -9,22 +9,20 @@
 #include <gtest/gtest.h>
 
 #include "src/storage/f2fs/f2fs.h"
+#include "src/storage/f2fs/test/unit/test_env.h"
 #include "src/storage/lib/block_client/cpp/fake_block_device.h"
 #include "unit_lib.h"
 
 namespace f2fs {
 namespace {
 
-class MemoryPressureTest : public F2fsFakeDevTestFixture {
- public:
-  MemoryPressureTest()
-      : F2fsFakeDevTestFixture(TestOptions{
-            .block_count = kSectorCount100MiB,
-        }) {}
+class MemoryPressureTest : public F2fsTest {
+ protected:
+  MemoryPressureTest() : F2fsTest(TestEnvOptions{.block_count = kSectorCount100MiB}) {}
 
   uint32_t GetCachedVnodeCount() {
     uint32_t cached_vnode_count = 0;
-    fs_->GetVCache().ForAllVnodes([&cached_vnode_count](fbl::RefPtr<VnodeF2fs> &vnode) {
+    fs().GetVCache().ForAllVnodes([&cached_vnode_count](fbl::RefPtr<VnodeF2fs> &vnode) {
       ++cached_vnode_count;
       return ZX_OK;
     });
@@ -33,10 +31,10 @@ class MemoryPressureTest : public F2fsFakeDevTestFixture {
 
   // mode: S_IFREG, S_IFDIR
   zx::result<fbl::RefPtr<fs::Vnode>> Create(std::string name, umode_t mode) {
-    return root_dir_->CreateWithMode(name, mode);
+    return root().CreateWithMode(name, mode);
   }
 
-  void SetMemoryPressure(MemoryPressure level) { fs_->SetMemoryPressure(level); }
+  void SetMemoryPressure(MemoryPressure level) { fs().SetMemoryPressure(level); }
 };
 
 TEST_F(MemoryPressureTest, Basic) TA_NO_THREAD_SAFETY_ANALYSIS {
@@ -63,18 +61,18 @@ TEST_F(MemoryPressureTest, Basic) TA_NO_THREAD_SAFETY_ANALYSIS {
   SetMemoryPressure(MemoryPressure::kHigh);
   for (int i = 0; i < kAddrsPerInode + kAddrsPerBlock + 1; ++i) {
     FileTester::AppendToFile(file.get(), buf, Page::Size());
-    ASSERT_TRUE(fs_->GetSuperblockInfo().GetPageCount(CountType::kDirtyData) <= 1);
-    ASSERT_TRUE(fs_->GetSuperblockInfo().GetPageCount(CountType::kDirtyNodes) <= 2);
+    ASSERT_TRUE(fs().GetSuperblockInfo().GetPageCount(CountType::kDirtyData) <= 1);
+    ASSERT_TRUE(fs().GetSuperblockInfo().GetPageCount(CountType::kDirtyNodes) <= 2);
   }
   file->Close();
   file.reset();
 
-  fs_->WaitForAvailableMemory();
-  fs_->GetVCache().Shrink();
+  fs().WaitForAvailableMemory();
+  fs().GetVCache().Shrink();
 
   ASSERT_TRUE(GetCachedVnodeCount() < before);
-  ASSERT_EQ(fs_->GetSuperblockInfo().GetPageCount(CountType::kDirtyData), 0);
-  ASSERT_EQ(fs_->GetSuperblockInfo().GetPageCount(CountType::kDirtyNodes), 0);
+  ASSERT_EQ(fs().GetSuperblockInfo().GetPageCount(CountType::kDirtyData), 0);
+  ASSERT_EQ(fs().GetSuperblockInfo().GetPageCount(CountType::kDirtyNodes), 0);
 }
 
 TEST_F(MemoryPressureTest, AsyncCheckpoint) {
@@ -101,7 +99,7 @@ TEST_F(MemoryPressureTest, AsyncCheckpoint) {
   std::thread fsync_thread = std::thread([&]() {
     for (size_t i = 0; i < kNTry; ++i) {
       // Delete dentries to make its child do checkpoint for fsync()
-      FileTester::DeleteChild(root_dir_.get(), "dir_" + std::to_string(i), true);
+      FileTester::DeleteChild(&root(), "dir_" + std::to_string(i), true);
       // Test sync. checkpoint
       ASSERT_EQ(file->SyncFile(false), ZX_OK);
     }
@@ -113,7 +111,7 @@ TEST_F(MemoryPressureTest, AsyncCheckpoint) {
   ASSERT_EQ(file->GetBlockCount(), kNTry + 2U);
   for (size_t i = 0; i < kNTry; ++i) {
     fbl::RefPtr<fs::Vnode> vn;
-    ASSERT_EQ(root_dir_->Lookup("dir_" + std::to_string(i), &vn), ZX_ERR_NOT_FOUND);
+    ASSERT_EQ(root().Lookup("dir_" + std::to_string(i), &vn), ZX_ERR_NOT_FOUND);
   }
 
   file->Close();

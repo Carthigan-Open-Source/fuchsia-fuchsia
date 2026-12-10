@@ -8,19 +8,14 @@
 #include <gtest/gtest.h>
 
 #include "src/storage/f2fs/f2fs.h"
-#include "src/storage/lib/block_client/cpp/fake_block_device.h"
+#include "src/storage/f2fs/test/unit/test_env.h"
 #include "unit_lib.h"
 
 namespace f2fs {
 namespace {
 
-using block_client::FakeBlockDevice;
-constexpr uint32_t kMountVerifyTest = 0;
-constexpr uint32_t kMountDisableExtTest = 1;
-constexpr uint32_t kMountActiveLogsTest = 2;
-
-void MountTestVerifyOptions(F2fs *fs, MountOptions &options) {
-  SuperblockInfo &superblock_info = fs->GetSuperblockInfo();
+void MountTestVerifyOptions(F2fs &fs, const MountOptions &options) {
+  SuperblockInfo &superblock_info = fs.GetSuperblockInfo();
   for (const auto &option : MountOptions::Iter()) {
     auto value_or = options.GetValue(option);
     ASSERT_TRUE(value_or.is_ok());
@@ -47,25 +42,15 @@ void MountTestVerifyOptions(F2fs *fs, MountOptions &options) {
   ASSERT_EQ(value_or.error_value(), ZX_ERR_INVALID_ARGS);
 }
 
-void MountTestDisableExt(F2fs *fs, uint32_t expectation) {
-  fbl::RefPtr<VnodeF2fs> root;
-  FileTester::CreateRoot(fs, &root);
-  Dir *root_dir = static_cast<Dir *>(root.get());
-  bool result = (expectation > 0);
-
+void MountTestDisableExt(F2fsTestEnv &env, bool is_cold) {
   for (const char *ext_item : kMediaExtList) {
     std::string name = "test.";
     name += ext_item;
     // create regular files with cold file extensions
-    zx::result vnode = root_dir->Create(name, fs::CreationType::kFile);
-    ASSERT_TRUE(vnode.is_ok()) << vnode.status_string();
-    File *file = static_cast<File *>(vnode.value().get());
-    ASSERT_EQ(file->IsColdFile(), result);
-    vnode->Close();
+    OpenVnode<File> file = env.CreateFile(env.root(), name);
+    ASSERT_TRUE(file);
+    ASSERT_EQ(file->IsColdFile(), is_cold);
   }
-
-  ASSERT_EQ(root->Close(), ZX_OK);
-  root = nullptr;
 }
 
 void TestSegmentType(F2fs *fs, Dir *root_dir, std::string_view name, bool is_dir,
@@ -115,10 +100,10 @@ void TestSegmentType(F2fs *fs, Dir *root_dir, std::string_view name, bool is_dir
   vnode->Close();
 }
 
-void MountTestActiveLogs(F2fs *fs, MountOptions options) {
-  fbl::RefPtr<VnodeF2fs> root;
-  FileTester::CreateRoot(fs, &root);
-  Dir *root_dir = static_cast<Dir *>(root.get());
+void MountTestActiveLogs(F2fsTestEnv &env) {
+  F2fs *fs = &env.fs();
+  Dir *root_dir = &env.root();
+  const MountOptions &options = env.mount_options();
   const char *filenames[] = {"dir", "warm.exe", "cold.mp4"};
   std::vector<CursegType> results(3, CursegType::kNoCheckType);
   auto num_logs_or = options.GetValue(MountOption::kActiveLogs);
@@ -163,80 +148,37 @@ void MountTestActiveLogs(F2fs *fs, MountOptions options) {
       }
     }
   }
-
-  ASSERT_EQ(root->Close(), ZX_OK);
-  root = nullptr;
-}
-
-void MountTestMain(MountOptions &options, uint32_t test, uint32_t priv) {
-  std::unique_ptr<f2fs::BcacheMapper> bc;
-  FileTester::MkfsOnFakeDev(&bc);
-
-  std::unique_ptr<F2fs> fs;
-  async::Loop loop(&kAsyncLoopConfigAttachToCurrentThread);
-  FileTester::MountWithOptions(loop.dispatcher(), options, &bc, &fs);
-
-  switch (test) {
-    case kMountVerifyTest:
-      MountTestVerifyOptions(fs.get(), options);
-      break;
-    case kMountDisableExtTest:
-      MountTestDisableExt(fs.get(), priv);
-      break;
-    case kMountActiveLogsTest:
-      MountTestActiveLogs(fs.get(), options);
-      break;
-    default:
-      ASSERT_EQ(0, 1);
-      break;
-  };
-
-  FileTester::Unmount(std::move(fs), &bc);
 }
 
 TEST(MountTest, Verify) {
-  MountOptions options;
-  MountTestMain(options, kMountVerifyTest, 0);
+  F2fsTestEnv env;
+  MountTestVerifyOptions(env.fs(), env.mount_options());
 }
 
 TEST(MountTest, DisableExtOptions) {
-  constexpr uint32_t ShouldNotBeCold = 0;
-  MountOptions options{};
-  ASSERT_EQ(options.SetValue(MountOption::kDisableExtIdentify, 1), ZX_OK);
-  MountTestMain(options, kMountDisableExtTest, ShouldNotBeCold);
+  F2fsTestEnv env(TestEnvOptions{}.SetMountOption(MountOption::kDisableExtIdentify, 1));
+  MountTestDisableExt(env, false);
 }
 
 TEST(MountTest, EnableExtOptions) {
-  constexpr uint32_t ShouldBeCold = 1;
-  MountOptions options{};
-  ASSERT_EQ(options.SetValue(MountOption::kDisableExtIdentify, 0), ZX_OK);
-  MountTestMain(options, kMountDisableExtTest, ShouldBeCold);
+  F2fsTestEnv env(TestEnvOptions{}.SetMountOption(MountOption::kDisableExtIdentify, 0));
+  MountTestDisableExt(env, true);
 }
 
 TEST(MountTest, ActiveLogsOptions) {
   for (uint32_t i = 2; i <= 6; i += 2) {
-    MountOptions options{};
-    ASSERT_EQ(options.SetValue(MountOption::kActiveLogs, i), ZX_OK);
-    MountTestMain(options, kMountActiveLogsTest, 0);
+    // MountTestActiveLogs() overwrites node pages, so fsck does not run.
+    F2fsTestEnv env(
+        TestEnvOptions{.fsck_on_exit = false}.SetMountOption(MountOption::kActiveLogs, i));
+    MountTestActiveLogs(env);
   }
   MountOptions option{};
   ASSERT_EQ(option.SetValue(MountOption::kActiveLogs, kMaxActiveLogs), ZX_ERR_INVALID_ARGS);
 }
 
 TEST(MountTest, EnableDiscardOptions) {
-  std::unique_ptr<f2fs::BcacheMapper> bc;
-  FileTester::MkfsOnFakeDev(&bc);
-
-  std::unique_ptr<F2fs> fs;
-  async::Loop loop(&kAsyncLoopConfigAttachToCurrentThread);
-
-  MountOptions options{};
-  ASSERT_EQ(options.SetValue(MountOption::kDiscard, 1), ZX_OK);
-  FileTester::MountWithOptions(loop.dispatcher(), options, &bc, &fs);
-
-  ASSERT_TRUE(fs->GetSuperblockInfo().TestOpt(MountOption::kDiscard));
-
-  FileTester::Unmount(std::move(fs), &bc);
+  F2fsTestEnv env(TestEnvOptions{}.SetMountOption(MountOption::kDiscard, 1));
+  ASSERT_TRUE(env.fs().GetSuperblockInfo().TestOpt(MountOption::kDiscard));
 }
 
 }  // namespace

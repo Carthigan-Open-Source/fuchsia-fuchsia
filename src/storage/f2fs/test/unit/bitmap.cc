@@ -7,21 +7,19 @@
 #include <gtest/gtest.h>
 
 #include "src/storage/f2fs/f2fs.h"
+#include "src/storage/f2fs/test/unit/test_env.h"
 #include "src/storage/lib/block_client/cpp/fake_block_device.h"
 #include "unit_lib.h"
 
 namespace f2fs {
 namespace {
-class BitmapTest : public F2fsFakeDevTestFixture {
- public:
-  BitmapTest()
-      : F2fsFakeDevTestFixture(TestOptions{
-            .mount_options = {{MountOption::kInlineDentry, 1}},
-        }) {}
+class BitmapTest : public F2fsTest {
+ protected:
+  BitmapTest() : F2fsTest(TestEnvOptions{}.SetMountOption(MountOption::kInlineDentry, 1)) {}
 
   zx::result<fbl::RefPtr<VnodeF2fs>> Create(std::string name, bool is_file = true) {
     zx::result vnode =
-        root_dir_->Create(name, is_file ? fs::CreationType::kFile : fs::CreationType::kDirectory);
+        root().Create(name, is_file ? fs::CreationType::kFile : fs::CreationType::kDirectory);
     if (vnode.is_error()) {
       return vnode.take_error();
     }
@@ -57,7 +55,7 @@ TEST_F(BitmapTest, GetBitmap) {
   ASSERT_TRUE(bits.is_ok());
 
   test_dir1->SetFlag(InodeInfoFlag::kInlineDentry);
-  fs_->GetNodeManager().GetNodePage(test_dir1->GetKey(), &dir1_node_page);
+  fs().GetNodeManager().GetNodePage(test_dir1->GetKey(), &dir1_node_page);
   bits = test_dir1->GetBitmap(dir1_node_page.CopyRefPtr());
   ASSERT_TRUE(bits.is_ok());
 
