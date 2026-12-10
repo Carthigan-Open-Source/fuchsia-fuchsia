@@ -44,6 +44,9 @@ const REMOTE_BUNDLE_NODE_LRU_CAPACITY: usize = 1024;
 /// otherwise not be available.  The metadata exists in the "metadata.v1" file, which contains
 /// directory, symbolic link and extended attribute information.  Only the content for files are
 /// accessed remotely as normal.
+///
+/// See `//src/storage/ext4/lib/metadata/README.md` for the remote bundle and `metadata.v1` format
+/// specification.
 pub struct RemoteBundle {
     metadata: Metadata,
     root: fio::DirectorySynchronousProxy,
