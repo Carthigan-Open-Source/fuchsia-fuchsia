@@ -307,8 +307,8 @@ def test_bazel_lint_framework_ignored_unmatched_files():
 
 def test_bazel_lint_framework_vendor_paths_not_excluded():
     # Tests that vendor paths are not excluded by default by _make_bazel_lint_check.
-    # Provide an empty allowlist to isolate framework glob behavior from the
-    # check's disk allowlist (which temporarily exempts vendor/).
+    # Provide an empty allowlist to isolate framework glob behavior from any
+    # disk allowlist.
     res = testing.run(
         _FRAMEWORK_TEST_CHECK,
         files = {
@@ -699,18 +699,36 @@ def _subrepo_lint_check(check_name, applies_to_globs):
 
     return shac.check(_impl, name = check_name, formatter = False)
 
-def test_bazel_lint_framework_subrepo_guard_active():
-    # Registered checks still skip non-fuchsia.git repositories until the
-    # temporary `ctx.scm.root != get_fuchsia_dir(ctx)` guard is removed.
+def test_bazel_lint_framework_subrepo_enabled():
+    # Registered checks run in non-fuchsia.git sub-repositories using
+    # `<repo root>/build/bazel/shac/allowlists/<check>.json`.
+    allowlist = testing.file(
+        content = json.encode({
+            "entries": [
+                {
+                    "bug": "https://fxbug.dev/590557050",
+                    "path": "allowlisted/BUILD.bazel",
+                },
+            ],
+        }),
+        affected = False,
+    )
     res = testing.run(
         _FRAMEWORK_TEST_CHECK,
-        subdir = "vendor/google",
+        subdir = "vendor/acme",
         vars = {"fuchsia_dir": "../.."},
         files = {
+            _FRAMEWORK_TEST_CHECK_ALLOWLIST: allowlist,
+            "allowlisted/BUILD.bazel": _FRAMEWORK_TEST_VIOLATION,
             "pkg/BUILD.bazel": _FRAMEWORK_TEST_VIOLATION,
         },
     )
-    asserts.eq(res.findings, ())
+    asserts.eq(
+        [(f.filepath, f.line) for f in res.findings],
+        [
+            ("pkg/BUILD.bazel", 1),
+        ],
+    )
 
 def test_bazel_lint_framework_subrepo_cli_flags():
     # Verify _run_bazel_lint_check passes --fuchsia-dir and --subrepo-prefix

@@ -247,12 +247,6 @@ def _make_bazel_lint_check(check_name, *, applies_to_globs, enforcement = _ENFOR
         fail("Unsupported enforcement mode: %s" % enforcement)
 
     def _impl(ctx):
-        # Temporarily exclude repositories other than `fuchsia.git` to avoid
-        # breaking unknown use cases.
-        # TODO(https://fxbug.dev/590557050): Remove this.
-        if ctx.scm.root != get_fuchsia_dir(ctx):
-            return
-
         _run_bazel_lint_check(
             ctx,
             check_name,

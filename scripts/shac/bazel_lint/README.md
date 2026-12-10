@@ -48,7 +48,9 @@ fx host-tool shac check --only <check_name> --all --fail-level warning
   (`<check_name>.md`). See [`checks/README.md`](./checks/README.md) for
   instructions on adding or modifying a check.
 * [`//build/bazel/shac/allowlists/`](/build/bazel/shac/allowlists/README.md):
-  Contains optional per-check JSON allowlists. See
+  Contains optional per-check JSON allowlists. Checks run in both
+  `fuchsia.git` and sub-repositories, resolving allowlists from
+  `<repo root>/build/bazel/shac/allowlists/<check>.json`. See
   [`//build/bazel/shac/allowlists/README.md`](/build/bazel/shac/allowlists/README.md)
   for the JSON schema and guidelines.
 * [`//scripts/shac/bazel.star`](../bazel.star): Registers one `shac` check per
