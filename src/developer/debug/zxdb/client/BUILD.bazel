@@ -108,6 +108,8 @@ fx_cc_library(
         "zxdump_memory.h",
         "zxdump_preparer.cc",
         "zxdump_preparer.h",
+        "zxdump_remote_api.cc",
+        "zxdump_remote_api.h",
         "zxdump_thread_state.cc",
         "zxdump_thread_state.h",
     ],

@@ -97,6 +97,7 @@ source_set("tests") {
     "zxdump_loader_unittest.cc",
     "zxdump_memory_unittest.cc",
     "zxdump_preparer_unittest.cc",
+    "zxdump_remote_api_unittest.cc",
     "zxdump_thread_state_unittest.cc",
   ]
 
@@ -258,6 +259,8 @@ static_library("client") {
     "zxdump_memory.h",
     "zxdump_preparer.cc",
     "zxdump_preparer.h",
+    "zxdump_remote_api.cc",
+    "zxdump_remote_api.h",
     "zxdump_thread_state.cc",
     "zxdump_thread_state.h",
   ]
