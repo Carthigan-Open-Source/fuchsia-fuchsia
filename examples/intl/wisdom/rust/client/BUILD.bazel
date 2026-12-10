@@ -1,0 +1,57 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_package.bzl",
+    "fx_unittest_package",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+# This is the main target in this BUILD file.  It implicitly contains everything
+# in the src/ directory, and implicitly looks for src/main.rs as entry point.
+# It intentionally has a long name to avoid naming conflicts, because the
+# binaries that are generated are named after the target name, and all binaries
+# for Fuchsia live in the same namespace and should be distinct.
+# [START icu_library]
+rustc_binary(
+    name = "intl_wisdom_client_rust",
+    srcs = [
+        "src/main.rs",
+        "src/wisdom_client_impl.rs",
+    ],
+    edition = "2024",
+    link_deps = ["//src/lib/icu:lib"],
+    visibility = ["//examples/intl/wisdom/rust:__pkg__"],
+    deps = [
+        "//examples/intl/wisdom/fidl:wisdom_rust",
+        "//sdk/fidl/fuchsia.intl:fuchsia.intl_rust",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-component",
+        "//src/lib/icu_data/rust/icu_data",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:clap",
+        "//third_party/rust_crates/vendor:rust_icu_sys",
+        "//third_party/rust_crates/vendor:rust_icu_ucal",
+        "//third_party/rust_crates/vendor:rust_icu_udat",
+        "//third_party/rust_crates/vendor:rust_icu_uloc",
+        "//third_party/rust_crates/vendor:rust_icu_ustring",
+    ],
+)
+# [END icu_library]
+
+rustc_test(
+    name = "intl_wisdom_client_rust_test",
+    crate = ":intl_wisdom_client_rust",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+)
+
+fx_unittest_package(
+    name = "intl_wisdom_client_rust_tests",
+    resources = ["//src/intl:icudtl"],
+    unit_tests = [":intl_wisdom_client_rust_test"],
+)
