@@ -229,11 +229,11 @@ void FileTester::RenameChild(fbl::RefPtr<Dir> &old_vnode, fbl::RefPtr<Dir> &new_
 }
 
 void FileTester::CreateChildren(F2fs *fs, std::vector<fbl::RefPtr<VnodeF2fs>> &vnodes,
-                                std::vector<uint32_t> &inos, fbl::RefPtr<Dir> &parent,
-                                std::string name, size_t inode_cnt) {
+                                std::vector<uint32_t> &inos, Dir &parent, std::string name,
+                                size_t inode_cnt) {
   for (uint32_t i = 0; i < inode_cnt; ++i) {
     std::string file_name = name + std::to_string(i);
-    zx::result test_file = parent->Create(file_name, fs::CreationType::kFile);
+    zx::result test_file = parent.Create(file_name, fs::CreationType::kFile);
     ASSERT_TRUE(test_file.is_ok()) << test_file.status_string();
     fbl::RefPtr<VnodeF2fs> test_file_vn = fbl::RefPtr<VnodeF2fs>::Downcast(*std::move(test_file));
 
@@ -242,11 +242,11 @@ void FileTester::CreateChildren(F2fs *fs, std::vector<fbl::RefPtr<VnodeF2fs>> &v
   }
 }
 
-void FileTester::DeleteChildren(std::vector<fbl::RefPtr<VnodeF2fs>> &vnodes,
-                                fbl::RefPtr<Dir> &parent, size_t inode_cnt) {
+void FileTester::DeleteChildren(std::vector<fbl::RefPtr<VnodeF2fs>> &vnodes, Dir &parent,
+                                size_t inode_cnt) {
   uint32_t deleted_file_cnt = 0;
   for (const auto &iter : vnodes) {
-    ASSERT_EQ(parent->Unlink(iter->GetNameView(), false), ZX_OK);
+    ASSERT_EQ(parent.Unlink(iter->GetNameView(), false), ZX_OK);
     ++deleted_file_cnt;
   }
   ASSERT_EQ(deleted_file_cnt, inode_cnt);

@@ -479,7 +479,7 @@ TEST_P(GcTestWithLargeSec, SecureSpaceFromNodeSegments) {
   DirtySeglistInfo &dirty_info = fs_->GetSegmentManager().GetDirtySegmentInfo();
   ASSERT_EQ(dirty_info.nr_dirty[static_cast<int>(DirtyType::kDirtyWarmNode)], 0);
   // Make dirty node segments
-  FileTester::DeleteChildren(deleted, root_dir_, deleted.size());
+  FileTester::DeleteChildren(deleted, *root_dir_, deleted.size());
   deleted.clear();
   fs_->SyncFs();
   ASSERT_EQ(dirty_info.nr_dirty[static_cast<int>(DirtyType::kDirtyWarmNode)],

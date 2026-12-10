@@ -140,9 +140,9 @@ class FileTester {
   static void RenameChild(fbl::RefPtr<Dir> &old_vnode, fbl::RefPtr<Dir> &new_vnode,
                           std::string_view oldname, std::string_view newname);
   static void CreateChildren(F2fs *fs, std::vector<fbl::RefPtr<VnodeF2fs>> &vnodes,
-                             std::vector<uint32_t> &inos, fbl::RefPtr<Dir> &parent,
-                             std::string name, size_t inode_cnt);
-  static void DeleteChildren(std::vector<fbl::RefPtr<VnodeF2fs>> &vnodes, fbl::RefPtr<Dir> &parent,
+                             std::vector<uint32_t> &inos, Dir &parent, std::string name,
+                             size_t inode_cnt);
+  static void DeleteChildren(std::vector<fbl::RefPtr<VnodeF2fs>> &vnodes, Dir &parent,
                              size_t inode_cnt);
 
   static void VnodeWithoutParent(F2fs *fs, umode_t mode, fbl::RefPtr<VnodeF2fs> &vnode);

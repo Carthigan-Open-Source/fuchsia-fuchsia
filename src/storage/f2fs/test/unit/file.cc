@@ -516,8 +516,7 @@ TEST_F(FileTest, OutOfSpace) {
     break;
   }
   file.Close();
-  fbl::RefPtr<Dir> root_dir(&root());
-  FileTester::DeleteChildren(vnodes, root_dir, vnodes.size());
+  FileTester::DeleteChildren(vnodes, root(), vnodes.size());
 }
 
 TEST_F(FileTest, BasicXattrSetGet) {

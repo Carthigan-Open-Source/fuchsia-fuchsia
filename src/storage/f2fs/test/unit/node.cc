@@ -12,6 +12,7 @@
 #include <gtest/gtest.h>
 
 #include "src/storage/f2fs/f2fs.h"
+#include "src/storage/f2fs/test/unit/test_env.h"
 #include "src/storage/lib/block_client/cpp/fake_block_device.h"
 #include "unit_lib.h"
 
@@ -20,9 +21,9 @@ namespace {
 
 constexpr uint32_t kMaxNodeCnt = 10;
 
-class NodeManagerTest : public F2fsFakeDevTestFixture {
- public:
-  NodeManagerTest() : F2fsFakeDevTestFixture(TestOptions{.run_fsck = false}) {}
+class NodeManagerTest : public F2fsTest {
+ protected:
+  NodeManagerTest() : F2fsTest(TestEnvOptions{.fsck_on_exit = false}) {}
 };
 
 zx_status_t GetLockedDnodePage(VnodeF2fs &vnode, pgoff_t index, LockedPage *out) {
@@ -114,7 +115,7 @@ void FaultInjectToDnodeAndTruncate(NodeManager &node_manager, fbl::RefPtr<VnodeF
 }
 
 TEST_F(NodeManagerTest, NatCache) {
-  NodeManager &node_manager = fs_->GetNodeManager();
+  NodeManager &node_manager = fs().GetNodeManager();
 
   size_t num_tree = 0, num_clean = 0, num_dirty = 0;
 
@@ -129,7 +130,7 @@ TEST_F(NodeManagerTest, NatCache) {
   std::vector<uint32_t> inos;
 
   // Fill NAT cache
-  FileTester::CreateChildren(fs_.get(), vnodes, inos, root_dir_, "NATCache_", kMaxNodeCnt);
+  FileTester::CreateChildren(&fs(), vnodes, inos, root(), "NATCache_", kMaxNodeCnt);
   ASSERT_EQ(vnodes.size(), kMaxNodeCnt);
   ASSERT_EQ(inos.size(), kMaxNodeCnt);
 
@@ -143,12 +144,12 @@ TEST_F(NodeManagerTest, NatCache) {
   for (auto ino : inos) {
     NodeInfo ni;
     ASSERT_TRUE(MapTester::IsCachedNat(node_manager, ino));
-    fs_->GetNodeManager().GetNodeInfo(ino, ni);
+    fs().GetNodeManager().GetNodeInfo(ino, ni);
     ASSERT_EQ(ni.nid, ino);
   }
 
   // Move dirty entries to clean entries
-  fs_->SyncFs();
+  fs().SyncFs();
 
   // 3. Check NAT entry is cached in clean NAT entries list
   MapTester::GetNatCacheEntryCount(node_manager, num_tree, num_clean, num_dirty);
@@ -161,7 +162,7 @@ TEST_F(NodeManagerTest, NatCache) {
   for (auto ino : inos) {
     NodeInfo ni;
     ASSERT_TRUE(MapTester::IsCachedNat(node_manager, ino));
-    fs_->GetNodeManager().GetNodeInfo(ino, ni);
+    fs().GetNodeManager().GetNodeInfo(ino, ni);
     ASSERT_EQ(ni.nid, ino);
   }
 
@@ -170,7 +171,7 @@ TEST_F(NodeManagerTest, NatCache) {
   ASSERT_EQ(node_manager.GetNatCount(), static_cast<uint32_t>(0));
 
   CursegInfo *curseg =
-      fs_->GetSegmentManager().CURSEG_I(CursegType::kCursegHotData);  // NAT Journal
+      fs().GetSegmentManager().CURSEG_I(CursegType::kCursegHotData);  // NAT Journal
   SummaryBlock *sum = &curseg->sum_blk;
   ASSERT_EQ(GetSumType(&sum->footer), kSumTypeData);
 
@@ -184,7 +185,7 @@ TEST_F(NodeManagerTest, NatCache) {
   for (auto ino : inos) {
     NodeInfo ni;
     ASSERT_FALSE(MapTester::IsCachedNat(node_manager, ino));
-    fs_->GetNodeManager().GetNodeInfo(ino, ni);
+    fs().GetNodeManager().GetNodeInfo(ino, ni);
     ASSERT_EQ(ni.nid, ino);
   }
 
@@ -194,22 +195,22 @@ TEST_F(NodeManagerTest, NatCache) {
   // Fill NAT cache with journal size -2
   // Root inode NAT(nid=4) is duplicated in cache and journal, so we need to keep two empty NAT
   // entries
-  FileTester::CreateChildren(fs_.get(), vnodes, journal_inos, root_dir_, "NATJournal_",
+  FileTester::CreateChildren(&fs(), vnodes, journal_inos, root(), "NATJournal_",
                              kNatJournalEntries - kMaxNodeCnt - 2);
   ASSERT_EQ(vnodes.size(), kNatJournalEntries - 2);
   ASSERT_EQ(inos.size() + journal_inos.size(), kNatJournalEntries - 2);
 
   // Fill NAT journal
-  fs_->SyncFs();
+  fs().SyncFs();
   ASSERT_EQ(NatsInCursum(*sum), static_cast<int>(kNatJournalEntries - 1));
 
   // Fill NAT cache over journal size
-  FileTester::CreateChildren(fs_.get(), vnodes, journal_inos, root_dir_, "NATJournalFlush_", 2);
+  FileTester::CreateChildren(&fs(), vnodes, journal_inos, root(), "NATJournalFlush_", 2);
   ASSERT_EQ(vnodes.size(), kNatJournalEntries);
   ASSERT_EQ(inos.size() + journal_inos.size(), kNatJournalEntries);
 
   // Flush NAT journal
-  fs_->SyncFs();
+  fs().SyncFs();
   ASSERT_EQ(NatsInCursum(*sum), static_cast<int>(0));
 
   // Flush NAT cache
@@ -227,7 +228,7 @@ TEST_F(NodeManagerTest, NatCache) {
   for (auto ino : inos) {
     NodeInfo ni;
     ASSERT_FALSE(MapTester::IsCachedNat(node_manager, ino));
-    fs_->GetNodeManager().GetNodeInfo(ino, ni);
+    fs().GetNodeManager().GetNodeInfo(ino, ni);
     ASSERT_EQ(ni.nid, ino);
   }
 
@@ -239,7 +240,7 @@ TEST_F(NodeManagerTest, NatCache) {
 
   // Shrink nat cache to reduce memory usage (test TryToFreeNats())
   MapTester::SetNatCount(node_manager, node_manager.GetNatCount() + kNmWoutThreshold * 3);
-  fs_->SyncFs();
+  fs().SyncFs();
 
   MapTester::GetNatCacheEntryCount(node_manager, num_tree, num_clean, num_dirty);
   ASSERT_EQ(num_tree, static_cast<size_t>(0));
@@ -254,11 +255,11 @@ TEST_F(NodeManagerTest, NatCache) {
 }
 
 TEST_F(NodeManagerTest, CacheNatEntryDoesNotOverwriteExistingEntry) {
-  NodeManager &node_manager = fs_->GetNodeManager();
+  NodeManager &node_manager = fs().GetNodeManager();
 
   std::vector<fbl::RefPtr<VnodeF2fs>> vnodes;
   std::vector<uint32_t> inos;
-  FileTester::CreateChildren(fs_.get(), vnodes, inos, root_dir_, "CacheNatRace_", 1);
+  FileTester::CreateChildren(&fs(), vnodes, inos, root(), "CacheNatRace_", 1);
   ASSERT_EQ(inos.size(), 1u);
   const nid_t ino = inos[0];
 
@@ -282,7 +283,7 @@ TEST_F(NodeManagerTest, CacheNatEntryDoesNotOverwriteExistingEntry) {
   EXPECT_EQ(after_ni.version, before_ni.version);
   EXPECT_FALSE(node_manager.IsCheckpointedNode(ino));
 
-  ASSERT_EQ(fs_->SyncFs(), ZX_OK);
+  ASSERT_EQ(fs().SyncFs(), ZX_OK);
   EXPECT_TRUE(node_manager.IsCheckpointedNode(ino));
 
   for (auto &vnode_refptr : vnodes) {
@@ -292,14 +293,14 @@ TEST_F(NodeManagerTest, CacheNatEntryDoesNotOverwriteExistingEntry) {
 }
 
 TEST_F(NodeManagerTest, FreeNid) {
-  NodeManager &node_manager = fs_->GetNodeManager();
+  NodeManager &node_manager = fs().GetNodeManager();
   auto init_fcnt = node_manager.GetFreeNidCount();
 
   nid_t nid = MapTester::ScanFreeNidList(node_manager);
   // |nid| is the last element in free nid tree.
   ASSERT_EQ(nid + 1, node_manager.GetNextScanNid());
 
-  auto nid_or = fs_->GetNodeManager().AllocNid();
+  auto nid_or = fs().GetNodeManager().AllocNid();
   ASSERT_TRUE(nid_or.is_ok());
   ASSERT_EQ(nid_or, static_cast<nid_t>(4));
   ASSERT_EQ(node_manager.GetFreeNidCount(), init_fcnt - 1);
@@ -307,24 +308,24 @@ TEST_F(NodeManagerTest, FreeNid) {
   nid = MapTester::GetNextFreeNidInList(node_manager);
   ASSERT_EQ(nid, static_cast<nid_t>(5));
 
-  nid_or = fs_->GetNodeManager().AllocNid();
+  nid_or = fs().GetNodeManager().AllocNid();
   ASSERT_TRUE(nid_or.is_ok());
   ASSERT_EQ(*nid_or, static_cast<nid_t>(5));
   ASSERT_EQ(node_manager.GetFreeNidCount(), init_fcnt - 2);
 
-  fs_->GetNodeManager().AddFreeNid(*nid_or);
+  fs().GetNodeManager().AddFreeNid(*nid_or);
   nid = MapTester::GetNextFreeNidInList(node_manager);
   ASSERT_EQ(nid, static_cast<nid_t>(5));
 }
 
 TEST_F(NodeManagerTest, BuildFreeNidsSkipsAllocatedNids) {
-  NodeManager &node_manager = fs_->GetNodeManager();
+  NodeManager &node_manager = fs().GetNodeManager();
 
   // Allocate multiple inodes without checkpointing so their NAT entries are dirty in nat_cache_
   // (blk_addr != kNullAddr) while still kNullAddr in the on-disk NAT block.
   std::vector<fbl::RefPtr<VnodeF2fs>> vnodes;
   std::vector<uint32_t> inos;
-  FileTester::CreateChildren(fs_.get(), vnodes, inos, root_dir_, "BuildFreeNids_", kMaxNodeCnt);
+  FileTester::CreateChildren(&fs(), vnodes, inos, root(), "BuildFreeNids_", kMaxNodeCnt);
   ASSERT_EQ(inos.size(), kMaxNodeCnt);
 
   // Drain all currently cached free NIDs and rewind the scan cursor so the next AllocNid() call
@@ -339,7 +340,7 @@ TEST_F(NodeManagerTest, BuildFreeNidsSkipsAllocatedNids) {
   EXPECT_EQ(*nid_or, inos.back() + 1);
 
   std::unordered_set<nid_t> inuse_nids(inos.begin(), inos.end());
-  MapTester::CheckNidsInuse(fs_.get(), inuse_nids);
+  MapTester::CheckNidsInuse(&fs(), inuse_nids);
 
   for (auto &vnode_refptr : vnodes) {
     ASSERT_EQ(vnode_refptr->Close(), ZX_OK);
@@ -350,10 +351,10 @@ TEST_F(NodeManagerTest, BuildFreeNidsSkipsAllocatedNids) {
 TEST_F(NodeManagerTest, NodePage) TA_NO_THREAD_SAFETY_ANALYSIS {
   // Alloc Inode
   fbl::RefPtr<VnodeF2fs> vnode;
-  FileTester::VnodeWithoutParent(fs_.get(), S_IFREG, vnode);
+  FileTester::VnodeWithoutParent(&fs(), S_IFREG, vnode);
   ASSERT_TRUE(vnode->NewInodePage().is_ok());
 
-  NodeManager &node_manager = fs_->GetNodeManager();
+  NodeManager &node_manager = fs().GetNodeManager();
   uint64_t free_node_cnt = node_manager.GetFreeNidCount();
 
   // Inode block
@@ -379,7 +380,7 @@ TEST_F(NodeManagerTest, NodePage) TA_NO_THREAD_SAFETY_ANALYSIS {
   {
     auto path_or = vnode->GetNodePath(direct_index);
     ASSERT_TRUE(path_or.is_ok());
-    auto dnode_page_or = fs_->GetNodeManager().FindLockedDnodePage(*path_or);
+    auto dnode_page_or = fs().GetNodeManager().FindLockedDnodePage(*path_or);
     ASSERT_TRUE(dnode_page_or.is_ok());
     MapTester::CheckDnodePage((*dnode_page_or).GetPage<NodePage>(), node_nid);
   }
@@ -398,7 +399,7 @@ TEST_F(NodeManagerTest, NodePage) TA_NO_THREAD_SAFETY_ANALYSIS {
   {
     auto path_or = vnode->GetNodePath(indirect_index_lv1);
     ASSERT_TRUE(path_or.is_ok());
-    auto dnode_page_or = fs_->GetNodeManager().FindLockedDnodePage(*path_or);
+    auto dnode_page_or = fs().GetNodeManager().FindLockedDnodePage(*path_or);
     ASSERT_TRUE(dnode_page_or.is_ok());
     MapTester::CheckDnodePage((*dnode_page_or).GetPage<NodePage>(), node_nid);
   }
@@ -418,7 +419,7 @@ TEST_F(NodeManagerTest, NodePage) TA_NO_THREAD_SAFETY_ANALYSIS {
   {
     auto path_or = vnode->GetNodePath(indirect_index_lv2);
     ASSERT_TRUE(path_or.is_ok());
-    auto dnode_page_or = fs_->GetNodeManager().FindLockedDnodePage(*path_or);
+    auto dnode_page_or = fs().GetNodeManager().FindLockedDnodePage(*path_or);
     ASSERT_TRUE(dnode_page_or.is_ok());
     MapTester::CheckDnodePage((*dnode_page_or).GetPage<NodePage>(), node_nid);
   }
@@ -437,7 +438,7 @@ TEST_F(NodeManagerTest, NodePage) TA_NO_THREAD_SAFETY_ANALYSIS {
   {
     auto path_or = vnode->GetNodePath(indirect_index_lv2 + indirect_blks);
     ASSERT_TRUE(path_or.is_ok());
-    auto dnode_page_or = fs_->GetNodeManager().FindLockedDnodePage(*path_or);
+    auto dnode_page_or = fs().GetNodeManager().FindLockedDnodePage(*path_or);
     ASSERT_TRUE(dnode_page_or.is_ok());
     MapTester::CheckDnodePage((*dnode_page_or).GetPage<NodePage>(), node_nid);
   }
@@ -456,7 +457,7 @@ TEST_F(NodeManagerTest, NodePage) TA_NO_THREAD_SAFETY_ANALYSIS {
   {
     auto path_or = vnode->GetNodePath(indirect_index_lv3);
     ASSERT_TRUE(path_or.is_ok());
-    auto dnode_page_or = fs_->GetNodeManager().FindLockedDnodePage(*path_or);
+    auto dnode_page_or = fs().GetNodeManager().FindLockedDnodePage(*path_or);
     ASSERT_TRUE(dnode_page_or.is_ok());
     MapTester::CheckDnodePage((*dnode_page_or).GetPage<NodePage>(), node_nid);
   }
@@ -471,11 +472,11 @@ TEST_F(NodeManagerTest, NodePage) TA_NO_THREAD_SAFETY_ANALYSIS {
 TEST_F(NodeManagerTest, NodePageExceptionCase) TA_NO_THREAD_SAFETY_ANALYSIS {
   // Alloc Inode
   fbl::RefPtr<VnodeF2fs> vnode;
-  FileTester::VnodeWithoutParent(fs_.get(), S_IFREG, vnode);
+  FileTester::VnodeWithoutParent(&fs(), S_IFREG, vnode);
   ASSERT_TRUE(vnode->NewInodePage().is_ok());
 
-  NodeManager &node_manager = fs_->GetNodeManager();
-  SuperblockInfo &superblock_info = fs_->GetSuperblockInfo();
+  NodeManager &node_manager = fs().GetNodeManager();
+  SuperblockInfo &superblock_info = fs().GetSuperblockInfo();
 
   // Inode block
   //   |- direct node
@@ -513,7 +514,7 @@ TEST_F(NodeManagerTest, NodePageExceptionCase) TA_NO_THREAD_SAFETY_ANALYSIS {
   }
 
   // fault injection for GetNodePage()
-  fs_->SyncFs();
+  fs().SyncFs();
 
   MapTester::SetCachedNatEntryBlockAddress(node_manager, nid, kNullAddr);
 
@@ -543,7 +544,7 @@ TEST_F(NodeManagerTest, NodePageExceptionCase) TA_NO_THREAD_SAFETY_ANALYSIS {
 
   // Check NewNodePage() exception case
   fbl::RefPtr<VnodeF2fs> test_vnode;
-  FileTester::VnodeWithoutParent(fs_.get(), S_IFREG, test_vnode);
+  FileTester::VnodeWithoutParent(&fs(), S_IFREG, test_vnode);
 
   test_vnode->SetFlag(InodeInfoFlag::kNoAlloc);
   test_vnode->ClearDirty();
@@ -563,7 +564,7 @@ TEST_F(NodeManagerTest, NodePageExceptionCase) TA_NO_THREAD_SAFETY_ANALYSIS {
   const Superblock &sb_raw = superblock_info.GetSuperblock();
   uint32_t nat_segs = LeToCpu(sb_raw.segment_count_nat) >> 1;
   uint32_t nat_blocks = nat_segs << LeToCpu(sb_raw.log_blocks_per_seg);
-  ASSERT_EQ(fs_->GetNodeManager().GetMaxNid(), kNatEntryPerBlock * nat_blocks);
+  ASSERT_EQ(fs().GetNodeManager().GetMaxNid(), kNatEntryPerBlock * nat_blocks);
 
   ASSERT_EQ(vnode->Close(), ZX_OK);
   vnode.reset();
@@ -572,10 +573,10 @@ TEST_F(NodeManagerTest, NodePageExceptionCase) TA_NO_THREAD_SAFETY_ANALYSIS {
 TEST_F(NodeManagerTest, TruncateDoubleIndirect) TA_NO_THREAD_SAFETY_ANALYSIS {
   // Alloc Inode
   fbl::RefPtr<VnodeF2fs> vnode;
-  FileTester::VnodeWithoutParent(fs_.get(), S_IFREG, vnode);
+  FileTester::VnodeWithoutParent(&fs(), S_IFREG, vnode);
   ASSERT_TRUE(vnode->NewInodePage().is_ok());
 
-  SuperblockInfo &superblock_info = fs_->GetSuperblockInfo();
+  SuperblockInfo &superblock_info = fs().GetSuperblockInfo();
 
   // Inode block
   //   |- direct node
@@ -600,7 +601,7 @@ TEST_F(NodeManagerTest, TruncateDoubleIndirect) TA_NO_THREAD_SAFETY_ANALYSIS {
   ASSERT_EQ(superblock_info.GetValidNodeCount(), inode_cnt);
 
   std::vector<nid_t> nids;
-  NodeManager &node_manager = fs_->GetNodeManager();
+  NodeManager &node_manager = fs().GetNodeManager();
   uint64_t initial_free_nid_cnt = node_manager.GetFreeNidCount();
 
   // Alloc a direct node at double_indirect_index
@@ -628,7 +629,7 @@ TEST_F(NodeManagerTest, TruncateDoubleIndirect) TA_NO_THREAD_SAFETY_ANALYSIS {
   ASSERT_EQ(nids.size(), 0UL);
 
   ASSERT_EQ(node_manager.GetFreeNidCount(), initial_free_nid_cnt - alloc_node_cnt);
-  fs_->SyncFs();
+  fs().SyncFs();
   // After checkpoint, we can reuse the removed nodes
   ASSERT_EQ(node_manager.GetFreeNidCount(), initial_free_nid_cnt);
 
@@ -639,10 +640,10 @@ TEST_F(NodeManagerTest, TruncateDoubleIndirect) TA_NO_THREAD_SAFETY_ANALYSIS {
 TEST_F(NodeManagerTest, TruncateIndirect) TA_NO_THREAD_SAFETY_ANALYSIS {
   // Alloc Inode
   fbl::RefPtr<VnodeF2fs> vnode;
-  FileTester::VnodeWithoutParent(fs_.get(), S_IFREG, vnode);
+  FileTester::VnodeWithoutParent(&fs(), S_IFREG, vnode);
   ASSERT_TRUE(vnode->NewInodePage().is_ok());
 
-  SuperblockInfo &superblock_info = fs_->GetSuperblockInfo();
+  SuperblockInfo &superblock_info = fs().GetSuperblockInfo();
 
   // Inode block
   //   |- direct node
@@ -658,7 +659,7 @@ TEST_F(NodeManagerTest, TruncateIndirect) TA_NO_THREAD_SAFETY_ANALYSIS {
   ASSERT_EQ(superblock_info.GetValidNodeCount(), inode_cnt);
 
   std::vector<nid_t> nids;
-  NodeManager &node_manager = fs_->GetNodeManager();
+  NodeManager &node_manager = fs().GetNodeManager();
   uint64_t initial_free_nid_cnt = node_manager.GetFreeNidCount();
 
   // Start from kAddrsPerInode to alloc new dnodes
@@ -700,7 +701,7 @@ TEST_F(NodeManagerTest, TruncateIndirect) TA_NO_THREAD_SAFETY_ANALYSIS {
   ASSERT_EQ(superblock_info.GetValidInodeCount(), inode_cnt);
 
   ASSERT_EQ(node_manager.GetFreeNidCount(), initial_free_nid_cnt - alloc_node_cnt);
-  fs_->SyncFs();
+  fs().SyncFs();
   // After checkpoint, we can reuse the removed nodes
   ASSERT_EQ(node_manager.GetFreeNidCount(), initial_free_nid_cnt);
 
@@ -711,10 +712,10 @@ TEST_F(NodeManagerTest, TruncateIndirect) TA_NO_THREAD_SAFETY_ANALYSIS {
 TEST_F(NodeManagerTest, TruncateExceptionCase) TA_NO_THREAD_SAFETY_ANALYSIS {
   // Alloc Inode
   fbl::RefPtr<VnodeF2fs> vnode;
-  FileTester::VnodeWithoutParent(fs_.get(), S_IFREG, vnode);
+  FileTester::VnodeWithoutParent(&fs(), S_IFREG, vnode);
   ASSERT_TRUE(vnode->NewInodePage().is_ok());
 
-  SuperblockInfo &superblock_info = fs_->GetSuperblockInfo();
+  SuperblockInfo &superblock_info = fs().GetSuperblockInfo();
 
   // Inode block
   //   |- direct node
@@ -738,7 +739,7 @@ TEST_F(NodeManagerTest, TruncateExceptionCase) TA_NO_THREAD_SAFETY_ANALYSIS {
   pgoff_t indirect_index_invalid_lv4 = indirect_index_lv3 + indirect_blks * kNidsPerBlock;
 
   std::vector<nid_t> nids;
-  NodeManager &node_manager = fs_->GetNodeManager();
+  NodeManager &node_manager = fs().GetNodeManager();
   uint64_t initial_free_nid_cnt = node_manager.GetFreeNidCount();
 
   // Start from kAddrsPerInode to alloc new dnodes
@@ -791,7 +792,7 @@ TEST_F(NodeManagerTest, TruncateExceptionCase) TA_NO_THREAD_SAFETY_ANALYSIS {
 
   ASSERT_EQ(superblock_info.GetValidInodeCount(), inode_cnt);
 
-  fs_->SyncFs();
+  fs().SyncFs();
 
   // After checkpoint, we can reuse the removed nodes
   ASSERT_EQ(node_manager.GetFreeNidCount(), initial_free_nid_cnt);
@@ -803,7 +804,7 @@ TEST_F(NodeManagerTest, TruncateExceptionCase) TA_NO_THREAD_SAFETY_ANALYSIS {
 TEST_F(NodeManagerTest, NodeFooter) TA_NO_THREAD_SAFETY_ANALYSIS {
   // Alloc Inode
   fbl::RefPtr<VnodeF2fs> vnode;
-  FileTester::VnodeWithoutParent(fs_.get(), S_IFREG, vnode);
+  FileTester::VnodeWithoutParent(&fs(), S_IFREG, vnode);
   ASSERT_TRUE(vnode->NewInodePage().is_ok());
   nid_t inode_nid = vnode->Ino();
 
@@ -815,7 +816,7 @@ TEST_F(NodeManagerTest, NodeFooter) TA_NO_THREAD_SAFETY_ANALYSIS {
     MapTester::CheckDnodePage(*dnode_page, inode_nid);
 
     LockedPage locked_page;
-    fs_->GetNodeVnode().GrabLockedPage(direct_index, &locked_page);
+    fs().GetNodeVnode().GrabLockedPage(direct_index, &locked_page);
     NodePage *page = &locked_page.GetPage<NodePage>();
 
     // Check CopyNodeFooterFrom()
@@ -842,12 +843,12 @@ TEST_F(NodeManagerTest, NodeFooter) TA_NO_THREAD_SAFETY_ANALYSIS {
     ASSERT_EQ(page->IsDentDnode(), false);
     page->SetDentryMark(true);
     ASSERT_EQ(page->IsDentDnode(), true);
-    bool mark = !fs_->GetNodeManager().IsCheckpointedNode(page->InoOfNode());
+    bool mark = !fs().GetNodeManager().IsCheckpointedNode(page->InoOfNode());
     page->SetDentryMark(mark);
     ASSERT_EQ(page->IsDentDnode(), true);
 
-    MapTester::SetCachedNatEntryCheckpointed(fs_->GetNodeManager(), dnode_page->NidOfNode());
-    mark = !fs_->GetNodeManager().IsCheckpointedNode(page->InoOfNode());
+    MapTester::SetCachedNatEntryCheckpointed(fs().GetNodeManager(), dnode_page->NidOfNode());
+    mark = !fs().GetNodeManager().IsCheckpointedNode(page->InoOfNode());
     page->SetDentryMark(mark);
     ASSERT_EQ(page->IsDentDnode(), false);
   }
@@ -858,11 +859,11 @@ TEST_F(NodeManagerTest, NodeFooter) TA_NO_THREAD_SAFETY_ANALYSIS {
 TEST_F(NodeManagerTest, GetDataBlockAddressesSinglePage) TA_NO_THREAD_SAFETY_ANALYSIS {
   // Alloc inode
   fbl::RefPtr<VnodeF2fs> file_vnode;
-  FileTester::VnodeWithoutParent(fs_.get(), S_IFREG, file_vnode);
+  FileTester::VnodeWithoutParent(&fs(), S_IFREG, file_vnode);
   auto vnode = fbl::RefPtr<File>::Downcast(std::move(file_vnode));
   ASSERT_TRUE(vnode->NewInodePage().is_ok());
 
-  NodeManager &node_manager = fs_->GetNodeManager();
+  NodeManager &node_manager = fs().GetNodeManager();
   uint64_t free_node_cnt = node_manager.GetFreeNidCount();
   uint8_t buf[kBlockSize] = {1};
   size_t out_actual;
@@ -978,11 +979,11 @@ TEST_F(NodeManagerTest, GetDataBlockAddressesSinglePage) TA_NO_THREAD_SAFETY_ANA
 TEST_F(NodeManagerTest, GetDataBlockAddressesMultiPage) TA_NO_THREAD_SAFETY_ANALYSIS {
   // Alloc inode
   fbl::RefPtr<VnodeF2fs> file_vnode;
-  FileTester::VnodeWithoutParent(fs_.get(), S_IFREG, file_vnode);
+  FileTester::VnodeWithoutParent(&fs(), S_IFREG, file_vnode);
   auto vnode = fbl::RefPtr<File>::Downcast(std::move(file_vnode));
   ASSERT_TRUE(vnode->NewInodePage().is_ok());
 
-  NodeManager &node_manager = fs_->GetNodeManager();
+  NodeManager &node_manager = fs().GetNodeManager();
   uint64_t free_node_cnt = node_manager.GetFreeNidCount();
   uint8_t buf[kBlockSize * 2] = {1};
   size_t out_actual;
@@ -1114,11 +1115,11 @@ TEST_F(NodeManagerTest, GetDataBlockAddressesMultiPage) TA_NO_THREAD_SAFETY_ANAL
 TEST_F(NodeManagerTest, GetDataBlockAddressesCrossMultiPage) TA_NO_THREAD_SAFETY_ANALYSIS {
   // Alloc inode
   fbl::RefPtr<VnodeF2fs> file_vnode;
-  FileTester::VnodeWithoutParent(fs_.get(), S_IFREG, file_vnode);
+  FileTester::VnodeWithoutParent(&fs(), S_IFREG, file_vnode);
   auto vnode = fbl::RefPtr<File>::Downcast(std::move(file_vnode));
   ASSERT_TRUE(vnode->NewInodePage().is_ok());
 
-  NodeManager &node_manager = fs_->GetNodeManager();
+  NodeManager &node_manager = fs().GetNodeManager();
   uint64_t free_node_cnt = node_manager.GetFreeNidCount();
   uint8_t buf[kBlockSize * 2] = {1};
   size_t out_actual;
@@ -1288,9 +1289,8 @@ TEST_F(NodeManagerTest, GetDataBlockAddressesCrossMultiPage) TA_NO_THREAD_SAFETY
 TEST_F(NodeManagerTest, DnodeBidxConsistency) {
   // To test |StartBidxOfNode|, kTargetOffset must be bigger than kAddrsPerInode, which is 923.
   constexpr pgoff_t kTargetOffset = 30000U;
-  zx::result test_file = root_dir_->Create("test", fs::CreationType::kFile);
-  ASSERT_TRUE(test_file.is_ok()) << test_file.status_string();
-  fbl::RefPtr<f2fs::File> vn = fbl::RefPtr<f2fs::File>::Downcast(*std::move(test_file));
+  OpenVnode<File> vn = env_.CreateFile(root(), "test");
+  ASSERT_TRUE(vn);
 
   auto path_or = vn->GetNodePath(kTargetOffset);
   ASSERT_TRUE(path_or.is_ok());
@@ -1303,18 +1303,15 @@ TEST_F(NodeManagerTest, DnodeBidxConsistency) {
     start_bidx_of_node = dnode_page.GetPage<NodePage>().StartBidxOfNode(vn->GetAddrsPerInode());
   }
   ASSERT_EQ(start_bidx_of_node + ofs_in_node_or, kTargetOffset);
-
-  vn->Close();
-  vn = nullptr;
 }
 
 TEST_F(NodeManagerTest, MalformedNodeTree) TA_NO_THREAD_SAFETY_ANALYSIS {
   fbl::RefPtr<VnodeF2fs> vnode;
-  FileTester::VnodeWithoutParent(fs_.get(), S_IFREG, vnode);
+  FileTester::VnodeWithoutParent(&fs(), S_IFREG, vnode);
   ASSERT_TRUE(vnode->NewInodePage().is_ok());
 
   fbl::RefPtr<VnodeF2fs> vnode2;
-  FileTester::VnodeWithoutParent(fs_.get(), S_IFREG, vnode2);
+  FileTester::VnodeWithoutParent(&fs(), S_IFREG, vnode2);
   ASSERT_TRUE(vnode2->NewInodePage().is_ok());
 
   const pgoff_t direct_index = kAddrsPerInode;
@@ -1325,7 +1322,7 @@ TEST_F(NodeManagerTest, MalformedNodeTree) TA_NO_THREAD_SAFETY_ANALYSIS {
   // instead of the direct node NID.
   {
     LockedPage ipage;
-    ASSERT_EQ(fs_->GetNodeManager().GetNodePage(vnode->Ino(), &ipage), ZX_OK);
+    ASSERT_EQ(fs().GetNodeManager().GetNodePage(vnode->Ino(), &ipage), ZX_OK);
     ipage.WaitOnWriteback();
     ipage.GetPage<NodePage>().SetNid(kNodeDir1Block, vnode2->Ino());
     ipage.SetDirty();
@@ -1335,8 +1332,8 @@ TEST_F(NodeManagerTest, MalformedNodeTree) TA_NO_THREAD_SAFETY_ANALYSIS {
   // because the node at level 1 is an Inode, not a direct node.
   auto path_or = vnode->GetNodePath(direct_index);
   ASSERT_TRUE(path_or.is_ok());
-  ASSERT_EQ(fs_->GetNodeManager().FindLockedDnodePage(*path_or).status_value(), ZX_ERR_NOT_FOUND);
-  ASSERT_EQ(fs_->GetNodeManager().GetLockedDnodePage(*path_or, false).status_value(),
+  ASSERT_EQ(fs().GetNodeManager().FindLockedDnodePage(*path_or).status_value(), ZX_ERR_NOT_FOUND);
+  ASSERT_EQ(fs().GetNodeManager().GetLockedDnodePage(*path_or, false).status_value(),
             ZX_ERR_NOT_FOUND);
 
   // Attempting to truncate should safely succeed by treating the invalid node as already removed,
@@ -1357,7 +1354,7 @@ TEST_F(NodeManagerTest, MalformedNodeTreeAtIndirectLevel) TA_NO_THREAD_SAFETY_AN
   // at a *real* DirectNode, so dropping that clause in production makes these
   // assertions fail.
   fbl::RefPtr<VnodeF2fs> vnode;
-  FileTester::VnodeWithoutParent(fs_.get(), S_IFREG, vnode);
+  FileTester::VnodeWithoutParent(&fs(), S_IFREG, vnode);
   ASSERT_TRUE(vnode->NewInodePage().is_ok());
 
   Level2Tree tree;
@@ -1368,20 +1365,20 @@ TEST_F(NodeManagerTest, MalformedNodeTreeAtIndirectLevel) TA_NO_THREAD_SAFETY_AN
   // real leaf of this same tree, so no cycle is introduced.)
   {
     LockedPage ipage;
-    ASSERT_EQ(fs_->GetNodeManager().GetNodePage(vnode->Ino(), &ipage), ZX_OK);
+    ASSERT_EQ(fs().GetNodeManager().GetNodePage(vnode->Ino(), &ipage), ZX_OK);
     ipage.WaitOnWriteback();
     ipage.GetPage<NodePage>().SetNid(kNodeInd1Block, tree.direct_nid);
     ipage.SetDirty();
   }
 
-  ASSERT_EQ(fs_->GetNodeManager().FindLockedDnodePage(tree.path).status_value(), ZX_ERR_NOT_FOUND);
-  ASSERT_EQ(fs_->GetNodeManager().GetLockedDnodePage(tree.path, false).status_value(),
+  ASSERT_EQ(fs().GetNodeManager().FindLockedDnodePage(tree.path).status_value(), ZX_ERR_NOT_FOUND);
+  ASSERT_EQ(fs().GetNodeManager().GetLockedDnodePage(tree.path, false).status_value(),
             ZX_ERR_NOT_FOUND);
 
   // Restore the intermediate pointer so the tree is well-formed for truncation/teardown.
   {
     LockedPage ipage;
-    ASSERT_EQ(fs_->GetNodeManager().GetNodePage(vnode->Ino(), &ipage), ZX_OK);
+    ASSERT_EQ(fs().GetNodeManager().GetNodePage(vnode->Ino(), &ipage), ZX_OK);
     ipage.WaitOnWriteback();
     ipage.GetPage<NodePage>().SetNid(kNodeInd1Block, tree.indirect_nid);
     ipage.SetDirty();
@@ -1389,7 +1386,7 @@ TEST_F(NodeManagerTest, MalformedNodeTreeAtIndirectLevel) TA_NO_THREAD_SAFETY_AN
 
   ASSERT_EQ(vnode->TruncateInodeBlocks(kLevel2Index), ZX_OK);
   vnode->SetBlockCount(0);
-  fs_->SyncFs();
+  fs().SyncFs();
   ASSERT_EQ(vnode->Close(), ZX_OK);
   vnode.reset();
 }
@@ -1401,11 +1398,11 @@ TEST_F(NodeManagerTest, MalformedNodeTreeLeafIsIndirect) TA_NO_THREAD_SAFETY_ANA
   // is introduced -- pointing the leaf at its own parent would instead deadlock on
   // NodePage re-lock, which is a separate defect not under test here.
   fbl::RefPtr<VnodeF2fs> vnode;
-  FileTester::VnodeWithoutParent(fs_.get(), S_IFREG, vnode);
+  FileTester::VnodeWithoutParent(&fs(), S_IFREG, vnode);
   ASSERT_TRUE(vnode->NewInodePage().is_ok());
 
   fbl::RefPtr<VnodeF2fs> vnode2;
-  FileTester::VnodeWithoutParent(fs_.get(), S_IFREG, vnode2);
+  FileTester::VnodeWithoutParent(&fs(), S_IFREG, vnode2);
   ASSERT_TRUE(vnode2->NewInodePage().is_ok());
 
   Level2Tree tree, foreign;
@@ -1418,20 +1415,20 @@ TEST_F(NodeManagerTest, MalformedNodeTreeLeafIsIndirect) TA_NO_THREAD_SAFETY_ANA
   // already verified foreign.indirect_nid is an IndirectNode.)
   {
     LockedPage ind_page;
-    ASSERT_EQ(fs_->GetNodeManager().GetNodePage(tree.indirect_nid, &ind_page), ZX_OK);
+    ASSERT_EQ(fs().GetNodeManager().GetNodePage(tree.indirect_nid, &ind_page), ZX_OK);
     ind_page.WaitOnWriteback();
     ind_page.GetPage<NodePage>().SetNid(tree.path.offset_in_node[1], foreign.indirect_nid);
     ind_page.SetDirty();
   }
 
-  ASSERT_EQ(fs_->GetNodeManager().FindLockedDnodePage(tree.path).status_value(), ZX_ERR_NOT_FOUND);
-  ASSERT_EQ(fs_->GetNodeManager().GetLockedDnodePage(tree.path, false).status_value(),
+  ASSERT_EQ(fs().GetNodeManager().FindLockedDnodePage(tree.path).status_value(), ZX_ERR_NOT_FOUND);
+  ASSERT_EQ(fs().GetNodeManager().GetLockedDnodePage(tree.path, false).status_value(),
             ZX_ERR_NOT_FOUND);
 
   // Restore the leaf pointer so both trees are well-formed for teardown.
   {
     LockedPage ind_page;
-    ASSERT_EQ(fs_->GetNodeManager().GetNodePage(tree.indirect_nid, &ind_page), ZX_OK);
+    ASSERT_EQ(fs().GetNodeManager().GetNodePage(tree.indirect_nid, &ind_page), ZX_OK);
     ind_page.WaitOnWriteback();
     ind_page.GetPage<NodePage>().SetNid(tree.path.offset_in_node[1], tree.direct_nid);
     ind_page.SetDirty();
@@ -1441,7 +1438,7 @@ TEST_F(NodeManagerTest, MalformedNodeTreeLeafIsIndirect) TA_NO_THREAD_SAFETY_ANA
   vnode->SetBlockCount(0);
   ASSERT_EQ(vnode2->TruncateInodeBlocks(kLevel2Index), ZX_OK);
   vnode2->SetBlockCount(0);
-  fs_->SyncFs();
+  fs().SyncFs();
   ASSERT_EQ(vnode->Close(), ZX_OK);
   vnode.reset();
   ASSERT_EQ(vnode2->Close(), ZX_OK);
@@ -1455,7 +1452,7 @@ TEST_F(NodeManagerTest, DnodeCacheKeyedOnRequestedOffset) TA_NO_THREAD_SAFETY_AN
   // footer collides with a deeper level's offset, and the inode page returned by the
   // depth-0 lookup gets reused where the level-1 direct node belongs.
   fbl::RefPtr<VnodeF2fs> vnode;
-  FileTester::VnodeWithoutParent(fs_.get(), S_IFREG, vnode);
+  FileTester::VnodeWithoutParent(&fs(), S_IFREG, vnode);
   ASSERT_TRUE(vnode->NewInodePage().is_ok());
 
   // Index 0 lives in the inode's i_addr[]. kLevel1Index lives in the first direct node at
@@ -1470,7 +1467,7 @@ TEST_F(NodeManagerTest, DnodeCacheKeyedOnRequestedOffset) TA_NO_THREAD_SAFETY_AN
   block_t forged_reuse_result;
   {
     LockedPage ipage;
-    ASSERT_EQ(fs_->GetNodeManager().GetNodePage(vnode->Ino(), &ipage), ZX_OK);
+    ASSERT_EQ(fs().GetNodeManager().GetNodePage(vnode->Ino(), &ipage), ZX_OK);
     // What a forged reuse would read instead of level1_addr.
     forged_reuse_result = ipage.GetPage<NodePage>().GetNid(kNodeDir1Block);
 
@@ -1501,14 +1498,14 @@ TEST_F(NodeManagerTest, NodeFooterMustMatchHowTheNodeWasFound) TA_NO_THREAD_SAFE
   // footer disagrees with the NAT entry it was found through therefore describes a layout
   // that is not its own, so it must not reach any of that.
   fbl::RefPtr<VnodeF2fs> vnode;
-  FileTester::VnodeWithoutParent(fs_.get(), S_IFREG, vnode);
+  FileTester::VnodeWithoutParent(&fs(), S_IFREG, vnode);
   ASSERT_TRUE(vnode->NewInodePage().is_ok());
 
   constexpr pgoff_t kLevel1Index = kAddrsPerInode;
   zx::result allocated = vnode->GetAddresses({0, kLevel1Index});
   ASSERT_TRUE(allocated.is_ok());
 
-  NodeManager &node_manager = fs_->GetNodeManager();
+  NodeManager &node_manager = fs().GetNodeManager();
   const nid_t ino = vnode->Ino();
 
   // A footer naming a different node than the one that was asked for.
@@ -1527,7 +1524,7 @@ TEST_F(NodeManagerTest, NodeFooterMustMatchHowTheNodeWasFound) TA_NO_THREAD_SAFE
   // A footer naming an owner the NAT entry does not agree with.
   {
     LockedPage ipage;
-    ASSERT_EQ(fs_->GetNodeVnode().GrabLockedPage(ino, &ipage), ZX_OK);
+    ASSERT_EQ(fs().GetNodeVnode().GrabLockedPage(ino, &ipage), ZX_OK);
     ipage.WaitOnWriteback();
     Node &node = *ipage->GetAddress<Node>();
     node.footer.nid = CpuToLe(ino);
@@ -1542,7 +1539,7 @@ TEST_F(NodeManagerTest, NodeFooterMustMatchHowTheNodeWasFound) TA_NO_THREAD_SAFE
   // Restored, the inode is reachable again.
   {
     LockedPage ipage;
-    ASSERT_EQ(fs_->GetNodeVnode().GrabLockedPage(ino, &ipage), ZX_OK);
+    ASSERT_EQ(fs().GetNodeVnode().GrabLockedPage(ino, &ipage), ZX_OK);
     ipage.WaitOnWriteback();
     Node &node = *ipage->GetAddress<Node>();
     node.footer.nid = CpuToLe(ino);
@@ -1556,7 +1553,7 @@ TEST_F(NodeManagerTest, NodeFooterMustMatchHowTheNodeWasFound) TA_NO_THREAD_SAFE
 
   ASSERT_EQ(vnode->TruncateInodeBlocks(kLevel1Index), ZX_OK);
   vnode->SetBlockCount(0);
-  fs_->SyncFs();
+  fs().SyncFs();
   ASSERT_EQ(vnode->Close(), ZX_OK);
   vnode.reset();
 }
@@ -1567,11 +1564,11 @@ TEST_F(NodeManagerTest, BlockAddrArrayStaysWithinTheNodeBlock) TA_NO_THREAD_SAFE
   // vnode to reject the inode first, so the page itself must not hand out addresses it does
   // not hold.
   fbl::RefPtr<VnodeF2fs> vnode;
-  FileTester::VnodeWithoutParent(fs_.get(), S_IFREG, vnode);
+  FileTester::VnodeWithoutParent(&fs(), S_IFREG, vnode);
   ASSERT_TRUE(vnode->NewInodePage().is_ok());
 
   LockedPage ipage;
-  ASSERT_EQ(fs_->GetNodeManager().GetNodePage(vnode->Ino(), &ipage), ZX_OK);
+  ASSERT_EQ(fs().GetNodeManager().GetNodePage(vnode->Ino(), &ipage), ZX_OK);
   ipage.WaitOnWriteback();
   NodePage &node_page = ipage.GetPage<NodePage>();
   Inode &inode = ipage->GetAddress<Node>()->i;
@@ -1619,7 +1616,7 @@ TEST_F(NodeManagerTest, IsDnodeDoubleIndirectSubtree) TA_NO_THREAD_SAFETY_ANALYS
   constexpr uint32_t kOfsDoubleIndirectNode = 5 + 2 * kNidsPerBlock;
 
   fbl::RefPtr<VnodeF2fs> vnode;
-  FileTester::VnodeWithoutParent(fs_.get(), S_IFREG, vnode);
+  FileTester::VnodeWithoutParent(&fs(), S_IFREG, vnode);
   ASSERT_TRUE(vnode->NewInodePage().is_ok());
 
   // Allocate nodes in the double-indirect subtree (level 3).
@@ -1649,11 +1646,11 @@ TEST_F(NodeManagerTest, IsDnodeDoubleIndirectSubtree) TA_NO_THREAD_SAFETY_ANALYS
   nid_t ind_nid;
   {
     LockedPage ipage;
-    ASSERT_EQ(fs_->GetNodeManager().GetNodePage(vnode->Ino(), &ipage), ZX_OK);
+    ASSERT_EQ(fs().GetNodeManager().GetNodePage(vnode->Ino(), &ipage), ZX_OK);
     nid_t dind_nid = ipage.GetPage<NodePage>().GetNid(path_or->offset_in_node[0]);
 
     LockedPage dind_page;
-    ASSERT_EQ(fs_->GetNodeManager().GetNodePage(dind_nid, &dind_page), ZX_OK);
+    ASSERT_EQ(fs().GetNodeManager().GetNodePage(dind_nid, &dind_page), ZX_OK);
     EXPECT_FALSE(dind_page.GetPage<NodePage>().IsDnode())
         << "Double indirect node must not be classified as a Direct Node (Dnode).";
     EXPECT_EQ(dind_page.GetPage<NodePage>().OfsOfNode(), kOfsDoubleIndirectNode);
@@ -1662,7 +1659,7 @@ TEST_F(NodeManagerTest, IsDnodeDoubleIndirectSubtree) TA_NO_THREAD_SAFETY_ANALYS
 
   {
     LockedPage ind_page;
-    ASSERT_EQ(fs_->GetNodeManager().GetNodePage(ind_nid, &ind_page), ZX_OK);
+    ASSERT_EQ(fs().GetNodeManager().GetNodePage(ind_nid, &ind_page), ZX_OK);
     EXPECT_FALSE(ind_page.GetPage<NodePage>().IsDnode())
         << "Intermediate node in double-indirect subtree must not be "
            "classified as a Direct Node (Dnode).";
@@ -1672,7 +1669,7 @@ TEST_F(NodeManagerTest, IsDnodeDoubleIndirectSubtree) TA_NO_THREAD_SAFETY_ANALYS
   // Clean up allocated nodes so vnode teardown succeeds cleanly.
   ASSERT_EQ(vnode->TruncateInodeBlocks(double_indirect_index), ZX_OK);
   vnode->SetBlockCount(0);
-  fs_->SyncFs();
+  fs().SyncFs();
   ASSERT_EQ(vnode->Close(), ZX_OK);
   vnode.reset();
 }
