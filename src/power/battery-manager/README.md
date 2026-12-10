@@ -14,6 +14,16 @@ fuchsia.hardware.powersource.Service, and instead directly exposes
 fuchsia.power.battery.BatteryInfoProvider to the primary consumer.
 Hence, on Sorrel, Battery Manager is bypassed and unused.
 
+## Battery Info Requests
+
+`BatteryManager.GetBatteryInfo` reads the battery driver for the telemetry it
+returns (voltage, current, temperature, and remaining and full charge capacity),
+so a request returns present measurements rather than those of the last driver
+update. The read is not cached and notifies no watcher. The level, the statuses,
+the health, the average current and the time remaining are the cached ones that
+watchers were last sent. If no battery driver is connected or the read fails,
+the request returns the cached telemetry.
+
 ## Charge Limit Arbitration and Governors
 
 Battery Manager runs child charge governors (listed in `governor_urls` in

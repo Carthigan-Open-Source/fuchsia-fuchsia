@@ -391,6 +391,45 @@ fn apply_simulated_overrides(info: &mut fpower::BatteryInfo, overrides: &fpower:
     }
 }
 
+/// Replaces the battery telemetry in `info` with that of `read`, a battery driver status read
+/// after the one `info` was built from. The telemetry is the measurements that `info` passes on
+/// as the driver reports them, and that change with every read.
+///
+/// A field is replaced only if `info` holds it and `read` reports it, so that `info` keeps the
+/// fields of the status it was built from: a battery that `info` reports as not available gains
+/// no telemetry.
+fn refresh_battery_telemetry(info: &mut fpower::BatteryInfo, read: &fbattery::Status) {
+    let read = battery_status_to_battery_info(read);
+
+    macro_rules! refresh_fields {
+        ($($field:ident),+ $(,)?) => {
+            $(
+                if info.$field.is_some() && read.$field.is_some() {
+                    info.$field = read.$field;
+                }
+            )+
+        };
+    }
+
+    refresh_fields!(
+        present_voltage_mv,
+        remaining_charge_uah,
+        full_capacity_uah,
+        temperature_mc,
+        present_charging_current_ua,
+    );
+}
+
+/// Whether `info` holds any of the telemetry that [`refresh_battery_telemetry`] replaces. If it
+/// holds none, a battery driver read changes nothing in it.
+fn has_battery_telemetry(info: &fpower::BatteryInfo) -> bool {
+    info.present_voltage_mv.is_some()
+        || info.remaining_charge_uah.is_some()
+        || info.full_capacity_uah.is_some()
+        || info.temperature_mc.is_some()
+        || info.present_charging_current_ua.is_some()
+}
+
 /// How a driver's `Watch` push relates to the status last applied from a sample of that driver.
 #[derive(Debug, PartialEq)]
 enum PushRepeat {
@@ -1094,11 +1133,47 @@ impl BatteryManager {
     }
 
     pub fn get_battery_info_copy(&self) -> fpower::BatteryInfo {
+        self.battery_info_copy(None)
+    }
+
+    /// Returns a copy of the cached info with the simulated overrides applied to it. If `read`
+    /// is given, the battery telemetry of the copy is refreshed from it first.
+    fn battery_info_copy(&self, read: Option<&fbattery::Status>) -> fpower::BatteryInfo {
         let mut info = self.cached_battery_info.borrow().clone();
+        if let Some(read) = read {
+            refresh_battery_telemetry(&mut info, read);
+        }
         if let Some(overrides) = self.simulated_overrides.borrow().as_ref() {
             apply_simulated_overrides(&mut info, overrides);
         }
         info
+    }
+
+    /// Returns the battery info for a `GetBatteryInfo` request: the cached info, with the
+    /// telemetry it holds read from the battery driver, so that a request returns present
+    /// measurements rather than those of the last driver update.
+    ///
+    /// The read is neither stored nor sent to watchers. The level, the statuses and the health
+    /// stay the cached ones, which watchers were last sent. If no battery driver is connected or
+    /// the read fails, the cached telemetry is returned. The battery driver is not read if the
+    /// cached info holds no telemetry, as a read would change nothing in it.
+    async fn read_battery_info(&self) -> fpower::BatteryInfo {
+        let mut read = None;
+        let holds_telemetry = has_battery_telemetry(&self.cached_battery_info.borrow());
+        if let Some(proxy) = self.cache.battery_proxy().filter(|_| holds_telemetry) {
+            let result =
+                proxy.get_status().await.context("FIDL error querying battery status").and_then(
+                    |result| result.map_err(|e| anyhow!("Failed to read battery status: {e:?}")),
+                );
+            match result {
+                Ok(status) => read = Some(status),
+                Err(e) => {
+                    self.info_recorders.record_battery_refresh_error();
+                    warn!("Serving cached battery telemetry on GetBatteryInfo: {e:?}");
+                }
+            }
+        }
+        self.battery_info_copy(read.as_ref())
     }
 
     pub fn is_simulating(&self) -> bool {
@@ -1134,7 +1209,7 @@ impl BatteryManager {
                 async move {
                     match request {
                         fpower::BatteryManagerRequest::GetBatteryInfo { responder, .. } => {
-                            let info = self.get_battery_info_copy();
+                            let info = self.read_battery_info().await;
                             debug!(
                                 info:?;
                                 "::battery_manager_request:: handle GetBatteryInfo request"
@@ -3187,6 +3262,220 @@ mod tests {
             sequence: battery_manager.cache.battery_push_arrived(None),
             wake_lease: None,
         }
+    }
+
+    /// Connects a battery driver that answers `GetStatus` with `read`, or fails it with `Io` if
+    /// `read` is `None`. The driver is served for as long as the returned task lives.
+    fn connect_read_battery_driver(
+        battery_manager: &BatteryManager,
+        read: Option<fbattery::Status>,
+    ) -> fasync::Task<()> {
+        let (proxy, mut stream) =
+            fidl::endpoints::create_proxy_and_stream::<fbattery::BatteryMarker>();
+        battery_manager.cache.battery_connected(
+            None,
+            Subscription::from_driver(None, None, None),
+            proxy,
+        );
+        fasync::Task::local(async move {
+            while let Ok(Some(request)) = stream.try_next().await {
+                if let fbattery::BatteryRequest::GetStatus { responder } = request {
+                    let _ = responder.send(read.as_ref().ok_or(fbattery::Error::Io));
+                }
+            }
+        })
+    }
+
+    /// Connects to `battery_manager` as a `BatteryManager` client would. The client is served for
+    /// as long as the returned task lives.
+    fn connect_client(
+        battery_manager: &Arc<BatteryManager>,
+    ) -> (fpower::BatteryManagerProxy, fasync::Task<()>) {
+        let (proxy, stream) =
+            fidl::endpoints::create_proxy_and_stream::<fpower::BatteryManagerMarker>();
+        let battery_manager = battery_manager.clone();
+        let server = fasync::Task::local(async move {
+            let _ = battery_manager.serve(stream).await;
+        });
+        (proxy, server)
+    }
+
+    /// A battery status that a driver pushes, with every field `BatteryInfo` is built from.
+    fn pushed_battery_status() -> fbattery::Status {
+        fbattery::Status {
+            present: Some(true),
+            level_percent: Some(50.0),
+            voltage_uv: Some(3_800_000),
+            current_ua: Some(-200_000),
+            temp_celsius: Some(25.0),
+            remaining_capacity_uah: Some(2_500_000),
+            full_charge_capacity_uah: Some(5_000_000),
+            ..Default::default()
+        }
+    }
+
+    /// A battery status that a driver returns on `GetStatus`. Every field differs from
+    /// [`pushed_battery_status`], and the current and the temperature differ enough to change the
+    /// charge status and the health built from them, so that each field of a `BatteryInfo` shows
+    /// whether it is from the read or from the push.
+    fn read_battery_status() -> fbattery::Status {
+        fbattery::Status {
+            present: Some(true),
+            level_percent: Some(40.0),
+            voltage_uv: Some(3_700_000),
+            current_ua: Some(300_000),
+            temp_celsius: Some(50.0),
+            remaining_capacity_uah: Some(2_000_000),
+            full_charge_capacity_uah: Some(4_900_000),
+            ..Default::default()
+        }
+    }
+
+    /// Verifies that `GetBatteryInfo` returns the telemetry it reads from the battery driver with
+    /// the cached level, statuses and health, and that the read is neither stored nor sent to
+    /// watchers.
+    #[fuchsia::test]
+    async fn test_get_battery_info_reads_battery_telemetry() {
+        let (_dir, battery_manager) = create_manager();
+        let battery_manager = Arc::new(battery_manager);
+        let _driver = connect_read_battery_driver(&battery_manager, Some(read_battery_status()));
+        let pushed = pushed_battery_status();
+        assert!(
+            battery_manager
+                .apply_update(battery_push(&battery_manager, pushed.clone()), None)
+                .await
+        );
+        let cached = battery_manager.get_battery_info_copy();
+        assert_eq!(cached.present_voltage_mv, Some(3_800));
+        assert_eq!(cached.charge_status, Some(fpower::ChargeStatus::Discharging));
+        assert_eq!(cached.health, Some(fpower::HealthStatus::Good));
+
+        let (client, _server) = connect_client(&battery_manager);
+        let (watcher_client, mut watcher_stream) =
+            create_request_stream::<fpower::BatteryInfoWatcherMarker>();
+        client.watch(watcher_client).unwrap();
+        let (initial, _) = next_watcher_push(&mut watcher_stream).await;
+        assert_eq!(initial, cached);
+
+        let info = client.get_battery_info().await.unwrap();
+        assert_eq!(
+            info,
+            fpower::BatteryInfo {
+                present_voltage_mv: Some(3_700),
+                present_charging_current_ua: Some(300_000),
+                temperature_mc: Some(50_000),
+                remaining_charge_uah: Some(2_000_000),
+                full_capacity_uah: Some(4_900_000),
+                ..cached.clone()
+            }
+        );
+
+        // The read is not stored: governors and later copies of the info hold the pushed status.
+        battery_manager.cache.with_cached(|cached| assert_eq!(cached.battery, Some(&pushed)));
+        assert_eq!(battery_manager.get_battery_info_copy(), cached);
+
+        // Watchers were not sent the read: the next info they are sent is that of the next push.
+        let next_push = fbattery::Status { voltage_uv: Some(3_900_000), ..pushed };
+        assert!(
+            battery_manager.apply_update(battery_push(&battery_manager, next_push), None).await
+        );
+        let (next, _) = next_watcher_push(&mut watcher_stream).await;
+        assert_eq!(next.present_voltage_mv, Some(3_900));
+    }
+
+    /// Asserts that `errors` failed battery driver reads have been counted in Inspect.
+    async fn assert_refresh_errors(errors: u64) {
+        assert_data_tree!(inspect::component::inspector(), root: contains {
+            diagnostics: contains {
+                fidl_errors: contains {
+                    battery_refresh_errors: errors,
+                },
+            },
+        });
+    }
+
+    /// Verifies that `GetBatteryInfo` returns the cached telemetry and counts an error if the
+    /// battery driver fails the read or goes away.
+    #[fuchsia::test]
+    async fn test_get_battery_info_returns_cached_telemetry_if_read_fails() {
+        let (_dir, battery_manager) = create_manager();
+        let driver = connect_read_battery_driver(&battery_manager, None);
+        battery_manager
+            .apply_update(battery_push(&battery_manager, pushed_battery_status()), None)
+            .await;
+        let cached = battery_manager.get_battery_info_copy();
+        assert_eq!(cached.present_voltage_mv, Some(3_800));
+
+        assert_refresh_errors(0).await;
+
+        // The driver answers the read with an error.
+        assert_eq!(battery_manager.read_battery_info().await, cached);
+        assert_refresh_errors(1).await;
+
+        // The driver closes its channel, and no update has told battery-manager yet.
+        drop(driver);
+        assert_eq!(battery_manager.read_battery_info().await, cached);
+        assert_refresh_errors(2).await;
+    }
+
+    /// Verifies that `GetBatteryInfo` returns the cached info without a read while no battery
+    /// driver is connected, and while the cached info holds no telemetry that a read could
+    /// replace: that of a battery that is not available, whose driver is connected and has yet
+    /// to push a status.
+    #[fuchsia::test]
+    async fn test_get_battery_info_adds_no_telemetry_to_unavailable_battery() {
+        let (_dir, battery_manager) = create_manager();
+        let cached = battery_manager.get_battery_info_copy();
+        assert_eq!(cached.status, Some(fpower::BatteryStatus::NotAvailable));
+        assert_eq!(cached.present_voltage_mv, None);
+
+        assert_eq!(battery_manager.read_battery_info().await, cached);
+
+        // The driver fails a read, which is counted as an error. None is counted, so the driver
+        // was not read.
+        let _driver = connect_read_battery_driver(&battery_manager, None);
+        assert_eq!(battery_manager.read_battery_info().await, cached);
+        assert_refresh_errors(0).await;
+    }
+
+    /// Verifies that `refresh_battery_telemetry` leaves a field alone if the info lacks it or the
+    /// read does not report it.
+    #[fuchsia::test]
+    fn test_refresh_battery_telemetry_needs_field_in_info_and_read() {
+        let cached = fpower::BatteryInfo {
+            present_voltage_mv: Some(3_800),
+            temperature_mc: Some(25_000),
+            ..Default::default()
+        };
+        let read = fbattery::Status {
+            current_ua: Some(300_000),
+            temp_celsius: Some(50.0),
+            ..Default::default()
+        };
+
+        let mut info = cached.clone();
+        refresh_battery_telemetry(&mut info, &read);
+
+        assert_eq!(info, fpower::BatteryInfo { temperature_mc: Some(50_000), ..cached });
+    }
+
+    /// Verifies that simulated overrides apply over the telemetry `GetBatteryInfo` reads.
+    #[fuchsia::test]
+    async fn test_get_battery_info_applies_simulated_overrides_over_read() {
+        let (_dir, battery_manager) = create_manager();
+        let _driver = connect_read_battery_driver(&battery_manager, Some(read_battery_status()));
+        battery_manager
+            .apply_update(battery_push(&battery_manager, pushed_battery_status()), None)
+            .await;
+        battery_manager.update_simulation(Some(fpower::BatteryInfo {
+            present_voltage_mv: Some(4_000),
+            ..Default::default()
+        }));
+
+        let info = battery_manager.read_battery_info().await;
+
+        assert_eq!(info.present_voltage_mv, Some(4_000));
+        assert_eq!(info.present_charging_current_ua, Some(300_000));
     }
 
     /// Verifies that `BatteryManager::apply_update` publishes battery driver statuses and
