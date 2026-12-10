@@ -8,7 +8,7 @@ use core::cmp::Ordering;
 use core::num::{NonZeroU8, NonZeroU16};
 
 use log::{debug, error};
-use net_types::ip::{Ip, IpVersion, IpVersionMarker, Ipv6Addr, Mtu};
+use net_types::ip::{Ip, IpVersion, IpVersionMarker, Ipv4, Ipv6, Ipv6Addr, Mtu};
 use net_types::{MulticastAddress, ScopeableAddress, SpecifiedAddr, Witness as _};
 use netstack3_base::socket::{SocketIpAddr, SocketIpAddrExt as _};
 use netstack3_base::{
@@ -19,8 +19,8 @@ use netstack3_base::{
 };
 use netstack3_filter::{
     self as filter, DynTransportSerializer, DynamicTransportSerializer, FilterBindingsContext,
-    FilterHandler as _, FilterIpExt, RawIpBody, SocketEgressFilterResult, SocketOpsFilter,
-    SocketOpsFilterBindingContext, TransportPacketSerializer,
+    FilterHandler as _, FilterIpExt, RawIpBody, SocketEgressFilterResult, SocketLookup,
+    SocketOpsFilter, SocketOpsFilterBindingContext, TransportPacketSerializer,
 };
 use netstack3_trace::trace_duration;
 use packet::{
@@ -477,6 +477,8 @@ pub trait IpSocketContext<I, BC>:
     + DeviceIdContext<AnyDevice, DeviceId: InterfaceProperties<BC::DeviceClass>>
     + FilterHandlerProvider<I, BC>
     + IcmpErrorHandler<I, BC>
+    + SocketLookup<Ipv4, Self::DeviceId>
+    + SocketLookup<Ipv6, Self::DeviceId>
 where
     I: IpLayerIpExt,
     BC: IpSocketBindingsContext<Self::DeviceId>,
@@ -1075,6 +1077,7 @@ where
             socket_info,
             packet_metadata.marks(),
             packet_metadata.gso_info(),
+            core_ctx,
         );
 
         // TODO(https://fxbug.dev/412426836): Implement congestion signal handling.

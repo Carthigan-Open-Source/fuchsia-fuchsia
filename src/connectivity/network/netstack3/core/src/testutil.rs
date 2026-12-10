@@ -58,7 +58,11 @@ use netstack3_device::{
     DeviceLayerStateTypes, DeviceLayerTypes, DeviceProvider, DeviceSendFrameError, WeakDeviceId,
     for_any_device_id,
 };
-use netstack3_filter::{FilterTimerId, SocketOpsFilter, SocketOpsFilterBindingContext};
+pub use netstack3_filter::testutil::NoOpSocketLookup;
+use netstack3_filter::{
+    DualStackSocketLookup, FilterIpExt, FilterIpPacket, FilterTimerId, SocketOpsFilter,
+    SocketOpsFilterBindingContext,
+};
 use netstack3_hashmap::HashMap;
 use netstack3_icmp_echo::{
     IcmpEchoBindingsContext, IcmpEchoBindingsTypes, IcmpSocketId, ReceiveIcmpEchoError,
@@ -607,9 +611,47 @@ pub struct FakeBindingsCtxState {
         PacketType,
         Option<netstack3_base::GsoInfo>,
     )>,
+    /// Socket lookup queries executed during `SocketOpsFilter::on_egress` and
+    /// `SocketOpsFilter::on_ingress`.
+    pub socket_lookup_queries: Vec<SocketLookupQuery>,
+    /// Recorded results of executing `socket_lookup_queries` during
+    /// `SocketOpsFilter::on_egress`.
+    pub egress_socket_lookups:
+        Vec<Option<netstack3_filter::SocketLookupInfo<DeviceId<FakeBindingsCtx>>>>,
+    /// Recorded results of executing `socket_lookup_queries` during
+    /// `SocketOpsFilter::on_ingress`.
+    pub ingress_socket_lookups:
+        Vec<Option<netstack3_filter::SocketLookupInfo<DeviceId<FakeBindingsCtx>>>>,
     /// Deferred resource removals.
     #[cfg(loom)]
     pub deferred_receivers: Vec<loom_notifiers::LoomReceiver>,
+}
+
+/// A socket lookup query to execute in [`FakeSocketOpsFilter`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum SocketLookupQuery {
+    /// An IPv4 socket lookup query.
+    V4(netstack3_filter::SocketLookupTuple<Ipv4>),
+    /// An IPv6 socket lookup query.
+    V6(netstack3_filter::SocketLookupTuple<Ipv6>),
+}
+
+impl SocketLookupQuery {
+    /// Creates a [`SocketLookupQuery`] from an IP-version-generic tuple.
+    pub fn new<I: Ip>(tuple: netstack3_filter::SocketLookupTuple<I>) -> Self {
+        I::map_ip_in(tuple, Self::V4, Self::V6)
+    }
+
+    fn execute<D>(
+        self,
+        socket_lookup: &mut dyn DualStackSocketLookup<D>,
+        device: &D,
+    ) -> Option<netstack3_filter::SocketLookupInfo<D>> {
+        match self {
+            Self::V4(tuple) => socket_lookup.lookup_v4(tuple, device),
+            Self::V6(tuple) => socket_lookup.lookup_v6(tuple, device),
+        }
+    }
 }
 
 impl FakeBindingsCtxState {
@@ -845,14 +887,21 @@ impl DeviceBufferBindingsTypes for FakeBindingsCtx {
 struct FakeSocketOpsFilter<'a>(&'a FakeBindingsCtx);
 
 impl SocketOpsFilter<DeviceId<FakeBindingsCtx>> for FakeSocketOpsFilter<'_> {
-    fn on_egress<I: netstack3_filter::FilterIpExt, P: netstack3_filter::FilterIpPacket<I>>(
+    fn on_egress<I: FilterIpExt, P: FilterIpPacket<I>>(
         &self,
         _packet: &P,
-        _device: &DeviceId<FakeBindingsCtx>,
+        device: &DeviceId<FakeBindingsCtx>,
         _socket_info: netstack3_base::socket::SocketInfo,
         _marks: &Marks,
         _gso_info: Option<netstack3_base::GsoInfo>,
+        socket_lookup: &mut dyn DualStackSocketLookup<DeviceId<FakeBindingsCtx>>,
     ) -> netstack3_filter::SocketEgressFilterResult {
+        let queries = self.0.0.lock().state.socket_lookup_queries.clone();
+        if !queries.is_empty() {
+            let results: Vec<_> =
+                queries.into_iter().map(|q| q.execute(socket_lookup, device)).collect();
+            self.0.0.lock().state.egress_socket_lookups.extend(results);
+        }
         netstack3_filter::SocketEgressFilterResult::Pass { congestion: false }
     }
 
@@ -861,13 +910,23 @@ impl SocketOpsFilter<DeviceId<FakeBindingsCtx>> for FakeSocketOpsFilter<'_> {
         _ip_version: net_types::ip::IpVersion,
         _packet: packet::FragmentedByteSlice<'_, &[u8]>,
         _header_len: usize,
-        _device: &DeviceId<FakeBindingsCtx>,
+        device: &DeviceId<FakeBindingsCtx>,
         socket_info: netstack3_base::socket::SocketInfo,
         marks: &Marks,
         packet_type: PacketType,
         gso_info: Option<netstack3_base::GsoInfo>,
+        socket_lookup: &mut dyn DualStackSocketLookup<DeviceId<FakeBindingsCtx>>,
     ) -> netstack3_filter::SocketIngressFilterResult {
-        self.0.0.lock().state.packet_metadata.push((socket_info, *marks, packet_type, gso_info));
+        let queries = {
+            let mut state = self.0.0.lock();
+            state.state.packet_metadata.push((socket_info, *marks, packet_type, gso_info));
+            state.state.socket_lookup_queries.clone()
+        };
+        if !queries.is_empty() {
+            let results: Vec<_> =
+                queries.into_iter().map(|q| q.execute(socket_lookup, device)).collect();
+            self.0.0.lock().state.ingress_socket_lookups.extend(results);
+        }
         netstack3_filter::SocketIngressFilterResult::Accept
     }
 }

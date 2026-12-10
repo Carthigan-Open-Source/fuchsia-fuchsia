@@ -64,7 +64,8 @@ use netstack3_base::{
     TxMetadataBindingsTypes, WeakDeviceIdentifier, WindowScale, ZonedAddressError,
 };
 use netstack3_filter::{
-    DynTransportSerializer, FilterIpExt, SocketOpsFilterBindingContext, TransportTuple, Tuple,
+    DynTransportSerializer, FilterIpExt, SocketLookup, SocketOpsFilterBindingContext,
+    TransportTuple, Tuple,
 };
 use netstack3_hashmap::{HashMap, hash_map};
 use netstack3_ip::socket::{
@@ -707,12 +708,16 @@ pub trait TcpContext<I: DualStackIpExt, BC: TcpBindingsTypes>:
     /// used to be version agnostic when the operation is on the current stack.
     type ThisStackIpTransportAndDemuxCtx<'a>: TransportIpContext<I, BC, DeviceId = Self::DeviceId, WeakDeviceId = Self::WeakDeviceId>
         + DeviceIpSocketHandler<I, BC>
+        + SocketLookup<Ipv4, Self::DeviceId>
+        + SocketLookup<Ipv6, Self::DeviceId>
         + TcpDemuxContext<I, Self::WeakDeviceId, BC>
         + TcpSocketContext<I, Self::WeakDeviceId, BC>;
 
     /// The core context that will give access to this version of the IP layer.
     type SingleStackIpTransportAndDemuxCtx<'a>: TransportIpContext<I, BC, DeviceId = Self::DeviceId, WeakDeviceId = Self::WeakDeviceId>
         + DeviceIpSocketHandler<I, BC>
+        + SocketLookup<Ipv4, Self::DeviceId>
+        + SocketLookup<Ipv6, Self::DeviceId>
         + TcpDemuxContext<I, Self::WeakDeviceId, BC>
         + AsThisStack<Self::ThisStackIpTransportAndDemuxCtx<'a>>
         + TcpSocketContext<I, Self::WeakDeviceId, BC>;
@@ -725,6 +730,8 @@ pub trait TcpContext<I: DualStackIpExt, BC: TcpBindingsTypes>:
     /// The core context that will give access to both versions of the IP layer.
     type DualStackIpTransportAndDemuxCtx<'a>: TransportIpContext<I, BC, DeviceId = Self::DeviceId, WeakDeviceId = Self::WeakDeviceId>
         + DeviceIpSocketHandler<I, BC>
+        + SocketLookup<Ipv4, Self::DeviceId>
+        + SocketLookup<Ipv6, Self::DeviceId>
         + TcpDemuxContext<I, Self::WeakDeviceId, BC>
         + TransportIpContext<
             I::OtherVersion,
@@ -1460,6 +1467,10 @@ impl<S: SpecSocketId> ConnAddrState<S> {
     #[cfg_attr(feature = "instrumented", track_caller)]
     pub(crate) fn id(&self) -> S {
         self.id.clone()
+    }
+
+    pub(crate) fn id_ref(&self) -> &S {
+        &self.id
     }
 }
 
@@ -6004,7 +6015,10 @@ mod tests {
         UninstantiableWrapper, WindowSize,
     };
     use netstack3_filter::testutil::NoOpSocketOpsFilter;
-    use netstack3_filter::{SocketOpsFilter, TransportPacketSerializer, Tuple};
+    use netstack3_filter::{
+        EitherIpProto, SocketLookupInfo, SocketLookupProtocol, SocketLookupTuple, SocketOpsFilter,
+        TransportPacketSerializer, Tuple,
+    };
     use netstack3_ip::device::IpDeviceStateIpExt;
     use netstack3_ip::nud::LinkResolutionContext;
     use netstack3_ip::nud::testutil::FakeLinkResolutionNotifier;
@@ -6024,6 +6038,7 @@ mod tests {
         Icmpv4TimeExceededCode, Icmpv6DestUnreachableCode, Icmpv6ParameterProblemCode,
         Icmpv6TimeExceededCode,
     };
+    use packet_formats::ip::{IpProto, Ipv4Proto, Ipv6Proto};
     use packet_formats::tcp::{TcpParseArgs, TcpSegment, TcpSegmentBuilder};
     use packet_formats::utils::NonZeroDuration;
     use rand::RngExt as _;
@@ -6553,6 +6568,47 @@ mod tests {
                 src_ip,
                 dst_ip,
                 new_mtu,
+            )
+        }
+    }
+
+    impl<I, D, BC> SocketLookup<I, D> for TcpCoreCtx<D, BC>
+    where
+        I: Ip,
+        D: FakeStrongDeviceId,
+        BC: TcpTestBindingsTypes<D>,
+    {
+        fn lookup(
+            &mut self,
+            tuple: SocketLookupTuple<I>,
+            device: &D,
+        ) -> Option<SocketLookupInfo<D>> {
+            let SocketLookupTuple { proto, src_ip, src_port, dst_ip, dst_port } = tuple;
+            match proto {
+                SocketLookupProtocol::Tcp => {}
+                SocketLookupProtocol::Udp => return None,
+            }
+            #[derive(GenericOverIp)]
+            #[generic_over_ip(I, Ip)]
+            struct Inputs<'a, I: Ip, D: FakeStrongDeviceId, BT: TcpBindingsTypes> {
+                tcp: &'a FakeDualStackTcpState<D, BT>,
+                src_ip: I::Addr,
+                dst_ip: I::Addr,
+            }
+            I::map_ip_in(
+                Inputs { tcp: &self.tcp, src_ip, dst_ip },
+                |Inputs { tcp, src_ip, dst_ip }| {
+                    tcp.v4
+                        .demux
+                        .borrow()
+                        .lookup_socket_for_filter(src_ip, src_port, dst_ip, dst_port, device)
+                },
+                |Inputs { tcp, src_ip, dst_ip }| {
+                    tcp.v6
+                        .demux
+                        .borrow()
+                        .lookup_socket_for_filter(src_ip, src_port, dst_ip, dst_port, device)
+                },
             )
         }
     }
@@ -11569,5 +11625,184 @@ mod tests {
             );
         }
         ctx.tcp_api::<I>().close(socket);
+    }
+
+    #[ip_test(I)]
+    fn lookup_socket_for_filter<I: TcpTestIpExt>()
+    where
+        TcpCoreCtx<MultipleDevicesId, TcpBindingsCtx<MultipleDevicesId>>:
+            TcpContext<I, TcpBindingsCtx<MultipleDevicesId>>,
+    {
+        set_logger_for_test();
+        let mut ctx = TcpCtx::with_core_ctx(TcpCoreCtx::new_multiple_devices());
+        let local_ip = I::TEST_ADDRS.local_ip;
+        let remote_ip = I::TEST_ADDRS.remote_ip;
+        let expected_proto = I::map_ip(
+            (),
+            |()| EitherIpProto::V4(Ipv4Proto::Proto(IpProto::Tcp)),
+            |()| EitherIpProto::V6(Ipv6Proto::Proto(IpProto::Tcp)),
+        );
+
+        let mut api = ctx.tcp_api::<I>();
+
+        // Bound (non-listening) socket: must not be returned by filter lookup.
+        const BOUND_ONLY_PORT: NonZeroU16 = NonZeroU16::new(3000).unwrap();
+        let bound_only = api.create(Default::default());
+        api.bind(&bound_only, Some(ZonedAddr::Unzoned(local_ip)), Some(BOUND_ONLY_PORT)).unwrap();
+
+        // Specific-IP listener bound to MultipleDevicesId::A.
+        const SPECIFIC_PORT: NonZeroU16 = NonZeroU16::new(3001).unwrap();
+        let specific_listener = api.create(Default::default());
+        api.bind(&specific_listener, Some(ZonedAddr::Unzoned(local_ip)), Some(SPECIFIC_PORT))
+            .unwrap();
+        api.set_device(&specific_listener, Some(MultipleDevicesId::A)).unwrap();
+        api.listen(&specific_listener, NonZeroUsize::new(1).unwrap()).unwrap();
+        let specific_cookie = specific_listener.socket_cookie();
+
+        // Wildcard listener on WILDCARD_PORT (unbound device).
+        const WILDCARD_PORT: NonZeroU16 = NonZeroU16::new(3002).unwrap();
+        let wildcard_listener = api.create(Default::default());
+        api.bind(&wildcard_listener, None, Some(WILDCARD_PORT)).unwrap();
+        api.listen(&wildcard_listener, NonZeroUsize::new(1).unwrap()).unwrap();
+        let wildcard_cookie = wildcard_listener.socket_cookie();
+
+        const REMOTE_PORT: NonZeroU16 = NonZeroU16::new(40000).unwrap();
+
+        // Bound non-listening socket returns None.
+        assert_eq!(
+            ctx.core_ctx.lookup(
+                SocketLookupTuple::<I> {
+                    proto: SocketLookupProtocol::Tcp,
+                    src_ip: remote_ip.get(),
+                    src_port: Some(REMOTE_PORT),
+                    dst_ip: local_ip.get(),
+                    dst_port: BOUND_ONLY_PORT,
+                },
+                &MultipleDevicesId::A,
+            ),
+            None
+        );
+
+        // Device-bound specific listener matches on device A, misses on device B.
+        assert_eq!(
+            ctx.core_ctx.lookup(
+                SocketLookupTuple::<I> {
+                    proto: SocketLookupProtocol::Tcp,
+                    src_ip: remote_ip.get(),
+                    src_port: Some(REMOTE_PORT),
+                    dst_ip: local_ip.get(),
+                    dst_port: SPECIFIC_PORT,
+                },
+                &MultipleDevicesId::A,
+            ),
+            Some(SocketLookupInfo {
+                socket_info: netstack3_filter::SocketInfo {
+                    proto: expected_proto,
+                    cookie: specific_cookie,
+                },
+                bound_device: Some(MultipleDevicesId::A),
+                local_ip: Some(local_ip.get().to_ip_addr()),
+                local_port: SPECIFIC_PORT,
+                remote: None,
+                is_tcp_listener: true,
+            })
+        );
+        assert_eq!(
+            ctx.core_ctx.lookup(
+                SocketLookupTuple::<I> {
+                    proto: SocketLookupProtocol::Tcp,
+                    src_ip: remote_ip.get(),
+                    src_port: Some(REMOTE_PORT),
+                    dst_ip: local_ip.get(),
+                    dst_port: SPECIFIC_PORT,
+                },
+                &MultipleDevicesId::B,
+            ),
+            None
+        );
+
+        // Unspecified dst_ip matches wildcard listener, but not specific-IP listener.
+        assert_eq!(
+            ctx.core_ctx.lookup(
+                SocketLookupTuple::<I> {
+                    proto: SocketLookupProtocol::Tcp,
+                    src_ip: I::UNSPECIFIED_ADDRESS,
+                    src_port: None,
+                    dst_ip: I::UNSPECIFIED_ADDRESS,
+                    dst_port: SPECIFIC_PORT,
+                },
+                &MultipleDevicesId::A,
+            ),
+            None
+        );
+        assert_eq!(
+            ctx.core_ctx.lookup(
+                SocketLookupTuple::<I> {
+                    proto: SocketLookupProtocol::Tcp,
+                    src_ip: I::UNSPECIFIED_ADDRESS,
+                    src_port: None,
+                    dst_ip: I::UNSPECIFIED_ADDRESS,
+                    dst_port: WILDCARD_PORT,
+                },
+                &MultipleDevicesId::A,
+            ),
+            Some(SocketLookupInfo {
+                socket_info: netstack3_filter::SocketInfo {
+                    proto: expected_proto,
+                    cookie: wildcard_cookie,
+                },
+                bound_device: None,
+                local_ip: None,
+                local_port: WILDCARD_PORT,
+                remote: None,
+                is_tcp_listener: true,
+            })
+        );
+
+        // Non-matching destination IP misses specific-IP listener.
+        assert_eq!(
+            ctx.core_ctx.lookup(
+                SocketLookupTuple::<I> {
+                    proto: SocketLookupProtocol::Tcp,
+                    src_ip: remote_ip.get(),
+                    src_port: Some(REMOTE_PORT),
+                    dst_ip: remote_ip.get(),
+                    dst_port: SPECIFIC_PORT,
+                },
+                &MultipleDevicesId::A,
+            ),
+            None
+        );
+
+        // IPv4-mapped IPv6 destination and source addresses are rejected by
+        // `SocketIpAddr::new` and do not fall back to the wildcard listener.
+        if I::VERSION == IpVersion::V6 {
+            assert_eq!(
+                ctx.core_ctx.lookup(
+                    SocketLookupTuple::<Ipv6> {
+                        proto: SocketLookupProtocol::Tcp,
+                        src_ip: net_ip_v6!("2001:db8::2"),
+                        src_port: Some(REMOTE_PORT),
+                        dst_ip: net_ip_v6!("::ffff:192.0.2.1"),
+                        dst_port: WILDCARD_PORT,
+                    },
+                    &MultipleDevicesId::A,
+                ),
+                None
+            );
+            assert_eq!(
+                ctx.core_ctx.lookup(
+                    SocketLookupTuple::<Ipv6> {
+                        proto: SocketLookupProtocol::Tcp,
+                        src_ip: net_ip_v6!("::ffff:192.0.2.1"),
+                        src_port: Some(REMOTE_PORT),
+                        dst_ip: net_ip_v6!("2001:db8::1"),
+                        dst_port: WILDCARD_PORT,
+                    },
+                    &MultipleDevicesId::A,
+                ),
+                None
+            );
+        }
     }
 }

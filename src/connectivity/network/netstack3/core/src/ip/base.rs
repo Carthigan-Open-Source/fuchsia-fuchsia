@@ -763,7 +763,7 @@ impl<
 impl<BC, L> IcmpSendContext<Ipv4, BC> for CoreCtx<'_, BC, L>
 where
     BC: BindingsContext,
-    L: LockBefore<crate::lock_ordering::IcmpTokenBucket<Ipv4>>,
+    L: LockBefore<crate::lock_ordering::TcpDemux<Ipv4>>,
 {
     fn with_error_send_bucket_mut<O, F: FnOnce(&mut TokenBucket<BC::Instant>) -> O>(
         &mut self,
@@ -847,7 +847,7 @@ impl<
 impl<BC, L> IcmpSendContext<Ipv6, BC> for CoreCtx<'_, BC, L>
 where
     BC: BindingsContext,
-    L: LockBefore<crate::lock_ordering::IcmpTokenBucket<Ipv6>>,
+    L: LockBefore<crate::lock_ordering::TcpDemux<Ipv4>>,
 {
     fn with_error_send_bucket_mut<O, F: FnOnce(&mut TokenBucket<BC::Instant>) -> O>(
         &mut self,

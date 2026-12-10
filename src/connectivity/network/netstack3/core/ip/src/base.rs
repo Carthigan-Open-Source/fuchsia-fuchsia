@@ -41,7 +41,7 @@ use netstack3_filter::{
     self as filter, ConnectionDirection, ConntrackConnection, FilterBindingsContext,
     FilterBindingsTypes, FilterHandler as _, FilterIpContext, FilterIpExt, FilterIpMetadata,
     FilterIpPacket, FilterPacketMetadata, FilterTimerId, ForwardedPacket, IpPacket, MarkAction,
-    MaybeTransportPacket as _, ProofOfEgressCheck, RejectType, SocketInfo,
+    MaybeTransportPacket as _, ProofOfEgressCheck, RejectType, SocketInfo, SocketLookup,
     TransportPacketSerializer, Tuple, WeakConnectionError, WeakConntrackConnection,
 };
 use netstack3_hashmap::HashMap;
@@ -1765,6 +1765,8 @@ where
         + IpDeviceMtuContext<I>
         + device::IpDeviceConfigurationContext<I, BC>
         + IcmpErrorHandler<I, BC>
+        + SocketLookup<Ipv4, CC::DeviceId>
+        + SocketLookup<Ipv6, CC::DeviceId>
         + UseIpSocketContextBlanket,
 {
     fn send_ip_packet<S>(

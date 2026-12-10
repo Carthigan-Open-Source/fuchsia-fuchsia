@@ -3,15 +3,16 @@
 // found in the LICENSE file.
 
 use core::fmt::Debug;
+use core::num::NonZeroU16;
 
 use net_types::SpecifiedAddr;
-use net_types::ip::{IpVersion, Ipv4, Ipv6};
+use net_types::ip::{GenericOverIp, Ip, IpAddr, IpVersion, Ipv4, Ipv6};
 
 pub use netstack3_base::socket::{EitherIpProto, SocketInfo};
 use netstack3_base::{
     BindingsSyncTypes, GsoInfo, InstantBindingsTypes, InterfaceProperties, IpDeviceAddr,
     IpDeviceAddressIdContext, MatcherBindingsTypes, MonotonicTimer, RngContext, TimerBindingsTypes,
-    TimerContext, TxMetadataBindingsTypes,
+    TimerContext, TxMetadataBindingsTypes, UninstantiableWrapper,
 };
 pub use netstack3_base::{FrameDestination, LocalFrameDestination, Marks, PacketType};
 use packet::FragmentedByteSlice;
@@ -150,6 +151,129 @@ pub enum SocketIngressFilterResult {
     Drop,
 }
 
+/// Information about a socket found by [`SocketLookup`].
+#[derive(Clone, Debug)]
+#[cfg_attr(any(test, feature = "testutils"), derive(PartialEq, Eq))]
+pub struct SocketLookupInfo<D> {
+    /// Socket protocol and cookie.
+    pub socket_info: SocketInfo,
+    /// The device the socket is bound to, if any.
+    pub bound_device: Option<D>,
+    /// Local IP address, if bound to a specific address (`None` for wildcard).
+    pub local_ip: Option<IpAddr>,
+    /// Local port.
+    pub local_port: NonZeroU16,
+    /// Remote IP address and port, if the socket is connected.
+    pub remote: Option<(IpAddr, u16)>,
+    /// Whether the socket is a listening TCP socket.
+    pub is_tcp_listener: bool,
+}
+
+/// Transport protocol supported by [`SocketLookup`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum SocketLookupProtocol {
+    /// TCP.
+    Tcp,
+    /// UDP.
+    Udp,
+}
+
+/// A 5-tuple of protocol, source/destination IP addresses, and ports for
+/// [`SocketLookup`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq, GenericOverIp)]
+#[generic_over_ip(I, Ip)]
+pub struct SocketLookupTuple<I: Ip> {
+    /// Transport protocol.
+    pub proto: SocketLookupProtocol,
+    /// Packet source (remote) IP address.
+    pub src_ip: I::Addr,
+    /// Packet source (remote) port, if specified.
+    pub src_port: Option<NonZeroU16>,
+    /// Packet destination (local) IP address.
+    pub dst_ip: I::Addr,
+    /// Packet destination (local) port.
+    pub dst_port: NonZeroU16,
+}
+
+/// Trait for looking up local TCP/UDP sockets during socket operations filtering
+/// (e.g. eBPF `bpf_sk_lookup_tcp` and `bpf_sk_lookup_udp`).
+pub trait SocketLookup<I: Ip, D> {
+    /// Looks up a socket matching the given 5-tuple and device.
+    fn lookup(&mut self, tuple: SocketLookupTuple<I>, device: &D) -> Option<SocketLookupInfo<D>>;
+}
+
+/// Object-safe dual-stack socket lookup passed to [`SocketOpsFilter`] hooks.
+pub trait DualStackSocketLookup<D> {
+    /// Looks up an IPv4 socket matching the given 5-tuple and device.
+    fn lookup_v4(
+        &mut self,
+        tuple: SocketLookupTuple<Ipv4>,
+        device: &D,
+    ) -> Option<SocketLookupInfo<D>>;
+
+    /// Looks up an IPv6 socket matching the given 5-tuple and device.
+    fn lookup_v6(
+        &mut self,
+        tuple: SocketLookupTuple<Ipv6>,
+        device: &D,
+    ) -> Option<SocketLookupInfo<D>>;
+}
+
+impl<D, T: SocketLookup<Ipv4, D> + SocketLookup<Ipv6, D>> DualStackSocketLookup<D> for T {
+    fn lookup_v4(
+        &mut self,
+        tuple: SocketLookupTuple<Ipv4>,
+        device: &D,
+    ) -> Option<SocketLookupInfo<D>> {
+        SocketLookup::<Ipv4, D>::lookup(self, tuple, device)
+    }
+
+    fn lookup_v6(
+        &mut self,
+        tuple: SocketLookupTuple<Ipv6>,
+        device: &D,
+    ) -> Option<SocketLookupInfo<D>> {
+        SocketLookup::<Ipv6, D>::lookup(self, tuple, device)
+    }
+}
+
+impl<'b, D> dyn DualStackSocketLookup<D> + 'b {
+    /// Looks up a socket matching the given IP-generic 5-tuple and device.
+    pub fn lookup<I: Ip>(
+        &mut self,
+        tuple: SocketLookupTuple<I>,
+        device: &D,
+    ) -> Option<SocketLookupInfo<D>> {
+        #[derive(GenericOverIp)]
+        #[generic_over_ip(I, Ip)]
+        struct Inputs<'a, 'b, I: Ip, D> {
+            lookup: &'a mut (dyn DualStackSocketLookup<D> + 'b),
+            tuple: SocketLookupTuple<I>,
+            device: &'a D,
+        }
+        I::map_ip_in(
+            Inputs { lookup: self, tuple, device },
+            |Inputs { lookup, tuple, device }| lookup.lookup_v4(tuple, device),
+            |Inputs { lookup, tuple, device }| lookup.lookup_v6(tuple, device),
+        )
+    }
+}
+
+impl<I: Ip, D, P> SocketLookup<I, D> for UninstantiableWrapper<P> {
+    fn lookup(&mut self, _tuple: SocketLookupTuple<I>, _device: &D) -> Option<SocketLookupInfo<D>> {
+        match *self.as_ref() {}
+    }
+}
+
+#[cfg(any(test, feature = "testutils"))]
+impl<I: Ip, State, Meta, D> SocketLookup<I, D>
+    for netstack3_base::testutil::FakeCoreCtx<State, Meta, D>
+{
+    fn lookup(&mut self, _tuple: SocketLookupTuple<I>, _device: &D) -> Option<SocketLookupInfo<D>> {
+        None
+    }
+}
+
 /// Trait for a socket operations filter.
 pub trait SocketOpsFilter<D> {
     /// Called on every outgoing packet originated from a local socket.
@@ -160,6 +284,7 @@ pub trait SocketOpsFilter<D> {
         socket_info: SocketInfo,
         marks: &Marks,
         gso_info: Option<GsoInfo>,
+        socket_lookup: &mut dyn DualStackSocketLookup<D>,
     ) -> SocketEgressFilterResult;
 
     /// Called on every incoming packet handled by a local socket.
@@ -173,6 +298,7 @@ pub trait SocketOpsFilter<D> {
         marks: &Marks,
         packet_type: PacketType,
         gso_info: Option<GsoInfo>,
+        socket_lookup: &mut dyn DualStackSocketLookup<D>,
     ) -> SocketIngressFilterResult;
 }
 

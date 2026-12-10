@@ -24,9 +24,9 @@ use log::{error, warn};
 use net_types::ip::IpVersion;
 use netstack3_core::device::DeviceId;
 use netstack3_core::filter::{
-    BindingsPacketMatcher, EitherIpProto, FilterIpExt, FilterIpPacket, FilterPacketMetadata,
-    Interfaces, PacketType, SocketEgressFilterResult, SocketInfo, SocketIngressFilterResult,
-    SocketOpsFilter,
+    BindingsPacketMatcher, DualStackSocketLookup, EitherIpProto, FilterIpExt, FilterIpPacket,
+    FilterPacketMetadata, Interfaces, PacketType, SocketEgressFilterResult, SocketInfo,
+    SocketIngressFilterResult, SocketOpsFilter,
 };
 use netstack3_core::ip::{Mark, Marks};
 use netstack3_core::{GsoInfo, NetworkSerializationContext};
@@ -914,6 +914,7 @@ impl<D: DeviceIfIndex> SocketOpsFilter<D> for &EbpfManager {
         socket_info: SocketInfo,
         marks: &Marks,
         gso_info: Option<GsoInfo>,
+        _socket_lookup: &mut dyn DualStackSocketLookup<D>,
     ) -> SocketEgressFilterResult {
         let state = self.state.read();
         let Some(prog) = state.root_cgroup_egress.as_ref() else {
@@ -960,6 +961,7 @@ impl<D: DeviceIfIndex> SocketOpsFilter<D> for &EbpfManager {
         marks: &Marks,
         packet_type: PacketType,
         gso_info: Option<GsoInfo>,
+        _socket_lookup: &mut dyn DualStackSocketLookup<D>,
     ) -> SocketIngressFilterResult {
         let state = self.state.read();
         let Some(prog) = state.root_cgroup_ingress.as_ref() else {
@@ -1346,6 +1348,7 @@ mod tests {
         *marks.get_mut(fnet::MARK_DOMAIN_SOCKET_UID.into_core()) = Mark(Some(UID));
 
         let device = FakeDeviceId;
+        let mut socket_lookup = testutil::NoOpSocketLookup;
 
         match attach_type {
             AttachType::CgroupInetEgress => {
@@ -1355,7 +1358,14 @@ mod tests {
                     IpProto::Udp.into(),
                     &mut udp_packet,
                 );
-                let result = (&manager).on_egress(&packet, &device, socket_info, &marks, gso_info);
+                let result = (&manager).on_egress(
+                    &packet,
+                    &device,
+                    socket_info,
+                    &marks,
+                    gso_info,
+                    &mut socket_lookup,
+                );
                 assert!(result == SocketEgressFilterResult::Pass { congestion: false });
             }
             AttachType::CgroupInetIngress => {
@@ -1385,6 +1395,7 @@ mod tests {
                     &marks,
                     PacketType::Host,
                     gso_info,
+                    &mut socket_lookup,
                 );
 
                 assert!(result == SocketIngressFilterResult::Accept);

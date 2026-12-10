@@ -11,7 +11,8 @@ use netstack3_base::{
     UninstantiableWrapper, WeakDeviceIdentifier,
 };
 use netstack3_datagram as datagram;
-use netstack3_device::WeakDeviceId;
+use netstack3_device::{DeviceId, WeakDeviceId};
+use netstack3_filter::{SocketLookup, SocketLookupInfo, SocketLookupProtocol, SocketLookupTuple};
 use netstack3_tcp::{
     self as tcp, IsnGenerator, TcpContext, TcpCountersWithSocket, TcpCountersWithoutSocket,
     TcpDemuxContext, TcpDualStackContext, TcpSocketId, TcpSocketSet, TcpSocketState, TcpState,
@@ -34,6 +35,30 @@ where
 {
     fn convert_timer(dispatch_id: WeakTcpSocketId<I, WeakDeviceId<BC>, BC>) -> BC::DispatchId {
         TransportLayerTimerId::Tcp(dispatch_id.into()).into()
+    }
+}
+
+#[netstack3_macros::instantiate_ip_impl_block(I)]
+impl<I, BC, L> SocketLookup<I, DeviceId<BC>> for CoreCtx<'_, BC, L>
+where
+    I: Ip,
+    BC: BindingsContext,
+    L: LockBefore<crate::lock_ordering::TcpDemux<I>>,
+{
+    fn lookup(
+        &mut self,
+        tuple: SocketLookupTuple<I>,
+        device: &DeviceId<BC>,
+    ) -> Option<SocketLookupInfo<DeviceId<BC>>> {
+        let SocketLookupTuple { proto, src_ip, src_port, dst_ip, dst_port } = tuple;
+        match proto {
+            SocketLookupProtocol::Tcp => self
+                .read_lock::<crate::lock_ordering::TcpDemux<I>>()
+                .lookup_socket_for_filter(src_ip, src_port, dst_ip, dst_port, device),
+            SocketLookupProtocol::Udp => self
+                .read_lock::<crate::lock_ordering::UdpBoundMap<I>>()
+                .lookup_socket_for_filter(src_ip, src_port, dst_ip, dst_port, device),
+        }
     }
 }
 

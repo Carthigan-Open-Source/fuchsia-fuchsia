@@ -64,8 +64,8 @@ use netstack3_core::device::{
     RecvEthernetFrameMeta, WeakDeviceId,
 };
 use netstack3_core::filter::{
-    Action, Hook, IpRoutines, MarkAction, NatRoutines, PacketMatcher, Routine, Routines, Rule,
-    Tuple,
+    Action, EitherIpProto, Hook, IpRoutines, MarkAction, NatRoutines, PacketMatcher, Routine,
+    Routines, Rule, SocketLookupInfo, SocketLookupProtocol, SocketLookupTuple, Tuple,
 };
 use netstack3_core::ip::MarkDomain;
 use netstack3_core::socket::{
@@ -73,7 +73,7 @@ use netstack3_core::socket::{
 };
 use netstack3_core::testutil::{
     Ctx, CtxPairExt as _, DEFAULT_INTERFACE_METRIC, FakeBindingsCtx, FakeCtx, FakeCtxBuilder,
-    new_simple_fake_network,
+    SocketLookupQuery, new_simple_fake_network,
 };
 use netstack3_core::udp::UdpSocketId;
 use netstack3_core::{BindingsContext, CoreCtx, IpExt, StackState};
@@ -4420,4 +4420,468 @@ fn test_socket_ops_filter_on_ingress_multicast<I: IpExt + TestIpExt>() {
     assert_eq!(mcast_filter_metadata.len(), 1);
     let (_sock_info, _marks, mcast_packet_type, _gso_info) = &mcast_filter_metadata[0];
     assert_eq!(*mcast_packet_type, PacketType::Multicast);
+}
+
+#[netstack3_core::context_ip_bounds(I, FakeBindingsCtx)]
+#[ip_test(I)]
+fn test_socket_ops_filter_socket_lookup_udp_loopback<I: IpExt + TestIpExt>() {
+    set_logger_for_test();
+
+    let (mut ctx, _device_ids) = FakeCtxBuilder::default().build();
+    let loopback = ctx.test_api().add_loopback();
+    let loopback_device: DeviceId<FakeBindingsCtx> = loopback.clone().into();
+    let loopback_addr = I::LOOPBACK_ADDRESS.get();
+    let loopback_ip: IpAddr = loopback_addr.into();
+
+    // UDP listener and connected socket lookup during loopback egress & ingress.
+    let mut udp_api = ctx.core_api().udp::<I>();
+    let udp_listener = udp_api.create();
+    const UDP_LISTENER_PORT: NonZeroU16 = NonZeroU16::new(12345).unwrap();
+    udp_api
+        .listen(
+            &udp_listener,
+            Some(ZonedAddr::Unzoned(I::LOOPBACK_ADDRESS)),
+            Some(UDP_LISTENER_PORT),
+        )
+        .unwrap();
+    udp_api.set_device(&udp_listener, Some(&loopback_device)).unwrap();
+    let udp_listener_cookie = udp_listener.socket_cookie();
+
+    let udp_sender = udp_api.create();
+    const UDP_SENDER_PORT: NonZeroU16 = NonZeroU16::new(23456).unwrap();
+    udp_api
+        .listen(&udp_sender, Some(ZonedAddr::Unzoned(I::LOOPBACK_ADDRESS)), Some(UDP_SENDER_PORT))
+        .unwrap();
+    udp_api
+        .connect(
+            &udp_sender,
+            Some(ZonedAddr::Unzoned(I::LOOPBACK_ADDRESS)),
+            UDP_LISTENER_PORT.into(),
+        )
+        .unwrap();
+    let udp_sender_cookie = udp_sender.socket_cookie();
+
+    const UNMATCHED_PORT: NonZeroU16 = NonZeroU16::new(55555).unwrap();
+    ctx.bindings_ctx.state_mut().socket_lookup_queries = vec![
+        // Matches bound UDP listener on loopback.
+        SocketLookupQuery::new(SocketLookupTuple::<I> {
+            proto: SocketLookupProtocol::Udp,
+            src_ip: loopback_addr,
+            src_port: Some(UDP_SENDER_PORT),
+            dst_ip: loopback_addr,
+            dst_port: UDP_LISTENER_PORT,
+        }),
+        // Matches connected UDP sender (reversed 4-tuple).
+        SocketLookupQuery::new(SocketLookupTuple::<I> {
+            proto: SocketLookupProtocol::Udp,
+            src_ip: loopback_addr,
+            src_port: Some(UDP_LISTENER_PORT),
+            dst_ip: loopback_addr,
+            dst_port: UDP_SENDER_PORT,
+        }),
+        // Cross-protocol miss: TCP lookup must not find UDP listener.
+        SocketLookupQuery::new(SocketLookupTuple::<I> {
+            proto: SocketLookupProtocol::Tcp,
+            src_ip: loopback_addr,
+            src_port: Some(UDP_SENDER_PORT),
+            dst_ip: loopback_addr,
+            dst_port: UDP_LISTENER_PORT,
+        }),
+        // Unmatched port miss.
+        SocketLookupQuery::new(SocketLookupTuple::<I> {
+            proto: SocketLookupProtocol::Udp,
+            src_ip: loopback_addr,
+            src_port: Some(UDP_SENDER_PORT),
+            dst_ip: loopback_addr,
+            dst_port: UNMATCHED_PORT,
+        }),
+    ];
+
+    ctx.core_api()
+        .udp::<I>()
+        .send(&udp_sender, Buf::new(b"ping".to_vec(), ..), Default::default())
+        .unwrap();
+    assert!(ctx.test_api().handle_queued_rx_packets());
+
+    let expected_udp_proto = I::map_ip(
+        (),
+        |()| EitherIpProto::V4(Ipv4Proto::Proto(IpProto::Udp)),
+        |()| EitherIpProto::V6(Ipv6Proto::Proto(IpProto::Udp)),
+    );
+    let expected_udp_results = vec![
+        Some(SocketLookupInfo {
+            socket_info: netstack3_core::filter::SocketInfo {
+                proto: expected_udp_proto,
+                cookie: udp_listener_cookie,
+            },
+            bound_device: Some(loopback_device),
+            local_ip: Some(loopback_ip),
+            local_port: UDP_LISTENER_PORT,
+            remote: None,
+            is_tcp_listener: false,
+        }),
+        Some(SocketLookupInfo {
+            socket_info: netstack3_core::filter::SocketInfo {
+                proto: expected_udp_proto,
+                cookie: udp_sender_cookie,
+            },
+            bound_device: None,
+            local_ip: Some(loopback_ip),
+            local_port: UDP_SENDER_PORT,
+            remote: Some((loopback_ip, UDP_LISTENER_PORT.get())),
+            is_tcp_listener: false,
+        }),
+        None,
+        None,
+    ];
+    assert_eq!(
+        core::mem::take(&mut ctx.bindings_ctx.state_mut().egress_socket_lookups),
+        expected_udp_results
+    );
+    assert_eq!(
+        core::mem::take(&mut ctx.bindings_ctx.state_mut().ingress_socket_lookups),
+        expected_udp_results
+    );
+    assert_eq!(ctx.bindings_ctx.take_udp_received(&udp_listener), [b"ping".to_vec()]);
+}
+
+#[netstack3_core::context_ip_bounds(I, FakeBindingsCtx)]
+#[ip_test(I)]
+fn test_socket_ops_filter_socket_lookup_tcp_loopback<I: IpExt + TestIpExt>() {
+    set_logger_for_test();
+
+    let (mut ctx, _device_ids) = FakeCtxBuilder::default().build();
+    let _loopback = ctx.test_api().add_loopback();
+    let loopback_addr = I::LOOPBACK_ADDRESS.get();
+    let loopback_ip: IpAddr = loopback_addr.into();
+
+    // TCP listener lookup on SYN egress and listener ingress, then connected
+    // socket lookup on established TCP egress and ingress.
+    let mut tcp_api = ctx.core_api().tcp::<I>();
+    let tcp_listener = tcp_api.create(Default::default());
+    const TCP_PORT: NonZeroU16 = NonZeroU16::new(54321).unwrap();
+    tcp_api
+        .bind(&tcp_listener, Some(ZonedAddr::Unzoned(I::LOOPBACK_ADDRESS)), Some(TCP_PORT))
+        .unwrap();
+    tcp_api.listen(&tcp_listener, NonZeroUsize::new(1).unwrap()).unwrap();
+    let tcp_listener_cookie = tcp_listener.socket_cookie();
+
+    let tcp_client = tcp_api.create(Default::default());
+    const TCP_CLIENT_PORT: NonZeroU16 = NonZeroU16::new(40000).unwrap();
+    tcp_api
+        .bind(&tcp_client, Some(ZonedAddr::Unzoned(I::LOOPBACK_ADDRESS)), Some(TCP_CLIENT_PORT))
+        .unwrap();
+    let tcp_client_cookie = tcp_client.socket_cookie();
+
+    ctx.bindings_ctx.state_mut().socket_lookup_queries = vec![
+        // Exact 4-tuple for SYN packet: should find listening socket on SYN egress & ingress.
+        SocketLookupQuery::new(SocketLookupTuple::<I> {
+            proto: SocketLookupProtocol::Tcp,
+            src_ip: loopback_addr,
+            src_port: Some(TCP_CLIENT_PORT),
+            dst_ip: loopback_addr,
+            dst_port: TCP_PORT,
+        }),
+        // Wildcard source (0.0.0.0/::, sport=None): should still find listener.
+        SocketLookupQuery::new(SocketLookupTuple::<I> {
+            proto: SocketLookupProtocol::Tcp,
+            src_ip: I::UNSPECIFIED_ADDRESS,
+            src_port: None,
+            dst_ip: loopback_addr,
+            dst_port: TCP_PORT,
+        }),
+        // Cross-protocol miss: UDP lookup must not find TCP listener.
+        SocketLookupQuery::new(SocketLookupTuple::<I> {
+            proto: SocketLookupProtocol::Udp,
+            src_ip: loopback_addr,
+            src_port: Some(TCP_CLIENT_PORT),
+            dst_ip: loopback_addr,
+            dst_port: TCP_PORT,
+        }),
+    ];
+
+    ctx.core_api()
+        .tcp::<I>()
+        .connect(&tcp_client, Some(ZonedAddr::Unzoned(I::LOOPBACK_ADDRESS)), TCP_PORT)
+        .unwrap();
+
+    let expected_tcp_proto = I::map_ip(
+        (),
+        |()| EitherIpProto::V4(Ipv4Proto::Proto(IpProto::Tcp)),
+        |()| EitherIpProto::V6(Ipv6Proto::Proto(IpProto::Tcp)),
+    );
+    let expected_listener_info = SocketLookupInfo {
+        socket_info: netstack3_core::filter::SocketInfo {
+            proto: expected_tcp_proto,
+            cookie: tcp_listener_cookie,
+        },
+        bound_device: None,
+        local_ip: Some(loopback_ip),
+        local_port: TCP_PORT,
+        remote: None,
+        is_tcp_listener: true,
+    };
+    let expected_listener_results =
+        vec![Some(expected_listener_info.clone()), Some(expected_listener_info.clone()), None];
+
+    // Before delivering SYN, egress already ran for the SYN packet and found the listener.
+    assert_eq!(
+        core::mem::take(&mut ctx.bindings_ctx.state_mut().egress_socket_lookups),
+        expected_listener_results
+    );
+
+    // Deliver the handshake packets with queries still active so TCP listener
+    // ingress `SocketLookup` runs on SYN delivery. Loopback drains SYN,
+    // SYN-ACK, and ACK in one call; the first batch corresponds to the SYN
+    // arriving at the listener.
+    assert!(ctx.test_api().handle_queued_rx_packets());
+    let (accepted, _addr, accepted_buffers) =
+        ctx.core_api().tcp::<I>().accept(&tcp_listener).unwrap();
+    let accepted_cookie = accepted.socket_cookie();
+
+    let expected_accepted_info = SocketLookupInfo {
+        socket_info: netstack3_core::filter::SocketInfo {
+            proto: expected_tcp_proto,
+            cookie: accepted_cookie,
+        },
+        bound_device: None,
+        local_ip: Some(loopback_ip),
+        local_port: TCP_PORT,
+        remote: Some((loopback_ip, TCP_CLIENT_PORT.get())),
+        is_tcp_listener: false,
+    };
+    let handshake_ingress =
+        core::mem::take(&mut ctx.bindings_ctx.state_mut().ingress_socket_lookups);
+    assert_eq!(&handshake_ingress[..3], &expected_listener_results[..]);
+    assert_eq!(
+        &handshake_ingress[3..],
+        &[
+            // SYN-ACK ingress at client: accepted socket is already in demux.
+            Some(expected_accepted_info.clone()),
+            Some(expected_listener_info.clone()),
+            None,
+            // ACK ingress at server.
+            Some(expected_accepted_info.clone()),
+            Some(expected_listener_info),
+            None,
+        ]
+    );
+
+    ctx.bindings_ctx.state_mut().socket_lookup_queries = vec![
+        // Client -> Server 4-tuple now matches the established accepted socket.
+        SocketLookupQuery::new(SocketLookupTuple::<I> {
+            proto: SocketLookupProtocol::Tcp,
+            src_ip: loopback_addr,
+            src_port: Some(TCP_CLIENT_PORT),
+            dst_ip: loopback_addr,
+            dst_port: TCP_PORT,
+        }),
+        // Server -> Client 4-tuple matches the established client socket.
+        SocketLookupQuery::new(SocketLookupTuple::<I> {
+            proto: SocketLookupProtocol::Tcp,
+            src_ip: loopback_addr,
+            src_port: Some(TCP_PORT),
+            dst_ip: loopback_addr,
+            dst_port: TCP_CLIENT_PORT,
+        }),
+    ];
+    ctx.bindings_ctx.state_mut().egress_socket_lookups.clear();
+    ctx.bindings_ctx.state_mut().ingress_socket_lookups.clear();
+
+    // Send a TCP data segment on the established connection to exercise both
+    // TCP connection egress and TCP connection ingress `SocketLookup` hooks.
+    accepted_buffers.send.lock().extend_from_slice(b"hello");
+    ctx.core_api().tcp::<I>().do_send(&accepted);
+
+    let expected_established = vec![
+        Some(expected_accepted_info),
+        Some(SocketLookupInfo {
+            socket_info: netstack3_core::filter::SocketInfo {
+                proto: expected_tcp_proto,
+                cookie: tcp_client_cookie,
+            },
+            bound_device: None,
+            local_ip: Some(loopback_ip),
+            local_port: TCP_CLIENT_PORT,
+            remote: Some((loopback_ip, TCP_PORT.get())),
+            is_tcp_listener: false,
+        }),
+    ];
+    assert_eq!(
+        core::mem::take(&mut ctx.bindings_ctx.state_mut().egress_socket_lookups),
+        expected_established
+    );
+
+    // Deliver the TCP segment to `tcp_client` (and the resulting ACK back to
+    // `accepted`), exercising TCP connection ingress lookup on both peers.
+    assert!(ctx.test_api().handle_queued_rx_packets());
+    let data_ingress = core::mem::take(&mut ctx.bindings_ctx.state_mut().ingress_socket_lookups);
+    assert_eq!(data_ingress, [expected_established.clone(), expected_established].concat());
+}
+
+#[test]
+fn test_socket_ops_filter_socket_lookup_dual_stack_ipv4() {
+    set_logger_for_test();
+
+    let (mut ctx, _device_ids) = FakeCtxBuilder::default().build();
+    let _loopback = ctx.test_api().add_loopback();
+    let v4_loopback_addr = Ipv4::LOOPBACK_ADDRESS.get();
+    let v4_loopback: IpAddr = v4_loopback_addr.into();
+    let v4_mapped_loopback =
+        SpecifiedAddr::new(Ipv4::LOOPBACK_ADDRESS.to_ipv6_mapped().get()).unwrap();
+
+    // Dual-stack IPv6 UDP and TCP listeners bound to `[::]` (wildcard).
+    const UDP_PORT: NonZeroU16 = NonZeroU16::new(31000).unwrap();
+    const TCP_PORT: NonZeroU16 = NonZeroU16::new(32000).unwrap();
+
+    let udp_v6 = ctx.core_api().udp::<Ipv6>().create();
+    ctx.core_api().udp::<Ipv6>().listen(&udp_v6, None, Some(UDP_PORT)).unwrap();
+    let udp_v6_cookie = udp_v6.socket_cookie();
+
+    let tcp_v6 = ctx.core_api().tcp::<Ipv6>().create(Default::default());
+    ctx.core_api().tcp::<Ipv6>().bind(&tcp_v6, None, Some(TCP_PORT)).unwrap();
+    ctx.core_api().tcp::<Ipv6>().listen(&tcp_v6, NonZeroUsize::new(1).unwrap()).unwrap();
+    let tcp_v6_cookie = tcp_v6.socket_cookie();
+
+    // Connected dual-stack IPv6 UDP socket connected to an IPv4-mapped remote address.
+    const CONN_UDP_LOCAL_PORT: NonZeroU16 = NonZeroU16::new(31001).unwrap();
+    const CONN_UDP_REMOTE_PORT: NonZeroU16 = NonZeroU16::new(41001).unwrap();
+    let udp_v6_conn = ctx.core_api().udp::<Ipv6>().create();
+    ctx.core_api().udp::<Ipv6>().listen(&udp_v6_conn, None, Some(CONN_UDP_LOCAL_PORT)).unwrap();
+    ctx.core_api()
+        .udp::<Ipv6>()
+        .connect(
+            &udp_v6_conn,
+            Some(ZonedAddr::Unzoned(v4_mapped_loopback)),
+            CONN_UDP_REMOTE_PORT.into(),
+        )
+        .unwrap();
+    let udp_v6_conn_cookie = udp_v6_conn.socket_cookie();
+
+    // Establish an IPv4 TCP connection against the dual-stack IPv6 listener so we
+    // also cover a connected dual-stack IPv6 TCP socket matched via an IPv4 tuple.
+    const TCP_CLIENT_PORT: NonZeroU16 = NonZeroU16::new(42000).unwrap();
+    let tcp_v4_client = ctx.core_api().tcp::<Ipv4>().create(Default::default());
+    ctx.core_api()
+        .tcp::<Ipv4>()
+        .bind(
+            &tcp_v4_client,
+            Some(ZonedAddr::Unzoned(Ipv4::LOOPBACK_ADDRESS)),
+            Some(TCP_CLIENT_PORT),
+        )
+        .unwrap();
+    ctx.core_api()
+        .tcp::<Ipv4>()
+        .connect(&tcp_v4_client, Some(ZonedAddr::Unzoned(Ipv4::LOOPBACK_ADDRESS)), TCP_PORT)
+        .unwrap();
+    while ctx.test_api().handle_queued_rx_packets() {}
+    let (tcp_v6_accepted, _addr, _buffers) = ctx.core_api().tcp::<Ipv6>().accept(&tcp_v6).unwrap();
+    let tcp_v6_accepted_cookie = tcp_v6_accepted.socket_cookie();
+
+    ctx.bindings_ctx.state_mut().socket_lookup_queries = vec![
+        // Wildcard dual-stack IPv6 UDP listener matched via IPv4 tuple.
+        SocketLookupQuery::V4(SocketLookupTuple {
+            proto: SocketLookupProtocol::Udp,
+            src_ip: v4_loopback_addr,
+            src_port: Some(NonZeroU16::new(40001).unwrap()),
+            dst_ip: v4_loopback_addr,
+            dst_port: UDP_PORT,
+        }),
+        // Wildcard dual-stack IPv6 TCP listener matched via IPv4 tuple (different src port).
+        SocketLookupQuery::V4(SocketLookupTuple {
+            proto: SocketLookupProtocol::Tcp,
+            src_ip: v4_loopback_addr,
+            src_port: Some(NonZeroU16::new(40002).unwrap()),
+            dst_ip: v4_loopback_addr,
+            dst_port: TCP_PORT,
+        }),
+        // Connected dual-stack IPv6 UDP socket matched via IPv4 tuple.
+        SocketLookupQuery::V4(SocketLookupTuple {
+            proto: SocketLookupProtocol::Udp,
+            src_ip: v4_loopback_addr,
+            src_port: Some(CONN_UDP_REMOTE_PORT),
+            dst_ip: v4_loopback_addr,
+            dst_port: CONN_UDP_LOCAL_PORT,
+        }),
+        // Connected dual-stack IPv6 TCP socket matched via IPv4 tuple.
+        SocketLookupQuery::V4(SocketLookupTuple {
+            proto: SocketLookupProtocol::Tcp,
+            src_ip: v4_loopback_addr,
+            src_port: Some(TCP_CLIENT_PORT),
+            dst_ip: v4_loopback_addr,
+            dst_port: TCP_PORT,
+        }),
+    ];
+
+    // Send an IPv4 UDP packet to trigger both egress and ingress dual-stack lookups.
+    let sender = ctx.core_api().udp::<Ipv4>().create();
+    ctx.core_api()
+        .udp::<Ipv4>()
+        .send_to(
+            &sender,
+            Some(ZonedAddr::Unzoned(Ipv4::LOOPBACK_ADDRESS)),
+            UDP_PORT.into(),
+            Buf::new(b"dualstack".to_vec(), ..),
+            Default::default(),
+        )
+        .unwrap();
+
+    let expected_results = vec![
+        Some(SocketLookupInfo {
+            socket_info: netstack3_core::filter::SocketInfo {
+                proto: EitherIpProto::V6(Ipv6Proto::Proto(IpProto::Udp)),
+                cookie: udp_v6_cookie,
+            },
+            bound_device: None,
+            local_ip: None,
+            local_port: UDP_PORT,
+            remote: None,
+            is_tcp_listener: false,
+        }),
+        Some(SocketLookupInfo {
+            socket_info: netstack3_core::filter::SocketInfo {
+                proto: EitherIpProto::V6(Ipv6Proto::Proto(IpProto::Tcp)),
+                cookie: tcp_v6_cookie,
+            },
+            bound_device: None,
+            local_ip: None,
+            local_port: TCP_PORT,
+            remote: None,
+            is_tcp_listener: true,
+        }),
+        Some(SocketLookupInfo {
+            socket_info: netstack3_core::filter::SocketInfo {
+                proto: EitherIpProto::V6(Ipv6Proto::Proto(IpProto::Udp)),
+                cookie: udp_v6_conn_cookie,
+            },
+            bound_device: None,
+            local_ip: Some(v4_loopback),
+            local_port: CONN_UDP_LOCAL_PORT,
+            remote: Some((v4_loopback, CONN_UDP_REMOTE_PORT.get())),
+            is_tcp_listener: false,
+        }),
+        Some(SocketLookupInfo {
+            socket_info: netstack3_core::filter::SocketInfo {
+                proto: EitherIpProto::V6(Ipv6Proto::Proto(IpProto::Tcp)),
+                cookie: tcp_v6_accepted_cookie,
+            },
+            bound_device: None,
+            local_ip: Some(v4_loopback),
+            local_port: TCP_PORT,
+            remote: Some((v4_loopback, TCP_CLIENT_PORT.get())),
+            is_tcp_listener: false,
+        }),
+    ];
+
+    assert_eq!(
+        core::mem::take(&mut ctx.bindings_ctx.state_mut().egress_socket_lookups),
+        expected_results
+    );
+
+    assert!(ctx.test_api().handle_queued_rx_packets());
+    assert_eq!(
+        core::mem::take(&mut ctx.bindings_ctx.state_mut().ingress_socket_lookups),
+        expected_results
+    );
+    assert_eq!(ctx.bindings_ctx.take_udp_received(&udp_v6), [b"dualstack".to_vec()]);
 }

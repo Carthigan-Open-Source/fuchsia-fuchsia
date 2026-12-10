@@ -10,7 +10,7 @@ use core::num::NonZeroU16;
 
 use assert_matches::assert_matches;
 use log::{debug, error, warn};
-use net_types::ip::Ip;
+use net_types::ip::{Ip, IpAddress as _, Ipv4, Ipv6};
 use net_types::{MulticastAddress as _, SpecifiedAddr, Witness as _};
 use netstack3_base::socket::{
     AddrIsMappedError, AddrVec, AddrVecIter, ConnAddr, ConnIpAddr, InsertError, IpAddrVec,
@@ -23,8 +23,8 @@ use netstack3_base::{
     WeakDeviceIdentifier,
 };
 use netstack3_filter::{
-    DynamicTransportSerializer, FilterIpExt, SocketIngressFilterResult, SocketOpsFilter,
-    TransportPacketSerializer,
+    DualStackSocketLookup, DynamicTransportSerializer, FilterIpExt, SocketIngressFilterResult,
+    SocketLookup, SocketLookupInfo, SocketOpsFilter, TransportPacketSerializer,
 };
 use netstack3_hashmap::hash_map;
 use netstack3_ip::socket::{IpSockCreationError, IpSocketArgs, MmsError};
@@ -349,7 +349,7 @@ fn handle_incoming_packet<WireI, BC, CC, H>(
             let conn_addr = ConnAddr { ip: conn_addr, device };
             Some(SocketLookupResult::Connection(early_demux_socket, conn_addr))
         } else {
-            core_ctx.with_demux(|demux| lookup_socket::<WireI, CC, BC>(demux, &mut addrs_to_search))
+            core_ctx.with_demux(|demux| lookup_socket::<WireI, _, _>(demux, &mut addrs_to_search))
         };
         match sock {
             None => break FoundSocket::No,
@@ -570,19 +570,27 @@ fn handle_incoming_packet<WireI, BC, CC, H>(
     }
 }
 
+enum SocketLookupResultRef<'a, I: DualStackIpExt, D: WeakDeviceIdentifier, BT: TcpBindingsTypes> {
+    Connection(
+        &'a I::DemuxSocketId<D, BT>,
+        ConnAddr<ConnIpAddr<I::Addr, NonZeroU16, NonZeroU16>, D>,
+    ),
+    Listener((&'a I::DemuxSocketId<D, BT>, ListenerAddr<ListenerIpAddr<I::Addr, NonZeroU16>, D>)),
+}
+
 enum SocketLookupResult<I: DualStackIpExt, D: WeakDeviceIdentifier, BT: TcpBindingsTypes> {
     Connection(I::DemuxSocketId<D, BT>, ConnAddr<ConnIpAddr<I::Addr, NonZeroU16, NonZeroU16>, D>),
     Listener((I::DemuxSocketId<D, BT>, ListenerAddr<ListenerIpAddr<I::Addr, NonZeroU16>, D>)),
 }
 
-fn lookup_socket<I, CC, BC>(
-    DemuxState { socketmap, .. }: &DemuxState<I, CC::WeakDeviceId, BC>,
-    addrs_to_search: &mut AddrVecIter<I, CC::WeakDeviceId, TcpPortSpec>,
-) -> Option<SocketLookupResult<I, CC::WeakDeviceId, BC>>
+fn lookup_socket_ref<'a, I, D, BT>(
+    DemuxState { socketmap, .. }: &'a DemuxState<I, D, BT>,
+    addrs_to_search: &mut AddrVecIter<I, D, TcpPortSpec>,
+) -> Option<SocketLookupResultRef<'a, I, D, BT>>
 where
     I: DualStackIpExt,
-    BC: TcpBindingsContext<CC::DeviceId>,
-    CC: TcpContext<I, BC>,
+    D: WeakDeviceIdentifier,
+    BT: TcpBindingsTypes,
 {
     addrs_to_search.find_map(|addr| {
         match addr {
@@ -590,7 +598,7 @@ where
             // are more specific.
             AddrVec::Conn(conn_addr) => {
                 socketmap.conns().get_by_addr(&conn_addr).map(|conn_addr_state| {
-                    SocketLookupResult::Connection(conn_addr_state.id(), conn_addr)
+                    SocketLookupResultRef::Connection(conn_addr_state.id_ref(), conn_addr)
                 })
             }
             AddrVec::Listen(listener_addr) => {
@@ -602,17 +610,113 @@ where
                     .listeners()
                     .get_by_addr(&listener_addr)
                     .and_then(|addr_state| match addr_state {
-                        ListenerAddrState::ExclusiveListener(id) => Some(id.clone()),
-                        ListenerAddrState::Shared { listener: Some(id), bound: _ } => {
-                            Some(id.clone())
-                        }
+                        ListenerAddrState::ExclusiveListener(id) => Some(id),
+                        ListenerAddrState::Shared { listener: Some(id), bound: _ } => Some(id),
                         ListenerAddrState::ExclusiveBound(_)
                         | ListenerAddrState::Shared { listener: None, bound: _ } => None,
                     })
-                    .map(|id| SocketLookupResult::Listener((id, listener_addr)))
+                    .map(|id| SocketLookupResultRef::Listener((id, listener_addr)))
             }
         }
     })
+}
+
+fn lookup_socket<I, D, BT>(
+    demux: &DemuxState<I, D, BT>,
+    addrs_to_search: &mut AddrVecIter<I, D, TcpPortSpec>,
+) -> Option<SocketLookupResult<I, D, BT>>
+where
+    I: DualStackIpExt,
+    D: WeakDeviceIdentifier,
+    BT: TcpBindingsTypes,
+{
+    lookup_socket_ref(demux, addrs_to_search).map(|result| match result {
+        SocketLookupResultRef::Connection(id, conn_addr) => {
+            SocketLookupResult::Connection(id.clone(), conn_addr)
+        }
+        SocketLookupResultRef::Listener((id, listener_addr)) => {
+            SocketLookupResult::Listener((id.clone(), listener_addr))
+        }
+    })
+}
+
+impl<I: DualStackIpExt, D: WeakDeviceIdentifier, BT: TcpBindingsTypes> DemuxState<I, D, BT> {
+    /// Looks up a TCP socket matching the given 4-tuple and device for socket
+    /// operations filtering (e.g. eBPF `bpf_sk_lookup_tcp`).
+    pub fn lookup_socket_for_filter(
+        &self,
+        src_ip: I::Addr,
+        src_port: Option<NonZeroU16>,
+        dst_ip: I::Addr,
+        dst_port: NonZeroU16,
+        device: &D::Strong,
+    ) -> Option<SocketLookupInfo<D::Strong>> {
+        let src_ip = match SocketIpAddr::new(src_ip) {
+            Some(ip) => Some(ip),
+            None if src_ip == I::UNSPECIFIED_ADDRESS => None,
+            None => return None,
+        };
+        let addr = match (SocketIpAddr::new(dst_ip), src_ip, src_port) {
+            (Some(dst_ip), Some(src_ip), Some(src_port)) => IpAddrVec::Connected(ConnIpAddr {
+                local: (dst_ip, dst_port),
+                remote: (src_ip, src_port),
+            }),
+            (Some(dst_ip), _, _) => {
+                IpAddrVec::Listener(ListenerIpAddr { addr: Some(dst_ip), identifier: dst_port })
+            }
+            (None, _, _) if dst_ip == I::UNSPECIFIED_ADDRESS => {
+                IpAddrVec::Listener(ListenerIpAddr { addr: None, identifier: dst_port })
+            }
+            (None, _, _) => return None,
+        };
+        let mut addrs_to_search =
+            AddrVecIter::<I, D, TcpPortSpec>::with_device(addr, device.downgrade());
+        let lookup_result = lookup_socket_ref(self, &mut addrs_to_search)?;
+        let (demux_id, bound_device, local_ip, local_port, remote, is_tcp_listener) =
+            match lookup_result {
+                SocketLookupResultRef::Connection(
+                    id,
+                    ConnAddr {
+                        ip:
+                            ConnIpAddr {
+                                local: (local_ip, local_port),
+                                remote: (remote_ip, remote_port),
+                            },
+                        device,
+                    },
+                ) => (
+                    id,
+                    device.and_then(|d| d.upgrade()),
+                    Some(local_ip.addr().to_ip_addr()),
+                    local_port,
+                    Some((remote_ip.addr().to_ip_addr(), remote_port.get())),
+                    false,
+                ),
+                SocketLookupResultRef::Listener((
+                    id,
+                    ListenerAddr { ip: ListenerIpAddr { addr, identifier }, device },
+                )) => (
+                    id,
+                    device.and_then(|d| d.upgrade()),
+                    addr.map(|a| a.addr().to_ip_addr()),
+                    identifier,
+                    None,
+                    true,
+                ),
+            };
+        let socket_info = match I::as_dual_stack_ip_socket(demux_id) {
+            EitherStack::ThisStack(id) => id.socket_info(),
+            EitherStack::OtherStack(id) => id.socket_info(),
+        };
+        Some(SocketLookupInfo {
+            socket_info,
+            bound_device,
+            local_ip,
+            local_port,
+            remote,
+            is_tcp_listener,
+        })
+    }
 }
 
 #[derive(PartialEq, Eq)]
@@ -655,10 +759,14 @@ where
     CC: TcpContext<SockI, BC>,
     H: IpHeaderInfo<WireI>,
 {
-    core_ctx.with_socket_mut_transport_demux(conn_id, |core_ctx, socket_state| {
+    core_ctx.with_socket_mut_transport_demux(conn_id, |mut core_ctx, socket_state| {
         let TcpSocketState { socket_state, sharing: _, ip_options: _, socket_options } =
             socket_state;
 
+        let socket_lookup: &mut CC::ThisStackIpTransportAndDemuxCtx<'_> = match &mut core_ctx {
+            MaybeDualStack::DualStack((core_ctx, _)) => (*core_ctx).as_this_stack(),
+            MaybeDualStack::NotDualStack((core_ctx, _)) => (*core_ctx).as_this_stack(),
+        };
         match run_socket_ingress_filter(
             bindings_ctx,
             incoming_device,
@@ -669,6 +777,7 @@ where
             incoming.tcp_segment(),
             packet_type,
             gso_info,
+            socket_lookup,
         ) {
             SocketIngressFilterResult::Accept => (),
             SocketIngressFilterResult::Drop => {
@@ -1078,6 +1187,8 @@ where
     CC: TcpContext<SockI, BC>,
     DC: TransportIpContext<WireI, BC, DeviceId = CC::DeviceId, WeakDeviceId = CC::WeakDeviceId>
         + DeviceIpSocketHandler<WireI, BC>
+        + SocketLookup<Ipv4, CC::DeviceId>
+        + SocketLookup<Ipv6, CC::DeviceId>
         + TcpDemuxContext<WireI, CC::WeakDeviceId, BC>
         + TcpCounterContext<SockI, CC::WeakDeviceId, BC>
         + CoreTxMetadataContext<TcpSocketTxMetadata<SockI, CC::WeakDeviceId, BC>, BC>,
@@ -1108,6 +1219,7 @@ where
         incoming.tcp_segment(),
         packet_type,
         gso_info,
+        core_ctx,
     ) {
         SocketIngressFilterResult::Accept => (),
         SocketIngressFilterResult::Drop => {
@@ -1385,6 +1497,7 @@ fn run_socket_ingress_filter<I, BC, D>(
     tcp_segment: &TcpSegment<&'_ [u8]>,
     packet_type: PacketType,
     gso_info: Option<GsoInfo>,
+    socket_lookup: &mut dyn DualStackSocketLookup<D>,
 ) -> SocketIngressFilterResult
 where
     I: Ip,
@@ -1407,6 +1520,7 @@ where
         &marks,
         packet_type,
         gso_info,
+        socket_lookup,
     )
 }
 

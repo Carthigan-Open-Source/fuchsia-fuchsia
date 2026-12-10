@@ -36,9 +36,10 @@ pub use conntrack::{
     WeakConnectionError,
 };
 pub use context::{
-    EitherIpProto, FilterBindingsContext, FilterBindingsTypes, FilterContext, FilterIpContext,
-    FrameDestination, LocalFrameDestination, Marks, NatContext, PacketType,
-    SocketEgressFilterResult, SocketInfo, SocketIngressFilterResult, SocketOpsFilter,
+    DualStackSocketLookup, EitherIpProto, FilterBindingsContext, FilterBindingsTypes,
+    FilterContext, FilterIpContext, FrameDestination, LocalFrameDestination, Marks, NatContext,
+    PacketType, SocketEgressFilterResult, SocketInfo, SocketIngressFilterResult, SocketLookup,
+    SocketLookupInfo, SocketLookupProtocol, SocketLookupTuple, SocketOpsFilter,
     SocketOpsFilterBindingContext,
 };
 pub use logic::{
@@ -63,13 +64,28 @@ pub mod testutil {
     pub use crate::logic::testutil::NoopImpl;
     pub use crate::packets::testutil::new_filter_egress_ip_packet;
     pub use crate::state::testutil::FakePacketMetadata;
-    use net_types::ip::IpVersion;
+    use net_types::ip::{Ip, IpVersion};
     use packet::FragmentedByteSlice;
 
     use crate::{
-        FilterIpExt, IpPacket, Marks, PacketType, SocketEgressFilterResult, SocketInfo,
-        SocketIngressFilterResult, SocketOpsFilter,
+        DualStackSocketLookup, FilterIpExt, IpPacket, Marks, PacketType, SocketEgressFilterResult,
+        SocketInfo, SocketIngressFilterResult, SocketLookup, SocketLookupInfo, SocketLookupTuple,
+        SocketOpsFilter,
     };
+
+    /// No-op implementation of `SocketLookup`.
+    #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+    pub struct NoOpSocketLookup;
+
+    impl<I: Ip, D> SocketLookup<I, D> for NoOpSocketLookup {
+        fn lookup(
+            &mut self,
+            _tuple: SocketLookupTuple<I>,
+            _device: &D,
+        ) -> Option<SocketLookupInfo<D>> {
+            None
+        }
+    }
 
     #[cfg(test)]
     pub(crate) trait TestIpExt:
@@ -94,6 +110,7 @@ pub mod testutil {
             _socket_info: SocketInfo,
             _marks: &Marks,
             _gso_info: Option<netstack3_base::GsoInfo>,
+            _socket_lookup: &mut dyn DualStackSocketLookup<D>,
         ) -> SocketEgressFilterResult {
             SocketEgressFilterResult::Pass { congestion: false }
         }
@@ -108,6 +125,7 @@ pub mod testutil {
             _marks: &Marks,
             _packet_type: PacketType,
             _gso_info: Option<netstack3_base::GsoInfo>,
+            _socket_lookup: &mut dyn DualStackSocketLookup<D>,
         ) -> SocketIngressFilterResult {
             SocketIngressFilterResult::Accept
         }
