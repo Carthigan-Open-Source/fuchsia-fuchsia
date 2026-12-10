@@ -35,6 +35,15 @@
             ],
         },
     },
+    capabilities: [
+        {
+            devfs_class: [
+                "audio-input",
+                "audio-output",
+                "midi",
+            ],
+        },
+    ],
     use: [
         { protocol: "fuchsia.scheduler.RoleManager" },
         { service: "fuchsia.driver.compat.Service" },
