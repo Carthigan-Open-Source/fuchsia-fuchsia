@@ -7,6 +7,29 @@
 #include "src/storage/f2fs/fsck.h"
 
 namespace f2fs {
+namespace {
+
+// It opens |name| in |parent|. It returns nullptr unless |name| exists as a directory when
+// |is_dir| is true, or as a file when |is_dir| is false.
+fbl::RefPtr<VnodeF2fs> OpenChild(Dir &parent, std::string_view name, bool is_dir) {
+  fbl::RefPtr<fs::Vnode> vnode;
+  if (zx_status_t status = parent.Lookup(name, &vnode); status != ZX_OK) {
+    ADD_FAILURE() << "Lookup(" << name << ") returns " << zx_status_get_string(status);
+    return nullptr;
+  }
+  fbl::RefPtr<VnodeF2fs> child = fbl::RefPtr<VnodeF2fs>::Downcast(std::move(vnode));
+  if (is_dir ? !child->IsDir() : !child->IsReg()) {
+    ADD_FAILURE() << name << " is not a " << (is_dir ? "directory" : "file");
+    return nullptr;
+  }
+  if (zx_status_t status = child->Open(nullptr); status != ZX_OK) {
+    ADD_FAILURE() << "Open(" << name << ") returns " << zx_status_get_string(status);
+    return nullptr;
+  }
+  return child;
+}
+
+}  // namespace
 
 F2fsTestEnv::F2fsTestEnv(TestEnvOptions options) : options_(std::move(options)) {
   Format();
@@ -30,6 +53,11 @@ F2fs &F2fsTestEnv::fs() {
 Dir &F2fsTestEnv::root() {
   ZX_ASSERT(root_);
   return *root_;
+}
+
+BcacheMapper &F2fsTestEnv::device() {
+  ZX_ASSERT(!is_mounted() && bc_);
+  return *bc_;
 }
 
 void F2fsTestEnv::Format() {
@@ -83,6 +111,14 @@ OpenVnode<Dir> F2fsTestEnv::CreateDir(Dir &parent, std::string_view name) {
     return {};
   }
   return OpenVnode<Dir>(fbl::RefPtr<Dir>::Downcast(*std::move(vnode)));
+}
+
+OpenVnode<File> F2fsTestEnv::OpenFile(Dir &parent, std::string_view name) {
+  return OpenVnode<File>(fbl::RefPtr<File>::Downcast(OpenChild(parent, name, false)));
+}
+
+OpenVnode<Dir> F2fsTestEnv::OpenDir(Dir &parent, std::string_view name) {
+  return OpenVnode<Dir>(fbl::RefPtr<Dir>::Downcast(OpenChild(parent, name, true)));
 }
 
 }  // namespace f2fs

@@ -84,11 +84,18 @@ class F2fsTestEnv {
   // It runs fsck on the device that f2fs does not mount.
   zx_status_t Fsck();
 
+  // The block device, which is available while f2fs does not mount it.
+  BcacheMapper &device();
+
   bool is_mounted() const { return static_cast<bool>(fs_); }
   MountOptions &mount_options() { return options_.mount_options; }
 
   OpenVnode<File> CreateFile(Dir &parent, std::string_view name);
   OpenVnode<Dir> CreateDir(Dir &parent, std::string_view name);
+  // They open |name| in |parent|. It should exist as a file for OpenFile(), and as a directory
+  // for OpenDir().
+  OpenVnode<File> OpenFile(Dir &parent, std::string_view name);
+  OpenVnode<Dir> OpenDir(Dir &parent, std::string_view name);
 
  private:
   void Format();
