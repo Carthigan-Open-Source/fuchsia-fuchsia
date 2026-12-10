@@ -216,6 +216,7 @@ idk_cc_source_library(
         "//src/tests/fidl/dynsuite/server_suite/runners/cpp:__pkg__",
         "//src/tests/fidl/dynsuite/server_suite/runners/cpp_util:__pkg__",
         "//src/ui/input/lib/hid-input-report:__pkg__",
+        "//src/ui/scenic/lib/view_tree:__pkg__",
         "//src/ui/tests/conformance_input_tests:__pkg__",
         "//zircon/system/ulib/sysmem-version:__pkg__",
         "//zircon/system/ulib/sysmem-version/test:__pkg__",
