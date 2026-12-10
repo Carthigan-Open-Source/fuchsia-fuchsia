@@ -103,6 +103,7 @@ fx_cc_library(
         "tracepoint_capture.cc",
         "until_process_controller.cc",
         "until_thread_controller.cc",
+        "zxdump_loader.cc",
         "zxdump_memory.cc",
         "zxdump_memory.h",
         "zxdump_preparer.cc",
@@ -184,6 +185,7 @@ fx_cc_library(
         "tracepoint_spec.h",
         "until_process_controller.h",
         "until_thread_controller.h",
+        "zxdump_loader.h",
     ],
     # GN only: lets these targets include the non-public headers in `srcs`.
     friend = [

@@ -93,6 +93,7 @@ source_set("tests") {
     "tracepoint_capture_unittest.cc",
     "tracepoint_unittest.cc",
     "until_thread_controller_unittest.cc",
+    "zxdump_loader_unittest.cc",
     "zxdump_memory_unittest.cc",
     "zxdump_preparer_unittest.cc",
     "zxdump_thread_state_unittest.cc",
@@ -251,6 +252,7 @@ static_library("client") {
     "tracepoint_capture.cc",
     "until_process_controller.cc",
     "until_thread_controller.cc",
+    "zxdump_loader.cc",
     "zxdump_memory.cc",
     "zxdump_memory.h",
     "zxdump_preparer.cc",
@@ -332,6 +334,7 @@ static_library("client") {
     "tracepoint_spec.h",
     "until_process_controller.h",
     "until_thread_controller.h",
+    "zxdump_loader.h",
   ]
   friend = [
     ":tests",
