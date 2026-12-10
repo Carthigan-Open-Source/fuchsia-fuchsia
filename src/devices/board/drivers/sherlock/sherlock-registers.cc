@@ -177,6 +177,20 @@ static const fidl_metadata::registers::Register<uint32_t> kRegisters[]{
         .masks = {std::begin(aml_registers::kDisplayHiuMasks),
                   std::end(aml_registers::kDisplayHiuMasks)},
     },
+    {
+        .name = aml_registers::REGISTER_NNA_AO_RTI,
+        .mmio_id = AO_RTI_MMIO,
+        .masks = {
+            {
+                .value = aml_registers::T931_NNA_AO_RTI_MASK,
+                .mmio_offset = aml_registers::AO_RTI_GEN_PWR_SLEEP0_OFFSET,
+            },
+            {
+                .value = aml_registers::T931_NNA_AO_RTI_MASK,
+                .mmio_offset = aml_registers::AO_RTI_GEN_PWR_ISO0_OFFSET,
+            },
+        },
+    },
 
 #ifdef FACTORY_BUILD
     {

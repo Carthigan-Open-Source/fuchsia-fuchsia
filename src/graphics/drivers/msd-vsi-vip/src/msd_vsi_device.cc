@@ -30,7 +30,7 @@
 
 static constexpr uint32_t kInterruptIndex = 0;
 
-static constexpr uint32_t kSramMmioIndex = 2;
+static constexpr uint32_t kSramMmioIndex = 1;
 
 MsdVsiDevice::~MsdVsiDevice() { Shutdown(); }
 

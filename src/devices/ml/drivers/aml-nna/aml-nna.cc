@@ -23,6 +23,25 @@
 
 namespace aml_nna {
 
+namespace {
+
+zx::result<registers::Registers> ConnectRegisters(const fdf::Namespace& incoming,
+                                                  std::string_view name) {
+  zx::result client_end = incoming.Connect<fuchsia_hardware_registers::Service::Device>(name);
+  if (client_end.is_error()) {
+    fdf::error("Failed to connect to {} register: {}", name, client_end);
+    return client_end.take_error();
+  }
+  zx::result regs = registers::Registers::Create(std::move(*client_end));
+  if (regs.is_error()) {
+    fdf::error("Failed to create {} registers: {}", name, regs);
+    return regs.take_error();
+  }
+  return regs;
+}
+
+}  // namespace
+
 zx_status_t AmlNnaDriver::PowerDomainControl(bool turn_on) {
   ZX_ASSERT(smc_monitor_.is_valid());
   static const zx_smc_parameters_t kSetPdCall =
@@ -133,12 +152,6 @@ zx::result<> AmlNnaDriver::Start(fdf::DriverContext context) {
       return zx::error(status);
     }
   } else {
-    zx::result power_mmio = pdev.MapMmio(kPowerDomainMmioIndex);
-    if (power_mmio.is_error()) {
-      fdf::error("Failed to map power domain mmio: {}", power_mmio);
-      return power_mmio.take_error();
-    }
-
     zx::result reset_regs =
         registers::Registers::Create(std::move(reset_register_client_end.value()));
     if (reset_regs.is_error()) {
@@ -147,21 +160,22 @@ zx::result<> AmlNnaDriver::Start(fdf::DriverContext context) {
     }
     reset_registers_ = std::move(*reset_regs);
 
-    zx::result memory_pd_client_end =
-        incoming->Connect<fuchsia_hardware_registers::Service::Device>(kMemoryPdRegisterParentName);
-    if (memory_pd_client_end.is_error()) {
-      fdf::error("Failed to connect to memory pd register: {}", memory_pd_client_end);
-      return memory_pd_client_end.take_error();
-    }
-    zx::result memory_pd_regs =
-        registers::Registers::Create(std::move(memory_pd_client_end.value()));
+    zx::result memory_pd_regs = ConnectRegisters(*incoming, kMemoryPdRegisterParentName);
     if (memory_pd_regs.is_error()) {
-      fdf::error("Failed to create memory pd registers: {}", memory_pd_regs);
       return memory_pd_regs.take_error();
     }
 
-    power_mmio->ClearBits32(nna_block_.nna_regs.domain_power_sleep_bits,
-                            nna_block_.nna_regs.domain_power_sleep_offset);
+    zx::result ao_rti_regs = ConnectRegisters(*incoming, kAoRtiRegisterParentName);
+    if (ao_rti_regs.is_error()) {
+      return ao_rti_regs.take_error();
+    }
+
+    if (zx::result status =
+            ao_rti_regs->WriteRegister<uint32_t>(0, nna_block_.nna_regs.domain_power_sleep_offset);
+        status.is_error()) {
+      fdf::error("Failed to power on NNA domain: {}", status);
+      return status.take_error();
+    }
 
     registers::RegistersIo memory_pd_io(*memory_pd_regs);
     HhiNanoqMemPdReg::Get(nna_block_.nna_regs.hhi_mem_pd_reg0_offset)
@@ -187,8 +201,12 @@ zx::result<> AmlNnaDriver::Start(fdf::DriverContext context) {
       return status.take_error();
     }
 
-    power_mmio->ClearBits32(nna_block_.nna_regs.domain_power_iso_bits,
-                            nna_block_.nna_regs.domain_power_iso_offset);
+    if (zx::result status =
+            ao_rti_regs->WriteRegister<uint32_t>(0, nna_block_.nna_regs.domain_power_iso_offset);
+        status.is_error()) {
+      fdf::error("Failed to remove NNA isolation: {}", status);
+      return status.take_error();
+    }
 
     Reset2LevelReg::Get(nna_block_.nna_regs.reset_level2_offset)
         .FromValue(0)
@@ -248,10 +266,9 @@ zx::result<> AmlNnaDriver::Start(fdf::DriverContext context) {
 
   result = outgoing()->AddService<fuchsia_hardware_vsi::PowerParentService>(
       fuchsia_hardware_vsi::PowerParentService::InstanceHandler({
-          .power =
-              [this](fidl::ServerEnd<fuchsia_hardware_vsi::PowerParent> server) {
-                fidl::BindServer(dispatcher(), std::move(server), this);
-              },
+          .power = [this](fidl::ServerEnd<fuchsia_hardware_vsi::PowerParent> server) {
+            fidl::BindServer(dispatcher(), std::move(server), this);
+          },
       }));
   if (result.is_error()) {
     fdf::error("Failed to add nna service: {}", result);

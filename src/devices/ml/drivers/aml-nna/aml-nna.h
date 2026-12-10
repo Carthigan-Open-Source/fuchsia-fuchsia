@@ -11,7 +11,6 @@
 #include <lib/driver/compat/cpp/device_server.h>
 #include <lib/driver/component/cpp/driver_base2.h>
 #include <lib/driver/component/cpp/driver_export2.h>
-#include <lib/driver/mmio/cpp/mmio.h>
 #include <lib/driver/platform-device/cpp/pdev.h>
 #include <lib/registers/registers-io.h>
 #include <zircon/fidl.h>
@@ -43,19 +42,15 @@ class AmlNnaDriver : public fdf::DriverBase2,
                      public fidl::WireServer<fuchsia_hardware_vsi::PowerParent> {
  public:
   struct NnaPowerDomainBlock {
-    // Power Domain MMIO.
+    // Power Domain registers.
     uint32_t domain_power_sleep_offset;
     uint32_t domain_power_iso_offset;
-    // Set power state (1 = power off)
-    uint32_t domain_power_sleep_bits;
-    // Set control output signal isolation (1 = set isolation)
-    uint32_t domain_power_iso_bits;
 
-    // Memory PD MMIO.
+    // Memory PD registers.
     uint32_t hhi_mem_pd_reg0_offset;
     uint32_t hhi_mem_pd_reg1_offset;
 
-    // Reset MMIO.
+    // Reset registers.
     uint32_t reset_level2_offset;
   };
 
@@ -75,9 +70,9 @@ class AmlNnaDriver : public fdf::DriverBase2,
   static constexpr std::string_view kPlatformDeviceParentName = "pdev";
   static constexpr std::string_view kResetRegisterParentName = "nna-reset";
   static constexpr std::string_view kMemoryPdRegisterParentName = "register-memory-pd";
+  static constexpr std::string_view kAoRtiRegisterParentName = "register-ao-rti";
   static constexpr std::string_view kCoreClockParentName = "clock-core";
   static constexpr std::string_view kAxiClockParentName = "clock-axi";
-  static constexpr uint32_t kPowerDomainMmioIndex = 1;
 
   explicit AmlNnaDriver() : fdf::DriverBase2(kDriverName) {}
 
