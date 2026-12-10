@@ -664,6 +664,12 @@ fn do_attach(
 
         let process_state = &mut task.thread_group().write();
         let mut state = task.write();
+        // Like Linux, fail to attach to a task that has exited. `set_exited()` also holds the
+        // tracee's lock, so a tracee that exits concurrently is either rejected here or still
+        // attached when it disconnects from its tracer.
+        if !task.is_running() {
+            return error!(EPERM);
+        }
         state.attach_ptrace(ptrace_state)?;
         if let Some(signal) = initial_signal {
             state.enqueue_signal_front(signal);
@@ -954,6 +960,31 @@ mod tests {
             assert!(ptrace.event_data.is_none());
             assert_eq!(state.queued_signal_count(SIGSTOP), 1);
             assert!(child.should_check_for_pending_signals());
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_attach_to_exited_task_fails() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel().clone();
+            let tracer = create_task(&kernel, "tracer");
+            let tracee = create_task(&kernel, "tracee");
+            let tracee_task = Arc::clone(&tracee.task);
+            std::mem::drop(tracee);
+            assert!(!tracee_task.is_running());
+
+            let ptrace = PtraceState::new(
+                Arc::downgrade(&tracer.task),
+                tracer.thread_group().weak_self.clone(),
+                PtraceAttachType::Seize,
+                PtraceOptions::empty(),
+                None,
+            );
+            let result = do_attach(tracer.thread_group(), &tracee_task, ptrace, None);
+            assert_eq!(result.err(), Some(errno!(EPERM)));
+            assert!(tracee_task.read().ptrace.is_none());
+            assert!(tracer.thread_group().ptracees.lock().is_empty());
         })
         .await;
     }
