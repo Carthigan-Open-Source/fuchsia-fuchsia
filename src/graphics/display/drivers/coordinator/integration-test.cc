@@ -1813,7 +1813,7 @@ TEST_F(IntegrationTest, ImportImageWithInvalidImageIdFails) {
   zx::result<> import_image_result =
       client->ImportImage(client->state().FullscreenImageMetadata(), buffer_collection_id,
                           /*buffer_index=*/0, image_id);
-  EXPECT_NE(ZX_OK, import_image_result.status_value()) << import_image_result.status_string();
+  EXPECT_STATUS(zx::error(ZX_ERR_INVALID_ARGS), import_image_result);
 }
 
 TEST_F(IntegrationTest, ImportImageWithNonExistentBufferCollectionId) {
@@ -1825,7 +1825,118 @@ TEST_F(IntegrationTest, ImportImageWithNonExistentBufferCollectionId) {
   zx::result<> import_image_result =
       client->ImportImage(client->state().FullscreenImageMetadata(), kNonExistentCollectionId,
                           /*buffer_index=*/0, image_id);
-  EXPECT_NE(ZX_OK, import_image_result.status_value()) << import_image_result.status_string();
+  EXPECT_STATUS(zx::error(ZX_ERR_INVALID_ARGS), import_image_result);
+}
+
+TEST_F(IntegrationTest, ImportImageWithImportedImageIdFails) {
+  std::unique_ptr<TestFidlClient> client = OpenCoordinatorTestFidlClient(
+      &sysmem_client_, DisplayProviderClient(), display::ClientPriority::kCompositor);
+
+  zx::result<display::ImageId> image_result = client->CreateFullscreenImage();
+  ASSERT_OK(image_result);
+
+  // The image ID is checked before the buffer collection.
+  constexpr display::BufferCollectionId kNonExistentCollectionId(0xffeeeedd);
+  zx::result<> import_image_result =
+      client->ImportImage(client->state().FullscreenImageMetadata(), kNonExistentCollectionId,
+                          /*buffer_index=*/0, image_result.value());
+  EXPECT_STATUS(zx::error(ZX_ERR_ALREADY_EXISTS), import_image_result);
+}
+
+TEST_F(IntegrationTest, ImportImageWithImportedCaptureImageIdFails) {
+  std::unique_ptr<TestFidlClient> client = OpenCoordinatorTestFidlClient(
+      &sysmem_client_, DisplayProviderClient(), display::ClientPriority::kCompositor);
+
+  const display::ImageMetadata fullscreen_metadata = client->state().FullscreenImageMetadata();
+  const display::ImageMetadata capture_metadata({
+      .width = fullscreen_metadata.width(),
+      .height = fullscreen_metadata.height(),
+      .tiling_type = display::ImageTilingType::kCapture,
+  });
+  zx::result<display::ImageId> capture_image_result =
+      client->ImportImageWithSysmem(capture_metadata);
+  ASSERT_OK(capture_image_result);
+
+  // The image ID is checked before the buffer collection.
+  constexpr display::BufferCollectionId kNonExistentCollectionId(0xffeeeedd);
+  zx::result<> import_image_result =
+      client->ImportImage(fullscreen_metadata, kNonExistentCollectionId, /*buffer_index=*/0,
+                          capture_image_result.value());
+  EXPECT_STATUS(zx::error(ZX_ERR_ALREADY_EXISTS), import_image_result);
+}
+
+TEST_F(IntegrationTest, ImportImageBeforeBuffersAllocatedFails) {
+  std::unique_ptr<TestFidlClient> client = OpenCoordinatorTestFidlClient(
+      &sysmem_client_, DisplayProviderClient(), display::ClientPriority::kCompositor);
+
+  // The client keeps its own token and never sets constraints on it, so Sysmem
+  // cannot allocate the collection's buffers.
+  zx::result<fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken>> local_token_result =
+      client->SysmemAllocateSharedCollection();
+  ASSERT_OK(local_token_result);
+  fidl::WireSyncClient<fuchsia_sysmem2::BufferCollectionToken> local_token(
+      std::move(local_token_result).value());
+  zx::result<fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken>> driver_token_result =
+      client->SysmemTokenDuplicateSync(local_token);
+  ASSERT_OK(driver_token_result);
+
+  constexpr display::BufferCollectionId kBufferCollectionId(1);
+  ASSERT_OK(
+      client->ImportBufferCollection(kBufferCollectionId, std::move(driver_token_result).value()));
+  const display::ImageMetadata image_metadata = client->state().FullscreenImageMetadata();
+  ASSERT_OK(client->SetBufferCollectionConstraints(
+      kBufferCollectionId,
+      display::ImageBufferUsage({.tiling_type = image_metadata.tiling_type()})));
+
+  constexpr display::ImageId kImageId(1);
+  zx::result<> import_image_result =
+      client->ImportImage(image_metadata, kBufferCollectionId, /*buffer_index=*/0, kImageId);
+  EXPECT_STATUS(zx::error(ZX_ERR_SHOULD_WAIT), import_image_result);
+}
+
+TEST_F(IntegrationTest, ReleaseImageWithUnknownIdIsIgnored) {
+  std::unique_ptr<TestFidlClient> client = OpenCoordinatorTestFidlClient(
+      &sysmem_client_, DisplayProviderClient(), display::ClientPriority::kCompositor);
+
+  constexpr display::ImageId kUnknownImageId(42);
+  ASSERT_OK(client->ReleaseImage(kUnknownImageId));
+
+  // A closed connection fails this two-way call.
+  EXPECT_OK(client->GetLastCommittedConfigStamp());
+}
+
+TEST_F(IntegrationTest, ReleaseImageAfterImportErrorReplyIsIgnored) {
+  std::unique_ptr<TestFidlClient> client = OpenCoordinatorTestFidlClient(
+      &sysmem_client_, DisplayProviderClient(), display::ClientPriority::kCompositor);
+
+  constexpr display::BufferCollectionId kNonExistentCollectionId(0xffeeeedd);
+  constexpr display::ImageId kImageId(1);
+  zx::result<> import_image_result =
+      client->ImportImage(client->state().FullscreenImageMetadata(), kNonExistentCollectionId,
+                          /*buffer_index=*/0, kImageId);
+  ASSERT_STATUS(zx::error(ZX_ERR_INVALID_ARGS), import_image_result);
+
+  ASSERT_OK(client->ReleaseImage(kImageId));
+
+  // A closed connection fails this two-way call.
+  EXPECT_OK(client->GetLastCommittedConfigStamp());
+}
+
+TEST_F(IntegrationTest, SetLayerImageWithUnknownImageIdClosesConnection) {
+  std::unique_ptr<TestFidlClient> client = OpenCoordinatorTestFidlClient(
+      &sysmem_client_, DisplayProviderClient(), display::ClientPriority::kCompositor);
+
+  zx::result<display::LayerId> create_layer_result = client->CreateLayer();
+  ASSERT_OK(create_layer_result);
+  const display::LayerId layer_id = create_layer_result.value();
+  ASSERT_OK(client->SetLayerPrimaryConfig(layer_id, client->state().FullscreenImageMetadata()));
+
+  constexpr display::ImageId kUnknownImageId(42);
+  ASSERT_OK(client->SetLayerImage(layer_id, kUnknownImageId, display::kInvalidEventId));
+
+  // The synchronous client does not expose the epitaph, which is
+  // ZX_ERR_INVALID_ARGS. A closed connection fails this two-way call.
+  EXPECT_STATUS(zx::error(ZX_ERR_PEER_CLOSED), client->GetLastCommittedConfigStamp());
 }
 
 TEST_F(IntegrationTest, ClampRgb) {
