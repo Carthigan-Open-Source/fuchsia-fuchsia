@@ -3,6 +3,7 @@
 # found in the LICENSE file.
 """Unit tests for usb.py."""
 
+import functools
 import time
 import unittest
 from unittest import mock
@@ -21,6 +22,16 @@ from honeydew.transports.serial import errors as serial_errors
 from honeydew.transports.serial import serial as serial_transport
 
 _DEVICE_NAME: str = "fuchsia-emulator"
+
+
+def _record_wait_for_rcs_connection(
+    call_order: list[str],
+    include_target_name: bool,
+    timeout: float | None = None,
+):
+    call_order.append(
+        f"wait_for_rcs_connection:{include_target_name}:{timeout}"
+    )
 
 
 class UsbTests(unittest.TestCase):
@@ -177,10 +188,8 @@ class UsbTests(unittest.TestCase):
         self.mock_power_hub.power_on.side_effect = lambda: call_order.append(
             "power_on"
         )
-        self.mock_ffx.wait_for_rcs_connection.side_effect = (
-            lambda include_target_name, timeout=None: call_order.append(
-                f"wait_for_rcs_connection:{include_target_name}:{timeout}"
-            )
+        self.mock_ffx.wait_for_rcs_connection.side_effect = functools.partial(
+            _record_wait_for_rcs_connection, call_order
         )
         self.mock_device_address_change.resolve_device_address.side_effect = (
             lambda: call_order.append("resolve_device_address")
@@ -216,10 +225,8 @@ class UsbTests(unittest.TestCase):
         self.mock_power_hub.power_on.side_effect = lambda: call_order.append(
             "power_on"
         )
-        self.mock_ffx.wait_for_rcs_connection.side_effect = (
-            lambda include_target_name, timeout=None: call_order.append(
-                f"wait_for_rcs_connection:{include_target_name}:{timeout}"
-            )
+        self.mock_ffx.wait_for_rcs_connection.side_effect = functools.partial(
+            _record_wait_for_rcs_connection, call_order
         )
         self.mock_fc.create_context.side_effect = lambda: call_order.append(
             "create_context"
@@ -315,10 +322,8 @@ class UsbTests(unittest.TestCase):
     def test_register_and_call_after_connect(self) -> None:
         """Verifies after_connect() re-establishes connection and invokes all registered callbacks in order."""
         calls: list[str] = []
-        self.mock_ffx.wait_for_rcs_connection.side_effect = (
-            lambda include_target_name, timeout=None: calls.append(
-                f"wait_for_rcs_connection:{include_target_name}:{timeout}"
-            )
+        self.mock_ffx.wait_for_rcs_connection.side_effect = functools.partial(
+            _record_wait_for_rcs_connection, calls
         )
         self.mock_device_address_change.resolve_device_address.side_effect = (
             lambda: calls.append("resolve_device_address")
