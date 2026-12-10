@@ -39,6 +39,75 @@ namespace fendpoint = fuchsia_hardware_usb_endpoint;
 namespace ffunction = fuchsia_hardware_usb_function;
 namespace fperipheral = fuchsia_hardware_usb_peripheral;
 
+namespace {
+
+zx_status_t CopyDescriptor(const void* src, size_t src_len, void* dst, size_t dst_len,
+                           size_t* out_actual) {
+  const size_t copy_len = std::min(src_len, dst_len);
+  if (copy_len > 0) {
+    memcpy(dst, src, copy_len);
+  }
+  *out_actual = copy_len;
+  return ZX_OK;
+}
+
+// Decodes one UTF-8 code point from `s` at byte offset `i`, advancing `i` past the sequence.
+// Returns U+FFFD and advances by one byte on truncated, overlong, surrogate, or invalid bytes.
+uint32_t DecodeNextUtf8CodePoint(std::string_view s, size_t& i) {
+  constexpr uint32_t kReplacementChar = 0xFFFDu;
+  const uint32_t b0 = static_cast<uint8_t>(s[i]);
+  if (b0 < 0x80u) {
+    i += 1;
+    return b0;
+  }
+  if ((b0 & 0xE0u) == 0xC0u) {
+    if (i + 1 < s.size()) {
+      const uint32_t b1 = static_cast<uint8_t>(s[i + 1]);
+      const uint32_t cp = ((b0 & 0x1Fu) << 6u) | (b1 & 0x3Fu);
+      if ((b1 & 0xC0u) == 0x80u && cp >= 0x80u) {
+        i += 2;
+        return cp;
+      }
+    }
+    i += 1;
+    return kReplacementChar;
+  }
+  if ((b0 & 0xF0u) == 0xE0u) {
+    if (i + 2 < s.size()) {
+      const uint32_t b1 = static_cast<uint8_t>(s[i + 1]);
+      const uint32_t b2 = static_cast<uint8_t>(s[i + 2]);
+      const uint32_t cp = ((b0 & 0x0Fu) << 12u) | ((b1 & 0x3Fu) << 6u) | (b2 & 0x3Fu);
+      if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u && cp >= 0x800u &&
+          (cp < 0xD800u || cp > 0xDFFFu)) {
+        i += 3;
+        return cp;
+      }
+    }
+    i += 1;
+    return kReplacementChar;
+  }
+  if ((b0 & 0xF8u) == 0xF0u) {
+    if (i + 3 < s.size()) {
+      const uint32_t b1 = static_cast<uint8_t>(s[i + 1]);
+      const uint32_t b2 = static_cast<uint8_t>(s[i + 2]);
+      const uint32_t b3 = static_cast<uint8_t>(s[i + 3]);
+      const uint32_t cp =
+          ((b0 & 0x07u) << 18u) | ((b1 & 0x3Fu) << 12u) | ((b2 & 0x3Fu) << 6u) | (b3 & 0x3Fu);
+      if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u && (b3 & 0xC0u) == 0x80u &&
+          cp >= 0x10000u && cp <= 0x10FFFFu) {
+        i += 4;
+        return cp;
+      }
+    }
+    i += 1;
+    return kReplacementChar;
+  }
+  i += 1;
+  return kReplacementChar;
+}
+
+}  // namespace
+
 }  // namespace usb_peripheral
 
 namespace fendpoint = fuchsia_hardware_usb_endpoint;
@@ -1893,10 +1962,138 @@ bool UsbPeripheral::ValidateEndpoint(size_t function_index, uint8_t ep_address) 
   return endpoint_map_[*index] == function_index;
 }
 
+zx_status_t UsbPeripheral::GetConfigurationDescriptor(fdescriptor::DescriptorType desc_type,
+                                                      uint8_t config_index, void* buffer,
+                                                      size_t length, size_t* out_actual) const {
+  if (desc_type == fdescriptor::DescriptorType::kOtherSpeedConfiguration) {
+    if (speed_ != fidl::ToUnderlying(fdescriptor::UsbSpeed::kHigh) &&
+        speed_ != fidl::ToUnderlying(fdescriptor::UsbSpeed::kFull)) {
+      // USB 3.2 §9.2.6.6 / §9.4.3 & USB 2.0 §9.4.3 / §9.6.4: OTHER_SPEED_CONFIGURATION is valid
+      // only for High-Speed-capable devices operating in High-Speed or Full-Speed.
+      fdf::debug("OTHER_SPEED_CONFIGURATION unsupported at speed {}", speed_);
+      return ZX_ERR_NOT_SUPPORTED;
+    }
+    if (device_desc_.b_length != 0 && le16toh(device_desc_.bcd_usb) < USB_2_0) {
+      fdf::debug("OTHER_SPEED_CONFIGURATION unsupported for bcd_usb < {:#x}: {:#x}", USB_2_0,
+                 le16toh(device_desc_.bcd_usb));
+      return ZX_ERR_NOT_SUPPORTED;
+    }
+  }
+  if (config_index >= configurations_.size()) {
+    fdf::debug("Invalid configuration index: {}", config_index);
+    return ZX_ERR_INVALID_ARGS;
+  }
+  const auto& config_desc = configurations_[config_index].config_desc;
+  if (config_desc.empty()) {
+    fdf::error("Configuration descriptor not set");
+    return ZX_ERR_INTERNAL;
+  }
+  if (desc_type != fdescriptor::DescriptorType::kOtherSpeedConfiguration) {
+    return CopyDescriptor(config_desc.data(), config_desc.size(), buffer, length, out_actual);
+  }
+  if (length == 0) {
+    *out_actual = 0;
+    return ZX_OK;
+  }
+  std::vector<uint8_t> full_copy = config_desc;
+  if (full_copy.size() >= sizeof(usb_descriptor_header_t)) {
+    full_copy[1] = fidl::ToUnderlying(fdescriptor::DescriptorType::kOtherSpeedConfiguration);
+  }
+  // USB 2.0 §9.4.3 / §9.6.4: OTHER_SPEED_CONFIGURATION returns the structure of a
+  // configuration descriptor if the device were operating at its other possible speed
+  // (Full-Speed = 64-byte Bulk wMaxPacketSize when currently at High-Speed, and High-Speed =
+  // 512-byte Bulk wMaxPacketSize when currently at Full-Speed).
+  const uint16_t other_bulk_mps =
+      htole16(speed_ == fidl::ToUnderlying(fdescriptor::UsbSpeed::kHigh) ? 64 : 512);
+  size_t offset = 0;
+  while (offset + sizeof(usb_descriptor_header_t) <= full_copy.size()) {
+    usb_descriptor_header_t hdr;
+    memcpy(&hdr, full_copy.data() + offset, sizeof(hdr));
+    if (hdr.b_length < sizeof(usb_descriptor_header_t) ||
+        offset + hdr.b_length > full_copy.size()) {
+      break;
+    }
+    if (hdr.b_descriptor_type == fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint) &&
+        hdr.b_length >= sizeof(usb_endpoint_descriptor_t)) {
+      usb_endpoint_descriptor_t ep;
+      memcpy(&ep, full_copy.data() + offset, sizeof(ep));
+      if (usb_ep_is_bulk(&ep)) {
+        ep.w_max_packet_size = other_bulk_mps;
+        memcpy(full_copy.data() + offset, &ep, sizeof(ep));
+      }
+    }
+    offset += hdr.b_length;
+  }
+  return CopyDescriptor(full_copy.data(), full_copy.size(), buffer, length, out_actual);
+}
+
+zx_status_t UsbPeripheral::GetStringDescriptor(uint8_t string_index, uint16_t lang_id, void* buffer,
+                                               size_t length, size_t* out_actual) const {
+  constexpr uint16_t kEnglishUsLangId = 0x0409;
+  constexpr uint8_t kStringDescType = fidl::ToUnderlying(fdescriptor::DescriptorType::kString);
+
+  if (string_index == 0) {
+    // USB 2.0 §9.6.7 / USB 3.2 §9.6.9: String index zero for all languages returns the array of
+    // supported two-byte LANGID codes.
+    constexpr uint8_t kLangIdDesc[] = {
+        4,
+        kStringDescType,
+        static_cast<uint8_t>(kEnglishUsLangId & 0xFFu),
+        static_cast<uint8_t>(kEnglishUsLangId >> 8u),
+    };
+    return CopyDescriptor(kLangIdDesc, sizeof(kLangIdDesc), buffer, length, out_actual);
+  }
+
+  // Accept wIndex == 0 as the default en-US language for callers such as usb-cdc-ecm.
+  if (lang_id != 0 && lang_id != kEnglishUsLangId) {
+    fdf::debug("Unsupported LANGID {:#x} for string index {}", lang_id, string_index);
+    return ZX_ERR_NOT_SUPPORTED;
+  }
+  // String indices are 1-based.
+  const uint8_t zero_based_index = static_cast<uint8_t>(string_index - 1);
+  const bool in_bounds = zero_based_index < strings_.size();
+  if (!in_bounds || !strings_[zero_based_index].allocated) {
+    fdf::debug(
+        "UsbPeripheral::GetDescriptor: Invalid string index: {} strings_.size()={} in_bounds={}",
+        string_index, strings_.size(), in_bounds);
+    return ZX_ERR_INVALID_ARGS;
+  }
+
+  // USB 2.0 §9.6.7: String descriptor bLength fits in uint8_t and holds whole UTF-16LE units
+  // (2-byte header + up to 126 UTF-16LE code units = 254 bytes).
+  uint8_t desc[254];
+  desc[1] = kStringDescType;
+  std::string_view s = strings_[zero_based_index].text;
+  size_t out_idx = sizeof(usb_descriptor_header_t);
+  auto write_utf16_le = [&](uint16_t unit) {
+    desc[out_idx++] = static_cast<uint8_t>(static_cast<uint32_t>(unit) & 0xFFu);
+    desc[out_idx++] = static_cast<uint8_t>(static_cast<uint32_t>(unit) >> 8u);
+  };
+  for (size_t i = 0; i < s.size();) {
+    uint32_t cp = DecodeNextUtf8CodePoint(s, i);
+    if (cp <= 0xFFFFu) {
+      if (out_idx + sizeof(uint16_t) > sizeof(desc)) {
+        break;
+      }
+      write_utf16_le(static_cast<uint16_t>(cp));
+    } else {
+      if (out_idx + (2 * sizeof(uint16_t)) > sizeof(desc)) {
+        break;
+      }
+      cp -= 0x10000u;
+      write_utf16_le(static_cast<uint16_t>(0xD800u + (cp >> 10u)));
+      write_utf16_le(static_cast<uint16_t>(0xDC00u + (cp & 0x3FFu)));
+    }
+  }
+  desc[0] = static_cast<uint8_t>(out_idx);
+  return CopyDescriptor(desc, out_idx, buffer, length, out_actual);
+}
+
 zx_status_t UsbPeripheral::GetDescriptor(uint8_t request_type, uint16_t value, uint16_t index,
                                          void* buffer, size_t length, size_t* out_actual) {
   TRACE_DURATION("usb-peripheral", __func__, "request_type", request_type, "value", value, "index",
                  index);
+  ZX_ASSERT(length == 0 || buffer != nullptr);
   if (usb_request_type(request_type) != fdescriptor::RequestType::kStandard) {
     fdf::debug("Unsupported request type: {}", request_type);
     return ZX_ERR_NOT_SUPPORTED;
@@ -1909,69 +2106,19 @@ zx_status_t UsbPeripheral::GetDescriptor(uint8_t request_type, uint16_t value, u
       fdf::error("Device descriptor not set");
       return ZX_ERR_INTERNAL;
     }
-    length = std::min(length, sizeof(device_desc_));
-    memcpy(buffer, &device_desc_, length);
-    *out_actual = length;
-    return ZX_OK;
-  } else if ((desc_type == fdescriptor::DescriptorType::kConfiguration ||
-              desc_type == fdescriptor::DescriptorType::kOtherSpeedConfiguration) &&
-             index == 0) {
-    index = usb_descriptor_index_from_w_value(value);
-    if (index >= configurations_.size()) {
-      fdf::error("Invalid configuration index: {}", index);
-      return ZX_ERR_INVALID_ARGS;
-    }
-    auto& config_desc = configurations_[index].config_desc;
-    if (config_desc.size() == 0) {
-      fdf::error("Configuration descriptor not set");
-      return ZX_ERR_INTERNAL;
-    }
-    auto desc_length = config_desc.size();
-    length = std::min(length, desc_length);
-    memcpy(buffer, config_desc.data(), length);
-    if (desc_type == fdescriptor::DescriptorType::kOtherSpeedConfiguration && length >= 2) {
-      static_cast<uint8_t*>(buffer)[1] =
-          fidl::ToUnderlying(fdescriptor::DescriptorType::kOtherSpeedConfiguration);
-    }
-    *out_actual = length;
-    return ZX_OK;
-  } else if (desc_type == fdescriptor::DescriptorType::kString) {
-    uint8_t desc[255];
-    auto* header = reinterpret_cast<usb_descriptor_header_t*>(desc);
-    header->b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kString);
-
-    auto string_index = usb_descriptor_index_from_w_value(value);
-    if (string_index == 0) {
-      // special case - return language list
-      header->b_length = 4;
-      desc[2] = 0x09;  // language ID
-      desc[3] = 0x04;
-    } else {
-      // String indices are 1-based.
-      string_index--;
-      if (string_index >= strings_.size()) {
-        fdf::error("UsbPeripheral::GetDescriptor: Invalid string index: {} strings_.size()={}",
-                   string_index, strings_.size());
-        return ZX_ERR_INVALID_ARGS;
-      }
-      const char* string = strings_[string_index].text.c_str();
-      unsigned index = 2;
-
-      // convert ASCII to UTF16
-      if (string) {
-        while (*string && index < sizeof(desc) - 2) {
-          desc[index++] = *string++;
-          desc[index++] = 0;
-        }
-      }
-      header->b_length = static_cast<uint8_t>(index);
-    }
-
-    length = std::min<size_t>(header->b_length, length);
-    memcpy(buffer, desc, length);
-    *out_actual = length;
-    return ZX_OK;
-  } else if (desc_type == fdescriptor::DescriptorType::kDeviceQualifier) {
+    return CopyDescriptor(&device_desc_, sizeof(device_desc_), buffer, length, out_actual);
+  }
+  if ((desc_type == fdescriptor::DescriptorType::kConfiguration ||
+       desc_type == fdescriptor::DescriptorType::kOtherSpeedConfiguration) &&
+      index == 0) {
+    return GetConfigurationDescriptor(desc_type, usb_descriptor_index_from_w_value(value), buffer,
+                                      length, out_actual);
+  }
+  if (desc_type == fdescriptor::DescriptorType::kString) {
+    return GetStringDescriptor(usb_descriptor_index_from_w_value(value), index, buffer, length,
+                               out_actual);
+  }
+  if (desc_type == fdescriptor::DescriptorType::kDeviceQualifier) {
     if (device_desc_.b_length == 0) {
       fdf::error("Device descriptor not set");
       return ZX_ERR_INTERNAL;
@@ -1986,11 +2133,10 @@ zx_status_t UsbPeripheral::GetDescriptor(uint8_t request_type, uint16_t value, u
     qualifier.b_num_configurations = device_desc_.b_num_configurations;
     qualifier.b_reserved = 0;
 
-    length = std::min(length, sizeof(usb_device_qualifier_descriptor_t));
-    memcpy(buffer, &qualifier, length);
-    *out_actual = length;
-    return ZX_OK;
-  } else if (desc_type == fdescriptor::DescriptorType::kBos && (value & 0xFF) == 0 && index == 0) {
+    return CopyDescriptor(&qualifier, sizeof(qualifier), buffer, length, out_actual);
+  }
+  if (desc_type == fdescriptor::DescriptorType::kBos &&
+      usb_descriptor_index_from_w_value(value) == 0 && index == 0) {
     // USB 2.0 devices (bcdUSB < USB_2_0_1) without BOS capabilities must stall GET_DESCRIPTOR(BOS).
     if (le16toh(device_desc_.bcd_usb) < USB_2_0_1) {
       fdf::debug("BOS descriptor unsupported for bcd_usb < {:#x}: {:#x}", USB_2_0_1,
@@ -2003,10 +2149,7 @@ zx_status_t UsbPeripheral::GetDescriptor(uint8_t request_type, uint16_t value, u
         .w_total_length = htole16(sizeof(usb_bos_descriptor_t)),
         .b_num_device_caps = 0,  // No device capabilities.
     };
-    length = std::min(length, sizeof(usb_bos_descriptor_t));
-    memcpy(buffer, &bos, length);
-    *out_actual = length;
-    return ZX_OK;
+    return CopyDescriptor(&bos, sizeof(bos), buffer, length, out_actual);
   }
 
   fdf::debug("Unsupported value: {:#x} index: {}", value, index);

@@ -478,6 +478,55 @@ TEST_F(UsbPeripheralReadyTest, GetConfigurationDescriptor) {
   EXPECT_EQ(intf_desc.b_interface_number, 0);
 }
 
+TEST_F(UsbPeripheralReadyTest, GetOtherSpeedConfigurationRewritesBulkToHighSpeed) {
+  // UsbPeripheralReadyTest configures two Bulk endpoints stored with wMaxPacketSize = 64.
+  // At Full-Speed, OTHER_SPEED_CONFIGURATION must rewrite both Bulk endpoints to 512 without
+  // mutating the stored CONFIGURATION descriptor.
+  ASSERT_OK(dci()->SetSpeed(fdescriptor::UsbSpeed::kFull).status());
+
+  constexpr size_t kEp0Offset =
+      sizeof(usb_configuration_descriptor_t) + sizeof(usb_interface_descriptor_t);
+  constexpr size_t kEp1Offset = kEp0Offset + sizeof(usb_endpoint_descriptor_t);
+  constexpr size_t kExpectedTotalLen = kEp1Offset + sizeof(usb_endpoint_descriptor_t);
+
+  fidl::Arena arena;
+  auto fetch_desc = [&](fdescriptor::DescriptorType desc_type, std::vector<uint8_t>* out) {
+    fdescriptor::wire::UsbSetup setup{
+        .bm_request_type = fdescriptor::kStandardDeviceRequestIn,
+        .b_request = fidl::ToUnderlying(fdescriptor::StandardRequest::kGetDescriptor),
+        .w_value = usb_descriptor_w_value(desc_type),
+        .w_index = 0,
+        .w_length = 256,
+    };
+    auto res = dci().buffer(arena)->Control(setup, fidl::VectorView<uint8_t>());
+    ASSERT_TRUE(res.ok()) << res.FormatDescription();
+    ASSERT_OK(res.value());
+    out->assign(res->value()->read.begin(), res->value()->read.end());
+  };
+
+  std::vector<uint8_t> other_desc;
+  ASSERT_NO_FATAL_FAILURE(
+      fetch_desc(fdescriptor::DescriptorType::kOtherSpeedConfiguration, &other_desc));
+  ASSERT_EQ(other_desc.size(), kExpectedTotalLen);
+  EXPECT_EQ(other_desc[1],
+            fidl::ToUnderlying(fdescriptor::DescriptorType::kOtherSpeedConfiguration));
+  for (size_t offset : {kEp0Offset, kEp1Offset}) {
+    usb_endpoint_descriptor_t ep;
+    std::memcpy(&ep, other_desc.data() + offset, sizeof(ep));
+    EXPECT_EQ(le16toh(ep.w_max_packet_size), 512u);
+  }
+
+  std::vector<uint8_t> active_desc;
+  ASSERT_NO_FATAL_FAILURE(fetch_desc(fdescriptor::DescriptorType::kConfiguration, &active_desc));
+  ASSERT_EQ(active_desc.size(), kExpectedTotalLen);
+  EXPECT_EQ(active_desc[1], fidl::ToUnderlying(fdescriptor::DescriptorType::kConfiguration));
+  for (size_t offset : {kEp0Offset, kEp1Offset}) {
+    usb_endpoint_descriptor_t ep;
+    std::memcpy(&ep, active_desc.data() + offset, sizeof(ep));
+    EXPECT_EQ(le16toh(ep.w_max_packet_size), 64u);
+  }
+}
+
 TEST_F(UsbPeripheralReadyTest, GetDeviceDescriptor) {
   // Validates standard GET_DESCRIPTOR request for the Device Descriptor
   // (fdescriptor::DescriptorType::kDevice) per USB 2.0 Specification Section 9.4.3 & Section 9.6.1.

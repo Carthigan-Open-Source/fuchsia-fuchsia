@@ -397,6 +397,11 @@ class UsbPeripheral : public fdf::DriverBase2,
   zx_status_t AddFunctionDevices();
   zx_status_t GetDescriptor(uint8_t request_type, uint16_t value, uint16_t index, void* buffer,
                             size_t length, size_t* out_actual);
+  zx_status_t GetConfigurationDescriptor(fdescriptor::DescriptorType desc_type,
+                                         uint8_t config_index, void* buffer, size_t length,
+                                         size_t* out_actual) const;
+  zx_status_t GetStringDescriptor(uint8_t string_index, uint16_t lang_id, void* buffer,
+                                  size_t length, size_t* out_actual) const;
   // Selects `alt_setting` for `interface`. `completer` is invoked exactly once on `dispatcher()`
   // with ZX_OK or an error status once the target function's SetInterface() completes.
   void SetInterface(uint8_t interface, uint8_t alt_setting,

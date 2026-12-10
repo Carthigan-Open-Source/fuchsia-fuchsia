@@ -4444,5 +4444,473 @@ TEST_F(UnmanagedUsbPeripheralReadyTest,
   });
 }
 
+TEST_F(UsbPeripheralDualFunctionTest, FreedNonTrailingStringDescriptorStalls) {
+  zx::result fn0_client_res = ConnectFunction("function-000");
+  ASSERT_OK(fn0_client_res);
+  fidl::WireSyncClient<ffunction::UsbFunction> fn0_client = std::move(fn0_client_res.value());
+
+  zx::result fn1_client_res = ConnectFunction("function-001");
+  ASSERT_OK(fn1_client_res);
+  fidl::WireSyncClient<ffunction::UsbFunction> fn1_client = std::move(fn1_client_res.value());
+
+  fidl::Arena arena;
+  auto strings0 = fidl::VectorView<fidl::StringView>(arena, 1);
+  strings0[0] = fidl::StringView(arena, "func0_str");
+  auto alloc0 = fn0_client->AllocResources(0, {}, strings0);
+  ASSERT_TRUE(alloc0.ok());
+  ASSERT_OK(alloc0.value());
+  uint8_t str_idx_0 = alloc0->value()->string_indices[0];
+
+  auto strings1 = fidl::VectorView<fidl::StringView>(arena, 1);
+  strings1[0] = fidl::StringView(arena, "func1_str");
+  auto alloc1 = fn1_client->AllocResources(0, {}, strings1);
+  ASSERT_TRUE(alloc1.ok());
+  ASSERT_OK(alloc1.value());
+  uint8_t str_idx_1 = alloc1->value()->string_indices[0];
+  ASSERT_LT(str_idx_0, str_idx_1);
+
+  auto make_get_string_setup = [](uint8_t str_idx, uint16_t lang_id = 0x0409,
+                                  uint16_t w_length = 255) {
+    return fdescriptor::wire::UsbSetup{
+        .bm_request_type = kStandardDeviceIn,
+        .b_request = fidl::ToUnderlying(fdescriptor::StandardRequest::kGetDescriptor),
+        .w_value = usb_descriptor_w_value(fdescriptor::DescriptorType::kString, str_idx),
+        .w_index = lang_id,
+        .w_length = w_length,
+    };
+  };
+
+  // Both string descriptors are valid while both functions hold allocations.
+  {
+    auto res0 =
+        dci().buffer(arena)->Control(make_get_string_setup(str_idx_0), fidl::VectorView<uint8_t>());
+    ASSERT_TRUE(res0.ok());
+    ASSERT_OK(res0.value());
+    EXPECT_GT(res0->value()->read.size(), 2u);
+
+    auto res1 =
+        dci().buffer(arena)->Control(make_get_string_setup(str_idx_1), fidl::VectorView<uint8_t>());
+    ASSERT_TRUE(res1.ok());
+    ASSERT_OK(res1.value());
+    EXPECT_GT(res1->value()->read.size(), 2u);
+  }
+
+  // Close function-000 so its non-trailing string slot (str_idx_0) is freed while str_idx_1
+  // remains allocated.
+  fn0_client = {};
+  dut().runtime().RunUntil([&] {
+    UsbPeripheral::ResourceAllocations allocations;
+    dut().RunInDriverContext(
+        [&](UsbPeripheral& peripheral) { allocations = peripheral.GetResourceAllocations(0); });
+    return allocations.string_indices.empty();
+  });
+
+  // Requesting the freed non-trailing string index or an out-of-range index must fail with
+  // ZX_ERR_INVALID_ARGS, while str_idx_1 remains valid.
+  {
+    auto res0 =
+        dci().buffer(arena)->Control(make_get_string_setup(str_idx_0), fidl::VectorView<uint8_t>());
+    ASSERT_TRUE(res0.ok());
+    ASSERT_TRUE(res0->is_error());
+    EXPECT_STATUS(res0->error_value(), ZX_ERR_INVALID_ARGS);
+
+    auto res_oob =
+        dci().buffer(arena)->Control(make_get_string_setup(255), fidl::VectorView<uint8_t>());
+    ASSERT_TRUE(res_oob.ok());
+    ASSERT_TRUE(res_oob->is_error());
+    EXPECT_STATUS(res_oob->error_value(), ZX_ERR_INVALID_ARGS);
+
+    auto res1 =
+        dci().buffer(arena)->Control(make_get_string_setup(str_idx_1), fidl::VectorView<uint8_t>());
+    ASSERT_TRUE(res1.ok());
+    ASSERT_OK(res1.value());
+    EXPECT_GT(res1->value()->read.size(), 2u);
+  }
+}
+
+TEST_F(UsbPeripheralFunctionTest, StringDescriptorUtf8ToUtf16LeEncoding) {
+  zx::result function_client_result = ConnectFunction();
+  ASSERT_OK(function_client_result);
+  fidl::WireSyncClient<ffunction::UsbFunction> function_client =
+      std::move(function_client_result.value());
+
+  fidl::Arena arena;
+  // UTF-8 string containing 1-byte ('A' U+0041), 2-byte ('é' U+00E9), 3-byte ('€' U+20AC),
+  // and 4-byte ('😀' U+1F600 -> surrogate pair 0xD83D, 0xDE00) sequences, plus max BMP and empty
+  // strings.
+  auto strings = fidl::VectorView<fidl::StringView>(arena, 3);
+  strings[0] = fidl::StringView(arena, "A\xC3\xA9\xE2\x82\xAC\xF0\x9F\x98\x80");
+  std::string max_bmp(126, 'B');
+  strings[1] = fidl::StringView(arena, max_bmp);
+  strings[2] = fidl::StringView(arena, "");
+
+  auto alloc_res = function_client->AllocResources(0, {}, strings);
+  ASSERT_TRUE(alloc_res.ok());
+  ASSERT_OK(alloc_res.value());
+  uint8_t str_idx = alloc_res->value()->string_indices[0];
+  uint8_t max_bmp_str_idx = alloc_res->value()->string_indices[1];
+  uint8_t empty_str_idx = alloc_res->value()->string_indices[2];
+
+  // FIDL enforces valid UTF-8 and MAX_STRING_LEN (126), so allocate malformed UTF-8 and
+  // >126-byte boundary strings directly on the driver instance.
+  // Truncated 2-byte (\xC3), overlong 2-byte (\xC0\x80), overlong 3-byte (\xE0\x80\x80), UTF-16
+  // surrogate (\xED\xA0\x80), >U+10FFFF 4-byte (\xF4\x90\x80\x80), stray continuation (\x80),
+  // invalid lead byte (\xFF), and truncated 4-byte at EOF (\xF0\x9F\x98).
+  constexpr std::string_view kMalformedUtf8 =
+      "\xC3\xC0\x80\xE0\x80\x80\xED\xA0\x80\xF4\x90\x80\x80\x80\xFF\xF0\x9F\x98";
+  zx::result<UsbPeripheral::ResourceAllocations> extra_alloc_res = zx::error(ZX_ERR_INTERNAL);
+  bool extra_alloc_called = false;
+  dut().RunInDriverContext([&](UsbPeripheral& peripheral) {
+    std::vector<std::string> extra_strings = {
+        std::string(kMalformedUtf8),
+        std::string(125, 'A') + "\xF0\x9F\x9A\x80Z",
+        std::string(127, 'C'),
+    };
+    peripheral.AllocResources(0, 0, {}, std::move(extra_strings),
+                              [&](zx::result<UsbPeripheral::ResourceAllocations> res) {
+                                extra_alloc_res = std::move(res);
+                                extra_alloc_called = true;
+                              });
+  });
+  ASSERT_TRUE(extra_alloc_called);
+  ASSERT_OK(extra_alloc_res);
+  ASSERT_EQ(extra_alloc_res->string_indices.size(), 3u);
+  uint8_t malformed_str_idx = extra_alloc_res->string_indices[0];
+  uint8_t boundary_str_idx = extra_alloc_res->string_indices[1];
+  uint8_t overflow_bmp_str_idx = extra_alloc_res->string_indices[2];
+
+  auto make_get_str = [](uint8_t idx, uint16_t lang_id = 0x0409, uint16_t w_length = 255) {
+    return fdescriptor::wire::UsbSetup{
+        .bm_request_type = kStandardDeviceIn,
+        .b_request = fidl::ToUnderlying(fdescriptor::StandardRequest::kGetDescriptor),
+        .w_value = usb_descriptor_w_value(fdescriptor::DescriptorType::kString, idx),
+        .w_index = lang_id,
+        .w_length = w_length,
+    };
+  };
+
+  auto res = dci().buffer(arena)->Control(make_get_str(str_idx), fidl::VectorView<uint8_t>());
+  ASSERT_TRUE(res.ok());
+  ASSERT_OK(res.value());
+
+  const std::vector<uint8_t> expected = {
+      12,   fidl::ToUnderlying(fdescriptor::DescriptorType::kString), 0x41,
+      0x00,  // 'A' (U+0041)
+      0xE9,
+      0x00,  // 'é' (U+00E9)
+      0xAC,
+      0x20,  // '€' (U+20AC)
+      0x3D,
+      0xD8,  // '😀' high surrogate (0xD83D)
+      0x00,
+      0xDE,  // '😀' low surrogate (0xDE00)
+  };
+  std::vector<uint8_t> actual(res->value()->read.begin(), res->value()->read.end());
+  EXPECT_EQ(actual, expected);
+
+  // An allocated empty string returns only the 2-byte descriptor header (bLength == 2).
+  auto empty_res =
+      dci().buffer(arena)->Control(make_get_str(empty_str_idx), fidl::VectorView<uint8_t>());
+  ASSERT_TRUE(empty_res.ok());
+  ASSERT_OK(empty_res.value());
+  ASSERT_EQ(empty_res->value()->read.size(), 2u);
+  EXPECT_EQ(empty_res->value()->read[0], 2u);
+  EXPECT_EQ(empty_res->value()->read[1], fidl::ToUnderlying(fdescriptor::DescriptorType::kString));
+
+  // Malformed UTF-8 bytes each emit U+FFFD (0xFD, 0xFF in UTF-16LE).
+  constexpr size_t kExpectedMalformedLen = 2 + (kMalformedUtf8.size() * 2);
+  auto malformed_res =
+      dci().buffer(arena)->Control(make_get_str(malformed_str_idx), fidl::VectorView<uint8_t>());
+  ASSERT_TRUE(malformed_res.ok());
+  ASSERT_OK(malformed_res.value());
+  ASSERT_EQ(malformed_res->value()->read.size(), kExpectedMalformedLen);
+  EXPECT_EQ(malformed_res->value()->read[0], kExpectedMalformedLen);
+  for (size_t i = 2; i < kExpectedMalformedLen; i += 2) {
+    EXPECT_EQ(malformed_res->value()->read[i], 0xFDu);
+    EXPECT_EQ(malformed_res->value()->read[i + 1], 0xFFu);
+  }
+
+  // Exact 126-code-unit BMP string fills 254 bytes; 127-code-unit BMP string truncates to 254.
+  for (uint8_t idx : {max_bmp_str_idx, overflow_bmp_str_idx}) {
+    auto max_res = dci().buffer(arena)->Control(make_get_str(idx), fidl::VectorView<uint8_t>());
+    ASSERT_TRUE(max_res.ok());
+    ASSERT_OK(max_res.value());
+    ASSERT_EQ(max_res->value()->read.size(), 254u);
+    EXPECT_EQ(max_res->value()->read[0], 254u);
+    EXPECT_EQ(max_res->value()->read[1], fidl::ToUnderlying(fdescriptor::DescriptorType::kString));
+  }
+
+  // 125 ASCII characters (250 UTF-16LE bytes) followed by a 4-byte supplementary character (4
+  // UTF-16LE bytes) and trailing ASCII 'Z' exceeds the 126-code-unit (252-payload-byte) limit by
+  // 1 code unit and must stop cleanly at bLength == 252 without emitting an unpaired surrogate or
+  // appending the trailing 'Z'.
+  auto boundary_res =
+      dci().buffer(arena)->Control(make_get_str(boundary_str_idx), fidl::VectorView<uint8_t>());
+  ASSERT_TRUE(boundary_res.ok());
+  ASSERT_OK(boundary_res.value());
+  ASSERT_EQ(boundary_res->value()->read.size(), 252u);
+  EXPECT_EQ(boundary_res->value()->read[0], 252u);
+  EXPECT_EQ(boundary_res->value()->read[1],
+            fidl::ToUnderlying(fdescriptor::DescriptorType::kString));
+
+  // Short wLength and zero wLength truncate cleanly while preserving bLength in header reads.
+  auto short_res =
+      dci().buffer(arena)->Control(make_get_str(str_idx, 0x0409, 2), fidl::VectorView<uint8_t>());
+  ASSERT_TRUE(short_res.ok());
+  ASSERT_OK(short_res.value());
+  ASSERT_EQ(short_res->value()->read.size(), 2u);
+  EXPECT_EQ(short_res->value()->read[0], 12u);
+  EXPECT_EQ(short_res->value()->read[1], fidl::ToUnderlying(fdescriptor::DescriptorType::kString));
+
+  auto zero_res =
+      dci().buffer(arena)->Control(make_get_str(str_idx, 0x0409, 0), fidl::VectorView<uint8_t>());
+  ASSERT_TRUE(zero_res.ok());
+  ASSERT_OK(zero_res.value());
+  EXPECT_EQ(zero_res->value()->read.size(), 0u);
+
+  // LANGID validation: index 0 returns the LANGID list for all languages (USB 2.0 §9.6.7 /
+  // USB 3.2 §9.6.9); index > 0 accepts 0x0409 or default 0x0000 and rejects unsupported non-zero
+  // LANGIDs.
+  const std::vector<uint8_t> expected_lang0 = {
+      4,
+      fidl::ToUnderlying(fdescriptor::DescriptorType::kString),
+      0x09,
+      0x04,
+  };
+  for (uint16_t lang0_windex : {uint16_t{0x0000}, uint16_t{0x0409}}) {
+    auto lang0_ok =
+        dci().buffer(arena)->Control(make_get_str(0, lang0_windex), fidl::VectorView<uint8_t>());
+    ASSERT_TRUE(lang0_ok.ok());
+    ASSERT_OK(lang0_ok.value());
+    std::vector<uint8_t> actual_lang0(lang0_ok->value()->read.begin(),
+                                      lang0_ok->value()->read.end());
+    EXPECT_EQ(actual_lang0, expected_lang0);
+  }
+
+  auto default_lang_res =
+      dci().buffer(arena)->Control(make_get_str(str_idx, 0x0000), fidl::VectorView<uint8_t>());
+  ASSERT_TRUE(default_lang_res.ok());
+  ASSERT_OK(default_lang_res.value());
+  std::vector<uint8_t> actual_default_lang(default_lang_res->value()->read.begin(),
+                                           default_lang_res->value()->read.end());
+  EXPECT_EQ(actual_default_lang, expected);
+
+  auto bad_lang_res =
+      dci().buffer(arena)->Control(make_get_str(str_idx, 0x0407), fidl::VectorView<uint8_t>());
+  ASSERT_TRUE(bad_lang_res.ok());
+  ASSERT_TRUE(bad_lang_res->is_error());
+  EXPECT_STATUS(bad_lang_res->error_value(), ZX_ERR_NOT_SUPPORTED);
+}
+
+TEST_F(UsbPeripheralFunctionTest, OtherSpeedConfigurationAdjustsBulkMaxPacketSize) {
+  zx::result function_client_result = ConnectFunction();
+  ASSERT_OK(function_client_result);
+  fidl::WireSyncClient<ffunction::UsbFunction> function_client =
+      std::move(function_client_result.value());
+
+  zx::result fake_function_result = BindFakeFunction();
+  ASSERT_OK(fake_function_result);
+  auto [fake_function, fake_function_endpoint] = std::move(fake_function_result.value());
+
+  fidl::Arena arena;
+  auto bulk_ep_ends = fidl::Endpoints<fendpoint::Endpoint>::Create();
+  auto intr_ep_ends = fidl::Endpoints<fendpoint::Endpoint>::Create();
+  auto ep_resources = fidl::VectorView<ffunction::wire::EndpointResource>(arena, 2);
+  ep_resources[0].direction = fdescriptor::EndpointDirection::kIn;
+  ep_resources[0].ep_info = BulkEpInfo(arena);
+  ep_resources[0].max_packet_size = 512;
+  ep_resources[0].endpoint = std::move(bulk_ep_ends.server);
+  ep_resources[1].direction = fdescriptor::EndpointDirection::kIn;
+  ep_resources[1].ep_info = InterruptEpInfo(arena);
+  ep_resources[1].max_packet_size = 16;
+  ep_resources[1].endpoint = std::move(intr_ep_ends.server);
+
+  auto alloc_res = function_client->AllocResources(1, ep_resources, {});
+  ASSERT_TRUE(alloc_res.ok()) << alloc_res.FormatDescription();
+  ASSERT_OK(alloc_res.value());
+  ASSERT_EQ(alloc_res->value()->endpoint_addrs.size(), 2u);
+
+  struct FunctionDesc {
+    usb_interface_descriptor_t intf;
+    usb_endpoint_descriptor_t bulk_ep;
+    usb_endpoint_descriptor_t intr_ep;
+  } __attribute__((packed)) func_desc = {
+      .intf = {
+          .b_length = sizeof(usb_interface_descriptor_t),
+          .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
+          .b_interface_number = alloc_res->value()->interface_nums[0],
+          .b_alternate_setting = 0,
+          .b_num_endpoints = 2,
+          .b_interface_class = 8,
+          .b_interface_sub_class = 6,
+          .b_interface_protocol = 80,
+          .i_interface = 0,
+      },
+      .bulk_ep = {
+          .b_length = sizeof(usb_endpoint_descriptor_t),
+          .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
+          .b_endpoint_address = alloc_res->value()->endpoint_addrs[0],
+          .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
+          .w_max_packet_size = htole16(512),
+          .b_interval = 0,
+      },
+      .intr_ep = {
+          .b_length = sizeof(usb_endpoint_descriptor_t),
+          .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
+          .b_endpoint_address = alloc_res->value()->endpoint_addrs[1],
+          .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kInterrupt),
+          .w_max_packet_size = htole16(16),
+          .b_interval = 4,
+      },
+  };
+  auto cfg_res =
+      function_client->Configure(fidl::VectorView<uint8_t>::FromExternal(
+                                     reinterpret_cast<uint8_t*>(&func_desc), sizeof(func_desc)),
+                                 std::move(fake_function_endpoint));
+  ASSERT_TRUE(cfg_res.ok()) << cfg_res.FormatDescription();
+  ASSERT_OK(cfg_res.value());
+
+  ExpectControllerStarted(true);
+  ASSERT_OK(dci()->SetSpeed(fdescriptor::UsbSpeed::kHigh).status());
+  ASSERT_OK(dci()->SetConnected(true).status());
+
+  constexpr size_t kExpectedTotalLen =
+      sizeof(usb_configuration_descriptor_t) + sizeof(FunctionDesc);
+  constexpr size_t kBulkEpOffset =
+      sizeof(usb_configuration_descriptor_t) + sizeof(usb_interface_descriptor_t);
+  constexpr size_t kIntrEpOffset = kBulkEpOffset + sizeof(usb_endpoint_descriptor_t);
+
+  auto make_get_desc = [](fdescriptor::DescriptorType desc_type, uint8_t desc_idx = 0,
+                          uint16_t w_index = 0, uint16_t w_length = 255) {
+    return fdescriptor::wire::UsbSetup{
+        .bm_request_type = kStandardDeviceIn,
+        .b_request = fidl::ToUnderlying(fdescriptor::StandardRequest::kGetDescriptor),
+        .w_value = usb_descriptor_w_value(desc_type, desc_idx),
+        .w_index = w_index,
+        .w_length = w_length,
+    };
+  };
+
+  // At High Speed, OTHER_SPEED_CONFIGURATION describes Full Speed (Bulk wMaxPacketSize = 64)
+  // while leaving the Interrupt endpoint (16) and CONFIGURATION (Bulk = 512) unchanged.
+  {
+    auto other_res = dci().buffer(arena)->Control(
+        make_get_desc(fdescriptor::DescriptorType::kOtherSpeedConfiguration),
+        fidl::VectorView<uint8_t>());
+    ASSERT_TRUE(other_res.ok());
+    ASSERT_OK(other_res.value());
+    ASSERT_EQ(other_res->value()->read.size(), kExpectedTotalLen);
+    EXPECT_EQ(other_res->value()->read[1],
+              fidl::ToUnderlying(fdescriptor::DescriptorType::kOtherSpeedConfiguration));
+    usb_configuration_descriptor_t cfg_hdr;
+    memcpy(&cfg_hdr, other_res->value()->read.data(), sizeof(cfg_hdr));
+    EXPECT_EQ(le16toh(cfg_hdr.w_total_length), kExpectedTotalLen);
+
+    usb_endpoint_descriptor_t bulk_ep;
+    memcpy(&bulk_ep, other_res->value()->read.data() + kBulkEpOffset, sizeof(bulk_ep));
+    EXPECT_EQ(le16toh(bulk_ep.w_max_packet_size), 64u);
+
+    usb_endpoint_descriptor_t intr_ep;
+    memcpy(&intr_ep, other_res->value()->read.data() + kIntrEpOffset, sizeof(intr_ep));
+    EXPECT_EQ(le16toh(intr_ep.w_max_packet_size), 16u);
+
+    auto cfg_res2 = dci().buffer(arena)->Control(
+        make_get_desc(fdescriptor::DescriptorType::kConfiguration), fidl::VectorView<uint8_t>());
+    ASSERT_TRUE(cfg_res2.ok());
+    ASSERT_OK(cfg_res2.value());
+    ASSERT_EQ(cfg_res2->value()->read.size(), kExpectedTotalLen);
+    EXPECT_EQ(cfg_res2->value()->read[1],
+              fidl::ToUnderlying(fdescriptor::DescriptorType::kConfiguration));
+    memcpy(&bulk_ep, cfg_res2->value()->read.data() + kBulkEpOffset, sizeof(bulk_ep));
+    EXPECT_EQ(le16toh(bulk_ep.w_max_packet_size), 512u);
+  }
+
+  // Short-read and zero-length wLength truncation on OTHER_SPEED_CONFIGURATION.
+  {
+    auto short_res = dci().buffer(arena)->Control(
+        make_get_desc(fdescriptor::DescriptorType::kOtherSpeedConfiguration, 0, 0,
+                      sizeof(usb_configuration_descriptor_t)),
+        fidl::VectorView<uint8_t>());
+    ASSERT_TRUE(short_res.ok());
+    ASSERT_OK(short_res.value());
+    ASSERT_EQ(short_res->value()->read.size(), sizeof(usb_configuration_descriptor_t));
+    usb_configuration_descriptor_t cfg_hdr;
+    memcpy(&cfg_hdr, short_res->value()->read.data(), sizeof(cfg_hdr));
+    EXPECT_EQ(cfg_hdr.b_descriptor_type,
+              fidl::ToUnderlying(fdescriptor::DescriptorType::kOtherSpeedConfiguration));
+    EXPECT_EQ(le16toh(cfg_hdr.w_total_length), kExpectedTotalLen);
+
+    auto zero_res = dci().buffer(arena)->Control(
+        make_get_desc(fdescriptor::DescriptorType::kOtherSpeedConfiguration, 0, 0, 0),
+        fidl::VectorView<uint8_t>());
+    ASSERT_TRUE(zero_res.ok());
+    ASSERT_OK(zero_res.value());
+    EXPECT_EQ(zero_res->value()->read.size(), 0u);
+  }
+
+  // Non-zero wIndex and out-of-range configuration index must stall.
+  {
+    auto bad_windex = dci().buffer(arena)->Control(
+        make_get_desc(fdescriptor::DescriptorType::kOtherSpeedConfiguration, 0, 1),
+        fidl::VectorView<uint8_t>());
+    ASSERT_TRUE(bad_windex.ok());
+    ASSERT_TRUE(bad_windex->is_error());
+    EXPECT_STATUS(bad_windex->error_value(), ZX_ERR_NOT_SUPPORTED);
+
+    auto bad_idx = dci().buffer(arena)->Control(
+        make_get_desc(fdescriptor::DescriptorType::kOtherSpeedConfiguration, 1),
+        fidl::VectorView<uint8_t>());
+    ASSERT_TRUE(bad_idx.ok());
+    ASSERT_TRUE(bad_idx->is_error());
+    EXPECT_STATUS(bad_idx->error_value(), ZX_ERR_INVALID_ARGS);
+  }
+
+  // SuperSpeed, Enhanced SuperSpeed, Low-Speed, and Undefined speeds must reject
+  // OTHER_SPEED_CONFIGURATION (including wLength == 0) per USB 3.2 §9.2.6.6 / §9.4.3 and
+  // USB 2.0 §9.4.3 / §9.6.4.
+  for (fdescriptor::UsbSpeed invalid_speed : {
+           fdescriptor::UsbSpeed::kSuper,
+           fdescriptor::UsbSpeed::kEnhancedSuper,
+           fdescriptor::UsbSpeed::kLow,
+           fdescriptor::UsbSpeed::kUndefined,
+       }) {
+    ASSERT_OK(dci()->SetSpeed(invalid_speed).status());
+    for (uint16_t req_len : {uint16_t{255}, uint16_t{0}}) {
+      auto res = dci().buffer(arena)->Control(
+          make_get_desc(fdescriptor::DescriptorType::kOtherSpeedConfiguration, 0, 0, req_len),
+          fidl::VectorView<uint8_t>());
+      ASSERT_TRUE(res.ok());
+      ASSERT_TRUE(res->is_error());
+      EXPECT_STATUS(res->error_value(), ZX_ERR_NOT_SUPPORTED);
+    }
+  }
+
+  // USB 3.x devices operating in USB 2.0 mode (High-Speed) must still serve
+  // OTHER_SPEED_CONFIGURATION per USB 3.2 §9.2.6.6.
+  ASSERT_OK(dci()->SetSpeed(fdescriptor::UsbSpeed::kHigh).status());
+  dut().RunInDriverContext([](UsbPeripheral& driver) { driver.SetBcdUsbForTesting(USB_3_0); });
+  {
+    auto res = dci().buffer(arena)->Control(
+        make_get_desc(fdescriptor::DescriptorType::kOtherSpeedConfiguration),
+        fidl::VectorView<uint8_t>());
+    ASSERT_TRUE(res.ok());
+    ASSERT_OK(res.value());
+    ASSERT_EQ(res->value()->read.size(), kExpectedTotalLen);
+  }
+
+  // USB 1.x devices (bcdUSB < 0x0200) are not High-Speed capable and must reject
+  // OTHER_SPEED_CONFIGURATION per USB 2.0 §9.4.3 / §9.6.4.
+  ASSERT_OK(dci()->SetSpeed(fdescriptor::UsbSpeed::kFull).status());
+  dut().RunInDriverContext([](UsbPeripheral& driver) { driver.SetBcdUsbForTesting(0x0110); });
+  {
+    auto res = dci().buffer(arena)->Control(
+        make_get_desc(fdescriptor::DescriptorType::kOtherSpeedConfiguration),
+        fidl::VectorView<uint8_t>());
+    ASSERT_TRUE(res.ok());
+    ASSERT_TRUE(res->is_error());
+    EXPECT_STATUS(res->error_value(), ZX_ERR_NOT_SUPPORTED);
+  }
+}
+
 }  // namespace
 }  // namespace usb_peripheral::test
