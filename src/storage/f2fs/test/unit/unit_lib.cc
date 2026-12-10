@@ -626,7 +626,9 @@ void MapTester::SetCachedNatEntryCheckpointed(NodeManager &manager, nid_t nid) {
 }
 
 zx_status_t MkfsTester::InitAndGetDeviceInfo(MkfsWorker &mkfs) {
-  mkfs.InitGlobalParameters();
+  if (zx_status_t ret = mkfs.InitGlobalParameters(); ret != ZX_OK) {
+    return ret;
+  }
   return mkfs.GetDeviceInfo();
 }
 

@@ -19,19 +19,13 @@ const MkfsOptions default_option;
 
 void DoMkfs(std::unique_ptr<BcacheMapper> bcache, const MkfsOptions &options, bool expect_success,
             std::unique_ptr<BcacheMapper> *out) {
-  zx_status_t status = ZX_ERR_INVALID_ARGS;
-  zx::result<std::unique_ptr<BcacheMapper>> make_return;
-
-  if (status = ParseOptions(options); status == ZX_OK) {
-    make_return = Mkfs(options, std::move(bcache));
-    status = make_return.status_value();
-  }
+  zx::result<std::unique_ptr<BcacheMapper>> make_return = Mkfs(options, std::move(bcache));
 
   if (expect_success) {
-    ASSERT_EQ(status, ZX_OK);
+    ASSERT_EQ(make_return.status_value(), ZX_OK);
     *out = std::move(*make_return);
   } else {
-    ASSERT_NE(status, ZX_OK);
+    ASSERT_NE(make_return.status_value(), ZX_OK);
     *out = nullptr;
   }
 }
