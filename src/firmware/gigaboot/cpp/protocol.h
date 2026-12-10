@@ -30,7 +30,7 @@ struct EfiProtocolPtrDeleter;
 // a specialization like:
 // ```
 // template<>
-// inline constexpr const elf_guid& kEfiProtocolGuid<efi_foobar_protocol> = &FoobarProtocol;
+// inline constexpr const efi_guid& kEfiProtocolGuid<efi_foobar_protocol> = FoobarProtocol;
 // ```
 template <class Protocol>
 using EfiProtocolPtr = std::unique_ptr<Protocol, EfiProtocolPtrDeleter<Protocol>>;
