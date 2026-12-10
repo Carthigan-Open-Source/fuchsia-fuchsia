@@ -413,12 +413,8 @@ impl FxNode for FxSymlink {
         let old = self.open_count.fetch_sub(1, Ordering::Relaxed);
         assert!(old & !TO_BE_PURGED > 0);
         if old == 1 | TO_BE_PURGED {
-            self.handle.owner().clone().spawn(async move {
-                let store = self.handle.store();
-                store
-                    .filesystem()
-                    .queue_tombstone_object(store.store_object_id(), self.object_id());
-            });
+            let store = self.handle.store();
+            store.filesystem().queue_tombstone_object(store.store_object_id(), self.object_id());
         }
     }
 
