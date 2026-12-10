@@ -170,15 +170,14 @@ use fidl_fuchsia_storage_block::BlockRequestStream;
 use fuchsia_async as fasync;
 use fuchsia_component::server::{ServiceFs, ServiceObj};
 use fuchsia_inspect::{Inspector, Node as InspectNode};
-use futures::future::{FusedFuture, join_all};
-use futures::{FutureExt, StreamExt, TryStreamExt, select};
+use futures::future::join_all;
+use futures::{StreamExt, TryStreamExt};
 use log::{debug, error, info, warn};
 use mmio::Mmio;
 use mmio::region::MmioRegion;
 use mmio::vmo::{VmoMapping, VmoMemory};
 use std::collections::HashMap;
 use std::future::Future;
-use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{Builder, JoinHandle};
@@ -890,10 +889,8 @@ impl UfsDriver {
                                 }
                             }
                             OutgoingService::Volume(lun, volume_request) => {
-                                if let fvolume::ServiceRequest::Volume(stream) = volume_request
-                                    && let Some(block_server) = block_servers.get(&lun)
-                                {
-                                    let _ = block_server.handle_requests(stream).await;
+                                if let Some(block_server) = block_servers.get(&lun) {
+                                    handle_volume_request(block_server, volume_request).await;
                                 }
                             }
                             OutgoingService::Rpmb(frpmb::ServiceRequest::Device(stream)) => {
@@ -1265,6 +1262,74 @@ impl UfsDriver {
         )?;
         Ok(BoundDevice { inspector, parent_node, logical_units, rpmb_node, block_servers })
     }
+    /// Executes [`Driver::stop`] teardown up to bus release and returns the locked [`PowerGuard`].
+    async fn stop_driver<'a, M, H>(
+        power_worker: Option<&PowerWorker>,
+        power: &'a PowerControl<M, H>,
+        processor: &TransferRequestProcessor<M>,
+        block_servers: &HashMap<u8, Arc<LunBlockServer<M>>>,
+        interrupt_workers: InterruptWorkers,
+        scope: fasync::ScopeHandle,
+    ) -> PowerGuard<'a, M, H>
+    where
+        M: Mmio + Send + Sync + 'static,
+        H: PowerHooks,
+    {
+        // Shut down the power worker so suspend and resume transitions stop, lock `power` for the
+        // rest of teardown, and close new submissions so callers fail fast while active slots
+        // finish. Clients parked on client IO admission fail here too.
+        let mut power = Self::close_for_stop(power_worker, power).await;
+        // Reject new block and mapper sessions and close the key registry immediately, but defer
+        // `terminate()` until after `quiesce()` completes wedged slots and releases any mapper
+        // buffer pool capacity they hold, matching C++ `Ufs::Stop()`.
+        for server in block_servers.values() {
+            server.session_manager().begin_shutdown();
+        }
+        // Drain remaining in-flight transfers while interrupts are still running.
+        if let Err(err) = processor.drain_inflight(processor.command_timeout()).await {
+            warn!(err:?; "Timed out draining in-flight UFS requests before quiesce");
+        }
+        // Wake a clock-gated PHY if needed and disable the controller (`HCE = 0`) so DMA stops and
+        // stuck slots fail (unpinning PMTs only when `HCE = 0` is confirmed, otherwise
+        // quarantining them).
+        Self::prepare_phy_for_stop(&mut power).await;
+        if let Err(e) = power.quiesce().await {
+            error!(err:? = e; "Failed to quiesce UFS controller");
+        }
+        // Stop the interrupt thread now that no more completions can arrive, before `terminate()`
+        // marks each session manager shut down.
+        interrupt_workers.stop().await;
+        // Terminate open block and mapper sessions off the async executor so `scope` keeps polling
+        // aborted session futures until detached workers and FIFO threads drop their references.
+        join_all(block_servers.values().map(|server| {
+            let server = Arc::clone(server);
+            fasync::unblock(move || server.session_manager().terminate())
+        }))
+        .await;
+        // Cancel the async scope to stop the timeout task and FIDL/devfs servers.
+        scope.cancel().await;
+        power
+    }
+}
+
+/// Dispatches `volume` and `mapper` requests for a single logical unit's block server.
+async fn handle_volume_request<M: Mmio + Send + Sync + 'static>(
+    block_server: &LunBlockServer<M>,
+    request: fvolume::ServiceRequest,
+) {
+    match request {
+        fvolume::ServiceRequest::Volume(stream) => {
+            if let Err(err) = block_server.handle_requests(stream).await {
+                warn!(err:?; "Volume request stream failed");
+            }
+        }
+        fvolume::ServiceRequest::Mapper(stream) => {
+            if let Err(err) = block_server.handle_mapper_requests(stream).await {
+                warn!(err:?; "Mapper request stream failed");
+            }
+        }
+        fvolume::ServiceRequest::InlineEncryption(_) | fvolume::ServiceRequest::Token(_) => {}
+    }
 }
 
 impl Driver for UfsDriver {
@@ -1310,54 +1375,16 @@ impl Driver for UfsDriver {
     }
 
     async fn stop(self) {
-        // Shut down in order:
-        // 1. Shut down the power worker so suspend and resume transitions stop, and lock `power`
-        //    for the rest of teardown.
-        // 2. Close new submissions so callers fail fast while active slots finish. Clients parked
-        //    on client IO admission fail here too.
-        // 3. Terminate block sessions up to `drain_deadline` so FIFO loops stop reading requests.
-        // 4. Drain remaining in-flight transfers while interrupts are still running.
-        // 5. Quiesce the controller (`HCE = 0`) so DMA stops and stuck slots fail, unblocking any
-        //    session still terminating.
-        // 6. Stop the interrupt thread now that no more completions can arrive.
-        // 7. Cancel the async scope to stop the timeout task and FIDL/devfs servers.
-        // 8. Release the parent bus (interconnect vote or PCI bus mastering).
-        let mut power = Self::close_for_stop(self.power_worker.as_ref(), &self.power).await;
-        let drain_deadline = zx::MonotonicInstant::after(self.processor.command_timeout());
-        let mut terminate_sessions = pin!(
-            join_all(self.block_servers.values().map(|server| {
-                let server = Arc::clone(server);
-                fasync::unblock(move || server.session_manager().terminate())
-            }))
-            .fuse()
-        );
-        let mut drain_timer = pin!(fasync::Timer::new(drain_deadline).fuse());
-        select! {
-            _ = terminate_sessions => {}
-            () = drain_timer => {
-                warn!("Timed out waiting for block sessions to terminate before quiesce");
-            }
-        }
-        let remaining =
-            (drain_deadline - zx::MonotonicInstant::get()).max(zx::MonotonicDuration::ZERO);
-        if let Err(err) = self.processor.drain_inflight(remaining).await {
-            warn!(err:?; "Timed out draining in-flight UFS requests before quiesce");
-        }
-        Self::prepare_phy_for_stop(&mut power).await;
-        if let Err(e) = power.quiesce().await {
-            error!(err:? = e; "Failed to quiesce UFS controller");
-        }
-        // Join any session whose active slot was wedged until `quiesce()` failed it.
-        if !terminate_sessions.is_terminated() {
-            terminate_sessions.await;
-        }
-        self.interrupt_workers.stop().await;
-        self.scope.to_handle().cancel().await;
-        // Catch any session spawned after the first terminate() whose scope task was cancelled
-        // before signalling its FIFO thread.
-        for server in self.block_servers.values() {
-            server.session_manager().terminate();
-        }
+        let power = Self::stop_driver(
+            self.power_worker.as_ref(),
+            &self.power,
+            &self.processor,
+            &self.block_servers,
+            self.interrupt_workers,
+            self.scope.to_handle(),
+        )
+        .await;
+        // Release the parent bus (interconnect vote or PCI bus mastering).
         power.run_power_step(PowerStep::BusDrop, Self::release_bus(&power.hooks().bus)).await;
     }
 }
@@ -1641,10 +1668,10 @@ mod tests {
         InterruptEnableReg, InterruptStatusReg, PowerModeStatus,
     };
     use crate::request_list::SlotState;
-    use crate::scsi::{ScsiOpcode, StartStopPowerCondition};
+    use crate::scsi::{ScsiOpcode, ScsiStatus, StartStopPowerCondition};
     use crate::testing::fake_ufs::{
-        FakeUtp, HCS_ACTIVE_LINK, HCS_DEVICE_PRESENT, complete_uic_command, hcs_power_mode_status,
-        map_vmo, uic_hardware, uic_opcode, wait_until,
+        FakeMmio, FakeUtp, HCS_ACTIVE_LINK, HCS_DEVICE_PRESENT, complete_uic_command,
+        hcs_power_mode_status, map_vmo, uic_hardware, uic_opcode, wait_until,
     };
     use crate::testing::{
         ADMIN_SLOT, MMIO_SIZE, OCS_SUCCESS, PAGE_SIZE, answer_system_suspend,
@@ -1654,7 +1681,8 @@ mod tests {
     use crate::transfer_request_processor::DataTransfer;
     use crate::uic::UicCommandOpcode;
     use crate::upiu::CommandUpiu;
-    use fidl::endpoints::create_proxy_and_stream;
+    use fidl::endpoints::{Proxy, create_proxy, create_proxy_and_stream};
+    use fidl_fuchsia_storage_block as fblock;
     use fidl_next::fuchsia::create_channel;
     use fidl_next::{Request, Responder, ServerDispatcher};
     use fidl_next_fuchsia_driver_framework::{
@@ -1662,13 +1690,16 @@ mod tests {
     };
     use fuchsia_sync::Mutex;
     use futures::channel::oneshot;
-    use futures::poll;
+    use futures::{FutureExt, poll, select};
+    use mapping::{Extent, Extents, MappingCommand, PENDING_COMMANDS_CAPACITY, RawMappingCommand};
     use mmio::{ReadableRegister, Register, WritableRegister};
     use std::mem::size_of;
+    use std::pin::pin;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::mpsc as sync_mpsc;
     use std::thread;
     use std::time::Duration;
+    use vmo_fifo::{Alignment, SyncSender};
     use zerocopy::IntoBytes;
     use zerocopy::byteorder::big_endian::U64;
 
@@ -3290,6 +3321,278 @@ mod tests {
             assert!(matches!(err, DriverError::Status(zx::Status::TIMED_OUT)));
             assert!(guard.is_admin_slot_timed_out());
             assert_eq!(slot_state(&processor, ADMIN_SLOT), SlotState::Timeout);
+        }
+    }
+
+    async fn open_mapped_vmo(
+        mapper: &fblock::MapperProxy,
+        size: u64,
+        device_offset: u64,
+    ) -> (fblock::MapperSessionProxy, SyncSender<RawMappingCommand>, zx::Vmo) {
+        const MAPPING_VMO_BYTES: u64 = 65536;
+        let (session, session_server) = create_proxy::<fblock::MapperSessionMarker>();
+        let mapping_vmo = zx::Vmo::create(MAPPING_VMO_BYTES).unwrap();
+        mapper
+            .open_session(
+                session_server,
+                mapping_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let (key, paged_vmo) =
+            session.create_vmo(size, fblock::CreateVmoOptions::empty()).await.unwrap().unwrap();
+        let extents = [Extent::try_new(0..size, Some(device_offset)).unwrap()];
+        let encoded_extents = Extents::try_new(&extents, 0).unwrap();
+        let words: Vec<u64> = Extents::encode_extents(&encoded_extents).collect();
+        let mut sender = SyncSender::<RawMappingCommand>::new(
+            mapping_vmo,
+            Alignment::SIZE_8B,
+            PENDING_COMMANDS_CAPACITY,
+        )
+        .unwrap();
+        let mut payload = sender.reserve_payload(words.len() * size_of::<u64>()).unwrap();
+        for (mut chunk, word) in payload.data().chunks_mut(size_of::<u64>()).zip(words) {
+            chunk.copy_from_slice(&word.to_le_bytes());
+        }
+        let cmd = MappingCommand::Mappings {
+            key,
+            offset: u32::try_from(payload.offset()).unwrap(),
+            stored_size: size,
+            uncompressed_size: size,
+            device_offset: 0,
+            metadata_count: 0,
+            extent_count: 1,
+            encrypted: false,
+        };
+        payload.commit(cmd.into()).unwrap();
+        (session, sender, paged_vmo)
+    }
+
+    #[fuchsia::test]
+    async fn test_mapper_read_via_service_and_connect_mapper() {
+        const READ_LEN: usize = 2 * PAGE_SIZE as usize;
+        const SERVICE_LBA: u32 = 2;
+        const IN_BAND_LBA: u32 = 5;
+        const SERVICE_PATTERN: u8 = 0xA5;
+        const IN_BAND_PATTERN: u8 = 0x5A;
+
+        let (mmio_vmo, processor) = create_test_processor();
+        let mut utp = fake_utp(&mmio_vmo, &processor);
+        let unit = UnitDescriptor { logical_block_count: U64::new(16), ..Default::default() };
+        let server = UfsBlockDevice::new(
+            0,
+            PAGE_SIZE as u32,
+            &unit,
+            UfsBlockDevice::<FakeMmio>::device_flags(&unit),
+            Arc::clone(&processor),
+        )
+        .into_server();
+        processor.set_io_completer(Arc::new(BlockServerCompleter::new([(0u8, &server)])));
+
+        let hw_processor = Arc::clone(&processor);
+        let hardware = thread::spawn(move || {
+            for (expected_lba, pattern) in
+                [(SERVICE_LBA, SERVICE_PATTERN), (IN_BAND_LBA, IN_BAND_PATTERN)]
+            {
+                let slot = wait_for_any_doorbell(&utp);
+                let cmd: CommandUpiu = utp.request(slot);
+                assert_eq!(cmd.cdb[0], ScsiOpcode::Read10 as u8);
+                assert_eq!(u32::from_be_bytes(cmd.cdb[2..6].try_into().unwrap()), expected_lba);
+                assert_eq!(cmd.expected_data_transfer_length.get() as usize, READ_LEN);
+                hw_processor.write_slot_read_buffer(slot, &vec![pattern; READ_LEN]);
+                utp.complete(
+                    slot,
+                    scsi_response(slot, ScsiStatus::Good.as_u8()).as_bytes(),
+                    OCS_SUCCESS,
+                );
+            }
+        });
+
+        let scope = fasync::Scope::new();
+        let (service_mapper, service_mapper_stream) =
+            create_proxy_and_stream::<fblock::MapperMarker>();
+        let service_server = Arc::clone(&server);
+        scope.spawn(async move {
+            handle_volume_request(
+                &service_server,
+                fvolume::ServiceRequest::Mapper(service_mapper_stream),
+            )
+            .await;
+        });
+        let (service_session, _service_sender, service_vmo) =
+            open_mapped_vmo(&service_mapper, READ_LEN as u64, u64::from(SERVICE_LBA) * PAGE_SIZE)
+                .await;
+        let service_bytes = fasync::unblock(move || {
+            let mut buf = vec![0u8; READ_LEN];
+            service_vmo.read(&mut buf, 0).unwrap();
+            buf
+        })
+        .await;
+        assert_eq!(service_bytes, vec![SERVICE_PATTERN; READ_LEN]);
+        assert_eq!(service_session.close().await.unwrap(), Ok(()));
+        drop(service_session);
+        drop(service_mapper);
+
+        let (block_proxy, block_stream) = create_proxy_and_stream::<fblock::BlockMarker>();
+        let volume_server = Arc::clone(&server);
+        scope.spawn(async move {
+            handle_volume_request(&volume_server, fvolume::ServiceRequest::Volume(block_stream))
+                .await;
+        });
+        let (in_band_mapper, in_band_mapper_server) = create_proxy::<fblock::MapperMarker>();
+        block_proxy.connect_mapper(in_band_mapper_server).await.unwrap().unwrap();
+        let (in_band_session, _in_band_sender, in_band_vmo) =
+            open_mapped_vmo(&in_band_mapper, READ_LEN as u64, u64::from(IN_BAND_LBA) * PAGE_SIZE)
+                .await;
+        let in_band_bytes = fasync::unblock(move || {
+            let mut buf = vec![0u8; READ_LEN];
+            in_band_vmo.read(&mut buf, 0).unwrap();
+            buf
+        })
+        .await;
+        assert_eq!(in_band_bytes, vec![IN_BAND_PATTERN; READ_LEN]);
+        assert_eq!(in_band_session.close().await.unwrap(), Ok(()));
+        drop(in_band_session);
+        drop(in_band_mapper);
+        drop(block_proxy);
+
+        hardware.join().unwrap();
+        scope.await;
+        assert_eq!(processor.busy_slot_count(), 0);
+        for slot in 0..ADMIN_SLOT {
+            assert!(!slot_pinned(&processor, slot));
+        }
+    }
+
+    #[fuchsia::test]
+    async fn test_stop_quiesces_wedged_mapper_reads_before_terminating_sessions() {
+        // Place 17 reads of 768 KiB (6 * 128 KiB) on 1 MiB boundaries so each stays within one
+        // 255-page UFS transfer (even with 128 KiB read-ahead) and consumes a full 1 MiB buddy
+        // slab of the 16 MiB default callback buffer pool. The first 16 wedge data slots
+        // (< ADMIN_SLOT) and the 17th parks the pager thread waiting for buffer pool capacity.
+        const STRIDE: u64 = 256 * PAGE_SIZE;
+        const CHUNK_SIZE: u64 = 192 * PAGE_SIZE;
+        const POOL_SLABS: usize = 16;
+        const NUM_CHUNKS: usize = POOL_SLABS + 1;
+        const FILE_SIZE: u64 = NUM_CHUNKS as u64 * STRIDE;
+
+        let (mmio_vmo, processor) = create_test_processor();
+        processor.set_timeout(zx::MonotonicDuration::from_millis(50));
+        let mut utp = fake_utp(&mmio_vmo, &processor);
+        let mut hce = HostControllerEnableReg::from_raw(0);
+        hce.set_host_controller_enable(true);
+        WritableRegister::write(&hce, &mut utp.regs);
+
+        let irq = zx::VirtualInterrupt::create_virtual().unwrap();
+        let workers = spawn_interrupt_thread(irq, Arc::clone(&processor)).unwrap();
+        let unit = UnitDescriptor {
+            logical_block_count: U64::new(FILE_SIZE / PAGE_SIZE),
+            ..Default::default()
+        };
+        let server = UfsBlockDevice::new(
+            0,
+            PAGE_SIZE as u32,
+            &unit,
+            UfsBlockDevice::<FakeMmio>::device_flags(&unit),
+            Arc::clone(&processor),
+        )
+        .into_server();
+        processor.set_io_completer(Arc::new(BlockServerCompleter::new([(0u8, &server)])));
+
+        let scope = fasync::Scope::new();
+        let (mapper, mapper_stream) = create_proxy_and_stream::<fblock::MapperMarker>();
+        let serving = Arc::clone(&server);
+        scope.spawn(async move {
+            handle_volume_request(&serving, fvolume::ServiceRequest::Mapper(mapper_stream)).await;
+        });
+        let (session, _sender, paged_vmo) = open_mapped_vmo(&mapper, FILE_SIZE, 0).await;
+
+        let readers: Vec<_> = (0..NUM_CHUNKS)
+            .map(|i| {
+                let vmo = paged_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
+                let offset = i as u64 * STRIDE;
+                thread::spawn(move || vmo.op_range(zx::VmoOp::COMMIT, offset, CHUNK_SIZE))
+            })
+            .collect();
+        let expected_inflight_bytes = POOL_SLABS as u64 * CHUNK_SIZE;
+        let inflight_bytes = || -> u64 {
+            let doorbell = utp.doorbell();
+            (0..ADMIN_SLOT)
+                .filter(|&slot| doorbell & (1 << slot) != 0)
+                .map(|slot| {
+                    u64::from(utp.request::<CommandUpiu>(slot).expected_data_transfer_length.get())
+                })
+                .sum()
+        };
+        assert!(
+            wait_async(|| inflight_bytes() >= expected_inflight_bytes).await,
+            "expected wedged mapper reads to saturate the 16 MiB buffer pool (bytes={}, busy={})",
+            inflight_bytes(),
+            processor.busy_slot_count(),
+        );
+        let wedged_slots: Vec<u8> =
+            (0..ADMIN_SLOT).filter(|&slot| slot_pinned(&processor, slot)).collect();
+        assert_eq!(wedged_slots.len(), POOL_SLABS);
+        assert_eq!(processor.requests().blocked_reservers(), 0);
+
+        let power = crate::testing::test_power(&processor);
+        let block_servers = HashMap::from([(0u8, Arc::clone(&server))]);
+        let mut stop_fut = pin!(
+            UfsDriver::stop_driver(
+                None,
+                &power,
+                &processor,
+                &block_servers,
+                workers,
+                scope.to_handle(),
+            )
+            .fuse()
+        );
+        // The first poll closes submissions, calls `begin_shutdown()`, and waits in
+        // `drain_inflight()`. Leaving `stop_fut` unpolled below holds teardown before `quiesce()`.
+        assert!(poll!(stop_fut.as_mut()).is_pending());
+
+        let (_late_session, late_server) = create_proxy::<fblock::MapperSessionMarker>();
+        let late_vmo = zx::Vmo::create(PAGE_SIZE).unwrap();
+        assert_eq!(
+            mapper.open_session(late_server, late_vmo, None, None).await.unwrap(),
+            Err(zx::Status::CANCELED.into_raw()),
+        );
+        // If `terminate()` ran before `quiesce()`, its background thread would abort and close
+        // `session` while `HCE` is still set and wedged DMA buffers remain pinned.
+        select! {
+            _ = session.on_closed().fuse() => {
+                panic!("mapper session terminated before quiesce cleared HCE");
+            }
+            () = fasync::Timer::new(zx::MonotonicInstant::after(
+                zx::MonotonicDuration::from_millis(100),
+            ))
+            .fuse() => {}
+        }
+        assert!(HostControllerEnableReg::read(&utp.regs).host_controller_enable());
+        for &slot in &wedged_slots {
+            assert!(slot_pinned(&processor, slot));
+        }
+
+        let guard = select! {
+            guard = stop_fut => guard,
+            () = fasync::Timer::new(zx::MonotonicInstant::after(
+                zx::MonotonicDuration::from_seconds(10),
+            ))
+            .fuse() => panic!("stop_driver hung with wedged mapper reads"),
+        };
+        drop(guard);
+        assert!(!HostControllerEnableReg::read(&utp.regs).host_controller_enable());
+        assert_eq!(processor.busy_slot_count(), 0);
+        for slot in 0..ADMIN_SLOT {
+            assert!(!slot_pinned(&processor, slot));
+        }
+        session.on_closed().await.unwrap();
+        for reader in readers {
+            assert!(reader.join().unwrap().is_err());
         }
     }
 }

@@ -490,6 +490,8 @@ rustc_test(
         "//src/lib/diagnostics/testing/diagnostics-assertions/rust:diagnostics-assertions",
         "//src/lib/fidl/rust_next/fidl_next",
         "//src/lib/fuchsia",
+        "//src/storage/lib/mapping",
+        "//src/storage/lib/vmo-fifo",
     ],
 )
 

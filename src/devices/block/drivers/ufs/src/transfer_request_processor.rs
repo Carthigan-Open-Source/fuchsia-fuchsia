@@ -838,6 +838,16 @@ impl<M: Mmio> TransferRequestProcessor<M> {
         ((!list.free_mask()) & ALL_SLOTS_MASK).count_ones() as usize
     }
 
+    /// Writes `bytes` into `slot`'s pending `DeviceToHost` transfer buffer to simulate read DMA.
+    #[cfg(test)]
+    pub fn write_slot_read_buffer(&self, slot: u8, bytes: &[u8]) {
+        let list = self.request_list.lock();
+        let read_back =
+            list.slot(slot).unwrap().read_back.as_ref().expect("slot has no pending read buffer");
+        assert_eq!(bytes.len(), read_back.length as usize);
+        read_back.vmo.write(bytes, read_back.offset).unwrap();
+    }
+
     /// Waits up to `timeout` for all live transfer slots and multi-command client transactions to
     /// finish (ignoring a timed-out admin slot; see [`Requests::has_inflight_work`]).
     pub async fn drain_inflight(&self, timeout: zx::MonotonicDuration) -> Result<(), UfsError> {
