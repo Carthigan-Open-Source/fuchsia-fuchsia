@@ -34,7 +34,8 @@ template("fshost_cml") {
       "//src/storage/lib/fs_management/client.shard.cml",
     ]
 
-    # LINT.ThenChange(//src/storage/fshost/BUILD.bazel:fshost_base_cml)
+    # LINT.ThenChange(//src/storage/fshost/BUILD.bazel:fshost_base_cml,
+    # //src/storage/fshost/testing/BUILD.bazel:test_fshost_cml)
     options = invoker.options
     not_needed([ "options" ])
 
@@ -45,6 +46,8 @@ template("fshost_cml") {
     # definitions here are slightly redundant, for consistency with storage.rs.
     # `fxfs_blob` defaults to true unless set
     _fxblob = !defined(options.fxfs_blob) || options.fxfs_blob
+
+    # LINT.IfChange(test_fshost_fxblob_cml)
     sources += [
       "//src/storage/fshost/meta/core_fshost.cml",
       "//src/storage/fshost/meta/gpt_fshost.shard.cml",
@@ -56,6 +59,7 @@ template("fshost_cml") {
         "//src/storage/fshost/meta/fxblob_fshost_test.cml",
         "//src/storage/fshost/meta/provision_fxfs_fshost.shard.cml",
       ]
+      # LINT.ThenChange(//src/storage/fshost/testing/BUILD.bazel:test_fshost_cml)
     } else {
       sources += [
         "//src/storage/fshost/meta/fvm_fshost_base.shard.cml",
@@ -65,6 +69,7 @@ template("fshost_cml") {
 
     # These are components that must be included in the package depending on
     # the data filesystem format and other configuration knobs.
+    # LINT.IfChange(test_fshost_components)
     deps = [
       "//src/storage/gpt/component",
       "//src/storage/memfs:memfs_component",
@@ -75,6 +80,7 @@ template("fshost_cml") {
         "//src/storage/crypt/fxfs",
         "//src/storage/fxfs:fxfs_component",
       ]
+      # LINT.ThenChange(//src/storage/fshost/testing/defs.bzl:test_fshost_components)
     } else {
       deps += [
         "//src/storage/blobfs/bin:component",

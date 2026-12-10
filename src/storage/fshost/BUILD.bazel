@@ -42,9 +42,13 @@ exports_files(
         "meta/non_recovery_fshost.cml",
         "meta/core_fshost.cml",
         "meta/fxblob_fshost.cml",
+        "meta/fxblob_fshost_test.cml",
         "meta/provision_fxfs_fshost.shard.cml",
     ],
-    visibility = ["//bundles/assembly:__subpackages__"],
+    visibility = [
+        "//bundles/assembly:__subpackages__",
+        "//src/storage/fshost/testing:__pkg__",
+    ],
 )
 
 # This is only used for generating the structured configuration library, as the
@@ -185,6 +189,7 @@ fx_packaged_binary(
     name = "fshost_packaged_bin",
     binary = ":fshost",
     binary_name = "fshost",
+    visibility = ["//src/storage/fshost/testing:__pkg__"],
 )
 
 fx_package(
