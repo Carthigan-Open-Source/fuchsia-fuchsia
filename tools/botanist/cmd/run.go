@@ -490,8 +490,13 @@ func (r *RunCommand) dispatchTests(ctx context.Context, cancel context.CancelFun
 				client, err := r.connectToSSH(ctx, t)
 				if err != nil {
 					if socketPath := t.SerialSocketPath(); socketPath != "" {
-						if err := r.dumpSyslogOverSerial(ctx, socketPath); err != nil {
-							logger.Errorf(ctx, "%v", err)
+						// Skip serial hang diagnostics on direct or post-reboot SSH
+						// authentication errors: sshd-host is listening on port 22,
+						// and continuous CaptureSerialLog already records boot output.
+						if sshutil.IsAuthError(err) {
+							logger.Infof(ctx, "skipping serial hang diagnostics for %s: SSH reached port 22 and failed authentication", t.Nodename())
+						} else if diagErr := r.dumpSyslogOverSerial(ctx, socketPath); diagErr != nil {
+							logger.Errorf(ctx, "%v", diagErr)
 						}
 					}
 					return err
