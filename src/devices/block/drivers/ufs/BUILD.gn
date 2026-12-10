@@ -2,6 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+import("//build/bazel/bazel_test_suite.gni")
 import("//build/drivers.gni")
 
 group("tests") {
@@ -14,7 +15,11 @@ group("tests") {
 
 group("e2e_tests") {
   testonly = true
-  deps = [ "test/e2e:tests" ]
+  deps = [ ":bazel_e2e_tests" ]
+}
+
+bazel_test_suite("bazel_e2e_tests") {
+  tests = [ "//src/devices/block/drivers/ufs/test/e2e/..." ]
 }
 
 fuchsia_driver_package("ufs-pci-package") {

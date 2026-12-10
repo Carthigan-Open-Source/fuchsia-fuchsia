@@ -22,6 +22,7 @@ cc_binary_host_tool(
     name = "netruncmd",
     srcs = ["netruncmd.c"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//src/tests/limited_netsvc:__pkg__"],
     deps = [":common"],
 )
 
@@ -29,6 +30,7 @@ cc_binary_host_tool(
     name = "netls",
     srcs = ["netls.c"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//src/tests/limited_netsvc:__pkg__"],
     deps = [":common"],
 )
 
@@ -36,5 +38,6 @@ cc_binary_host_tool(
     name = "netaddr",
     srcs = ["netaddr.c"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//src/tests/limited_netsvc:__pkg__"],
     deps = [":common"],
 )

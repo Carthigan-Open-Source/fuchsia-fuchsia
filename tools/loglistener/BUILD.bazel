@@ -11,5 +11,6 @@ cc_binary_host_tool(
     name = "loglistener",
     srcs = ["loglistener.c"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//src/tests/limited_netsvc:__pkg__"],
     deps = ["//src/bringup/lib/netboot"],
 )

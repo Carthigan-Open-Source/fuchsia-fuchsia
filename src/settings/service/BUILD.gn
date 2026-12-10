@@ -205,7 +205,6 @@ icu_fuchsia_package("setui_service") {
     "//:developer_base_packages",
     "//:legacy_base_packages",
     "//build/icu:*",
-    "//build/images/recovery:*",
     "//bundles/assembly/*",
     "//src/developer/forensics/feedback/tests/*",
     "//vendor/google/*",

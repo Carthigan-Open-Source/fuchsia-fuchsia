@@ -65,6 +65,13 @@ func TestResolveAffectedTestNames(t *testing.T) {
 		},
 		{
 			Test: build.Test{
+				Name:        "recovery_sim_serial_test",
+				Label:       "@@//src/recovery/simulator:recovery_simulator_serial_test",
+				SourceLabel: "//src/recovery/simulator:recovery_simulator_serial_test",
+			},
+		},
+		{
+			Test: build.Test{
 				Name:  "unaffected_test",
 				Label: "//src/other:other_test(//build/toolchain/fuchsia:arm64)",
 			},
@@ -75,6 +82,7 @@ func TestResolveAffectedTestNames(t *testing.T) {
 		"//src/foo:foo_test(//build/toolchain/fuchsia:arm64)",
 		"@@//src/bazel:bar_test",
 		"//src/recovery/simulator:recovery_simulator_boot_test(//build/toolchain:x64)",
+		"@@//src/recovery/simulator:recovery_simulator_serial_test",
 	}
 
 	got := resolveAffectedTestNames(testSpecs, targetLabels)

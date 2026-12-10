@@ -50,6 +50,11 @@ exports_files(
     visibility = ["//bundles/assembly:__subpackages__"],
 )
 
+exports_files(
+    ["res/instructions.txt"],
+    visibility = ["//src/recovery/simulator:__pkg__"],
+)
+
 # Generate rust library for the config
 fx_component_manifest(
     name = "ui_config_manifest",
