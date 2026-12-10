@@ -91,6 +91,11 @@
              remote="https://fuchsia.googlesource.com/third_party/bcmdhd"
              gerrithost="https://fuchsia-review.googlesource.com"
              revision="d0740d3747717e7315ee447e4ad863b86004788e"/>
+    <project name="bluetooth"
+             path="third_party/bluetooth/src"
+             remote="https://bluetooth.googlesource.com/bluetooth"
+             gerrithost="https://bluetooth-review.googlesource.com"
+             revision="b341682dd99058baa9b5c4c1922f97bbf432ad95"/>
     <project name="boringssl"
              path="third_party/boringssl/src"
              remote="https://boringssl.googlesource.com/boringssl"
