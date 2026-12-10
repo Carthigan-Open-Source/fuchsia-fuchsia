@@ -7,6 +7,8 @@ load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 
 package(default_applicable_licenses = ["//:license"])
 
+# Keep mypy enabled in GN for GN-only consumers (e.g. driver_stress_test.gni).
+# @bazel2gn:raw_attribute:enable_mypy = true
 py_library(
     name = "driver_stress_lib",
     testonly = True,
