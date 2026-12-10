@@ -1029,10 +1029,8 @@ class PowerManagerBootupTest : public AllDriversElementTest {
   void TakeAllDriversHandles(zx::eventpair* bootup_lease_peer,
                              fidl::WireClient<fuchsia_power_broker::ElementRunner>* runner) {
     ASSERT_EQ(fake_topology_.added_elements_.size(), 2u);
-    EXPECT_FALSE(fake_topology_.added_elements_[0].lessor_channel().has_value());
     auto& schema = fake_topology_.added_elements_.back();
     EXPECT_EQ(schema.element_name(), "AllDrivers");
-    EXPECT_FALSE(schema.lessor_channel().has_value());
     EXPECT_EQ(schema.initial_current_level(), 1u);
     ASSERT_TRUE(schema.dependencies().has_value());
     EXPECT_EQ(schema.dependencies()->size(), 2u);

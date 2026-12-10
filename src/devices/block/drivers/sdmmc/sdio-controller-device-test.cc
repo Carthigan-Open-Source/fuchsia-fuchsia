@@ -224,9 +224,6 @@ class FakePowerBroker : public fidl::Server<fuchsia_power_broker::Topology>,
       }
     }
 
-    if (req.lessor_channel()) {
-      lessor_servers_.push_back(*std::move(req.lessor_channel()));
-    }
     initial_levels_.push_back(*req.initial_current_level());
     initial_lease_tokens_.push_back(*std::move(req.initial_lease_token()));
     element_control_bindings_.AddBinding(fdf::Dispatcher::GetCurrent()->async_dispatcher(),
@@ -288,7 +285,6 @@ class FakePowerBroker : public fidl::Server<fuchsia_power_broker::Topology>,
   fidl::ServerBindingGroup<fuchsia_hardware_power::PowerTokenProvider>
       power_token_provider_bindings_;
 
-  std::vector<fidl::ServerEnd<fuchsia_power_broker::Lessor>> lessor_servers_;
   fidl::ServerBindingGroup<fuchsia_power_broker::ElementControl> element_control_bindings_;
   std::vector<fidl::ClientEnd<fuchsia_power_broker::ElementRunner>> element_runner_client_ends_;
 
