@@ -1044,6 +1044,17 @@ impl FsNodeOps for OverlayNodeOps {
         }
     }
 
+    fn update_ctime(&self, node: &FsNode) {
+        // Mirror `upper`'s already-updated `time_status_change` instead of sampling the clock a
+        // second time, so `overlay` never jumps ahead of `upper` and steps backwards on refresh.
+        if let Some(upper) = self.node.upper.get() {
+            let upper_ctime = upper.entry().node.info().time_status_change;
+            node.set_ctime(upper_ctime);
+        } else {
+            node.default_update_ctime();
+        }
+    }
+
     fn append_lock_read<'a>(
         &'a self,
         node: &'a FsNode,
@@ -2093,7 +2104,7 @@ mod test {
     use starnix_uapi::user_address::UserAddress;
     use starnix_uapi::{
         MAP_SHARED, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE, VFS_CAP_FLAGS_EFFECTIVE,
-        VFS_CAP_REVISION_2, rlimit,
+        VFS_CAP_REVISION_2, rlimit, uid_t,
     };
     use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
     use storage_device::DeviceHolder;
@@ -5883,6 +5894,317 @@ mod test {
                     .expect("refresh persisted lower_read_copyup")
                     .time_access
                     > lower_past_atime
+            );
+        })
+        .await;
+        fixture.close().await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_overlay_noop_chown_killpriv_ctime_persists_across_refresh() {
+        spawn_kernel_and_run(async move |current_task| {
+            let (lower_root, upper_root, overlay_root) =
+                new_tmpfs_overlay(current_task, Credentials::root());
+            let overlay_file = overlay_root
+                .create_node(current_task, "cap_file".into(), mode!(IFREG, 0o755), DeviceId::NONE)
+                .expect("create overlay file");
+            let upper_file = upper_root
+                .lookup_child(current_task, &mut LookupContext::default(), "cap_file".into())
+                .expect("lookup upper file");
+            let overlay_node = &overlay_file.entry.node;
+            let upper_node = &upper_file.entry.node;
+            let cap_name: &FsStr = XATTR_NAME_CAPS.to_bytes().into();
+            let cap_bytes = cap_v2_bytes(CAP_NET_RAW);
+            let sentinel_ctime = zx::Instant::from_nanos(1);
+            let uid = overlay_node.info().uid;
+
+            let assert_upper_op_updates_ctime =
+                |label: &str, op: &dyn Fn() -> Result<(), Errno>| {
+                    overlay_node.update_info(|info| {
+                        info.time_status_change = sentinel_ctime;
+                    });
+                    upper_node.update_info(|info| {
+                        info.time_status_change = sentinel_ctime;
+                    });
+
+                    op().expect(label);
+                    let upper_ctime = upper_node.info().time_status_change;
+                    assert_ne!(upper_ctime, sentinel_ctime, "{label}: upper ctime");
+                    assert_eq!(
+                        overlay_node.info().time_status_change,
+                        upper_ctime,
+                        "{label}: overlay ctime before refresh"
+                    );
+                    assert_eq!(
+                        overlay_node
+                            .fetch_and_refresh_info(current_task)
+                            .expect(label)
+                            .time_status_change,
+                        upper_ctime,
+                        "{label}: overlay ctime after refresh"
+                    );
+                };
+
+            let assert_upper_noop_killpriv_updates_ctime =
+                |label: &str, op: &dyn Fn() -> Result<(), Errno>| {
+                    assert_upper_op_updates_ctime(
+                        &format!("{label}: set security.capability"),
+                        &|| {
+                            overlay_node.set_xattr(
+                                current_task,
+                                &overlay_file.mount,
+                                cap_name,
+                                &cap_bytes,
+                                XattrOp::Create,
+                            )
+                        },
+                    );
+                    assert_upper_op_updates_ctime(label, op);
+                    assert_eq!(
+                        overlay_node.get_xattr(current_task, &overlay_file.mount, cap_name, 4096),
+                        error!(ENODATA),
+                        "{label}"
+                    );
+                };
+
+            // No-op `set_attributes`, `chown`, `clear_privilege_bits`, and direct `remove_xattr`
+            // on an existing upper file (as well as setting `security.capability`) bump `ctime` on
+            // both the overlay node (before refresh) and the unmanaged `TmpFs` upper node so
+            // `fetch_and_refresh_info()` does not revert `ctime`.
+            assert_upper_noop_killpriv_updates_ctime("noop uid set_attributes on overlay", &|| {
+                overlay_node.set_attributes(
+                    current_task,
+                    &overlay_file.mount,
+                    FsNodeAttributesUpdate { owner: Some(uid), ..Default::default() },
+                )
+            });
+            assert_upper_noop_killpriv_updates_ctime("noop chown on overlay", &|| {
+                overlay_node.chown(current_task, &overlay_file.mount, Some(uid), None)
+            });
+            assert_upper_noop_killpriv_updates_ctime("direct remove_xattr on overlay", &|| {
+                overlay_node.remove_xattr(current_task, &overlay_file.mount, cap_name)
+            });
+            assert_upper_noop_killpriv_updates_ctime("clear_privilege_bits on overlay", &|| {
+                overlay_node.clear_privilege_bits(current_task)
+            });
+
+            // Direct `set_xattr` and `remove_xattr` on a user.* attribute also update `ctime` on
+            // both `overlay_node` (immediately before refresh) and `upper_node`.
+            let user_xattr: &FsStr = "user.overlay_ctime".into();
+            assert_upper_op_updates_ctime("overlay set_xattr user.*", &|| {
+                overlay_node.set_xattr(
+                    current_task,
+                    &overlay_file.mount,
+                    user_xattr,
+                    b"v1",
+                    XattrOp::Create,
+                )
+            });
+            assert_upper_op_updates_ctime("overlay remove_xattr user.*", &|| {
+                overlay_node.remove_xattr(current_task, &overlay_file.mount, user_xattr)
+            });
+
+            // Starting from a `lower_root` file carrying `security.capability` (with no `upper`
+            // entry yet), both no-op `chown` and no-op `set_attributes` copy up the file, strip
+            // `security.capability` from upper while leaving lower intact, and persist the updated
+            // `ctime` across `fetch_and_refresh_info()`.
+            let lower_cases: [(
+                &str,
+                fn(&FsNode, &CurrentTask, &MountInfo, uid_t) -> Result<(), Errno>,
+            ); 2] = [
+                ("lower_cap_file_chown", |node, task, mount, owner_uid| {
+                    node.chown(task, mount, Some(owner_uid), None)
+                }),
+                ("lower_cap_file_set_attrs", |node, task, mount, owner_uid| {
+                    node.set_attributes(
+                        task,
+                        mount,
+                        FsNodeAttributesUpdate { owner: Some(owner_uid), ..Default::default() },
+                    )
+                }),
+            ];
+            for (name, op) in lower_cases {
+                let lower_file = lower_root
+                    .create_node(current_task, name.into(), mode!(IFREG, 0o755), DeviceId::NONE)
+                    .expect(name);
+                lower_file
+                    .entry
+                    .node
+                    .set_xattr(
+                        current_task,
+                        &lower_file.mount,
+                        cap_name,
+                        &cap_bytes,
+                        XattrOp::Create,
+                    )
+                    .expect(name);
+                assert_eq!(
+                    upper_root
+                        .lookup_child(current_task, &mut LookupContext::default(), name.into())
+                        .err(),
+                    Some(errno!(ENOENT)),
+                    "{name}: should start without upper entry"
+                );
+
+                let lower_overlay_file = overlay_root
+                    .lookup_child(current_task, &mut LookupContext::default(), name.into())
+                    .expect(name);
+                let lower_overlay_node = &lower_overlay_file.entry.node;
+                let owner_uid = lower_overlay_node.info().uid;
+                lower_file.entry.node.update_info(|info| {
+                    info.time_status_change = sentinel_ctime;
+                });
+                lower_overlay_node.update_info(|info| {
+                    info.time_status_change = sentinel_ctime;
+                });
+
+                op(lower_overlay_node, current_task, &lower_overlay_file.mount, owner_uid)
+                    .expect(name);
+
+                let copied_upper = upper_root
+                    .lookup_child(current_task, &mut LookupContext::default(), name.into())
+                    .expect(name);
+                assert_eq!(
+                    lower_overlay_node.get_xattr(
+                        current_task,
+                        &lower_overlay_file.mount,
+                        cap_name,
+                        4096,
+                    ),
+                    error!(ENODATA),
+                    "{name}"
+                );
+                assert_eq!(
+                    lower_file.entry.node.get_xattr(
+                        current_task,
+                        &lower_file.mount,
+                        cap_name,
+                        4096,
+                    ),
+                    Ok(ValueOrSize::Value(cap_bytes.clone().into())),
+                    "{name}: lower xattr should remain intact"
+                );
+                let copied_upper_ctime = copied_upper.entry.node.info().time_status_change;
+                assert_ne!(copied_upper_ctime, sentinel_ctime, "{name}");
+                assert_eq!(
+                    lower_overlay_node.info().time_status_change,
+                    copied_upper_ctime,
+                    "{name}: overlay ctime before refresh"
+                );
+                let refreshed =
+                    lower_overlay_node.fetch_and_refresh_info(current_task).expect(name);
+                assert_eq!(refreshed.time_status_change, copied_upper_ctime, "{name}");
+            }
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_overlay_fxfs_xattr_and_killpriv_ctime() {
+        let (fixture, remote, _commits, _hooks) = new_fxfs().await;
+        spawn_kernel_and_run(async move |current_task| {
+            let overlay = new_overlay(current_task, remote);
+            assert!(overlay.manages_timestamps());
+            let overlay_root = Namespace::new(overlay.clone()).root();
+
+            let file_entry = overlay_root
+                .create_node(current_task, "fxfs_xattr".into(), mode!(IFREG, 0o755), DeviceId::NONE)
+                .expect("create fxfs_xattr");
+            let overlay_node = &file_entry.entry.node;
+            let upper = upper_node(overlay_node);
+            let uid = overlay_node.info().uid;
+            let cap_name: &FsStr = XATTR_NAME_CAPS.to_bytes().into();
+            let cap_bytes = cap_v2_bytes(CAP_NET_RAW);
+            let user_xattr: &FsStr = "user.fxfs_ctime".into();
+            let sentinel_ctime = zx::Instant::from_nanos(1);
+
+            let initial_ctime = overlay_node
+                .fetch_and_refresh_info(current_task)
+                .expect("initial refresh")
+                .time_status_change;
+            assert_ne!(initial_ctime, sentinel_ctime);
+
+            // With `upper_fs.manages_timestamps() == true`, Starnix's VFS `FsNode::update_ctime()`
+            // must not overwrite cached `ctime` locally on either `overlay_node` or `upper`.
+            let assert_fxfs_xattr_op = |label: &str, op: &dyn Fn() -> Result<(), Errno>| {
+                overlay_node.update_info(|info| {
+                    info.time_status_change = sentinel_ctime;
+                });
+                upper.update_info(|info| {
+                    info.time_status_change = sentinel_ctime;
+                });
+
+                op().expect(label);
+                assert_eq!(
+                    overlay_node.info().time_status_change,
+                    sentinel_ctime,
+                    "{label}: VFS must not locally overwrite overlay ctime when upper manages timestamps"
+                );
+                assert_eq!(
+                    upper.info().time_status_change,
+                    sentinel_ctime,
+                    "{label}: VFS must not locally overwrite upper ctime when upper manages timestamps"
+                );
+                let refreshed = overlay_node
+                    .fetch_and_refresh_info(current_task)
+                    .expect(label)
+                    .time_status_change;
+                // TODO(https://fxbug.dev/595543696): Once Fxfs updates `change_time` on
+                // `SetExtendedAttribute`/`RemoveExtendedAttribute`, flip this to assert
+                // advancement instead of equality with `initial_ctime`.
+                assert_eq!(
+                    refreshed, initial_ctime,
+                    "{label}: Fxfs currently leaves change_time unchanged on xattr operations"
+                );
+            };
+
+            assert_fxfs_xattr_op("fxfs set_xattr user.*", &|| {
+                overlay_node.set_xattr(
+                    current_task,
+                    &file_entry.mount,
+                    user_xattr,
+                    b"v1",
+                    XattrOp::Create,
+                )
+            });
+            assert_fxfs_xattr_op("fxfs remove_xattr user.*", &|| {
+                overlay_node.remove_xattr(current_task, &file_entry.mount, user_xattr)
+            });
+
+            // Setting and stripping `security.capability` via `clear_privilege_bits` and no-op
+            // `chown` follow the same VFS gating on Fxfs-backed OverlayFs.
+            assert_fxfs_xattr_op("fxfs set security.capability for clear_privilege_bits", &|| {
+                overlay_node.set_xattr(
+                    current_task,
+                    &file_entry.mount,
+                    cap_name,
+                    &cap_bytes,
+                    XattrOp::Create,
+                )
+            });
+            assert_fxfs_xattr_op("fxfs clear_privilege_bits", &|| {
+                overlay_node.clear_privilege_bits(current_task)
+            });
+            assert_eq!(
+                overlay_node.get_xattr(current_task, &file_entry.mount, cap_name, 4096),
+                error!(ENODATA)
+            );
+
+            assert_fxfs_xattr_op("fxfs set security.capability for noop chown", &|| {
+                overlay_node.set_xattr(
+                    current_task,
+                    &file_entry.mount,
+                    cap_name,
+                    &cap_bytes,
+                    XattrOp::Create,
+                )
+            });
+            assert_fxfs_xattr_op("fxfs noop chown killpriv", &|| {
+                overlay_node.chown(current_task, &file_entry.mount, Some(uid), None)
+            });
+            assert_eq!(
+                overlay_node.get_xattr(current_task, &file_entry.mount, cap_name, 4096),
+                error!(ENODATA)
             );
         })
         .await;

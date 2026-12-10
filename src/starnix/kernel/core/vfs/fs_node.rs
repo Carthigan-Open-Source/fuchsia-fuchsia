@@ -976,6 +976,18 @@ pub trait FsNodeOps: Send + Sync + AsAny + 'static {
         node.default_update_atime();
     }
 
+    /// Record a status-change-time update for `node`.
+    ///
+    /// Invoked from [`FsNode::update_ctime`] when `!node.fs_manages_timestamps`. `node.info` is
+    /// not held.
+    ///
+    /// The default implementation calls [`FsNode::default_update_ctime`]; stacking filesystems
+    /// (such as overlayfs) may override this to mirror an underlying node's updated
+    /// `time_status_change` instead of sampling the clock a second time.
+    fn update_ctime(&self, node: &FsNode) {
+        node.default_update_ctime();
+    }
+
     /// Get an extended attribute on the node.
     ///
     /// An implementation can systematically return a value. Otherwise, if `max_size` is 0, it can
@@ -2820,8 +2832,9 @@ impl FsNode {
     /// `apply_chown` inside `update_attributes`.
     fn clear_capabilities_after_chown(&self, current_task: &CurrentTask) -> Result<(), Errno> {
         if !self.has_no_privileges() {
-            if security::fs_node_needs_killpriv(current_task, self) {
-                security::fs_node_killpriv(current_task, self)?;
+            if security::fs_node_needs_killpriv(current_task, self)
+                && security::fs_node_killpriv(current_task, self)?
+            {
                 self.update_ctime();
             }
             self.set_has_no_privileges_if_not_suid_or_sgid();
@@ -3144,11 +3157,13 @@ impl FsNode {
         if name.starts_with(XATTR_SECURITY_PREFIX.to_bytes()) {
             // If the attribute is in the security.* domain then allow the LSM to handle the
             // request, or to delegate to `FsNodeOps::set_xattr()`.
-            security::fs_node_setsecurity(current_task, self, name, value, op)
+            security::fs_node_setsecurity(current_task, self, name, value, op)?;
         } else {
             // If the attribute is outside security.*, delegate the write to the `FsNodeOps`.
-            self.ops().set_xattr(self, current_task, name, value, op)
+            self.ops().set_xattr(self, current_task, name, value, op)?;
         }
+        self.update_ctime();
+        Ok(())
     }
 
     pub fn remove_xattr(
@@ -3170,6 +3185,7 @@ impl FsNode {
         if name == XATTR_NAME_CAPS.to_bytes() {
             self.set_has_no_privileges_if_not_suid_or_sgid();
         }
+        self.update_ctime();
         Ok(())
     }
 
@@ -3298,8 +3314,8 @@ impl FsNode {
                 Ok(())
             })?;
         }
-        if kill_priv {
-            security::fs_node_killpriv(current_task, self)?;
+        if kill_priv && security::fs_node_killpriv(current_task, self)? {
+            self.update_ctime();
         }
 
         self.set_has_no_privileges_if_not_suid_or_sgid();
@@ -3317,14 +3333,23 @@ impl FsNode {
         info.time_modify = now;
     }
 
-    /// Update the ctime of a file to now.
+    /// Update the ctime of a file via [`FsNodeOps::update_ctime`].
     pub fn update_ctime(&self) {
         if self.fs_manages_timestamps {
             return;
         }
-        let mut info = self.info.write();
-        let now = utc::utc_now();
-        info.time_status_change = now;
+        self.ops().update_ctime(self);
+    }
+
+    /// Default status-change-time update for [`FsNodeOps::update_ctime`]: updates
+    /// `time_status_change` in memory to now.
+    pub fn default_update_ctime(&self) {
+        self.set_ctime(utc::utc_now());
+    }
+
+    /// Sets `time_status_change` directly in memory.
+    pub fn set_ctime(&self, ctime: UtcInstant) {
+        self.info.write().time_status_change = ctime;
     }
 
     /// Default access-time update for [`FsNodeOps::update_atime`]: updates `time_access` in memory
@@ -3603,7 +3628,10 @@ mod tests {
     use crate::task::Kernel;
     use crate::testing::*;
     use crate::vfs::buffers::VecOutputBuffer;
-    use crate::vfs::{CacheMode, FileSystemOps, FileSystemOptions, Mount, WhatToMount, new_memfd};
+    use crate::vfs::{
+        CacheMode, FileSystemOps, FileSystemOptions, MemoryXattrStorage, Mount, WhatToMount,
+        new_memfd,
+    };
     use linux_uapi::{
         VFS_CAP_FLAGS_EFFECTIVE, VFS_CAP_REVISION_2, XATTR_NAME_SELINUX, vfs_cap_data,
         vfs_cap_data__bindgen_ty_1,
@@ -5785,6 +5813,258 @@ mod tests {
             )
             .expect("permissive chmod");
             assert_eq!(node.info().mode, mode!(IFREG, 0o600));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_xattr_updates_ctime_unless_fs_manages_timestamps() {
+        const REMOVE_NORMAL: u32 = 0;
+        const REMOVE_FAIL_EIO: u32 = 1;
+        const REMOVE_RACE_ENODATA: u32 = 2;
+        const REMOVE_ENOTSUP: u32 = 3;
+
+        struct MemoryXattrNode {
+            xattrs: MemoryXattrStorage,
+            remove_mode: Arc<AtomicU32>,
+        }
+        impl FsNodeOps for MemoryXattrNode {
+            fs_node_impl_not_dir!();
+
+            fn get_xattr(
+                &self,
+                _node: &FsNode,
+                _current_task: &CurrentTask,
+                name: &FsStr,
+                _size: usize,
+            ) -> Result<ValueOrSize<Box<[u8]>>, Errno> {
+                Ok(self.xattrs.get_xattr(name)?.into())
+            }
+
+            fn set_xattr(
+                &self,
+                _node: &FsNode,
+                _current_task: &CurrentTask,
+                name: &FsStr,
+                value: &[u8],
+                op: XattrOp,
+            ) -> Result<(), Errno> {
+                self.xattrs.set_xattr(name, value, op)
+            }
+
+            fn remove_xattr(
+                &self,
+                _node: &FsNode,
+                _current_task: &CurrentTask,
+                name: &FsStr,
+            ) -> Result<(), Errno> {
+                match self.remove_mode.load(Ordering::Relaxed) {
+                    REMOVE_FAIL_EIO => error!(EIO),
+                    REMOVE_RACE_ENODATA => error!(ENODATA),
+                    REMOVE_ENOTSUP => error!(ENOTSUP),
+                    _ => self.xattrs.remove_xattr(name),
+                }
+            }
+
+            fn list_xattrs(
+                &self,
+                _node: &FsNode,
+                _current_task: &CurrentTask,
+                _size: usize,
+            ) -> Result<ValueOrSize<Vec<FsString>>, Errno> {
+                Ok(self.xattrs.list_xattrs()?.into())
+            }
+
+            fn create_file_ops(
+                &self,
+                _node: &FsNode,
+                _current_task: &CurrentTask,
+                _flags: OpenFlags,
+            ) -> Result<Box<dyn FileOps>, Errno> {
+                error!(EIO)
+            }
+        }
+
+        spawn_kernel_and_run(async |current_task| {
+            let mount = current_task.fs().root().mount;
+            let sentinel_ctime = UtcInstant::from_nanos(1);
+            let sentinel_mtime = UtcInstant::from_nanos(2);
+            let user_name: &FsStr = "user.ctime_test".into();
+            let cap_name: &FsStr = XATTR_NAME_CAPS.to_bytes().into();
+            let cap_bytes = make_v2_file_cap(CAP_NET_RAW).as_bytes().to_vec();
+
+            for manages_timestamps in [false, true] {
+                let fs = FileSystem::new(
+                    current_task.kernel(),
+                    CacheMode::Uncached,
+                    ConfigurableTimestampsFs { manages_timestamps },
+                    FileSystemOptions::default(),
+                )
+                .expect("create xattr fs");
+                let remove_mode = Arc::new(AtomicU32::new(REMOVE_NORMAL));
+                let node = FsNode::new_uncached(
+                    1,
+                    MemoryXattrNode {
+                        xattrs: MemoryXattrStorage::default(),
+                        remove_mode: remove_mode.clone(),
+                    },
+                    &fs,
+                    FsNodeInfo::new(mode!(IFREG, 0o755), FsCred::root()),
+                    FsNodeFlags::empty(),
+                );
+                assert_eq!(node.fs_manages_timestamps, manages_timestamps);
+
+                let reset_sentinels = || {
+                    node.update_info(|info| {
+                        info.time_status_change = sentinel_ctime;
+                        info.time_modify = sentinel_mtime;
+                    });
+                };
+
+                // Failing set_xattr / remove_xattr must never advance ctime or mtime.
+                reset_sentinels();
+                assert_eq!(
+                    node.set_xattr(current_task, &mount, user_name, b"v1", XattrOp::Replace),
+                    error!(ENODATA)
+                );
+                assert_eq!(node.info().time_status_change, sentinel_ctime);
+                assert_eq!(node.info().time_modify, sentinel_mtime);
+                assert_eq!(node.remove_xattr(current_task, &mount, user_name), error!(ENODATA));
+                assert_eq!(node.info().time_status_change, sentinel_ctime);
+                assert_eq!(node.info().time_modify, sentinel_mtime);
+                assert_eq!(
+                    node.set_xattr(current_task, &mount, cap_name, b"bad", XattrOp::Set),
+                    error!(EINVAL)
+                );
+                assert_eq!(node.info().time_status_change, sentinel_ctime);
+                assert_eq!(node.info().time_modify, sentinel_mtime);
+
+                // Succeeding set_xattr and remove_xattr for both non-security.* and security.*
+                // attributes advance ctime iff `!manages_timestamps` and never alter mtime.
+                for (attr_name, val1, val2) in [
+                    (user_name, b"v1".as_slice(), b"v2".as_slice()),
+                    (cap_name, cap_bytes.as_slice(), cap_bytes.as_slice()),
+                ] {
+                    reset_sentinels();
+                    node.set_xattr(current_task, &mount, attr_name, val1, XattrOp::Create)
+                        .expect("create xattr");
+                    assert_eq!(
+                        node.info().time_status_change != sentinel_ctime,
+                        !manages_timestamps,
+                        "create {attr_name} manages_timestamps={manages_timestamps}"
+                    );
+                    assert_eq!(node.info().time_modify, sentinel_mtime);
+
+                    // `XattrOp::Create` on an existing attribute fails with `EEXIST` without
+                    // advancing ctime or mtime.
+                    reset_sentinels();
+                    assert_eq!(
+                        node.set_xattr(current_task, &mount, attr_name, val2, XattrOp::Create),
+                        error!(EEXIST)
+                    );
+                    assert_eq!(node.info().time_status_change, sentinel_ctime);
+                    assert_eq!(node.info().time_modify, sentinel_mtime);
+
+                    reset_sentinels();
+                    node.set_xattr(current_task, &mount, attr_name, val2, XattrOp::Replace)
+                        .expect("replace xattr");
+                    assert_eq!(
+                        node.info().time_status_change != sentinel_ctime,
+                        !manages_timestamps,
+                        "replace {attr_name} manages_timestamps={manages_timestamps}"
+                    );
+                    assert_eq!(node.info().time_modify, sentinel_mtime);
+
+                    reset_sentinels();
+                    node.remove_xattr(current_task, &mount, attr_name).expect("remove xattr");
+                    assert_eq!(
+                        node.info().time_status_change != sentinel_ctime,
+                        !manages_timestamps,
+                        "remove {attr_name} manages_timestamps={manages_timestamps}"
+                    );
+                    assert_eq!(node.info().time_modify, sentinel_mtime);
+                }
+
+                // Stripping `security.capability` (without SUID/SGID) via either
+                // `clear_privilege_bits` or a no-op `chown` advances ctime iff
+                // `!manages_timestamps` and leaves mtime unchanged; a repeat call with no
+                // remaining privileges, a failing `remove_xattr` (`EIO`), and ignored
+                // `ENODATA`/`ENOTSUP` returns leave ctime and mtime unchanged.
+                let killpriv_ops: [(&str, Box<dyn Fn(&FsNode) -> Result<(), Errno>>); 2] = [
+                    (
+                        "clear_privilege_bits",
+                        Box::new(|n: &FsNode| n.clear_privilege_bits(current_task)),
+                    ),
+                    (
+                        "noop chown",
+                        Box::new(|n: &FsNode| n.chown(current_task, &mount, Some(0), None)),
+                    ),
+                ];
+                for (op_label, op) in &killpriv_ops {
+                    node.set_xattr(current_task, &mount, cap_name, &cap_bytes, XattrOp::Create)
+                        .expect("set cap for killpriv");
+                    reset_sentinels();
+                    op(&node).expect(op_label);
+                    assert_eq!(
+                        node.get_xattr(current_task, &mount, cap_name, 4096),
+                        error!(ENODATA),
+                        "{op_label}"
+                    );
+                    assert_eq!(
+                        node.info().time_status_change != sentinel_ctime,
+                        !manages_timestamps,
+                        "{op_label} manages_timestamps={manages_timestamps}"
+                    );
+                    assert_eq!(node.info().time_modify, sentinel_mtime, "{op_label}");
+
+                    // A second call when no privileges remain leaves ctime and mtime unchanged.
+                    reset_sentinels();
+                    op(&node).expect("second killpriv call");
+                    assert_eq!(node.info().time_status_change, sentinel_ctime, "second {op_label}");
+                    assert_eq!(node.info().time_modify, sentinel_mtime, "second {op_label}");
+
+                    // Failing `remove_xattr` (`EIO`) and ignored `ENODATA`/`ENOTSUP` returns leave
+                    // ctime and mtime unchanged.
+                    node.set_xattr(current_task, &mount, cap_name, &cap_bytes, XattrOp::Create)
+                        .expect("set cap for failing killpriv");
+                    remove_mode.store(REMOVE_FAIL_EIO, Ordering::Relaxed);
+                    reset_sentinels();
+                    assert_eq!(op(&node), error!(EIO), "{op_label} EIO");
+                    assert_eq!(node.info().time_status_change, sentinel_ctime, "{op_label} EIO");
+                    assert_eq!(node.info().time_modify, sentinel_mtime, "{op_label} EIO");
+
+                    for (mode, err_label) in
+                        [(REMOVE_RACE_ENODATA, "ENODATA race"), (REMOVE_ENOTSUP, "ENOTSUP")]
+                    {
+                        remove_mode.store(mode, Ordering::Relaxed);
+                        reset_sentinels();
+                        op(&node).expect(err_label);
+                        assert_eq!(
+                            node.info().time_status_change,
+                            sentinel_ctime,
+                            "{op_label} {err_label}"
+                        );
+                        assert_eq!(
+                            node.info().time_modify,
+                            sentinel_mtime,
+                            "{op_label} {err_label}"
+                        );
+                        // Reset `HAS_NO_PRIVILEGES` by re-setting the capability xattr before the
+                        // next iteration.
+                        node.set_xattr(
+                            current_task,
+                            &mount,
+                            cap_name,
+                            &cap_bytes,
+                            XattrOp::Replace,
+                        )
+                        .expect("re-arm cap after ignored killpriv");
+                    }
+                    remove_mode.store(REMOVE_NORMAL, Ordering::Relaxed);
+                    node.remove_xattr(current_task, &mount, cap_name)
+                        .expect("cleanup cap before next killpriv op");
+                }
+            }
         })
         .await;
     }

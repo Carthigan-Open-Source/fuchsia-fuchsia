@@ -2283,11 +2283,15 @@ pub fn fs_node_needs_killpriv(current_task: &CurrentTask, fs_node: &FsNode) -> b
 /// Removes privileges (e.g. file capabilities) from `fs_node` when its contents or ownership
 /// are modified.
 ///
+/// Returns `Ok(true)` if a privilege attribute was removed, or `Ok(false)` if no removal
+/// occurred (for example on a private node, or when `remove_xattr` returned `ENODATA` or
+/// `ENOTSUP`).
+///
 /// Corresponds to the `inode_killpriv()` LSM hook.
-pub fn fs_node_killpriv(current_task: &CurrentTask, fs_node: &FsNode) -> Result<(), Errno> {
+pub fn fs_node_killpriv(current_task: &CurrentTask, fs_node: &FsNode) -> Result<bool, Errno> {
     track_hook_duration!("security.hooks.fs_node_killpriv");
     let Some(fs_node) = NonPrivateFsNode::new(fs_node) else {
-        return Ok(());
+        return Ok(false);
     };
     common_cap::fs_node_killpriv(current_task, fs_node)
 }
