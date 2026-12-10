@@ -24,6 +24,8 @@
 
 #include "zircon/types.h"
 
+namespace {
+
 TEST(TargetsTest, OwnJob) {
   profiler::TargetTree tree;
   zx::job parent;
@@ -433,13 +435,11 @@ TEST(TargetsTest, PointLookupProcessAndThreadNames) {
   EXPECT_EQ(tree.GetThreadName(999), std::nullopt);
 }
 
-namespace {
 zx_koid_t GetKoid(const zx::object_base& object) {
   zx_info_handle_basic_t info;
   EXPECT_EQ(ZX_OK, object.get_info(ZX_INFO_HANDLE_BASIC, &info, sizeof(info), nullptr, nullptr));
   return info.koid;
 }
-}  // namespace
 
 // Every child job must be given its full ancestry, not just the first child visited. The job
 // paths built from this ancestry are how processes and threads discovered while profiling are added
@@ -493,3 +493,29 @@ TEST(TargetsTest, SiblingJobsGetAncestry) {
     EXPECT_TRUE(tree.GetProcess(path, pid).is_ok());
   }
 }
+
+// Verify TargetTree::GetJob looks up top-level jobs and returns ZX_ERR_NOT_FOUND for missing or
+// nested child jobs.
+TEST(TargetsTest, TargetTreeGetJob) {
+  profiler::TargetTree tree;
+  profiler::JobTarget top_job{zx::job{ZX_HANDLE_INVALID}, 1, std::vector<zx_koid_t>{}};
+  profiler::JobTarget child_job{zx::job{ZX_HANDLE_INVALID}, 2, std::vector<zx_koid_t>{1}};
+
+  ASSERT_TRUE(tree.AddJob(std::move(top_job)).is_ok());
+  ASSERT_TRUE(tree.AddJob(std::vector<zx_koid_t>{1}, std::move(child_job)).is_ok());
+
+  zx::result<const profiler::JobTarget*> found = tree.GetJob(1);
+  ASSERT_TRUE(found.is_ok());
+  ASSERT_NE(*found, nullptr);
+  EXPECT_EQ((*found)->job_id, zx_koid_t{1});
+
+  zx::result<const profiler::JobTarget*> missing = tree.GetJob(99);
+  ASSERT_TRUE(missing.is_error());
+  EXPECT_EQ(missing.status_value(), ZX_ERR_NOT_FOUND);
+
+  zx::result<const profiler::JobTarget*> nested = tree.GetJob(2);
+  ASSERT_TRUE(nested.is_error());
+  EXPECT_EQ(nested.status_value(), ZX_ERR_NOT_FOUND);
+}
+
+}  // namespace

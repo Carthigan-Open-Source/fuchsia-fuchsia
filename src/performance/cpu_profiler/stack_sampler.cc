@@ -19,6 +19,7 @@
 #include <charconv>
 #include <cstdint>
 #include <cstring>
+#include <span>
 #include <vector>
 
 #include "src/lib/unwinder/fuchsia.h"
@@ -46,20 +47,33 @@ bool IsAarch32(const T& state) {
 
 zx::result<> StackSampler::Start(size_t buffer_size_mb) {
   TRACE_DURATION("cpu_profiler", __PRETTY_FUNCTION__);
-  if (zx::result<> res = WatchTargets(); res.is_error()) {
-    return res;
-  }
-  (void)targets_.ForEachProcess([](std::span<const zx_koid_t>, const ProcessTarget& p) {
-    (void)RefreshMappings(p);
-    return zx::ok();
-  });
+  WatchTargets();
 
-  return zx::make_result(sample_task_.Post(dispatcher_));
+  if (zx_status_t status = sample_task_.Post(dispatcher_); status != ZX_OK) {
+    StopWatching();
+    return zx::error(status);
+  }
+  return zx::ok();
 }
 
 zx::result<> StackSampler::Stop() {
   TRACE_DURATION("cpu_profiler", __PRETTY_FUNCTION__);
-  return zx::make_result(sample_task_.Cancel());
+  zx_status_t cancel_status = sample_task_.Cancel();
+  // Always stop the base sampler so watchers are torn down even if Cancel() failed.
+  zx::result<> base_res = Sampler::Stop();
+  if (cancel_status != ZX_OK) {
+    return zx::error(cancel_status);
+  }
+  return base_res;
+}
+
+void StackSampler::WatchProcess(std::span<const zx_koid_t> job_path, const ProcessTarget& p) {
+  Sampler::WatchProcess(job_path, p);
+  // Populate cached mappings for processes added either before Start() or mid-session via
+  // AddTarget() when no new threads triggered AddThread().
+  if (p.cached_mappings.empty()) {
+    (void)RefreshMappings(p);
+  }
 }
 
 void StackSampler::AddThread(std::vector<zx_koid_t> job_path, zx_koid_t pid, zx_koid_t tid,

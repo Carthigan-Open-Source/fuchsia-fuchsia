@@ -432,6 +432,14 @@ zx::result<profiler::ProcessTarget*> profiler::TargetTree::GetProcess(
                            : it->second.GetProcess(job_path.subspan(1), pid);
 }
 
+zx::result<const profiler::JobTarget*> profiler::TargetTree::GetJob(zx_koid_t job_id) const {
+  auto it = jobs_.find(job_id);
+  if (it == jobs_.end()) {
+    return zx::error(ZX_ERR_NOT_FOUND);
+  }
+  return zx::ok(&it->second);
+}
+
 zx::result<> profiler::TargetTree::AddThread(zx_koid_t pid, ThreadTarget&& thread) {
   return AddThread(std::span<const zx_koid_t>{}, pid, std::move(thread));
 }
