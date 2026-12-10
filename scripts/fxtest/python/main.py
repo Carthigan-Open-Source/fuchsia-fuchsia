@@ -15,6 +15,7 @@ import tempfile
 import textwrap
 import time
 import typing
+import uuid
 from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -33,6 +34,7 @@ import environment
 import event
 import execution
 import find_affected
+import gce
 import log
 import package_repository
 import package_server
@@ -471,11 +473,7 @@ async def do_replay_log(
 
 def _set_target_nodename(nodename: str | None) -> None:
     """Set or clear FUCHSIA_NODENAME and clear FUCHSIA_NODENAME_IS_FROM_FILE."""
-    if nodename:
-        os.environ["FUCHSIA_NODENAME"] = nodename
-    else:
-        os.environ.pop("FUCHSIA_NODENAME", None)
-    os.environ.pop("FUCHSIA_NODENAME_IS_FROM_FILE", None)
+    gce.set_target_nodename(nodename)
 
 
 # The tests.json entry of a Bazel test that isn't in the build's tests.json,
@@ -529,6 +527,10 @@ class AsyncMain:
         self._summary_val: summary.RunSummary = summary.RunSummary()
         self._exec_env: environment.ExecutionEnvironment | None = None
         self._emu_instance_dir: tempfile.TemporaryDirectory[str] | None = None
+        self._need_temporary_target: bool = False
+        self._gce_manager = gce.GceTargetManager(
+            flags, recorder, end_execution_request_event
+        )
         self._end_execution_request_event = end_execution_request_event
         self._termination_callback_event = termination_callback_event
 
@@ -552,8 +554,6 @@ class AsyncMain:
         # resolved to, so selection matches only those labels without dldist.
         self._exact_bazel_label_matches: dict[str, set[str]] = {}
         if flags.agent_output:
-            import uuid
-
             self._agent_log_dir = (
                 f"/tmp/fx_agent_test_{uuid.uuid4().hex[:8]}/logs"
             )
@@ -564,7 +564,7 @@ class AsyncMain:
             self._flags.summary_json = self._summary.summary_path
 
     async def _teardown_resources(self) -> None:
-        """Tear down all ephemeral resources (emulator, package server) created by this run."""
+        """Tear down all ephemeral resources (emulator, GCE target, package server) created by this run."""
         if self._package_server_event and self._package_server_task:
             self._package_server_event.set()
             try:
@@ -579,6 +579,8 @@ class AsyncMain:
         if self._emu_instance_dir is not None:
             await self._teardown_emulator()
         # Some unit tests construct AsyncMain via __new__ without __init__.
+        if (gce_manager := getattr(self, "_gce_manager", None)) is not None:
+            await gce_manager.teardown()
         if getattr(self, "_on_demand_tests_dir", None) is not None:
             assert self._on_demand_tests_dir is not None
             self._on_demand_tests_dir.cleanup()
@@ -875,15 +877,15 @@ class AsyncMain:
             recorder.emit_end()
             return 0
 
-        need_emulator = False
-        emulator_started = False
+        need_temporary_target = False
         if (
             flags.preflight
             and flags.allow_temporary_emulator
             and selections.has_device_test()
             and not await self._has_active_device()
         ):
-            need_emulator = True
+            need_temporary_target = True
+        self._need_temporary_target = need_temporary_target
 
         async def end_execution(
             error: str | None = None, id: event.Id | None = None
@@ -891,6 +893,25 @@ class AsyncMain:
             await self._teardown_resources()
             recorder.emit_end(error=error, id=id)
             self._emit_summary(error=error)
+
+        resolved_gce_name: gce.ResolvedGceName | None = None
+        if (
+            need_temporary_target
+            and flags.temporary_target_backend
+            is args.TemporaryTargetBackend.GCE
+        ):
+            try:
+                resolved_gce_name = gce.resolve_temporary_gce_name(
+                    flags, exec_env
+                )
+            except ValueError as e:
+                await end_execution(str(e))
+                return 1
+            if pb_error := await gce.check_product_bundle_ready(
+                exec_env, recorder
+            ):
+                await end_execution(pb_error)
+                return 1
 
         # If enabled, try to build and update the selected tests.
         if flags.build and not await self._do_build(selections):
@@ -918,7 +939,11 @@ class AsyncMain:
                 )
                 return 1
 
-        if flags.updateifinbase and self._has_tests_in_base(selections):
+        if (
+            flags.updateifinbase
+            and not need_temporary_target
+            and self._has_tests_in_base(selections)
+        ):
             recorder.emit_info_message("\nBuilding update package.")
             recorder.emit_instruction_message(
                 "Use --no-updateifinbase to skip updating base packages."
@@ -956,11 +981,20 @@ class AsyncMain:
             await end_execution("Failed to validate package Merkle hashes.")
             return 1
 
-        if need_emulator and flags.allow_temporary_emulator:
-            if not await self._start_emulator():
-                await end_execution("Failed to start emulator.")
-                return 1
-            emulator_started = True
+        if need_temporary_target and flags.allow_temporary_emulator:
+            match flags.temporary_target_backend:
+                case args.TemporaryTargetBackend.EMU:
+                    if not await self._start_emulator():
+                        await end_execution("Failed to start emulator.")
+                        return 1
+                case args.TemporaryTargetBackend.GCE:
+                    if not await self._gce_manager.start(
+                        exec_env,
+                        resolve_target_ip=self._resolve_target_ip,
+                        resolved_name=resolved_gce_name,
+                    ):
+                        await end_execution("Failed to start GCE target.")
+                        return 1
 
         if flags.preflight:
             # If there is exactly one active device and no target is explicitly specified,
@@ -2246,7 +2280,9 @@ class AsyncMain:
         exec_env = self._exec_env
         assert exec_env is not None
 
-        if tests.has_device_test():
+        if tests.has_device_test() and not getattr(
+            self, "_need_temporary_target", False
+        ):
             try:
                 if self._has_tests_in_base(tests):
                     recorder.emit_info_message(
@@ -2866,9 +2902,28 @@ class AsyncMain:
         exec_env = self._exec_env
         assert exec_env is not None
 
+        # Bind to IPv4 loopback for GCE/tunneled targets so `ffx repository
+        # server start` selects Overnet/RCS tunneling instead of direct host
+        # networking on `[::]:0`.
+        gce_manager = getattr(self, "_gce_manager", None)
+        bind_address = await gce.resolve_package_server_bind_address(
+            exec_env,
+            recorder,
+            getattr(self, "_flags", None),
+            started_gce_target=(
+                gce_manager.started_gce_target
+                if gce_manager is not None
+                else False
+            ),
+            started_emu_target=(
+                getattr(self, "_emu_instance_dir", None) is not None
+            ),
+            get_active_devices=self._get_active_devices,
+        )
         task, cancel_event = await package_server.serve(
             prefix="fxtest",
             build_directory=exec_env.out_dir,
+            address=bind_address,
             run_command=_fx_command_runner(exec_env, recorder),
             on_warning=recorder.emit_warning_message,
         )
@@ -3080,6 +3135,18 @@ class AsyncMain:
         recorder = self._recorder
         exec_env = self._exec_env
         assert exec_env is not None
+
+        flags = getattr(self, "_flags", None)
+        if (
+            flags is not None
+            and flags.temporary_target_lifetime
+            is args.TemporaryTargetLifetime.SESSION
+        ):
+            recorder.emit_warning_message(
+                "--temporary-target-lifetime=session is only supported with "
+                "--temporary-target-backend=gce; the temporary emulator will "
+                "still be stopped on exit."
+            )
 
         # Configure `ffx emu` to use an anonymous instance directory and --net user so that
         # emulator instances are private and independent of other `fx test` invocations.

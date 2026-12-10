@@ -5,6 +5,7 @@
 import asyncio
 import contextlib
 import hashlib
+import ipaddress
 import json
 import logging
 import os
@@ -470,11 +471,56 @@ async def deregister(
     )
 
 
+def _normalize_bind_address(address: str) -> str:
+    """Validate and format a bind address for `fx serve --address`.
+
+    Strips surrounding whitespace, rejects blank or invalid addresses, validates
+    IPv4/IPv6 literals (without ports or IPv6 scope IDs), and brackets bare IPv6
+    literals so `tools/devshell/serve` emits a valid Rust `SocketAddr` when
+    appending `:${port}`.
+    """
+    stripped = address.strip()
+    if not stripped:
+        raise ValueError("address must be a non-empty bind address")
+    if stripped.startswith("[") or stripped.endswith("]"):
+        if not (stripped.startswith("[") and stripped.endswith("]")):
+            raise ValueError(
+                f"address must be a valid IPv4 or IPv6 bind address, got {address!r}"
+            )
+        inner = stripped[1:-1]
+        try:
+            parsed_v6 = ipaddress.IPv6Address(inner)
+        except ValueError:
+            raise ValueError(
+                f"address must be a valid IPv4 or IPv6 bind address, got {address!r}"
+            ) from None
+        if parsed_v6.scope_id is not None:
+            raise ValueError(
+                f"address must not include an IPv6 scope ID, got {address!r}"
+            )
+        return f"[{inner}]"
+
+    try:
+        parsed = ipaddress.ip_address(stripped)
+    except ValueError:
+        raise ValueError(
+            f"address must be a valid IPv4 or IPv6 bind address, got {address!r}"
+        ) from None
+    if isinstance(parsed, ipaddress.IPv6Address):
+        if parsed.scope_id is not None:
+            raise ValueError(
+                f"address must not include an IPv6 scope ID, got {address!r}"
+            )
+        return f"[{stripped}]"
+    return stripped
+
+
 async def serve(
     *,
     name: str | None = None,
     prefix: str = "tmp",
     build_directory: str | os.PathLike[str] | None = None,
+    address: str | None = None,
     run_command: CommandRunner | None = None,
     on_warning: Callable[[str], None] | None = None,
 ) -> tuple[asyncio.Task[None], asyncio.Event]:
@@ -493,6 +539,10 @@ async def serve(
         build_directory (str | PathLike[str] | None): Build directory whose
             package repository is being served, or None for the active build
             directory.
+        address (str | None): Optional IPv4 or IPv6 bind address forwarded via
+            `--address` to `fx serve` (for example `"127.0.0.1"` or `"::1"` so
+            the package server uses Overnet/RCS tunneling instead of direct
+            host-to-target networking). Bare IPv6 literals are bracketed.
         run_command (CommandRunner | None): Optional runner for `fx`
             subcommands.
         on_warning (Callable[[str], None] | None): Optional callback invoked
@@ -504,10 +554,16 @@ async def serve(
             triggers graceful deregistration and server shutdown when set.
 
     Raises:
+        ValueError: If `address` is blank, malformed, or not a valid IPv4/IPv6
+            bind address.
         build_dir.GetBuildDirectoryError: If `build_directory` is None (when
             deriving `name` or using the default command runner) and no active
             build directory can be determined.
     """
+    normalized_address = (
+        _normalize_bind_address(address) if address is not None else None
+    )
+
     cancel_event = asyncio.Event()
     repo_name = name or ephemeral_repository_name(prefix, build_directory)
     runner = run_command or _default_command_runner(
@@ -522,6 +578,20 @@ async def serve(
     started_event = asyncio.Event()
     repo_deregistered_event = asyncio.Event()
 
+    serve_args: tuple[str, ...] = (
+        (
+            "serve",
+            "--address",
+            normalized_address,
+            "-l",
+            "0",
+            "--name",
+            repo_name,
+        )
+        if normalized_address is not None
+        else ("serve", "-l", "0", "--name", repo_name)
+    )
+
     # Aborting the `fx serve` task stops the repository server but does not
     # remove the corresponding repository config or rewrite rule from the
     # device. The repository config is explicitly deregistered from the device
@@ -532,11 +602,7 @@ async def serve(
         try:
             serve_task = asyncio.create_task(
                 runner(
-                    "serve",
-                    "-l",
-                    "0",
-                    "--name",
-                    repo_name,
+                    *serve_args,
                     abort_signal=repo_deregistered_event,
                     quiet_mode=True,
                 )

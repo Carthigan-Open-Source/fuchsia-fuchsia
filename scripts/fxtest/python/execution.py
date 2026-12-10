@@ -1650,6 +1650,51 @@ async def get_device_environment_from_exec_env(
     )
 
 
+# Bounded timeouts for terminating and killing a child command when run_command
+# is cancelled (e.g., on Ctrl+C).
+_CANCEL_TERMINATE_TIMEOUT_SECONDS: float = 2.0
+_CANCEL_KILL_TIMEOUT_SECONDS: float = 2.0
+
+
+async def _terminate_command_on_cancel(
+    started: command.AsyncCommand,
+    callback: typing.Callable[[command.CommandEvent], None] | None = None,
+) -> int:
+    """Terminate (and if needed kill) a running AsyncCommand on cancellation and await exit."""
+    if getattr(started, "_done_iterating", False) is True:
+        return -1
+
+    with contextlib.suppress(OSError):
+        started.terminate()
+    try:
+        output = await asyncio.wait_for(
+            started.run_to_completion(callback=callback),
+            timeout=_CANCEL_TERMINATE_TIMEOUT_SECONDS,
+        )
+        return output.return_code
+    except (TimeoutError, asyncio.CancelledError):
+        pass
+    except (OSError, RuntimeError, command.AsyncCommandError):
+        return -1
+
+    with contextlib.suppress(OSError):
+        started.kill()
+    try:
+        output = await asyncio.wait_for(
+            started.run_to_completion(callback=callback),
+            timeout=_CANCEL_KILL_TIMEOUT_SECONDS,
+        )
+        return output.return_code
+    except (
+        OSError,
+        RuntimeError,
+        TimeoutError,
+        command.AsyncCommandError,
+        asyncio.CancelledError,
+    ):
+        return -1
+
+
 async def run_command(
     name: str,
     *args: str,
@@ -1663,6 +1708,7 @@ async def run_command(
     quiet_mode: bool = False,
     input_bytes: bytes | None = None,
     do_not_log_output: bool = False,
+    on_event: typing.Callable[[command.CommandEvent], None] | None = None,
 ) -> command.CommandOutput | None:
     """Utility method to run a test command asynchronously.
 
@@ -1689,6 +1735,10 @@ async def run_command(
         do_not_log_output (bool, optional): If set, this command will not log its output.
             This is useful for noisy programs whose output may be too much for
             downstream processing.
+        on_event (Callable[[command.CommandEvent], None] | None, optional):
+            If set, called synchronously for each streamed command event
+            (stdout, stderr, termination), including buffered events drained
+            while terminating on cancellation.
 
     Returns:
         command.CommandOutput | None: The command output if it could
@@ -1696,6 +1746,8 @@ async def run_command(
     """
     event_id: event.Id | None = None
     abort_task: asyncio.Task[None] | None = None
+    started: command.AsyncCommand | None = None
+    termination_emitted = False
     if recorder is not None:
         logged_env = env
         if env:
@@ -1706,8 +1758,41 @@ async def run_command(
         event_id = recorder.emit_program_start(
             name, list(args), logged_env, parent=parent, quiet_mode=quiet_mode
         )
+
+    def handle_event(current_event: command.CommandEvent) -> None:
+        nonlocal termination_emitted
+        if on_event is not None:
+            on_event(current_event)
+        if recorder is not None:
+            assert event_id is not None
+            if (
+                isinstance(current_event, command.StdoutEvent)
+                and not do_not_log_output
+            ):
+                recorder.emit_program_output(
+                    event_id,
+                    current_event.text.decode(errors="replace"),
+                    stream=event.ProgramOutputStream.STDOUT,
+                    print_verbatim=print_verbatim,
+                )
+            if (
+                isinstance(current_event, command.StderrEvent)
+                and not do_not_log_output
+            ):
+                recorder.emit_program_output(
+                    event_id,
+                    current_event.text.decode(errors="replace"),
+                    stream=event.ProgramOutputStream.STDERR,
+                    print_verbatim=print_verbatim,
+                )
+            if isinstance(current_event, command.TerminationEvent):
+                termination_emitted = True
+                recorder.emit_program_termination(
+                    event_id, current_event.return_code
+                )
+
     try:
-        started = await command.AsyncCommand.create(
+        cmd = await command.AsyncCommand.create(
             name,
             *args,
             symbolizer_args=symbolizer_args,
@@ -1715,14 +1800,15 @@ async def run_command(
             timeout=timeout,
             input_bytes=input_bytes,
         )
+        started = cmd
 
         async def handle_abort() -> None:
             if abort_signal is not None:
                 await abort_signal.wait()
                 if recorder is not None and not quiet_mode:
                     recorder.emit_info_message(f"Aborting {name}...")
-                started.terminate()
-                runner_task = getattr(started, "_runner_task", None)
+                cmd.terminate()
+                runner_task = getattr(cmd, "_runner_task", None)
                 if runner_task is not None:
                     try:
                         await asyncio.wait_for(
@@ -1738,40 +1824,24 @@ async def run_command(
                     recorder.emit_warning_message(
                         f"{name} did not terminate in time, killing it"
                     )
-                started.kill()
+                cmd.kill()
 
         abort_task = asyncio.Task(handle_abort())
 
-        def handle_event(current_event: command.CommandEvent) -> None:
-            if recorder is not None:
-                assert event_id is not None
-                if (
-                    isinstance(current_event, command.StdoutEvent)
-                    and not do_not_log_output
-                ):
-                    recorder.emit_program_output(
-                        event_id,
-                        current_event.text.decode(errors="replace"),
-                        stream=event.ProgramOutputStream.STDOUT,
-                        print_verbatim=print_verbatim,
-                    )
-                if (
-                    isinstance(current_event, command.StderrEvent)
-                    and not do_not_log_output
-                ):
-                    recorder.emit_program_output(
-                        event_id,
-                        current_event.text.decode(errors="replace"),
-                        stream=event.ProgramOutputStream.STDERR,
-                        print_verbatim=print_verbatim,
-                    )
-                if isinstance(current_event, command.TerminationEvent):
-                    recorder.emit_program_termination(
-                        event_id, current_event.return_code
-                    )
-
-        ret = await started.run_to_completion(callback=handle_event)
+        ret = await cmd.run_to_completion(callback=handle_event)
         return ret
+    except asyncio.CancelledError:
+        if abort_task is not None:
+            abort_task.cancel()
+        return_code = -1
+        if started is not None:
+            return_code = await _terminate_command_on_cancel(
+                started, callback=handle_event
+            )
+        if recorder is not None and not termination_emitted:
+            assert event_id is not None
+            recorder.emit_program_termination(event_id, return_code)
+        raise
     except command.AsyncCommandError as e:
         if recorder is not None:
             assert event_id is not None

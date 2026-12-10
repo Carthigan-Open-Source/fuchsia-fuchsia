@@ -966,6 +966,119 @@ class TestPackageServer(unittest.IsolatedAsyncioTestCase):
             warnings[0],
         )
 
+    async def test_serve_forwards_optional_address(self) -> None:
+        recorded_serve_args: list[tuple[str, ...]] = []
+
+        async def fake_runner(
+            *args: str, **kwargs: typing.Any
+        ) -> CommandOutput | None:
+            if args and args[0] == "serve":
+                recorded_serve_args.append(args)
+                abort_signal = kwargs.get("abort_signal")
+                if abort_signal is not None:
+                    await abort_signal.wait()
+            return CommandOutput("", "", 0, 0.1, None)
+
+        with self.subTest(case="default_no_address"):
+            recorded_serve_args.clear()
+            task, cancel_event = await package_server.serve(
+                name="fxtest-default",
+                run_command=fake_runner,
+            )
+            cancel_event.set()
+            await task
+            self.assertSequenceEqual(
+                recorded_serve_args,
+                (("serve", "-l", "0", "--name", "fxtest-default"),),
+            )
+
+        valid_cases = (
+            ("ipv4_loopback", "127.0.0.1", "127.0.0.1"),
+            ("ipv4_whitespace_stripped", "  127.0.0.1 \n", "127.0.0.1"),
+            ("bare_ipv6_loopback", "::1", "[::1]"),
+            ("bare_ipv6_unspecified", "::", "[::]"),
+            (
+                "bare_ipv6_whitespace_stripped",
+                "  2001:db8::1  ",
+                "[2001:db8::1]",
+            ),
+            ("bracketed_ipv6_loopback", "[::1]", "[::1]"),
+            ("bracketed_ipv6_whitespace_stripped", " [::] ", "[::]"),
+        )
+        for case_name, raw_address, expected_address in valid_cases:
+            with self.subTest(case=case_name):
+                recorded_serve_args.clear()
+                task, cancel_event = await package_server.serve(
+                    name="fxtest-addr",
+                    address=raw_address,
+                    run_command=fake_runner,
+                )
+                cancel_event.set()
+                await task
+                self.assertSequenceEqual(
+                    recorded_serve_args,
+                    (
+                        (
+                            "serve",
+                            "--address",
+                            expected_address,
+                            "-l",
+                            "0",
+                            "--name",
+                            "fxtest-addr",
+                        ),
+                    ),
+                )
+
+        invalid_cases = (
+            ("empty", "", "address must be a non-empty bind address"),
+            (
+                "whitespace_only",
+                "   \t\n ",
+                "address must be a non-empty bind address",
+            ),
+            ("hostname", "localhost", "valid IPv4 or IPv6 bind address"),
+            (
+                "ipv4_with_port",
+                "127.0.0.1:8083",
+                "valid IPv4 or IPv6 bind address",
+            ),
+            (
+                "bracketed_ipv4",
+                "[127.0.0.1]",
+                "valid IPv4 or IPv6 bind address",
+            ),
+            (
+                "unmatched_left_bracket",
+                "[::1",
+                "valid IPv4 or IPv6 bind address",
+            ),
+            (
+                "unmatched_right_bracket",
+                "::1]",
+                "valid IPv4 or IPv6 bind address",
+            ),
+            ("garbage", "not-an-ip", "valid IPv4 or IPv6 bind address"),
+            (
+                "bare_ipv6_scope_id",
+                "fe80::1%eth0",
+                "must not include an IPv6 scope ID",
+            ),
+            (
+                "bracketed_ipv6_scope_id",
+                "[fe80::1%eth0]",
+                "must not include an IPv6 scope ID",
+            ),
+        )
+        for case_name, bad_address, expected_regex in invalid_cases:
+            with self.subTest(case=case_name):
+                with self.assertRaisesRegex(ValueError, expected_regex):
+                    await package_server.serve(
+                        name="fxtest-invalid",
+                        address=bad_address,
+                        run_command=fake_runner,
+                    )
+
     @mock.patch("package_server.lib.FxCmd")
     async def test_default_command_runner_abort_signal_terminates_and_kills(
         self, mock_fx_cmd: mock.Mock

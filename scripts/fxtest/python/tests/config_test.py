@@ -193,3 +193,50 @@ class TestConfig(unittest.TestCase):
             assert bom_config.default_flags is not None
             self.assertEqual(bom_config.default_flags.parallel, 2)
             self.assertSequenceEqual(bom_config.default_flags.selection, [])
+
+    def test_load_config_temporary_gce_target_flags(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            rc_path = os.path.join(td, ".fxtestrc")
+            with open(rc_path, "w", encoding="utf-8") as f:
+                f.write(
+                    "--temporary-target-backend gce\n"
+                    "--temporary-target-lifetime session\n"
+                    "--temporary-gce-name workspace-vm-1\n"
+                )
+            config_file = config.load_config(rc_path)
+            self.assertTrue(config_file.is_loaded())
+            assert config_file.default_flags is not None
+
+            inherited = args.parse_args([], defaults=config_file.default_flags)
+            inherited.validate()
+            self.assertIs(
+                inherited.temporary_target_backend,
+                args.TemporaryTargetBackend.GCE,
+            )
+            self.assertIs(
+                inherited.temporary_target_lifetime,
+                args.TemporaryTargetLifetime.SESSION,
+            )
+            self.assertEqual(inherited.temporary_gce_name, "workspace-vm-1")
+
+            overridden = args.parse_args(
+                [
+                    "--temporary-target-backend",
+                    "emu",
+                    "--temporary-target-lifetime",
+                    "invocation",
+                    "--temporary-gce-name",
+                    "override-vm-2",
+                ],
+                defaults=config_file.default_flags,
+            )
+            overridden.validate()
+            self.assertIs(
+                overridden.temporary_target_backend,
+                args.TemporaryTargetBackend.EMU,
+            )
+            self.assertIs(
+                overridden.temporary_target_lifetime,
+                args.TemporaryTargetLifetime.INVOCATION,
+            )
+            self.assertEqual(overridden.temporary_gce_name, "override-vm-2")

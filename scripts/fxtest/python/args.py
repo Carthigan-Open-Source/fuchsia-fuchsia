@@ -24,9 +24,27 @@ _DEPRECATED_FLAGS = frozenset({"--use-test-pilot"})
 _REMOVED_FLAGS = frozenset({"--no-use-test-pilot"})
 ZERO_ARG_SHORT_FLAGS = frozenset({"d", "f", "o", "q", "r", "v"})
 _TIMESTAMP_SUFFIX_RE = re.compile(r"\A\d{4}-\d{2}-\d{2}-\d{2}:\d{2}:\d{2}\Z")
+_RFC1035_NAME_RE = re.compile(r"\A[a-z](?:[-a-z0-9]{0,61}[a-z0-9])?\Z")
 _PROFILER_LIFECYCLE_FLAGS = frozenset(
     {"--duration", "--abort", "--background", "--on-boot"}
 )
+
+
+def is_valid_rfc1035_name(name: str) -> bool:
+    """Return True if `name` is a valid RFC 1035 label (1-63 chars)."""
+    return bool(_RFC1035_NAME_RE.match(name))
+
+
+@enum.unique
+class TemporaryTargetBackend(enum.StrEnum):
+    EMU = "emu"
+    GCE = "gce"
+
+
+@enum.unique
+class TemporaryTargetLifetime(enum.StrEnum):
+    INVOCATION = "invocation"
+    SESSION = "session"
 
 
 @enum.unique
@@ -132,6 +150,9 @@ class Flags:
     env: builtins.list[str]
     allow_temporary_package_server: bool
     allow_temporary_emulator: bool
+    temporary_target_backend: TemporaryTargetBackend
+    temporary_target_lifetime: TemporaryTargetLifetime
+    temporary_gce_name: str | None
     preflight: bool
     ffx_usb_socket_path: str | None
 
@@ -360,6 +381,14 @@ class Flags:
         if self.remote_suggestion_builder and not self.remote_suggestions:
             raise FlagError(
                 "--remote-suggestion-builder is only effective when --remote-suggestions is enabled"
+            )
+        if self.temporary_gce_name is not None and not is_valid_rfc1035_name(
+            self.temporary_gce_name
+        ):
+            raise FlagError(
+                "--temporary-gce-name must be a valid RFC 1035 label "
+                "(1-63 lowercase letters, digits, or hyphens; starting with a "
+                "lowercase letter and ending with a lowercase letter or digit)."
             )
 
         # Compute environment and check it is valid.
@@ -946,6 +975,46 @@ def parse_args(
             "Allow this script to start a temporary emulator if no active device is detected. Default is True."
         ),
         default=True,
+    )
+    execution.add_argument(
+        "--temporary-target-backend",
+        type=TemporaryTargetBackend,
+        choices=list(TemporaryTargetBackend),
+        default=TemporaryTargetBackend.EMU,
+        metavar="BACKEND",
+        help=adv_help(
+            f"Backend used to start a temporary target when no active device is detected "
+            f"(choices: {', '.join(TemporaryTargetBackend)}; default: {TemporaryTargetBackend.EMU}). "
+            f"When 'gce' is selected, or when a follow-up run targets an active GCE instance, "
+            f"temporary package servers bind to 127.0.0.1 for Overnet/RCS tunneling."
+        ),
+    )
+    execution.add_argument(
+        "--temporary-target-lifetime",
+        type=TemporaryTargetLifetime,
+        choices=list(TemporaryTargetLifetime),
+        default=TemporaryTargetLifetime.INVOCATION,
+        metavar="LIFETIME",
+        help=adv_help(
+            f"Lifetime of a temporary GCE target started with --temporary-target-backend=gce: "
+            f"'invocation' stops it on exit, 'session' leaves it running for reuse across "
+            f"invocations. Follow-up `fx test` runs automatically detect active session GCE "
+            f"targets and bind temporary package servers to 127.0.0.1; pass "
+            f"--temporary-target-backend=gce (or configure it in ~/.fxtestrc) to start or "
+            f"reconnect the session VM when none is currently active (ignored by the 'emu' "
+            f"backend, which always stops on exit; choices: {', '.join(TemporaryTargetLifetime)}; "
+            f"default: {TemporaryTargetLifetime.INVOCATION})."
+        ),
+    )
+    execution.add_argument(
+        "--temporary-gce-name",
+        type=str,
+        default=None,
+        metavar="NAME",
+        help=adv_help(
+            "Explicit GCE instance name (RFC 1035 label, 1-63 chars) to start or reuse when "
+            "--temporary-target-backend=gce."
+        ),
     )
 
     execution.add_argument(

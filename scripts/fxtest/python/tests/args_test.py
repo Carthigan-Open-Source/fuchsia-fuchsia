@@ -1182,3 +1182,89 @@ class TestArgs(unittest.TestCase):
             f"--help output ({output_bytes} bytes) exceeds the Antigravity limit of "
             f"{antigravity_max_output_bytes} bytes. Consider marking new flags with adv_help().",
         )
+
+    def test_temporary_target_flags_defaults_and_valid_values(self) -> None:
+        default_flags = args.parse_args([])
+        default_flags.validate()
+        self.assertIs(
+            default_flags.temporary_target_backend,
+            args.TemporaryTargetBackend.EMU,
+        )
+        self.assertIs(
+            default_flags.temporary_target_lifetime,
+            args.TemporaryTargetLifetime.INVOCATION,
+        )
+        self.assertIsNone(default_flags.temporary_gce_name)
+
+        adv_buf = io.StringIO()
+        with (
+            self.assertRaises(SystemExit) as cm,
+            contextlib.redirect_stdout(adv_buf),
+        ):
+            args.parse_args(["--help-advanced"])
+        self.assertEqual(cm.exception.code, 0)
+        adv_help = adv_buf.getvalue()
+        self.assertIn("--temporary-target-lifetime", adv_help)
+        self.assertIn("--temporary-target-backend=gce", adv_help)
+        self.assertIn("127.0.0.1", adv_help)
+        self.assertIn("Follow-up", adv_help)
+
+        gce_flags = args.parse_args(
+            [
+                "--temporary-target-backend",
+                "gce",
+                "--temporary-target-lifetime",
+                "session",
+                "--temporary-gce-name",
+                "a",
+            ]
+        )
+        gce_flags.validate()
+        self.assertIs(
+            gce_flags.temporary_target_backend,
+            args.TemporaryTargetBackend.GCE,
+        )
+        self.assertIs(
+            gce_flags.temporary_target_lifetime,
+            args.TemporaryTargetLifetime.SESSION,
+        )
+        self.assertEqual(gce_flags.temporary_gce_name, "a")
+
+        max_len_name = "a" + "b" * 61 + "9"
+        self.assertEqual(len(max_len_name), 63)
+        max_flags = args.parse_args(["--temporary-gce-name", max_len_name])
+        max_flags.validate()
+        self.assertEqual(max_flags.temporary_gce_name, max_len_name)
+
+    @parameterized.expand(
+        [
+            ("invalid_backend", ["--temporary-target-backend", "unknown"]),
+            ("invalid_lifetime", ["--temporary-target-lifetime", "forever"]),
+        ]
+    )
+    def test_temporary_target_invalid_enum_choices(
+        self, _name: str, cli_args: list[str]
+    ) -> None:
+        with self.assertRaises(argparse.ArgumentError):
+            args.parse_args(cli_args)
+
+    @parameterized.expand(
+        [
+            ("empty", ""),
+            ("uppercase", "My-Vm"),
+            ("leading_digit", "1vm"),
+            ("leading_hyphen", "-vm"),
+            ("trailing_hyphen", "vm-"),
+            ("underscore", "my_vm"),
+            ("space", "my vm"),
+            ("too_long_64", "a" * 64),
+        ]
+    )
+    def test_temporary_gce_name_invalid_rfc1035(
+        self, _name: str, bad_name: str
+    ) -> None:
+        flags = args.parse_args([f"--temporary-gce-name={bad_name}"])
+        with self.assertRaisesRegex(
+            args.FlagError, r"--temporary-gce-name must be a valid RFC 1035"
+        ):
+            flags.validate()

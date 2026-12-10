@@ -3,6 +3,7 @@
 # found in the LICENSE file.
 
 import dataclasses
+import json
 import os
 import pathlib
 import shutil
@@ -765,3 +766,55 @@ class TestExecutionEnvironment(unittest.TestCase):
         self.assertEqual(vars(dev_env)["name"], "fuchsia-emulator")
         with self.assertRaises(dataclasses.FrozenInstanceError):
             setattr(dev_env, "port", "22")
+
+    def test_fx_cmd_line_gce_subtool_direct_and_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = os.path.join(tmp, "out", "default")
+            host_tools = os.path.join(out_dir, "host-tools")
+            os.makedirs(host_tools)
+
+            ffx_bin = os.path.join(host_tools, "ffx")
+            pathlib.Path(ffx_bin).write_text("#!/bin/sh\n", encoding="utf-8")
+            os.chmod(ffx_bin, 0o755)
+
+            pathlib.Path(out_dir, "ffx_tools.json").write_text(
+                json.dumps([{"name": "ffx-gce"}]),
+                encoding="utf-8",
+            )
+
+            env = environment.ExecutionEnvironment(
+                fuchsia_dir=tmp,
+                out_dir=out_dir,
+                test_json_file=os.path.join(out_dir, "tests.json"),
+                disabled_ctf_tests_file=os.path.join(
+                    tmp, "sdk/ctf/disabled_tests.json"
+                ),
+            )
+            gce_args = (
+                "ffx",
+                "--machine",
+                "json",
+                "--config",
+                "gce.instance_dir=/tmp/gce-iso",
+                "gce",
+                "start",
+                "--name",
+                "test-vm",
+                "--reuse-image",
+            )
+            with mock.patch.dict(os.environ, {}, clear=True):
+                self.assertSequenceEqual(
+                    env.fx_cmd_line(*gce_args),
+                    ["fx", "--dir", out_dir, *gce_args],
+                )
+
+                ffx_gce_bin = os.path.join(host_tools, "ffx-gce")
+                pathlib.Path(ffx_gce_bin).write_text(
+                    "#!/bin/sh\n", encoding="utf-8"
+                )
+                os.chmod(ffx_gce_bin, 0o755)
+
+                self.assertSequenceEqual(
+                    env.fx_cmd_line(*gce_args),
+                    [ffx_bin, *gce_args[1:]],
+                )

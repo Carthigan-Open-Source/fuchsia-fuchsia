@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import pathlib
+import sys
 import tempfile
 import typing
 import unittest
@@ -2188,6 +2189,155 @@ class TestExecutionUtils(unittest.IsolatedAsyncioTestCase):
         mock_cmd.kill.assert_not_called()
         for call in recorder.emit_warning_message.call_args_list:
             self.assertNotIn("did not terminate in time", call[0][0])
+
+    async def test_run_command_cancel_terminates_and_awaits_real_subprocess(
+        self,
+    ) -> None:
+        """Cancelling run_command terminates and reaps the subprocess before propagating CancelledError."""
+        created_cmds: list[command.AsyncCommand] = []
+        started_event = asyncio.Event()
+        real_create = command.AsyncCommand.create
+
+        async def wrapped_create(
+            *cmd_args: typing.Any, **cmd_kwargs: typing.Any
+        ) -> command.AsyncCommand:
+            cmd = await real_create(*cmd_args, **cmd_kwargs)
+            created_cmds.append(cmd)
+            started_event.set()
+            return cmd
+
+        recorder = event.EventRecorder()
+        recorder.emit_init()
+        with mock.patch.object(
+            command.AsyncCommand,
+            "create",
+            autospec=True,
+            side_effect=wrapped_create,
+        ):
+            streamed_stderr: list[bytes] = []
+            stderr_seen = asyncio.Event()
+
+            def on_event(current_event: command.CommandEvent) -> None:
+                if isinstance(current_event, command.StderrEvent):
+                    streamed_stderr.append(current_event.text)
+                    stderr_seen.set()
+
+            task = asyncio.create_task(
+                execution.run_command(
+                    sys.executable,
+                    "-c",
+                    "import sys, time; sys.stderr.write('ready\\n'); sys.stderr.flush(); time.sleep(60)",
+                    recorder=recorder,
+                    on_event=on_event,
+                )
+            )
+            await asyncio.wait_for(started_event.wait(), timeout=5.0)
+            await asyncio.wait_for(stderr_seen.wait(), timeout=5.0)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+
+        self.assertEqual(streamed_stderr, [b"ready\n"])
+        self.assertEqual(len(created_cmds), 1)
+        proc = created_cmds[0]._process
+        self.assertIsNotNone(proc.returncode)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(proc.pid, 0)
+
+        recorder.emit_end()
+        events = [e async for e in recorder.iter()]
+        self.assertTrue(
+            any(
+                e.ending and e.payload and e.payload.program_termination
+                for e in events
+            ),
+            events,
+        )
+
+    @parameterized.expand(
+        [
+            ("terminate_times_out", 0.05, False),
+            ("second_cancellation", 30.0, True),
+        ]
+    )
+    async def test_run_command_cancel_escalates_to_kill(
+        self,
+        _name: str,
+        terminate_timeout: float,
+        cancel_twice: bool,
+    ) -> None:
+        """Cancelling run_command escalates from terminate() to kill() on timeout or second cancel."""
+        events_order: list[str] = []
+        streamed_events: list[command.CommandEvent] = []
+        started_event = asyncio.Event()
+        terminated_event = asyncio.Event()
+        killed_event = asyncio.Event()
+
+        mock_cmd = mock.create_autospec(command.AsyncCommand, instance=True)
+        mock_cmd._done_iterating = False
+        mock_cmd._runner_task = None
+
+        def on_terminate() -> None:
+            events_order.append("terminate")
+            terminated_event.set()
+
+        def on_kill() -> None:
+            events_order.append("kill")
+            killed_event.set()
+
+        mock_cmd.terminate.side_effect = on_terminate
+        mock_cmd.kill.side_effect = on_kill
+
+        async def fake_run_to_completion(
+            callback: typing.Callable[[command.CommandEvent], None]
+            | None = None,
+        ) -> command.CommandOutput:
+            if not started_event.is_set():
+                started_event.set()
+                await asyncio.Future()
+            await killed_event.wait()
+            if callback is not None:
+                callback(command.StderrEvent(text=b"drained stderr\n"))
+            events_order.append("reaped")
+            mock_cmd._done_iterating = True
+            return command.CommandOutput("", "drained stderr\n", -9, 0.01, None)
+
+        mock_cmd.run_to_completion.side_effect = fake_run_to_completion
+
+        with (
+            mock.patch.object(
+                command.AsyncCommand,
+                "create",
+                autospec=True,
+                return_value=mock_cmd,
+            ),
+            mock.patch.object(
+                execution,
+                "_CANCEL_TERMINATE_TIMEOUT_SECONDS",
+                terminate_timeout,
+            ),
+            mock.patch.object(execution, "_CANCEL_KILL_TIMEOUT_SECONDS", 1.0),
+        ):
+            task = asyncio.create_task(
+                execution.run_command("my_cmd", on_event=streamed_events.append)
+            )
+            await asyncio.wait_for(started_event.wait(), timeout=2.0)
+            task.cancel()
+            if cancel_twice:
+                await asyncio.wait_for(terminated_event.wait(), timeout=2.0)
+                task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=2.0)
+
+        self.assertSequenceEqual(events_order, ["terminate", "kill", "reaped"])
+        self.assertTrue(
+            any(
+                isinstance(e, command.StderrEvent)
+                and e.text == b"drained stderr\n"
+                for e in streamed_events
+            ),
+            streamed_events,
+        )
 
     def test_is_host_test(self) -> None:
         """Test that TestExecution.is_host_test returns True for a pure host test."""
