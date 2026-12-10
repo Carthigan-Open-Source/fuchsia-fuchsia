@@ -102,7 +102,6 @@ fuchsia_rust_driver("dw-spi-driver") {
     "//third_party/rust_crates:bitfield",
     "//third_party/rust_crates:futures",
     "//third_party/rust_crates:log",
-    "//third_party/rust_crates:serde",
   ]
 }
 
@@ -149,7 +148,6 @@ if (is_fuchsia) {
              "//third_party/rust_crates:bitfield",
              "//third_party/rust_crates:futures",
              "//third_party/rust_crates:log",
-             "//third_party/rust_crates:serde",
            ] + [
              "//sdk/fidl/fuchsia.driver.metadata:fuchsia.driver.metadata_rust",
              "//sdk/fidl/fuchsia.hardware.platform.device:fuchsia.hardware.platform.device_rust_next",

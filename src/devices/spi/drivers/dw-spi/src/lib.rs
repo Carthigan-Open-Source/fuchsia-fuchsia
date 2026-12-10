@@ -23,17 +23,11 @@ use fuchsia_inspect::Inspector;
 use futures::{StreamExt, try_join};
 use log::{error, info, warn};
 use pdev::{PdevExt, PlatformDevice};
-use serde::Deserialize;
 use std::sync::Arc;
 use zx::Status;
 
 mod spi_device;
 use spi_device::{DwSpiDevice, DwSpiResources, DwSpiTiming};
-
-#[derive(Deserialize, Debug, PartialEq)]
-struct DwSpiConfig {
-    dw_spi_rx_sample_delay_ns: u64,
-}
 
 struct SpiImplService {
     server: Multiserver<fspi_impl::SpiImpl>,
@@ -79,6 +73,22 @@ fn max_bus_clock_from_metadata(bytes: &[u8]) -> u64 {
             0
         }
     }
+}
+
+async fn get_rx_sample_delay_ns(pdev: &impl PlatformDevice) -> u64 {
+    const METADATA_ID: &str = "fuchsia.hardware.spi.DwSpiConfig";
+    match pdev.get_dictionary_metadata(METADATA_ID).await {
+        Ok(dict) => {
+            if let Some(cfg) = dw_spi_metadata::DwSpiConfig::parse(&dict, "") {
+                return cfg.dw_spi_rx_sample_delay_ns.unwrap_or(0);
+            }
+            warn!("Failed to parse dw-spi config from {METADATA_ID}");
+        }
+        Err(e) => {
+            info!("dw-spi config was not provided ({e})");
+        }
+    }
+    0
 }
 
 impl DwSpiDriver {
@@ -179,19 +189,10 @@ impl Driver for DwSpiDriver {
                 }
             }
         };
-        let config_fut = async {
-            let config: DwSpiConfig = pdev
-                .get_deserialized_metadata()
-                .await
-                .inspect_err(|e| {
-                    info!("dw-spi config was not provided ({e})");
-                })
-                .unwrap_or(DwSpiConfig { dw_spi_rx_sample_delay_ns: 0 });
-            Ok::<_, DriverError>(config)
-        };
+        let config_fut = async { Ok::<_, DriverError>(get_rx_sample_delay_ns(&pdev).await) };
         let mmio_fut = pdev.map_mmio_by_id(0);
 
-        let (interrupt, businfo_server, config, mmio) =
+        let (interrupt, businfo_server, rx_sample_delay_ns, mmio) =
             try_join!(interrupt_fut, businfo_fut, config_fut, mmio_fut)?;
         let max_bus_clock_hz = businfo_server
             .as_ref()
@@ -225,8 +226,7 @@ impl Driver for DwSpiDriver {
         );
         device.record_inspect(inspector.root());
 
-        let timing =
-            DwSpiTiming { max_bus_clock_hz, rx_sample_delay_ns: config.dw_spi_rx_sample_delay_ns };
+        let timing = DwSpiTiming { max_bus_clock_hz, rx_sample_delay_ns };
         let start_result = async {
             device.init(timing).await?;
             Self::serve(&mut context, businfo_server.as_ref(), &scope, &device).await

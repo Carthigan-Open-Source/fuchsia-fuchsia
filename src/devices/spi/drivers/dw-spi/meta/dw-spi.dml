@@ -37,6 +37,12 @@
             },
             required: [ "channels" ],
         },
+        {
+            driver_config: "fuchsia.hardware.spi.DwSpiConfig",
+            properties: {
+                dw_spi_rx_sample_delay_ns: { type: "uint64" },
+            },
+        },
     ],
     use: [
         {

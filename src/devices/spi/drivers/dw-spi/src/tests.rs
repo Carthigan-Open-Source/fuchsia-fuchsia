@@ -58,7 +58,7 @@ async fn test_init() {
     }];
     let dict = fmetadata::Dictionary { entries: Some(entries), ..Default::default() };
     let serialized_config = fidl::persist(&dict).expect("Failed to serialize config");
-    pdev.add_metadata("fuchsia.driver.metadata.Dictionary", serialized_config);
+    pdev.add_metadata("fuchsia.hardware.spi.DwSpiConfig", serialized_config);
 
     let metadata = fspi_businfo::SpiBusMetadata {
         channels: Some(vec![fspi_businfo::SpiChannel {
@@ -1159,7 +1159,7 @@ async fn test_suspend_and_resume() {
     }];
     let dict = fmetadata::Dictionary { entries: Some(entries), ..Default::default() };
     let serialized_config = fidl::persist(&dict).expect("Failed to serialize config");
-    pdev.add_metadata("fuchsia.driver.metadata.Dictionary", serialized_config);
+    pdev.add_metadata("fuchsia.hardware.spi.DwSpiConfig", serialized_config);
 
     let metadata = fspi_businfo::SpiBusMetadata {
         channels: Some(vec![fspi_businfo::SpiChannel {
@@ -1637,7 +1637,7 @@ impl RuntimePmEnv {
         }];
         let dict = fmetadata::Dictionary { entries: Some(entries), ..Default::default() };
         let serialized_config = fidl::persist(&dict).expect("Failed to serialize config");
-        pdev.add_metadata("fuchsia.driver.metadata.Dictionary", serialized_config);
+        pdev.add_metadata("fuchsia.hardware.spi.DwSpiConfig", serialized_config);
 
         let metadata = fspi_businfo::SpiBusMetadata {
             channels: Some(vec![fspi_businfo::SpiChannel {

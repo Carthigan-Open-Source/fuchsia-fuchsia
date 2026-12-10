@@ -69,7 +69,6 @@ rust_driver(
         "//third_party/rust_crates/vendor:bitfield",
         "//third_party/rust_crates/vendor:futures",
         "//third_party/rust_crates/vendor:log",
-        "//third_party/rust_crates/vendor:serde",
     ],
 )
 
