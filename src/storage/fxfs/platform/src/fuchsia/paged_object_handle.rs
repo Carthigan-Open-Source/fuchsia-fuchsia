@@ -29,7 +29,7 @@ use scopeguard::defer;
 use std::future::Future;
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use storage_device::buffer::{Buffer, BufferFuture};
 use storage_units::{BlockSize, PageSize, page_size};
 use vfs::temp_clone::TempClonable;
@@ -103,6 +103,10 @@ pub struct PagedObjectHandle<O: PagerOwner = FxVolume> {
     /// during a flush). Used by dirty-ceiling backpressure and dirtiest-file selection without
     /// locking `inner`.
     dirty_bytes: AtomicU64,
+    /// Count of in-flight `vmo.set_stream_size()` calls made while holding `truncate_guard`.
+    /// Needed so re-entrant pager dirty callbacks bypass dirty-ceiling gating and cannot deadlock
+    /// with background writeback waiting on `truncate_guard`.
+    in_stream_size_update: AtomicUsize,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -559,6 +563,7 @@ impl<O: PagerOwner> PagedObjectHandle<O> {
             inner: Inner::new(verified_file),
             pages_supplied,
             dirty_bytes: AtomicU64::new(0),
+            in_stream_size_update: AtomicUsize::new(0),
         }
     }
 
@@ -566,6 +571,13 @@ impl<O: PagerOwner> PagedObjectHandle<O> {
     /// Used by dirty-ceiling checks and dirtiest-file sorting.
     pub fn dirty_bytes(&self) -> u64 {
         self.dirty_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Returns whether a `vmo.set_stream_size()` call is in progress while holding
+    /// `truncate_guard`. Used by `FxFile::mark_dirty` to bypass dirty-ceiling gating on re-entrant
+    /// callbacks and avoid deadlocking with background writeback.
+    pub fn is_in_stream_size_update(&self) -> bool {
+        self.in_stream_size_update.load(Ordering::Acquire) > 0
     }
 
     fn sub_dirty_bytes(&self, cleaned_bytes: u64) {
@@ -1407,6 +1419,10 @@ impl<O: PagerOwner> PagedObjectHandle<O> {
         // may trigger a blocking call back into Fxfs on the same executor via the kernel. If all
         // executor threads are busy, the reentrant call will queue up behind the blocking
         // set_stream_size() call and never complete.
+        self.in_stream_size_update.fetch_add(1, Ordering::Release);
+        defer! {
+            self.in_stream_size_update.fetch_sub(1, Ordering::Release);
+        }
         unblock(move || vmo.set_stream_size(new_size)).await?;
 
         if new_size < previous_stream_size {
@@ -1590,6 +1606,10 @@ impl<O: PagerOwner> PagedObjectHandle<O> {
             // It's worth noting that some of the pages marked dirty as part of this call will be
             // COW when the request comes in, but will be overwrite after the `allocate()` call
             // below.
+            self.in_stream_size_update.fetch_add(1, Ordering::Release);
+            defer! {
+                self.in_stream_size_update.fetch_sub(1, Ordering::Release);
+            }
             unblock(move || vmo.set_stream_size(range.end)).await?;
         }
 

@@ -13,6 +13,7 @@ use crate::fuchsia::remote_volume::UnmountFn;
 use crate::fuchsia::volume::{FxVolume, FxVolumeAndRoot, MemoryPressureConfig, RootDir};
 use crate::fuchsia::{FxRemoteVolume, RemoteCrypt};
 use anyhow::{Context, Error, anyhow, ensure};
+use event_listener::{Event, EventListener};
 use fidl::endpoints::{DiscoverableProtocolMarker, ServerEnd};
 use fidl_fuchsia_fs::{AdminMarker, AdminRequest, AdminRequestStream};
 use fidl_fuchsia_fs_startup::{
@@ -82,6 +83,10 @@ pub struct VolumesDirectory {
     /// A running estimate of the number of dirty bytes outstanding in all pager-backed VMOs across
     /// all volumes.
     pager_dirty_bytes_count: PagerDirtyByteCount,
+
+    /// Event notified when dirty pager bytes are cleaned on any volume, waking writers parked on
+    /// the global dirty-byte ceiling.
+    dirty_bytes_cleared_event: Event,
 
     /// Max outstanding dirty bytes under critical memory pressure. This could be hardcoded, but is
     /// broken out for testing.
@@ -675,6 +680,7 @@ impl VolumesDirectory {
             page_fault_counter,
             profiling_state: futures::lock::Mutex::new(None),
             pager_dirty_bytes_count: PagerDirtyByteCount::new(),
+            dirty_bytes_cleared_event: Event::new(),
             max_dirty_bytes_when_critical: AtomicU64::new(zx::system_get_physmem() / 100),
             on_volume_added: OnceLock::new(),
             memory_pressure_config,
@@ -1368,6 +1374,17 @@ impl VolumesDirectory {
         self.pager_dirty_bytes_count.load()
     }
 
+    /// Returns a listener for the next dirty-bytes-cleared notification on any volume.
+    pub(crate) fn listen_dirty_bytes_cleared(&self) -> EventListener {
+        self.dirty_bytes_cleared_event.listen()
+    }
+
+    /// Wakes all writers parked on the global dirty-byte ceiling (used on volume teardown and
+    /// ceiling limit increases).
+    pub(crate) fn notify_dirty_bytes_cleared(&self) {
+        self.dirty_bytes_cleared_event.notify(usize::MAX);
+    }
+
     /// Latches a background dirty-flush request on every mounted volume that currently has dirty
     /// pager bytes, so global writeback drains whichever volumes hold dirty pages without churning
     /// idle volumes.
@@ -1457,6 +1474,11 @@ impl VolumesDirectory {
                 }
                 .trace(trace_future_args!("flush-before-mark-dirty")),
             ))
+        } else {
+            // The scope is already shutting down; run `mark_dirty` synchronously so the pager
+            // request is never dropped and global dirty accounting stays balanced.
+            self.pager_dirty_bytes_count.fetch_add(byte_count);
+            mark_dirty();
         }
     }
 
@@ -1471,6 +1493,7 @@ impl VolumesDirectory {
             // zero.
             self.pager_dirty_bytes_count.store(0);
         }
+        self.dirty_bytes_cleared_event.notify(usize::MAX);
     }
 
     async fn handle_check(

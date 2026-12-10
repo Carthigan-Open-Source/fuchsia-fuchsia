@@ -917,8 +917,14 @@ impl PagerBacked for FxFile {
         };
 
         let byte_count = range.len();
-        self.handle.owner().clone().report_pager_dirty(byte_count, move || {
-            match self.handle.mark_dirty(range) {
+        let volume = self.handle.owner().clone();
+        let file_for_dirty = self.clone();
+        let bypass_ceiling = self.handle.is_in_stream_size_update();
+        volume.report_pager_dirty_with_backpressure(
+            byte_count,
+            move || file_for_dirty.handle.dirty_bytes(),
+            bypass_ceiling,
+            move || match self.handle.mark_dirty(range) {
                 Ok(dirty_bytes) => {
                     // If there's a whole batch worth to write. Just write it. Spurious failures
                     // here are fine. This is best effort so keep it cheap.
@@ -946,8 +952,8 @@ impl PagerBacked for FxFile {
                     // Undo the report of the dirty pages since mark_dirty failed.
                     self.handle.owner().report_pager_clean(byte_count)
                 }
-            }
-        });
+            },
+        );
     }
 
     fn on_zero_children(self: Arc<Self>) {
