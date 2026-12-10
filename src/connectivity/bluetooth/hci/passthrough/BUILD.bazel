@@ -33,14 +33,12 @@ fx_cc_library(
     build_flags = ["//build/config/fuchsia:enable_zircon_asserts"],
     implementation_deps = [
         "//sdk/lib/driver/logging/cpp",
+        "//src/devices/lib/driver:driver_runtime",
         "//zircon/system/ulib/zx",
     ],
     deps = [
         "//sdk/fidl/fuchsia.hardware.bluetooth:fuchsia.hardware.bluetooth_cpp",
         "//sdk/lib/driver/component/cpp",
-        "//sdk/lib/fidl",
-        "//src/devices/lib/driver",
-        "//src/devices/lib/driver:driver_runtime",
     ],
     alwayslink = True,
 )

@@ -30,7 +30,6 @@ DEPRECATED_LEGACY_DFV1_PACKAGES = [
     "//src/camera/drivers/hw_accel/ge2d",
     "//src/camera/drivers/sensors/imx227",
     "//src/camera/drivers/usb_video",
-    "//src/connectivity/bluetooth/hci/passthrough",
     "//src/connectivity/bluetooth/hci/transport/uart/cpp",
     "//src/connectivity/bluetooth/hci/transport/usb",
     "//src/connectivity/bluetooth/hci/vendor/atheros",
