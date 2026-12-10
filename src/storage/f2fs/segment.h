@@ -219,9 +219,6 @@ class SegmentManager {
   void AllocateSegmentByDefault(CursegType type, bool force) __TA_EXCLUDES(seglist_lock_)
       __TA_REQUIRES(sentry_lock_);
   void AllocateNewSegments() __TA_EXCLUDES(sentry_lock_);
-#if 0  // porting needed
-  void VerifyBlockAddr(block_t blk_addr) = 0;
-#endif
   bool HasCursegSpace(CursegType type);
   block_t GetBlockAddrOnSegment(LockedPage &page, block_t old_blkaddr, Summary *sum,
                                 PageType p_type) __TA_EXCLUDES(sentry_lock_);
@@ -348,7 +345,6 @@ class SegmentManager {
   void SetCurVictimSec(uint32_t secno) TA_NO_THREAD_SAFETY_ANALYSIS { cur_victim_sec_ = secno; }
   uint32_t GetCurVictimSec() TA_NO_THREAD_SAFETY_ANALYSIS { return cur_victim_sec_; }
   block_t GetMainSegmentsCount() const { return main_segments_; }
-  block_t GetSegmentsCount() const { return segment_count_; }
   SitInfo &GetSitInfo() TA_NO_THREAD_SAFETY_ANALYSIS { return *sit_info_; }
   void SetSitInfo(std::unique_ptr<SitInfo> &&info) TA_NO_THREAD_SAFETY_ANALYSIS {
     sit_info_ = std::move(info);

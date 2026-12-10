@@ -191,7 +191,7 @@ zx::result<VmoMapping *> VmoManager::GetVmoNodeUnsafe(const pgoff_t index) {
   return zx::ok(vmo_node);
 }
 
-void VmoManager::ZeroBlocks(fs::PagedVfs &vfs, pgoff_t start, pgoff_t end) {
+void VmoManager::ZeroBlocks(pgoff_t start, pgoff_t end) {
   // There is no usecase for VmoMode::kPaged
   if (mode_ != VmoMode::kDiscardable) {
     return;
@@ -324,7 +324,7 @@ void VmoManager::UpdateSizeUnsafe() {
   size_in_blocks_ = address_to_page(fbl::round_up(vmo_size, page_to_address(node_size_in_blocks_)));
 }
 
-void VmoManager::AllowEviction(fs::PagedVfs &vfs, const size_t start, const size_t end) {
+void VmoManager::AllowEviction(const size_t start, const size_t end) {
   if (mode_ != VmoMode::kPaged) {
     return;
   }

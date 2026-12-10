@@ -680,8 +680,7 @@ zx::result<LockedPage> Dir::FindDataPage(pgoff_t index, bool do_read) {
   }
 
   if (do_read) {
-    if (auto status = fs()->MakeReadOperation(locked_page, addr, PageType::kData);
-        status.is_error()) {
+    if (auto status = fs()->MakeReadOperation(locked_page, addr); status.is_error()) {
       return status.take_error();
     }
   }
@@ -754,7 +753,7 @@ zx::result<std::vector<LockedPage>> Dir::GetLockedDataPages(const pgoff_t start,
     return zx::ok(std::move(pages));
   }
 
-  zx::result status = fs()->MakeReadOperations(pages, addrs, PageType::kData);
+  zx::result status = fs()->MakeReadOperations(pages, addrs);
   if (status.is_error()) {
     return status.take_error();
   }

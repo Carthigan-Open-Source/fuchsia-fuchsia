@@ -251,7 +251,6 @@ class VnodeF2fs : public fs::PagedVnode,
   void DecreaseDirtyPageCount() { dirty_pages_.fetch_sub(1); }
   block_t GetDirtyPageCount() const { return dirty_pages_.load(std::memory_order_acquire); }
 
-  void SetUid(const uid_t uid) { uid_ = uid; }
   void SetGid(const gid_t gid) { gid_ = gid; }
 
   template <typename T>
@@ -454,7 +453,6 @@ class VnodeF2fs : public fs::PagedVnode,
   std::atomic<uint64_t> data_version_ = 0;  // data version from the most recent fsync
   uint16_t extra_isize_ = 0;                // extra inode attribute size in bytes
   uint16_t inline_xattr_size_ = 0;          // inline xattr size
-  [[maybe_unused]] umode_t acl_mode_ = 0;   // keep file acl mode temporarily
   uint8_t advise_ = 0;                      // use to give file attribute hints
   uint8_t dir_level_ = 0;                   // use for dentry level for large dir
   // TODO: revisit thread annotation when xattr is available.

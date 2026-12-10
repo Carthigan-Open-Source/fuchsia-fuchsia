@@ -106,15 +106,14 @@ class VmoManager {
 
   zx::result<bool> CreateAndLockVmo(pgoff_t index, void **out = nullptr) __TA_EXCLUDES(mutex_);
   zx_status_t UnlockVmo(pgoff_t index) __TA_EXCLUDES(mutex_);
-  void ZeroBlocks(fs::PagedVfs &vfs, pgoff_t start, pgoff_t end) __TA_EXCLUDES(mutex_);
+  void ZeroBlocks(pgoff_t start, pgoff_t end) __TA_EXCLUDES(mutex_);
   zx::result<> WritebackBegin(fs::PagedVfs &vfs, const size_t start = 0,
                               const size_t end = kMaxVmoSize) __TA_EXCLUDES(mutex_);
   zx_status_t WritebackEnd(fs::PagedVfs &vfs, const size_t start = 0,
                            const size_t end = kMaxVmoSize) __TA_EXCLUDES(mutex_);
   zx::result<> DirtyPages(fs::PagedVfs &vfs, const size_t start = 0, const size_t end = kMaxVmoSize)
       __TA_EXCLUDES(mutex_);
-  void AllowEviction(fs::PagedVfs &vfs, const size_t start = 0, const size_t end = kMaxVmoSize)
-      __TA_EXCLUDES(mutex_);
+  void AllowEviction(const size_t start = 0, const size_t end = kMaxVmoSize) __TA_EXCLUDES(mutex_);
 
   zx_status_t Write(const void *data, uint64_t offset, size_t len) __TA_EXCLUDES(mutex_);
   zx_status_t Read(void *data, uint64_t offset, size_t len) __TA_EXCLUDES(mutex_);

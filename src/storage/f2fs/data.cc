@@ -116,62 +116,6 @@ zx_status_t VnodeF2fs::GetNewDataPage(pgoff_t index, LockedPage *out) {
   return ZX_OK;
 }
 
-#if 0  // porting needed
-/**
- * This function should be used by the data read flow only where it
- * does not check the "create" flag that indicates block allocation.
- * The reason for this special functionality is to exploit VFS readahead
- * mechanism.
- */
-// int VnodeF2fs::GetDataBlockRo(inode *inode, sector_t iblock,
-//       buffer_head *bh_result, int create)
-// {
-//   uint32_t blkbits = inode->i_sb->s_blocksize_bits;
-//   unsigned maxblocks = bh_result.value().b_size > blkbits;
-//   DnodeOfData dn;
-//   pgoff_t pgofs;
-//   //int err = 0;
-
-//   /* Get the page offset from the block offset(iblock) */
-//   pgofs =  (pgoff_t)(iblock >> (kPageCacheShift - blkbits));
-
-//   if (VnodeF2fs::CheckExtentCache(inode, pgofs, bh_result))
-//     return 0;
-
-//   /* When reading holes, we need its node page */
-//   //TODO(unknown): inode should be replaced with vnodef2fs
-//   //SetNewDnode(&dn, inode, nullptr, nullptr, 0);
-//   // TODO(unknown): should be replaced with NodeManager->GetDnodeOfData
-//   /*err = get_DnodeOfData(&dn, pgofs, kRdOnlyNode);
-//   if (err)
-//     return (err == ZX_ERR_NOT_FOUND) ? 0 : err; */
-
-//   /* It does not support data allocation */
-//   ZX_ASSERT(!create);
-
-//   if (dn.data_blkaddr != kNewAddr && dn.data_blkaddr != kNullAddr) {
-//     uint32_t end_offset;
-
-//     end_offset = IsInode(dn.node_page) ?
-//         kAddrsPerInode :
-//         kAddrsPerBlock;
-
-//     clear_buffer_new(bh_result);
-
-//     /* Give more consecutive addresses for the read ahead */
-//     for (uint32_t i = 0; i < end_offset - dn.ofs_in_node; ++i)
-//       if (((DatablockAddr(dn.node_page,
-//               dn.ofs_in_node + i))
-//         != (dn.data_blkaddr + i)) || maxblocks == i)
-//         break;
-//     //map_bh(bh_result, inode->i_sb, dn.data_blkaddr);
-//     bh_result->b_size = (i << blkbits);
-//   }
-//   F2fsPutDnode(&dn);
-//   return 0;
-// }
-#endif
-
 block_t VnodeF2fs::GetBlockAddr(LockedPage &page) {
   if (!page.ClearDirtyForIo()) {
     return kNullAddr;

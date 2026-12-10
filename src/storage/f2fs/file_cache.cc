@@ -481,7 +481,7 @@ std::vector<LockedPage> FileCache::InvalidatePages(pgoff_t start, pgoff_t end, b
   }
   if (zero) {
     // Make sure that all pages in the range are zeroed.
-    vmo_manager_->ZeroBlocks(*vnode_->fs()->vfs(), start, end);
+    vmo_manager_->ZeroBlocks(start, end);
   }
   std::lock_guard tree_lock(tree_lock_);
   for (auto &page : pages) {
@@ -496,7 +496,7 @@ void FileCache::ClearDirtyPages() {
     std::lock_guard tree_lock(tree_lock_);
     pages = FindLockedPagesUnsafe();
     // Let kernel evict the pages if |this| is running on paged vmo.
-    vmo_manager_->AllowEviction(*vnode_->fs()->vfs());
+    vmo_manager_->AllowEviction();
   }
   // Clear the dirty flag of all Pages.
   for (auto &page : pages) {

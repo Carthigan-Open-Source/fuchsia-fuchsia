@@ -489,21 +489,6 @@ class SuperblockInfo {
   mutable std::shared_mutex mutex_;  // for checkpoint data
 };
 
-#if 0  // porting needed
-[[maybe_unused]] static inline void SetAclInode(InodeInfo *fi, umode_t mode) {
-  fi->i_acl_mode = mode;
-  SetInodeFlag(fi, InodeInfoFlag::kAclMode);
-}
-
-[[maybe_unused]] static inline int CondClearInodeFlag(InodeInfo *fi, InodeInfoFlag flag) {
-  if (IsInodeFlagSet(fi, InodeInfoFlag::kAclMode)) {
-    ClearInodeFlag(fi, InodeInfoFlag::kAclMode);
-    return 1;
-  }
-  return 0;
-}
-#endif
-
 }  // namespace f2fs
 
 #endif  // SRC_STORAGE_F2FS_SUPERBLOCK_INFO_H_

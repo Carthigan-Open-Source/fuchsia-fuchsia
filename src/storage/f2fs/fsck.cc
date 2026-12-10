@@ -324,8 +324,7 @@ zx::result<NodeInfo> FsckWorker::ReadNodeBlock(nid_t nid, BlockBuffer<Node> &blo
   return zx::ok(node_info);
 }
 
-zx::result<TraverseResult> FsckWorker::CheckNodeBlock(const Inode *inode, nid_t nid, FileType ftype,
-                                                      NodeType ntype) {
+zx::result<TraverseResult> FsckWorker::CheckNodeBlock(nid_t nid, FileType ftype, NodeType ntype) {
   uint64_t block_count = 0;
   uint32_t link_count = 0;
 
@@ -357,13 +356,13 @@ zx::result<TraverseResult> FsckWorker::CheckNodeBlock(const Inode *inode, nid_t 
         ret = zx::ok(TraverseResult{0, 0});
         break;
       case NodeType::kTypeDirectNode:
-        ret = TraverseDnodeBlock(inode, *node_block, *node_info, ftype);
+        ret = TraverseDnodeBlock(*node_block, *node_info, ftype);
         break;
       case NodeType::kTypeIndirectNode:
-        ret = TraverseIndirectNodeBlock(inode, *node_block, ftype);
+        ret = TraverseIndirectNodeBlock(*node_block, ftype);
         break;
       case NodeType::kTypeDoubleIndirectNode:
-        ret = TraverseDoubleIndirectNodeBlock(inode, *node_block, ftype);
+        ret = TraverseDoubleIndirectNodeBlock(*node_block, ftype);
         break;
       default:
         ret = zx::error(ZX_ERR_INTERNAL);
@@ -420,7 +419,7 @@ zx::result<TraverseResult> FsckWorker::TraverseInodeBlock(const Node &node_block
 
     if (node_block.i.i_inline & kInlineDentry) {
       if (auto status =
-              CheckDentries(child_count, child_files, 1, InlineDentryBitmap(node_block.i),
+              CheckDentries(child_count, child_files, InlineDentryBitmap(node_block.i),
                             InlineDentryArray(node_block.i), InlineDentryNameArray(node_block.i),
                             MaxInlineDentry(node_block.i));
           status != ZX_OK) {
@@ -434,9 +433,9 @@ zx::result<TraverseResult> FsckWorker::TraverseInodeBlock(const Node &node_block
       for (uint16_t index = base; index < AddrsPerInode(&node_block.i); ++index) {
         if (LeToCpu(node_block.i.i_addr[index]) != 0) {
           ++block_count;
-          if (auto status = CheckDataBlock(LeToCpu(node_block.i.i_addr[index]), child_count,
-                                           child_files, (i_blocks == block_count), ftype, nid,
-                                           index - base, node_info.version);
+          if (auto status =
+                  CheckDataBlock(LeToCpu(node_block.i.i_addr[index]), child_count, child_files,
+                                 ftype, nid, index - base, node_info.version);
               status != ZX_OK) {
             return zx::error(status);
           }
@@ -457,7 +456,7 @@ zx::result<TraverseResult> FsckWorker::TraverseInodeBlock(const Node &node_block
       }
 
       if (LeToCpu(node_block.i.i_nid[index]) != 0) {
-        auto ret = CheckNodeBlock(&node_block.i, LeToCpu(node_block.i.i_nid[index]), ftype, ntype);
+        auto ret = CheckNodeBlock(LeToCpu(node_block.i.i_nid[index]), ftype, ntype);
         if (ret.is_error()) {
           return ret.take_error();
         }
@@ -483,8 +482,7 @@ zx::result<TraverseResult> FsckWorker::TraverseInodeBlock(const Node &node_block
   return zx::ok(TraverseResult{block_count, child_count});
 }
 
-zx::result<TraverseResult> FsckWorker::TraverseDnodeBlock(const Inode *inode,
-                                                          const Node &node_block,
+zx::result<TraverseResult> FsckWorker::TraverseDnodeBlock(const Node &node_block,
                                                           NodeInfo node_info, FileType ftype) {
   nid_t nid = node_info.nid;
   uint64_t block_count = 1;
@@ -495,8 +493,7 @@ zx::result<TraverseResult> FsckWorker::TraverseDnodeBlock(const Inode *inode,
     }
     ++block_count;
     if (auto status = CheckDataBlock(LeToCpu(node_block.dn.addr[index]), child_count, child_files,
-                                     LeToCpu(inode->i_blocks) == block_count, ftype, nid, index,
-                                     node_info.version);
+                                     ftype, nid, index, node_info.version);
         status != ZX_OK) {
       return zx::error(status);
     }
@@ -504,8 +501,7 @@ zx::result<TraverseResult> FsckWorker::TraverseDnodeBlock(const Inode *inode,
   return zx::ok(TraverseResult{block_count, child_count});
 }
 
-zx::result<TraverseResult> FsckWorker::TraverseIndirectNodeBlock(const Inode *inode,
-                                                                 const Node &node_block,
+zx::result<TraverseResult> FsckWorker::TraverseIndirectNodeBlock(const Node &node_block,
                                                                  FileType ftype) {
   uint64_t block_count = 1;
   uint32_t child_count = 0;
@@ -513,7 +509,7 @@ zx::result<TraverseResult> FsckWorker::TraverseIndirectNodeBlock(const Inode *in
     if (LeToCpu(child_nid) == 0x0) {
       continue;
     }
-    auto ret = CheckNodeBlock(inode, LeToCpu(child_nid), ftype, NodeType::kTypeDirectNode);
+    auto ret = CheckNodeBlock(LeToCpu(child_nid), ftype, NodeType::kTypeDirectNode);
     if (ret.is_error()) {
       return ret;
     }
@@ -523,8 +519,7 @@ zx::result<TraverseResult> FsckWorker::TraverseIndirectNodeBlock(const Inode *in
   return zx::ok(TraverseResult{block_count, child_count});
 }
 
-zx::result<TraverseResult> FsckWorker::TraverseDoubleIndirectNodeBlock(const Inode *inode,
-                                                                       const Node &node_block,
+zx::result<TraverseResult> FsckWorker::TraverseDoubleIndirectNodeBlock(const Node &node_block,
                                                                        FileType ftype) {
   uint64_t block_count = 1;
   uint32_t child_count = 0;
@@ -532,7 +527,7 @@ zx::result<TraverseResult> FsckWorker::TraverseDoubleIndirectNodeBlock(const Ino
     if (LeToCpu(child_nid) == 0x0) {
       continue;
     }
-    auto ret = CheckNodeBlock(inode, LeToCpu(child_nid), ftype, NodeType::kTypeIndirectNode);
+    auto ret = CheckNodeBlock(LeToCpu(child_nid), ftype, NodeType::kTypeIndirectNode);
     if (ret.is_error()) {
       return ret;
     }
@@ -543,8 +538,8 @@ zx::result<TraverseResult> FsckWorker::TraverseDoubleIndirectNodeBlock(const Ino
 }
 
 zx_status_t FsckWorker::CheckDentries(uint32_t &child_count, uint32_t &child_files,
-                                      const int last_block, const uint8_t *dentry_bitmap,
-                                      const DirEntry *dentries, const uint8_t (*filename)[kNameLen],
+                                      const uint8_t *dentry_bitmap, const DirEntry *dentries,
+                                      const uint8_t (*filename)[kNameLen],
                                       const size_t max_entries) {
   uint32_t hash_code;
   FileType ftype;
@@ -587,7 +582,7 @@ zx_status_t FsckWorker::CheckDentries(uint32_t &child_count, uint32_t &child_fil
                     << static_cast<uint32_t>(dentries[i].file_type) << "]";
     }
 
-    auto ret = CheckNodeBlock(nullptr, LeToCpu(dentries[i].ino), ftype, NodeType::kTypeInode);
+    auto ret = CheckNodeBlock(LeToCpu(dentries[i].ino), ftype, NodeType::kTypeInode);
     if (ret.is_error()) {
       return ret.error_value();
     }
@@ -601,16 +596,16 @@ zx_status_t FsckWorker::CheckDentries(uint32_t &child_count, uint32_t &child_fil
 }
 
 zx_status_t FsckWorker::CheckDentryBlock(uint32_t block_address, uint32_t &child_count,
-                                         uint32_t &child_files, int last_block) {
+                                         uint32_t &child_files) {
   BlockBuffer<DentryBlock> de_blk;
   ZX_ASSERT(ReadBlock(&de_blk, block_address) == ZX_OK);
-  return CheckDentries(child_count, child_files, last_block, de_blk->dentry_bitmap, de_blk->dentry,
+  return CheckDentries(child_count, child_files, de_blk->dentry_bitmap, de_blk->dentry,
                        de_blk->filename, kNrDentryInBlock);
 }
 
 zx_status_t FsckWorker::CheckDataBlock(uint32_t block_address, uint32_t &child_count,
-                                       uint32_t &child_files, int last_block, FileType ftype,
-                                       uint32_t parent_nid, uint16_t index_in_node, uint8_t ver) {
+                                       uint32_t &child_files, FileType ftype, uint32_t parent_nid,
+                                       uint16_t index_in_node, uint8_t ver) {
   // Is it reserved block?
   if (block_address == kNewAddr) {
     ++fsck_.result.valid_block_count;
@@ -638,14 +633,14 @@ zx_status_t FsckWorker::CheckDataBlock(uint32_t block_address, uint32_t &child_c
   ++fsck_.result.valid_block_count;
 
   if (ftype == FileType::kFtDir) {
-    return CheckDentryBlock(block_address, child_count, child_files, last_block);
+    return CheckDentryBlock(block_address, child_count, child_files);
   }
 
   return ZX_OK;
 }
 
 zx_status_t FsckWorker::TraverseInode(nid_t ino, FileType ftype) {
-  auto status = CheckNodeBlock(nullptr, ino, ftype, NodeType::kTypeInode);
+  auto status = CheckNodeBlock(ino, ftype, NodeType::kTypeInode);
   if (status.is_error()) {
     return status.error_value();
   }
@@ -1476,7 +1471,7 @@ zx_status_t FsckWorker::BuildSitInfo() {
   return ZX_OK;
 }
 
-void FsckWorker::ResetCurseg(CursegType type, int modified) {
+void FsckWorker::ResetCurseg(CursegType type) {
   CursegInfo *curseg = segment_manager_->CURSEG_I(type);
 
   curseg->segno = curseg->next_segno;
@@ -1522,7 +1517,7 @@ zx_status_t FsckWorker::ReadCompactedSummaries() {
       return ZX_ERR_INVALID_ARGS;
     }
     curseg->next_segno = segno;
-    ResetCurseg(static_cast<CursegType>(i), 0);
+    ResetCurseg(static_cast<CursegType>(i));
     curseg->alloc_type = static_cast<AllocType>(ckpt.alloc_type[i]);
     curseg->next_blkoff = blk_off;
 
@@ -1596,15 +1591,7 @@ zx_status_t FsckWorker::ReadNormalSummaries(CursegType type) {
   ReadBlock(&summary_block, block_address);
 
   if (IsNodeSeg(type)) {
-    if (superblock_info_->TestCpFlags(CpFlag::kCpUmountFlag)) {
-#if 0  // do not change original value
-      Summary *sum_entry = &sum_blk->entries[0];
-      for (uint64_t i = 0; i < superblock_info->GetBlocksPerSeg(); ++i, ++sum_entry) {
-				sum_entry->version = 0;
-				sum_entry->ofs_in_node = 0;
-      }
-#endif
-    } else {
+    if (!superblock_info_->TestCpFlags(CpFlag::kCpUmountFlag)) {
       if (zx_status_t ret = RestoreNodeSummary(segno, *summary_block); ret != ZX_OK) {
         return ret;
       }
@@ -1624,7 +1611,7 @@ zx_status_t FsckWorker::ReadNormalSummaries(CursegType type) {
   }
 
   curseg->next_segno = segno;
-  ResetCurseg(type, 0);
+  ResetCurseg(type);
   curseg->alloc_type = static_cast<AllocType>(ckpt.alloc_type[static_cast<int>(type)]);
   curseg->next_blkoff = blk_off;
 

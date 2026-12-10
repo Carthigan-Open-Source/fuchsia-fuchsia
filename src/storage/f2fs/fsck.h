@@ -85,17 +85,6 @@ class ChildInodeInfo : public fbl::DoublyLinkedListable<std::unique_ptr<ChildIno
 
 using ChildList = fbl::DoublyLinkedList<std::unique_ptr<ChildInodeInfo>>;
 
-#if 0  // porting needed
-struct DumpOption {
-  nid_t nid;
-  int start_sit;
-  int end_sit;
-  int start_ssa;
-  int end_ssa;
-  uint32_t blk_addr;
-};
-#endif
-
 struct TraverseResult {
   uint64_t block_count;  // number of blocks occupied by the inode subtree structure.
   uint32_t link_count;   // number of child directories (valid only for directories).
@@ -119,8 +108,7 @@ class FsckWorker {
 
   // This is the main logic of fsck.
   // It reads and validates a node block, updates the context and traverse along its child blocks.
-  zx::result<TraverseResult> CheckNodeBlock(const Inode *inode, nid_t nid, FileType ftype,
-                                            NodeType ntype);
+  zx::result<TraverseResult> CheckNodeBlock(nid_t nid, FileType ftype, NodeType ntype);
 
   // Even in a successful return, the returned pair can be |{*nullptr*, node_info}| if
   // |node_info.blkaddr| is |kNewAddr|.
@@ -137,22 +125,20 @@ class FsckWorker {
   zx_status_t TraverseInode(nid_t ino, FileType ftype);
   zx::result<TraverseResult> TraverseInodeBlock(const Node &node_block, NodeInfo node_info,
                                                 FileType ftype);
-  zx::result<TraverseResult> TraverseDnodeBlock(const Inode *inode, const Node &node_block,
-                                                NodeInfo node_info, FileType ftype);
-  zx::result<TraverseResult> TraverseIndirectNodeBlock(const Inode *inode, const Node &node_block,
-                                                       FileType ftype);
-  zx::result<TraverseResult> TraverseDoubleIndirectNodeBlock(const Inode *inode,
-                                                             const Node &node_block,
+  zx::result<TraverseResult> TraverseDnodeBlock(const Node &node_block, NodeInfo node_info,
+                                                FileType ftype);
+  zx::result<TraverseResult> TraverseIndirectNodeBlock(const Node &node_block, FileType ftype);
+  zx::result<TraverseResult> TraverseDoubleIndirectNodeBlock(const Node &node_block,
                                                              FileType ftype);
 
   zx_status_t CheckDataBlock(uint32_t block_address, uint32_t &child_count, uint32_t &child_files,
-                             int last_block, FileType ftype, uint32_t parent_nid,
-                             uint16_t index_in_node, uint8_t ver);
-  zx_status_t CheckDentries(uint32_t &child_count, uint32_t &child_files, int last_block,
+                             FileType ftype, uint32_t parent_nid, uint16_t index_in_node,
+                             uint8_t ver);
+  zx_status_t CheckDentries(uint32_t &child_count, uint32_t &child_files,
                             const uint8_t *dentry_bitmap, const DirEntry *dentries,
                             const uint8_t (*filename)[kNameLen], size_t max_entries);
-  zx_status_t CheckDentryBlock(uint32_t block_address, uint32_t &child_count, uint32_t &child_files,
-                               int last_block);
+  zx_status_t CheckDentryBlock(uint32_t block_address, uint32_t &child_count,
+                               uint32_t &child_files);
 
   void PrintRawSuperblockInfo();
   void PrintCheckpointInfo();
@@ -223,7 +209,7 @@ class FsckWorker {
   zx_status_t RestoreNodeSummary(uint32_t segno, SummaryBlock &summary_block);
   SegType GetSumBlockInfo(uint32_t segno, BlockBuffer<SummaryBlock> &summary_block);
   std::pair<SegType, Summary> GetSummaryEntry(uint32_t block_address);
-  void ResetCurseg(CursegType type, int modified);
+  void ResetCurseg(CursegType type);
   zx_status_t RestoreCursegSummaries();
   std::unique_ptr<BlockBuffer<SitBlock>> GetCurrentSitPage(uint32_t segno);
   void SegmentInfoFromRawSit(SegmentEntry &segment_entry, const SitEntry &raw_sit);

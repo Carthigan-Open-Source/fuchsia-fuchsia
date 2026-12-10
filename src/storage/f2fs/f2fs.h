@@ -87,8 +87,6 @@ class F2fs final {
   void Reset();
   zx_status_t GrabMetaPage(pgoff_t index, LockedPage *out);
   zx_status_t GetMetaPage(pgoff_t index, LockedPage *out);
-  bool IsTearDown() const;
-  void SetTearDown();
 
   zx_status_t CheckOrphanSpace();
   zx::result<> PurgeOrphanInode(nid_t ino) __TA_REQUIRES_SHARED(f2fs::GetGlobalLock());
@@ -148,12 +146,9 @@ class F2fs final {
     return zx::error(ZX_ERR_BAD_STATE);
   }
 
-  zx::result<> MakeReadOperations(std::vector<LockedPage> &pages, std::vector<block_t> &addrs,
-                                  PageType type, bool is_sync = true);
-  zx::result<> MakeReadOperation(LockedPage &page, block_t blk_addr, PageType type,
-                                 bool is_sync = true);
-  zx::result<> MakeReadOperations(zx::vmo &vmo, std::vector<block_t> &addrs, PageType type,
-                                  bool is_sync = true);
+  zx::result<> MakeReadOperations(std::vector<LockedPage> &pages, std::vector<block_t> &addrs);
+  zx::result<> MakeReadOperation(LockedPage &page, block_t blk_addr);
+  zx::result<> MakeReadOperations(zx::vmo &vmo, std::vector<block_t> &addrs);
   zx_status_t MakeTrimOperation(block_t blk_addr, block_t nblocks) const;
   void ScheduleWritebackAndReclaimPages();
 
@@ -208,8 +203,6 @@ class F2fs final {
       __TA_REQUIRES_SHARED(f2fs::GetGlobalLock());
   // It returns an error when the chain of node blocks starting from |blkaddr| has a loop.
   zx::result<> CheckFsyncChain(block_t blkaddr) __TA_REQUIRES_SHARED(f2fs::GetGlobalLock());
-
-  std::atomic_flag teardown_flag_ = ATOMIC_FLAG_INIT;
 
   // It is used for waiters of |memory_cvar_|.
   // It should be acquired before f2fs::GetGlobalLock() to avoid deadlock.

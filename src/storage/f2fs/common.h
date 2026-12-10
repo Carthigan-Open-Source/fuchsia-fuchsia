@@ -78,12 +78,6 @@ constexpr size_t kWriteTimeOut = 60;   // in seconds
 constexpr uint32_t kBlockSize = 4096;  // F2fs block size in byte
 constexpr block_t kNullAddr = 0x0U;
 constexpr block_t kNewAddr = -1U;
-// For INODE and NODE manager
-constexpr int kXattrNodeOffset = -1;
-// store xattrs to one node block per
-// file keeping -1 as its node offset to
-// distinguish from index node blocks.
-constexpr int kLinkMax = 32000;  // maximum link count per file
 
 // For readahead
 constexpr block_t kMaxReadaheadSize = 128;

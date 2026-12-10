@@ -221,15 +221,14 @@ bool F2fs::IsValid() const {
 }
 
 // Fill the locked page with data located in the block address.
-zx::result<> F2fs::MakeReadOperation(LockedPage& page, block_t blk_addr, PageType type,
-                                     bool is_sync) {
+zx::result<> F2fs::MakeReadOperation(LockedPage& page, block_t blk_addr) {
   if (page->IsUptodate()) {
     return zx::ok();
   }
   std::vector<block_t> addrs = {blk_addr};
   std::vector<LockedPage> pages;
   pages.push_back(std::move(page));
-  auto status = MakeReadOperations(pages, addrs, type, is_sync);
+  auto status = MakeReadOperations(pages, addrs);
   if (status.is_error()) {
     return status.take_error();
   }
@@ -237,8 +236,7 @@ zx::result<> F2fs::MakeReadOperation(LockedPage& page, block_t blk_addr, PageTyp
   return zx::ok();
 }
 
-zx::result<> F2fs::MakeReadOperations(zx::vmo& vmo, std::vector<block_t>& addrs, PageType type,
-                                      bool is_sync) {
+zx::result<> F2fs::MakeReadOperations(zx::vmo& vmo, std::vector<block_t>& addrs) {
   auto ret = reader_->ReadBlocks(vmo, addrs);
   if (ret.is_error()) {
     FX_LOGS(WARNING) << "failed to read blocks. " << ret.status_string();
@@ -251,8 +249,7 @@ zx::result<> F2fs::MakeReadOperations(zx::vmo& vmo, std::vector<block_t>& addrs,
   return ret;
 }
 
-zx::result<> F2fs::MakeReadOperations(std::vector<LockedPage>& pages, std::vector<block_t>& addrs,
-                                      PageType type, bool is_sync) {
+zx::result<> F2fs::MakeReadOperations(std::vector<LockedPage>& pages, std::vector<block_t>& addrs) {
   auto ret = reader_->ReadBlocks(pages, addrs);
   if (ret.is_error()) {
     FX_LOGS(WARNING) << "failed to read blocks. " << ret.status_string();
@@ -274,7 +271,6 @@ void F2fs::PutSuper() {
   // DestroyStats(superblock_info_.get());
   // StopGcThread(superblock_info_.get());
 #endif
-  SetTearDown();
   writer_.reset();
   reader_.reset();
   GetVCache().Reset();
@@ -380,71 +376,6 @@ zx_status_t F2fs::SyncFsUnsafe(bool bShutdown) {
   }
   return WriteCheckpointUnsafe(bShutdown);
 }
-
-#if 0  // porting needed
-// int F2fs::F2fsStatfs(dentry *dentry /*, kstatfs *buf*/) {
-  // super_block *sb = dentry->d_sb;
-  // SuperblockInfo *superblock_info = F2FS_SB(sb);
-  // u64 id = huge_encode_dev(sb->s_bdev->bd_dev);
-  // block_t total_count, user_block_count, start_count, ovp_count;
-
-  // total_count = LeToCpu(superblock_info->raw_super->block_count);
-  // user_block_count = superblock_info->GetTotalBlockCount();
-  // start_count = LeToCpu(superblock_info->raw_super->segment0_blkaddr);
-  // ovp_count = GetSmInfo(superblock_info).ovp_segments << superblock_info->GetLogBlocksPerSeg();
-  // buf->f_type = kF2fsSuperMagic;
-  // buf->f_bsize = superblock_info->GetBlocksize();
-
-  // buf->f_blocks = total_count - start_count;
-  // buf->f_bfree = buf->f_blocks - .GetValidBlockCount(superblock_info) - ovp_count;
-  // buf->f_bavail = user_block_count - .GetValidBlockCount(superblock_info);
-
-  // buf->f_files = ValidInodeCount(superblock_info);
-  // buf->f_ffree = superblock_info->GetTotalNodeCount() - ValidNodeCount(superblock_info);
-
-  // buf->f_namelen = kMaxNameLen;
-  // buf->f_fsid.val[0] = (u32)id;
-  // buf->f_fsid.val[1] = (u32)(id >> 32);
-
-  // return 0;
-// }
-
-// VnodeF2fs *F2fs::F2fsNfsGetInode(uint64_t ino, uint32_t generation) {
-//   fbl::RefPtr<VnodeF2fs> vnode_refptr;
-//   VnodeF2fs *vnode = nullptr;
-//   int err;
-
-//   if (ino < superblock_info_->GetRootIno())
-//     return (VnodeF2fs *)ErrPtr(-ESTALE);
-
-//   /*
-//    * f2fs_iget isn't quite right if the inode is currently unallocated!
-//    * However f2fs_iget currently does appropriate checks to handle stale
-//    * inodes so everything is OK.
-//    */
-//   err = GetVnode(ino, &vnode_refptr);
-//   if (err)
-//     return (VnodeF2fs *)ErrPtr(err);
-//   vnode = vnode_refptr.get();
-//   if (generation && vnode->i_generation != generation) {
-//     /* we didn't find the right inode.. */
-//     return (VnodeF2fs *)ErrPtr(-ESTALE);
-//   }
-//   return vnode;
-// }
-
-// struct fid {};
-
-// dentry *F2fs::F2fsFhToDentry(fid *fid, int fh_len, int fh_type) {
-//   return generic_fh_to_dentry(sb, fid, fh_len, fh_type,
-//             f2fs_nfs_get_inode);
-// }
-
-// dentry *F2fs::F2fsFhToParent(fid *fid, int fh_len, int fh_type) {
-//   return generic_fh_to_parent(sb, fid, fh_len, fh_type,
-//             f2fs_nfs_get_inode);
-// }
-#endif
 
 void F2fs::Reset() {
   GetVCache().Reset();

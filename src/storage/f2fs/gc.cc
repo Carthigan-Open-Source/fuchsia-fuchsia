@@ -294,8 +294,6 @@ zx::result<std::pair<nid_t, block_t>> SegmentManager::CheckDnode(const Summary &
     return zx::error(ZX_ERR_BAD_STATE);
   }
 
-  fs_->GetNodeManager().CheckNidRange(dnode_info.ino);
-
   fbl::RefPtr<NodePage> node_page = fbl::RefPtr<NodePage>::Downcast(locked_page.CopyRefPtr());
   zx::result vnode = fs_->GetVnode(dnode_info.ino, node_page->IsInode() ? &locked_page : nullptr);
   if (vnode.is_error()) {

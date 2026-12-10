@@ -311,7 +311,7 @@ void F2fs::RecoverData(FsyncInodeList &inode_list) {
       return;
     }
 
-    auto status = MakeReadOperation(page, blkaddr, PageType::kNode);
+    auto status = MakeReadOperation(page, blkaddr);
     if (status.is_error()) {
       break;
     }
