@@ -252,7 +252,6 @@ zx_status_t Device::AddFactoryNode() {
   fidl::Arena args_arena;
   auto devfs = fuchsia_driver_framework::wire::DevfsAddArgs::Builder(args_arena)
                    .connector(std::move(connector.value()))
-                   .class_name("wlan-factory")
                    .Build();
 
   auto args = fuchsia_driver_framework::wire::NodeAddArgs::Builder(args_arena)
