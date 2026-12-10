@@ -1,0 +1,82 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load(
+    "//build/bazel/rules/components:structured_config.bzl",
+    "fuchsia_structured_config_cpp_elf_lib",
+)
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "virtual-bus-tester-dml",
+    dml = "meta/virtual-bus-tester.dml",
+    driver_name = "virtual-bus-tester",
+)
+
+driver_bind_bytecode(
+    name = "usb-virtual-bus-tester-bind",
+    testonly = True,
+    dml = ":virtual-bus-tester-dml",
+    deps = [
+        "//src/devices/bind/fuchsia.usb",
+        "//src/devices/usb/drivers/usb-virtual-bus/tests:fuchsia.usb.test",
+    ],
+)
+
+fx_cc_library(
+    name = "virtual-bus-tester-common",
+    testonly = True,
+    srcs = ["host.cc"],
+    hdrs = ["host.h"],
+    implementation_deps = [
+        "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_cpp",
+    ],
+    deps = [
+        "//sdk/banjo/fuchsia.hardware.usb:fuchsia.hardware.usb_banjo_cpp",
+        "//sdk/lib/driver/compat/cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/logging/cpp",
+        "//src/devices/usb/drivers/usb-virtual-bus/tests:fuchsia.hardware.usb.virtualbustest_cpp",
+        "//src/devices/usb/lib/usb:usb-dfv2-compat-logging",
+    ],
+    alwayslink = True,
+)
+
+fuchsia_structured_config_cpp_elf_lib(
+    name = "virtual-bus-tester-config",
+    cm_label = ":virtual-bus-tester-dml_manifest",
+)
+
+cc_driver(
+    name = "virtual-bus-tester-driver",
+    testonly = True,
+    srcs = [
+        "host-fidl.cc",
+        "host-fidl.h",
+    ],
+    output_name = "virtual-bus-tester",
+    deps = [
+        ":virtual-bus-tester-common",
+        ":virtual-bus-tester-config",
+        "//sdk/fidl/fuchsia.hardware.usb:fuchsia.hardware.usb_cpp",
+        "//src/devices/usb/lib/usb-endpoint:usb-endpoint-client-dfv2-compat-logging",
+    ],
+)
+
+driver_component(
+    name = "virtual-bus-tester",
+    testonly = True,
+    dml = ":virtual-bus-tester-dml",
+    visibility = ["//src/devices/usb:__subpackages__"],
+    deps = [
+        ":usb-virtual-bus-tester-bind",
+        ":virtual-bus-tester-driver",
+    ],
+)
