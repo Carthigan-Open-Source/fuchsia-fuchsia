@@ -372,7 +372,7 @@ pub(crate) struct ConnectedNetwork {
 #[async_trait]
 pub(crate) trait ClientIface: Sync + Send {
     async fn query(&self) -> Result<fidl_device_service::QueryIfaceResponse, Error>;
-    async fn trigger_scan(&self, ssid: Option<&Ssid>, channels: Vec<u8>) -> Result<ScanEnd, Error>;
+    async fn trigger_scan(&self, ssids: Vec<Ssid>, channels: Vec<u8>) -> Result<ScanEnd, Error>;
     async fn abort_scan(&self) -> Result<(), Error>;
     fn get_last_scan_results(&self) -> Vec<fidl_sme::ScanResult>;
     async fn connect_to_network(
@@ -675,7 +675,7 @@ impl SmeClientIface {
             vec![]
         };
 
-        match self.trigger_scan(Some(&owe_ie.ssid), scan_channels).await? {
+        match self.trigger_scan(vec![owe_ie.ssid.clone()], scan_channels).await? {
             ScanEnd::Complete => info!("OWE transition active scan completed"),
             ScanEnd::Cancelled => {
                 warn!(
@@ -716,18 +716,19 @@ impl ClientIface for SmeClientIface {
         self.last_scan_results.lock().update(fasync::BootInstant::now(), results);
     }
 
-    /// Trigger a scan with the given SSID and channels.
+    /// Trigger a scan with the given SSIDs and channels.
     ///
-    /// If an SSID is provided, an active scan will be performed. Otherwise, a passive scan
+    /// If SSIDs are provided, an active scan will be performed. Otherwise, a passive scan
     /// will be performed. If channels to scan on are not provided, the scan will be performed over
     /// all supported channels.
-    async fn trigger_scan(&self, ssid: Option<&Ssid>, channels: Vec<u8>) -> Result<ScanEnd, Error> {
-        let scan_request = match ssid {
-            Some(ssid) => fidl_sme::ScanRequest::Active(fidl_sme::ActiveScanRequest {
-                ssids: vec![ssid.to_vec()],
+    async fn trigger_scan(&self, ssids: Vec<Ssid>, channels: Vec<u8>) -> Result<ScanEnd, Error> {
+        let scan_request = if ssids.is_empty() {
+            fidl_sme::ScanRequest::Passive(fidl_sme::PassiveScanRequest { channels })
+        } else {
+            fidl_sme::ScanRequest::Active(fidl_sme::ActiveScanRequest {
+                ssids: ssids.into_iter().map(|s| s.to_vec()).collect(),
                 channels,
-            }),
-            None => fidl_sme::ScanRequest::Passive(fidl_sme::PassiveScanRequest { channels }),
+            })
         };
         let (abort_sender, mut abort_receiver) = oneshot::channel();
         *self.scan_abort_signal.lock() = Some(abort_sender);
@@ -796,7 +797,7 @@ impl ClientIface for SmeClientIface {
         };
         if refresh_scan {
             info!("Scan results too old or no results available. Starting a connect scan");
-            match self.trigger_scan(None, vec![]).await {
+            match self.trigger_scan(vec![], vec![]).await {
                 Ok(ScanEnd::Complete) => info!("Connect scan completed"),
                 Ok(ScanEnd::Cancelled) => bail!("Connect scan was cancelled"),
                 Err(e) => bail!("Connect scan failed: {}", e),
@@ -1343,6 +1344,7 @@ pub mod test_utils {
     pub enum ClientIfaceCall {
         Query,
         TriggerScan {
+            ssids: Vec<Ssid>,
             channels: Vec<u8>,
         },
         AbortScan,
@@ -1449,10 +1451,10 @@ pub mod test_utils {
 
         async fn trigger_scan(
             &self,
-            _ssid: Option<&Ssid>,
+            ssids: Vec<Ssid>,
             channels: Vec<u8>,
         ) -> Result<ScanEnd, Error> {
-            self.calls.lock().push(ClientIfaceCall::TriggerScan { channels });
+            self.calls.lock().push(ClientIfaceCall::TriggerScan { ssids, channels });
             let scan_end_receiver = self.scan_end_receiver.lock().take();
             match scan_end_receiver {
                 Some(receiver) => receiver.await.expect("scan_end_signal failed"),
@@ -2547,11 +2549,42 @@ mod tests {
     fn test_trigger_scan_success() {
         let mut test_values = setup_test_manager_with_iface();
         assert!(test_values.iface.get_last_scan_results().is_empty());
-        let mut scan_fut = test_values.iface.trigger_scan(None, vec![]);
+        let mut scan_fut = test_values.iface.trigger_scan(vec![], vec![]);
         assert_matches!(test_values.exec.run_until_stalled(&mut scan_fut), Poll::Pending);
-        let (_req, responder) = assert_matches!(
+        let (req, responder) = assert_matches!(
             test_values.exec.run_until_stalled(&mut test_values.sme_stream.next()),
             Poll::Ready(Some(Ok(fidl_sme::ClientSmeRequest::Scan { req, responder }))) => (req, responder));
+        assert_matches!(
+            req,
+            fidl_sme::ScanRequest::Passive(passive_req) if passive_req.channels.is_empty()
+        );
+        let result = wlan_common::scan::write_vmo(vec![test_utils::fake_scan_result()])
+            .expect("Failed to write scan VMO");
+        responder.send(Ok(result)).expect("Failed to send result");
+        assert_matches!(
+            test_values.exec.run_until_stalled(&mut scan_fut),
+            Poll::Ready(Ok(ScanEnd::Complete))
+        );
+        assert_eq!(test_values.iface.get_last_scan_results().len(), 1);
+    }
+
+    #[test_case(vec![Ssid::try_from("Foo").unwrap()], vec![b"Foo".to_vec()]; "named ssid")]
+    #[test_case(vec![Ssid::empty()], vec![vec![]]; "wildcard ssid")]
+    fn test_trigger_scan_active_success(ssids: Vec<Ssid>, expected_ssids: Vec<Vec<u8>>) {
+        let mut test_values = setup_test_manager_with_iface();
+        assert!(test_values.iface.get_last_scan_results().is_empty());
+        let mut scan_fut = test_values.iface.trigger_scan(ssids, vec![1, 6]);
+        assert_matches!(test_values.exec.run_until_stalled(&mut scan_fut), Poll::Pending);
+        let (req, responder) = assert_matches!(
+            test_values.exec.run_until_stalled(&mut test_values.sme_stream.next()),
+            Poll::Ready(Some(Ok(fidl_sme::ClientSmeRequest::Scan { req, responder }))) => (req, responder));
+        match req {
+            fidl_sme::ScanRequest::Active(active_req) => {
+                assert_eq!(active_req.ssids, expected_ssids);
+                assert_eq!(active_req.channels, vec![1, 6]);
+            }
+            fidl_sme::ScanRequest::Passive(_) => panic!("expected active scan request"),
+        }
         let result = wlan_common::scan::write_vmo(vec![test_utils::fake_scan_result()])
             .expect("Failed to write scan VMO");
         responder.send(Ok(result)).expect("Failed to send result");
@@ -2565,7 +2598,7 @@ mod tests {
     #[test]
     fn test_trigger_scan_failure() {
         let mut test_values = setup_test_manager_with_iface();
-        let mut scan_fut = test_values.iface.trigger_scan(None, vec![]);
+        let mut scan_fut = test_values.iface.trigger_scan(vec![], vec![]);
         assert_matches!(test_values.exec.run_until_stalled(&mut scan_fut), Poll::Pending);
         let (_req, responder) = assert_matches!(
             test_values.exec.run_until_stalled(&mut test_values.sme_stream.next()),
@@ -2577,7 +2610,7 @@ mod tests {
     #[test]
     fn test_trigger_scan_cancelled() {
         let mut test_values = setup_test_manager_with_iface();
-        let mut scan_fut = test_values.iface.trigger_scan(None, vec![]);
+        let mut scan_fut = test_values.iface.trigger_scan(vec![], vec![]);
         assert_matches!(test_values.exec.run_until_stalled(&mut scan_fut), Poll::Pending);
         let (_req, responder) = assert_matches!(
             test_values.exec.run_until_stalled(&mut test_values.sme_stream.next()),
@@ -2595,7 +2628,7 @@ mod tests {
     fn test_abort_scan() {
         let mut test_values = setup_test_manager_with_iface();
         assert!(test_values.iface.get_last_scan_results().is_empty());
-        let mut scan_fut = test_values.iface.trigger_scan(None, vec![]);
+        let mut scan_fut = test_values.iface.trigger_scan(vec![], vec![]);
         assert_matches!(test_values.exec.run_until_stalled(&mut scan_fut), Poll::Pending);
         let (_req, _responder) = assert_matches!(
             test_values.exec.run_until_stalled(&mut test_values.sme_stream.next()),
@@ -2616,7 +2649,7 @@ mod tests {
     fn test_trigger_scan_timeout() {
         let mut test_values = setup_test_manager_with_iface_and_fake_time();
         assert!(test_values.iface.get_last_scan_results().is_empty());
-        let mut scan_fut = test_values.iface.trigger_scan(None, vec![]);
+        let mut scan_fut = test_values.iface.trigger_scan(vec![], vec![]);
         assert_matches!(test_values.exec.run_until_stalled(&mut scan_fut), Poll::Pending);
         let (_req, _responder) = assert_matches!(
             test_values.exec.run_until_stalled(&mut test_values.sme_stream.next()),

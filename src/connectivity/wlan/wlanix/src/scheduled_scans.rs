@@ -373,7 +373,7 @@ async fn software_scheduled_scan_loop(
         // It's safe to take and hold this lease indefinitely because we only run this software
         // scan while charging.
         let wake_lease = power_manager.take_wake_lease("wlanix-software-sched-scan").await;
-        match iface.trigger_scan(None, scan_primary_channels.clone()).await {
+        match iface.trigger_scan(vec![], scan_primary_channels.clone()).await {
             Ok(ifaces::ScanEnd::Complete) => {
                 let results = iface.get_last_scan_results();
                 telemetry_sender.send(TelemetryEvent::ScanResult {

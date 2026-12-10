@@ -78,6 +78,7 @@ const IFACE_NAME: &str = "wlan";
 /// Time between potentially frequent error logs to prevent cluttering up the syslog.
 const MIN_MINUTES_BETWEEN_FREQUENT_ERRORS: i64 = 60;
 const INVALID_RSSI: i8 = -127;
+const MAX_SCAN_SSIDS: usize = 32;
 
 // The WW country code is used in Fuchsia for worldwide mode.
 const COUNTRY_CODE_WORLDWIDE_FUCHSIA: [u8; 2] = *b"WW";
@@ -2366,7 +2367,7 @@ async fn handle_nl80211_message<I: IfaceManager, P: PowerManager>(
                             get_supported_frequencies(),
                         )]]),
                         // Scan capabilities
-                        Nl80211Attr::MaxScanSsids(32),
+                        Nl80211Attr::MaxScanSsids(MAX_SCAN_SSIDS as u8),
                         Nl80211Attr::MaxScheduledScanSsids(32),
                         Nl80211Attr::MaxMatchSets(32),
                         // Feature flags
@@ -2535,15 +2536,44 @@ async fn handle_nl80211_message<I: IfaceManager, P: PowerManager>(
                         channels.dedup();
                     }
 
+                    let raw_ssids = message.payload.attrs.iter().find_map(|attr| match attr {
+                        Nl80211Attr::ScanSsids(ssids) => Some(ssids),
+                        _ => None,
+                    });
+                    let ssids: Vec<Ssid> = match raw_ssids {
+                        Some(raw_ssids) => {
+                            if raw_ssids.len() > MAX_SCAN_SSIDS {
+                                responder.take().send(Err(zx::sys::ZX_ERR_INVALID_ARGS)).context(
+                                    "sending error status for TriggerScan with too many SSIDs",
+                                )?;
+                                bail!(
+                                    "TriggerScan requested too many scan SSIDs: {}",
+                                    raw_ssids.len()
+                                );
+                            }
+                            match raw_ssids.iter().map(|s| Ssid::try_from(&s[..])).collect() {
+                                Ok(ssids) => ssids,
+                                Err(e) => {
+                                    responder.take().send(Err(zx::sys::ZX_ERR_INVALID_ARGS)).context(
+                                        "sending error status for TriggerScan with invalid SSIDs",
+                                    )?;
+                                    bail!("TriggerScan requested invalid scan SSIDs: {e}");
+                                }
+                            }
+                        }
+                        None => vec![],
+                    };
+                    let scan_type_str = if ssids.is_empty() { "Passive" } else { "Active" };
+
                     let wake_lease = power_manager.take_wake_lease("wlanix-trigger-scan").await;
                     responder
                         .take()
                         .send(Ok(vec![build_nl80211_ack()]))
                         .context("Failed to ack TriggerScan")?;
                     telemetry_sender.send(TelemetryEvent::ScanStart);
-                    match client_iface.trigger_scan(None, channels).await {
+                    match client_iface.trigger_scan(ssids, channels).await {
                         Ok(ScanEnd::Complete) => {
-                            info!("Passive scan completed successfully");
+                            info!("{scan_type_str} scan completed successfully");
                             telemetry_sender.send(TelemetryEvent::ScanResult {
                                 result: wlan_telemetry::ScanResult::Complete {
                                     num_results: client_iface.get_last_scan_results().len(),
@@ -2555,7 +2585,7 @@ async fn handle_nl80211_message<I: IfaceManager, P: PowerManager>(
                                 .send_new_scan_results(iface_id, wake_lease.as_ref());
                         }
                         Ok(ScanEnd::Cancelled) => {
-                            info!("Passive scan terminated");
+                            info!("{scan_type_str} scan terminated");
                             telemetry_sender.send(TelemetryEvent::ScanResult {
                                 result: wlan_telemetry::ScanResult::Cancelled,
                             });
@@ -2565,7 +2595,7 @@ async fn handle_nl80211_message<I: IfaceManager, P: PowerManager>(
                                 .send_scan_aborted(iface_id, wake_lease.as_ref());
                         }
                         Err(e) => {
-                            error!("Failed to run passive scan: {:?}", e);
+                            error!("Failed to run {scan_type_str} scan: {:?}", e);
                             telemetry_sender.send(TelemetryEvent::ScanResult {
                                 result: wlan_telemetry::ScanResult::Failed,
                             });
@@ -7434,8 +7464,79 @@ mod tests {
         let calls = test.iface_manager.get_iface_call_history();
         assert!(calls.lock().iter().any(|c| matches!(
             c,
-            ClientIfaceCall::TriggerScan { channels } if *channels == expected_channels
+            ClientIfaceCall::TriggerScan { ssids, channels }
+                if ssids.is_empty() && *channels == expected_channels
         )));
+    }
+
+    #[test_case(
+        vec![b"TargetNetwork".to_vec()],
+        vec![Ssid::try_from("TargetNetwork").unwrap()];
+        "named ssid"
+    )]
+    #[test_case(vec![vec![]], vec![Ssid::empty()]; "wildcard ssid")]
+    #[test_case(vec![], vec![]; "empty ssid list")]
+    fn trigger_scan_ssids(raw_ssids: Vec<Vec<u8>>, expected_ssids: Vec<Ssid>) {
+        let mut exec = fasync::TestExecutor::new();
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new_with_client());
+        let nl80211 = test.get_nl80211();
+
+        let trigger_scan_message = build_nl80211_message(
+            Nl80211Cmd::TriggerScan,
+            vec![
+                Nl80211Attr::IfaceIndex(ifaces::test_utils::FAKE_IFACE_RESPONSE.id.into()),
+                Nl80211Attr::ScanSsids(raw_ssids),
+                Nl80211Attr::ScanFrequencies(vec![2412]),
+            ],
+        );
+        assert_matches!(test.run(&mut exec, nl80211.message_v2(&trigger_scan_message)), Ok(Ok(_)));
+
+        let calls = test.iface_manager.get_iface_call_history();
+        assert!(calls.lock().iter().any(|c| matches!(
+            c,
+            ClientIfaceCall::TriggerScan { ssids, channels }
+                if *ssids == expected_ssids && *channels == vec![1]
+        )));
+    }
+
+    #[test]
+    fn trigger_scan_invalid_ssid_len_rejected() {
+        let mut exec = fasync::TestExecutor::new();
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new_with_client());
+        let nl80211 = test.get_nl80211();
+
+        let invalid_ssid = vec![b'a'; 33];
+        let trigger_scan_message = build_nl80211_message(
+            Nl80211Cmd::TriggerScan,
+            vec![
+                Nl80211Attr::IfaceIndex(ifaces::test_utils::FAKE_IFACE_RESPONSE.id.into()),
+                Nl80211Attr::ScanSsids(vec![invalid_ssid]),
+            ],
+        );
+        assert_eq!(
+            test.run(&mut exec, nl80211.message_v2(&trigger_scan_message)).unwrap(),
+            Err(zx::sys::ZX_ERR_INVALID_ARGS)
+        );
+    }
+
+    #[test]
+    fn trigger_scan_too_many_ssids_rejected() {
+        let mut exec = fasync::TestExecutor::new();
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new_with_client());
+        let nl80211 = test.get_nl80211();
+
+        let ssids = (0..=MAX_SCAN_SSIDS).map(|i| format!("ssid{i}").into_bytes()).collect();
+        let trigger_scan_message = build_nl80211_message(
+            Nl80211Cmd::TriggerScan,
+            vec![
+                Nl80211Attr::IfaceIndex(ifaces::test_utils::FAKE_IFACE_RESPONSE.id.into()),
+                Nl80211Attr::ScanSsids(ssids),
+            ],
+        );
+        assert_eq!(
+            test.run(&mut exec, nl80211.message_v2(&trigger_scan_message)).unwrap(),
+            Err(zx::sys::ZX_ERR_INVALID_ARGS)
+        );
     }
 
     #[test_case(vec![]; "empty frequencies")]
