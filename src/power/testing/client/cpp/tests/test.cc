@@ -10,8 +10,8 @@
 #include <lib/fidl/cpp/channel.h>
 
 #include <gtest/gtest.h>
-#include <src/lib/testing/loop_fixture/test_loop_fixture.h>
 
+#include "src/lib/testing/loop_fixture/test_loop_fixture.h"
 #include "src/power/testing/client/cpp/power_framework_test_realm.h"
 
 class PowerFrameworkTestRealmTest : public gtest::TestLoopFixture {};

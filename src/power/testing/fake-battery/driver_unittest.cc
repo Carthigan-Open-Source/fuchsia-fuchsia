@@ -9,9 +9,9 @@
 #include <fidl/fuchsia.power.battery/cpp/wire.h>
 #include <fidl/test.hardwarepowercontrol/cpp/fidl.h>
 #include <lib/driver/testing/cpp/driver_test.h>
+#include <lib/syslog/cpp/macros.h>
 
 #include <gtest/gtest.h>
-#include <sdk/lib/syslog/cpp/macros.h>
 
 #include "src/lib/testing/predicates/status.h"
 
