@@ -201,6 +201,7 @@ if (is_fuchsia) {
   load_tests_in_process += [
     "ldsvc-client",
     "ldsvc-config",
+    "ldsvc-config-no-deps",
     "llvm-profdata",
   ]
 
@@ -242,6 +243,8 @@ user_basic_redirect("load-tests.load-sets.basic") {
   public_deps = [
     "modules:indirect-deps.in-process.load-set",
     "modules:indirect-deps.load-set",
+    "modules:ldsvc-config-no-deps.in-process.load-set",
+    "modules:ldsvc-config-no-deps.load-set",
     "modules:ldsvc-config.in-process.load-set",
     "modules:ldsvc-config.load-set",
   ]

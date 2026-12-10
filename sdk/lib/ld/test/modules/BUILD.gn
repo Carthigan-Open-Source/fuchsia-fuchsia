@@ -2206,6 +2206,18 @@ test_executable("ldsvc-config") {
   configs = [ ":ldsvc-config.libprefix" ]
 }
 
+test_executable("ldsvc-config-no-deps") {
+  can_be_in_process = true
+  defines = [ "TEST_SYMBOL_SUFFIX=" ]
+  sources = [ "ret17.cc" ]
+
+  # Same as :ret17, except with a prefixed PT_INTERP.  With no DT_NEEDED
+  # dependencies that aren't preloaded, the startup dynamic linker must
+  # forego Config() and not require a loader service channel.
+  remove_configs = [ "//sdk/lib/ld:abi-interp" ]
+  configs = [ ":ldsvc-config.libprefix" ]
+}
+
 compiler_config("ldsvc-config.libprefix") {
   visibility = [ ":*" ]
   linker_flags = [ "-dynamic-linker=test-libprefix/ld.so.1" ]

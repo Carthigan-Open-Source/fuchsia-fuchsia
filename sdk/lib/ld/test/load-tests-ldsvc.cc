@@ -52,6 +52,51 @@ TYPED_TEST(LdLoadTests, LdsvcConfig) {
   this->ExpectLog("");
 }
 
+TYPED_TEST(LdLoadTests, LdsvcConfigNoDeps) {
+  constexpr elfldltl::Soname<> kExecutableName{"ldsvc-config-no-deps"};
+  constexpr std::string_view kConfig = "test-libprefix";
+  constexpr int64_t kReturnValue = 17;
+
+  if constexpr (!TestFixture::kRunsLdStartup) {
+    GTEST_SKIP() << "test only applies to startup dynamic linker";
+  }
+
+  ASSERT_NO_FATAL_FAILURE(this->Init());
+
+  // This executable has a prefixed PT_INTERP like ldsvc-config, but has no
+  // DT_NEEDED dependencies that aren't preloaded.  Load() checks PT_INTERP
+  // against kConfig without expecting Config().  Most fixtures then pass no
+  // loader service channel at all, so the test verifies that the startup
+  // dynamic linker doesn't require one.
+  ASSERT_NO_FATAL_FAILURE(this->Load(kExecutableName.str(), kConfig));
+
+  EXPECT_EQ(this->Run(), kReturnValue);
+
+  this->ExpectLog("");
+}
+
+TYPED_TEST(LdLoadTests, LdsvcConfigNoDepsWithChannel) {
+  constexpr elfldltl::Soname<> kExecutableName{"ldsvc-config-no-deps"};
+  constexpr std::string_view kConfig = "test-libprefix";
+  constexpr int64_t kReturnValue = 17;
+
+  if constexpr (!TestFixture::kRunsLdStartup) {
+    GTEST_SKIP() << "test only applies to startup dynamic linker";
+  }
+
+  ASSERT_NO_FATAL_FAILURE(this->Init());
+
+  // Prime a live strict mock loader service with no expectations so any
+  // unexpected Config() message will fail the test.
+  ASSERT_NO_FATAL_FAILURE(this->LdsvcInit());
+
+  ASSERT_NO_FATAL_FAILURE(this->Load(kExecutableName.str(), kConfig));
+
+  EXPECT_EQ(this->Run(), kReturnValue);
+
+  this->ExpectLog("");
+}
+
 TYPED_TEST(LdLoadTests, LdsvcClientEnd) {
   const ::testing::TestInfo* const test_info =
       ::testing::UnitTest::GetInstance()->current_test_info();

@@ -94,6 +94,19 @@ LoadExecutableResult LoadExecutable(Diagnostics& diag, StartupData& startup,
   return result;
 }
 
+// If the PT_INTERP has a prefix before a slash and the standard PT_INTERP
+// string, then the prefix is a fuchsia.ldsvc.Loader/Config argument to send.
+std::string_view ExecutableLdsvcConfig(std::string_view interp) {
+  std::string_view config;
+  constexpr size_t kSuffixLen = abi::kInterp.size() + 1;
+  if (interp.size() > kSuffixLen && interp.ends_with(abi::kInterp) &&
+      interp[interp.size() - kSuffixLen] == '/') {
+    config = interp;
+    config.remove_suffix(kSuffixLen);
+  }
+  return config;
+}
+
 [[maybe_unused]] void ProtectData(Diagnostics& diag, const StartupBootstrap& bootstrap,
                                   zx::vmar self) {
   Diagnostics::gReport_ = nullptr;
@@ -264,18 +277,15 @@ extern "C" StartLdResult StartLd(zx_handle_t handle, void* vdso) {
   // not be instrumented in similar ways as the executable and what it expects
   // of its DT_NEEDED dependencies.
   //
-  // If the PT_INTERP has a prefix before a slash and the standard PT_INTERP
-  // string, then the prefix is a fuchsia.ldsvc.Loader/Config argument to send.
-  constexpr size_t kSuffixLen = abi::kInterp.size() + 1;
-  if (main.interp.size() > kSuffixLen && main.interp.ends_with(abi::kInterp) &&
-      main.interp[main.interp.size() - kSuffixLen] == '/') {
-    std::string_view config = main.interp;
-    config.remove_suffix(kSuffixLen);
-    startup.ConfigLdsvc(diag, config);
-  }
-
-  auto fetch = [&startup](Diagnostics& diag, Soname soname,
-                          StartupModule& module) -> fit::result<bool, VmoFile> {
+  // The loader service only hears about this if and when the first dependency
+  // that isn't preloaded is actually requested.  So a session with no such
+  // dependencies neither sends a wasted message nor needs the channel at all.
+  auto fetch = [&startup, config = ExecutableLdsvcConfig(main.interp)](
+                   Diagnostics& diag, Soname soname,
+                   StartupModule& module) mutable -> fit::result<bool, VmoFile> {
+    if (!config.empty()) [[unlikely]] {
+      startup.ConfigLdsvc(diag, std::exchange(config, {}));
+    }
     if (zx::vmo vmo = startup.GetLibraryVmo(diag, soname.c_str())) {
       return fit::ok(VmoFile{std::move(vmo), diag});
     }
