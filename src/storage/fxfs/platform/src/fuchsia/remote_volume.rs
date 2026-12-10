@@ -16,7 +16,8 @@ use crate::fuchsia::pager::{
     create_child_vmo, default_page_in,
 };
 use crate::fuchsia::volume::{
-    MemoryPressureConfig, READ_AHEAD_SIZE, filesystem_info_for_store, get_store_volume_data,
+    DirtyCeiling, MemoryPressureConfig, READ_AHEAD_SIZE, filesystem_info_for_store,
+    get_store_volume_data,
 };
 use crate::fuchsia::volumes_directory::VolumesDirectory;
 use anyhow::{Error, anyhow};
@@ -540,6 +541,7 @@ pub struct FxRemoteVolume {
     background_task: Mutex<Option<(fasync::Task<()>, oneshot::Sender<()>)>>,
     page_fault_counter: Arc<PageFaultCounter>,
     pager_dirty_byte_count: AtomicU64,
+    dirty_ceiling: DirtyCeiling,
     terminate_storage_task: Mutex<Option<futures::future::Shared<fasync::Task<()>>>>,
     unmount_fn: Mutex<Option<UnmountFn>>,
     scope: fasync::Scope,
@@ -574,6 +576,7 @@ impl FxRemoteVolume {
         fs_id: u64,
         name: String,
         page_fault_counter: Arc<PageFaultCounter>,
+        memory_pressure_config: MemoryPressureConfig,
         unmount_fn: Option<UnmountFn>,
     ) -> Result<Arc<Self>, Error> {
         let pager_scope = ExecutionScope::new();
@@ -589,6 +592,7 @@ impl FxRemoteVolume {
             background_task: Mutex::new(None),
             page_fault_counter,
             pager_dirty_byte_count: AtomicU64::new(0),
+            dirty_ceiling: DirtyCeiling::new(memory_pressure_config.mem_normal.dirty_bytes_limit),
             terminate_storage_task: Mutex::new(None),
             unmount_fn: Mutex::new(unmount_fn),
             scope: fasync::Scope::new_with_name("fxfs-remote-vol"),
@@ -604,6 +608,7 @@ impl FxRemoteVolume {
             zx::Event::create().koid()?.raw_koid(),
             "remote".to_string(),
             Arc::new(PageFaultCounter::new()?),
+            MemoryPressureConfig::default(),
             unmount_fn,
         )
     }
@@ -657,6 +662,7 @@ impl FxRemoteVolume {
             let prev = this.pager_dirty_byte_count.fetch_add(byte_count, Ordering::Relaxed);
             mark_dirty();
             fxfs_trace::counter!("dirty-bytes", 0, this.name => prev.saturating_add(byte_count));
+            this.dirty_ceiling.maybe_request_flush(&this.parent);
         };
         if let Some(parent) = self.parent.upgrade() {
             parent.report_pager_dirty(byte_count, &self.pager_scope, &self.executor, callback);
@@ -665,12 +671,30 @@ impl FxRemoteVolume {
         }
     }
 
+    /// Returns the number of dirty pager bytes currently tracked for this volume.
+    pub(crate) fn pager_dirty_bytes(&self) -> u64 {
+        self.pager_dirty_byte_count.load(Ordering::Relaxed)
+    }
+
+    /// Latches a background dirty-flush request on this volume. Called by `VolumesDirectory` when
+    /// global dirty bytes cross the soft ceiling.
+    pub(crate) fn request_dirty_flush(&self) {
+        self.dirty_ceiling.request_flush();
+    }
+
     /// Reports that `byte_count` bytes have been cleaned in a pager-backed VMO.
     pub fn report_pager_clean(&self, byte_count: u64) {
         if let Some(parent) = self.parent.upgrade() {
             parent.report_pager_clean(byte_count);
         }
-        let prev = self.pager_dirty_byte_count.fetch_sub(byte_count, Ordering::Relaxed);
+        let prev = self
+            .pager_dirty_byte_count
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                Some(cur.saturating_sub(byte_count))
+            })
+            .unwrap_or_else(|prev| prev);
+        // TODO(https://fxbug.dev/452935329): Turn this into a real assert.
+        debug_assert!(prev >= byte_count, "Underflowed remote volume dirty bytes.");
         fxfs_trace::counter!("dirty-bytes", 0, self.name => prev.saturating_sub(byte_count));
     }
 
@@ -694,6 +718,42 @@ impl FxRemoteVolume {
     #[trace]
     pub async fn minimize_memory(&self) {
         self.node_cache.minimize_memory().await;
+    }
+
+    /// Flushes cached remote VMOs with the most dirty bytes first until global dirty bytes drop to
+    /// `drain_target` or no dirty VMOs remain on this volume.
+    #[trace]
+    async fn flush_top_dirty_files(&self, drain_target: u64) {
+        let Some(parent) = self.parent.upgrade() else {
+            return;
+        };
+        if parent.pager_dirty_bytes() <= drain_target {
+            return;
+        }
+        let mut nodes: Vec<_> = self
+            .node_cache
+            .open_cached_vmos()
+            .into_iter()
+            .filter_map(|node| {
+                let dirty = node.handle.dirty_bytes();
+                (dirty > 0).then_some((dirty, node))
+            })
+            .collect();
+        nodes.sort_unstable_by_key(|(dirty, _)| std::cmp::Reverse(*dirty));
+
+        for (_, node) in nodes {
+            if parent.pager_dirty_bytes() <= drain_target {
+                break;
+            }
+            if let Err(e) = node.handle.minimize_memory().await {
+                warn!(
+                    store_id = self.store.store_object_id(),
+                    oid = node.object_id(),
+                    error:? = e;
+                    "Failed to flush dirty remote VMO",
+                );
+            }
+        }
     }
 
     pub fn clear_caches(&self) {
@@ -1434,6 +1494,19 @@ impl BackgroundFlushTarget for FxRemoteVolume {
 
     async fn minimize_memory(&self) {
         self.minimize_memory().await;
+    }
+
+    fn set_dirty_bytes_limit(&self, limit: u64) {
+        self.dirty_ceiling.set_limit(limit);
+        self.dirty_ceiling.maybe_request_flush(&self.parent);
+    }
+
+    async fn wait_dirty_flush_request(&self) {
+        self.dirty_ceiling.wait_flush_request().await;
+    }
+
+    async fn flush_dirty_if_needed(&self) {
+        self.flush_top_dirty_files(self.dirty_ceiling.drain_target()).await;
     }
 }
 

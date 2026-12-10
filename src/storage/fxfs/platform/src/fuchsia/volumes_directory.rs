@@ -350,6 +350,7 @@ impl MountedVolumesGuard<'_> {
             fs_id,
             name.to_owned(),
             self.volumes_directory.page_fault_counter.clone(),
+            self.volumes_directory.memory_pressure_config,
             Some(unmount_fn),
         )?;
         let initial_layers = match remote_vol.get_layer_set() {
@@ -1360,6 +1361,31 @@ impl VolumesDirectory {
 
     pub fn memory_pressure_config(&self) -> &MemoryPressureConfig {
         &self.memory_pressure_config
+    }
+
+    /// Returns the global estimate of dirty pager bytes across all mounted volumes.
+    pub(crate) fn pager_dirty_bytes(&self) -> u64 {
+        self.pager_dirty_bytes_count.load()
+    }
+
+    /// Latches a background dirty-flush request on every mounted volume that currently has dirty
+    /// pager bytes, so global writeback drains whichever volumes hold dirty pages without churning
+    /// idle volumes.
+    pub(crate) fn request_dirty_flush(&self) {
+        for volume in self.mounted_volumes.lock().values() {
+            match &volume.kind {
+                MountedVolumeKind::Local(local) => {
+                    if local.volume().pager_dirty_bytes() > 0 {
+                        local.volume().request_dirty_flush();
+                    }
+                }
+                MountedVolumeKind::Remote(remote) => {
+                    if remote.pager_dirty_bytes() > 0 {
+                        remote.request_dirty_flush();
+                    }
+                }
+            }
+        }
     }
 
     fn is_flush_required_to_dirty(&self, byte_count: u64) -> bool {

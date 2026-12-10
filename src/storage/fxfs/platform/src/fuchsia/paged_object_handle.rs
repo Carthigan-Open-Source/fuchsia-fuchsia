@@ -29,13 +29,17 @@ use scopeguard::defer;
 use std::future::Future;
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use storage_device::buffer::{Buffer, BufferFuture};
 use storage_units::{BlockSize, PageSize, page_size};
 use vfs::temp_clone::TempClonable;
 
 /// How much data each sync transaction in a given flush will cover.
 pub const FLUSH_BATCH_SIZE: u64 = 524_288;
+/// Number of committed flush batches between incremental `page_in_barrier()` + `writeback_end()`
+/// calls (16 * 512 KiB = 8 MiB). Amortizes the global epoch barrier while making cleaned pages
+/// evictable and updating dirty-byte accounting incrementally during large flushes.
+const WRITEBACK_END_BATCH_INTERVAL: usize = 16;
 /// The amount of dirty bytes to trigger a background flush. This needs to be at least double the
 /// `FLUSH_BATCH_SIZE` because bytes can be reserved and unreserved which are split into separate
 /// batches and this value needs to ensure that at least one of the two dirty page states has enough
@@ -69,7 +73,7 @@ const SPARE_SIZE: u64 = TRANSACTION_METADATA_MAX_AMOUNT;
 #[cfg(test)]
 use crate::fuchsia::testing::TestCallback;
 #[cfg(test)]
-static CALLBACK_BEFORE_RANGE_COLLECTION: TestCallback = TestCallback::new();
+pub(crate) static CALLBACK_BEFORE_RANGE_COLLECTION: TestCallback = TestCallback::new();
 #[cfg(test)]
 static CALLBACK_AFTER_RANGE_COLLECTION: TestCallback = TestCallback::new();
 #[cfg(test)]
@@ -95,6 +99,10 @@ pub struct PagedObjectHandle<O: PagerOwner = FxVolume> {
     vmo: TempClonable<zx::Vmo>,
     handle: DataObjectHandle<O>,
     pages_supplied: AtomicBitVec<Growable>,
+    /// Approximate lock-free count of dirty bytes for this handle (including pages in-flight
+    /// during a flush). Used by dirty-ceiling backpressure and dirtiest-file selection without
+    /// locking `inner`.
+    dirty_bytes: AtomicU64,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -353,6 +361,11 @@ struct FlushState {
     /// The number of pages we have actually flushed.
     pages_flushed: DirtyPages,
 
+    /// Number of flushed pages already reported clean incrementally (after `page_in_barrier()`
+    /// and `writeback_end()`). Subtracted in `finish()` so incremental clean reports are not
+    /// double-counted.
+    pages_reported_clean: u64,
+
     /// The number of dirty pages we won't be flushing either because they're beyond the current end
     /// of the file or we're not flushing all the pages. The reserved pages need to save their
     /// reservation.
@@ -396,6 +409,7 @@ impl FlushState {
             marked_dirty_pages,
             pages_to_flush: Default::default(),
             pages_flushed: Default::default(),
+            pages_reported_clean: 0,
             dirty_pages_not_to_flush: Default::default(),
             flush_type,
             flush_step: FlushStep::HasDirtyPageReservation,
@@ -466,10 +480,17 @@ impl FlushState {
         self.pages_flushed += flushed_pages;
     }
 
+    /// Records pages already reported clean to the pager owner per-batch so `finish()` only
+    /// reports the remaining delta.
+    fn did_report_clean(&mut self, pages: u64) {
+        self.pages_reported_clean += pages;
+    }
+
     /// Puts back the dirty pages and reservations that were not used as part of this flush and
-    /// returns the total number of pages to mark clean as a result of the batch. The total includes
-    /// both pages that were properly cleaned as well as dirty pages that are in excess and should
-    /// be marked clean as they no longer exist, likely due to truncation.
+    /// returns the remaining number of pages to mark clean (excluding those already reported via
+    /// `did_report_clean()`). The total includes both pages that were properly cleaned as well as
+    /// dirty pages that are in excess and should be marked clean as they no longer exist, likely
+    /// due to truncation.
     fn finish(self, inner: &Mutex<Inner>, page_size: PageSize) -> u64 {
         assert!(
             self.pages_to_flush.total() >= self.pages_flushed.total(),
@@ -519,8 +540,10 @@ impl FlushState {
             inner.put_back(new_dirty_pages, &self.reservation, page_size);
         }
 
-        // Report the delta
-        self.marked_dirty_pages.total() - new_dirty_pages.total()
+        // Report any remaining delta not already reported per-batch.
+        let total_cleaned = self.marked_dirty_pages.total() - new_dirty_pages.total();
+        debug_assert!(total_cleaned >= self.pages_reported_clean);
+        total_cleaned.saturating_sub(self.pages_reported_clean)
     }
 }
 
@@ -535,7 +558,20 @@ impl<O: PagerOwner> PagedObjectHandle<O> {
             handle,
             inner: Inner::new(verified_file),
             pages_supplied,
+            dirty_bytes: AtomicU64::new(0),
         }
+    }
+
+    /// Returns the approximate number of dirty bytes for this handle without locking `inner`.
+    /// Used by dirty-ceiling checks and dirtiest-file sorting.
+    pub fn dirty_bytes(&self) -> u64 {
+        self.dirty_bytes.load(Ordering::Relaxed)
+    }
+
+    fn sub_dirty_bytes(&self, cleaned_bytes: u64) {
+        let _ = self.dirty_bytes.try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+            Some(cur.saturating_sub(cleaned_bytes))
+        });
     }
 
     /// Records page fault and page refault metrics for a pager read covering `read_range`
@@ -738,10 +774,11 @@ impl<O: PagerOwner> PagedObjectHandle<O> {
         // cached data is metadata we won't save memory anyways, so don't bother. Only looking for
         // dirty pages, or if there are overwrite pages we'll have to take the slow path since those
         // dirty pages don't record any information internally.
-        if self.handle.overwrite_ranges_is_empty()
-            && self.inner.lock().reservation(page_size()) == 0
-        {
-            return Ok(());
+        if self.handle.overwrite_ranges_is_empty() {
+            let inner = self.inner.lock();
+            if !inner.flushing && inner.reservation(page_size()) == 0 {
+                return Ok(());
+            }
         }
         self.flush(FlushType::Sync).await
     }
@@ -803,6 +840,7 @@ impl<O: PagerOwner> PagedObjectHandle<O> {
         } else {
             None
         };
+        let byte_count = page_range.len();
         page_range.dirty_pages()?;
 
         // Commit all the changes.
@@ -813,6 +851,7 @@ impl<O: PagerOwner> PagedObjectHandle<O> {
             // always be derivable from `Inner`.
             reservation.forget();
         }
+        self.dirty_bytes.fetch_add(byte_count, Ordering::Relaxed);
         Ok(inner.dirty_pages.total() * page_size)
     }
 
@@ -987,6 +1026,21 @@ impl<O: PagerOwner> PagedObjectHandle<O> {
         Ok(())
     }
 
+    fn finish_writeback_batch(&self, batch: &FlushBatch) {
+        if batch.mode == BatchMode::Zero {
+            // `BatchMode::Zero` commits dirty VMO zero intervals as zeroed ranges on disk;
+            // `writeback_end` removes the zero interval without leaving resident pages in
+            // the VMO, so a subsequent read will fault from storage for the first time.
+            // Clearing after `page_in_barrier` ensures any in-flight prefix readahead
+            // that spanned this dirty zero interval cannot re-mark it as supplied before
+            // `writeback_end` exposes the unpopulated pages.
+            for range in &batch.ranges {
+                self.clear_pages_supplied(range.clone());
+            }
+        }
+        batch.writeback_end(self.vmo(), self.pager());
+    }
+
     async fn flush_data(
         &self,
         flush_state: &mut FlushState,
@@ -1017,26 +1071,16 @@ impl<O: PagerOwner> PagedObjectHandle<O> {
         // started after the data was updated and will find up-to-date data.
         if flush_batches.len() > 0 {
             Pager::page_in_barrier().await;
-            for batch in flush_batches {
-                if batch.mode == BatchMode::Zero {
-                    // `BatchMode::Zero` commits dirty VMO zero intervals as zeroed ranges on disk;
-                    // `writeback_end` removes the zero interval without leaving resident pages in
-                    // the VMO, so a subsequent read will fault from storage for the first time.
-                    // Clearing after `page_in_barrier` ensures any in-flight prefix readahead
-                    // that spanned this dirty zero interval cannot re-mark it as supplied before
-                    // `writeback_end` exposes the unpopulated pages.
-                    for range in &batch.ranges {
-                        self.clear_pages_supplied(range.clone());
-                    }
-                }
-                batch.writeback_end(self.vmo(), self.pager());
+            for batch in &flush_batches {
+                self.finish_writeback_batch(batch);
             }
         }
         res
     }
 
-    /// `flush_batches will attempt to be flushed, and batches that could not be flushed will be
-    /// removed from the set. The ones remaining will need to have `writeback_end()` called on them.
+    /// `flush_batches` will attempt to be flushed, and batches that could not be flushed or that
+    /// already completed `writeback_end()` incrementally will be removed from the set. The ones
+    /// remaining will need to have `writeback_end()` called on them.
     async fn flush_data_impl(
         &self,
         flush_state: &mut FlushState,
@@ -1047,11 +1091,15 @@ impl<O: PagerOwner> PagedObjectHandle<O> {
         flush_batches: &mut Vec<FlushBatch>,
         page_size: PageSize,
     ) -> Result<(), Error> {
-        // Drop the batches that don't get finished.
-        let mut guard = scopeguard::guard((0, flush_batches), |(num_batches_complete, batches)| {
-            batches.truncate(num_batches_complete);
-        });
-        let (num_batches_complete, batches_to_flush) = &mut *guard;
+        // Leave only committed batches that still need `writeback_end()` on return or error.
+        let mut guard = scopeguard::guard(
+            (0usize, 0usize, flush_batches),
+            |(writeback_ended, num_batches_complete, batches)| {
+                batches.truncate(num_batches_complete);
+                batches.drain(..writeback_ended);
+            },
+        );
+        let (writeback_ended, num_batches_complete, batches_to_flush) = &mut *guard;
 
         for (i, batch) in batches_to_flush.iter().enumerate() {
             let first_batch = i == 0;
@@ -1116,6 +1164,22 @@ impl<O: PagerOwner> PagedObjectHandle<O> {
             }
 
             *num_batches_complete += 1;
+
+            if *num_batches_complete - *writeback_ended >= WRITEBACK_END_BATCH_INTERVAL {
+                Pager::page_in_barrier().await;
+                let mut reported_pages = 0u64;
+                for done_batch in &batches_to_flush[*writeback_ended..*num_batches_complete] {
+                    self.finish_writeback_batch(done_batch);
+                    reported_pages += done_batch.dirty_pages(page_size).total();
+                }
+                *writeback_ended = *num_batches_complete;
+                if reported_pages > 0 {
+                    let cleaned_bytes = reported_pages * page_size;
+                    self.sub_dirty_bytes(cleaned_bytes);
+                    self.owner().report_pager_clean(cleaned_bytes);
+                    flush_state.did_report_clean(reported_pages);
+                }
+            }
         }
 
         Ok(())
@@ -1183,7 +1247,9 @@ impl<O: PagerOwner> PagedObjectHandle<O> {
             // `VolumesDirectory` during testing.
             let cleaned_pages = flush_state.finish(&self.inner, page_size);
             if cleaned_pages > 0 {
-                self.owner().report_pager_clean(cleaned_pages * page_size);
+                let cleaned_bytes = cleaned_pages * page_size;
+                self.sub_dirty_bytes(cleaned_bytes);
+                self.owner().report_pager_clean(cleaned_bytes);
             }
         });
 
@@ -1534,13 +1600,16 @@ impl<O: PagerOwner> PagedObjectHandle<O> {
     /// This is done if the file is about to be closed and also deleted, no point in flushing.
     pub fn forget_dirty_pages(&self) {
         let page_size = page_size();
-        self.owner().report_pager_clean(
-            self.inner
-                .lock()
+        let forgotten_bytes = {
+            let mut inner = self.inner.lock();
+            let bytes = inner
                 .forget_dirty_pages(self.allocator(), self.store().store_object_id(), page_size)
                 .total()
-                * page_size,
-        );
+                * page_size;
+            self.dirty_bytes.store(0, Ordering::Relaxed);
+            bytes
+        };
+        self.owner().report_pager_clean(forgotten_bytes);
     }
 }
 
@@ -1554,12 +1623,12 @@ impl<O: PagerOwner> Drop for PagedObjectHandle<O> {
         // confidence, then delete the cleanup below.
         debug_assert!(inner.dirty_pages.total() == 0, "Dropping VMO with dirty bytes");
         // Return what's left.
-        self.owner().report_pager_clean(
-            inner
-                .forget_dirty_pages(self.allocator(), self.store().store_object_id(), page_size)
-                .total()
-                * page_size,
-        );
+        let forgotten_bytes = inner
+            .forget_dirty_pages(self.allocator(), self.store().store_object_id(), page_size)
+            .total()
+            * page_size;
+        self.dirty_bytes.store(0, Ordering::Relaxed);
+        self.owner().report_pager_clean(forgotten_bytes);
     }
 }
 
@@ -5381,6 +5450,49 @@ mod tests {
             let mut inner_locked = inner.lock();
             assert_eq!(inner_locked.dirty_pages.reserved, 5);
             assert_eq!(inner_locked.dirty_pages.unreserved, 3);
+
+            inner_locked.forget_dirty_pages(allocator, store_object_id, page_size);
+        }
+
+        fs.close().await.expect("close filesystem failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_flush_state_did_report_clean_multi_batch() {
+        let (fs, volume) = open_filesystem().await;
+        let store_object_id = volume.volume().store().store_object_id();
+        let allocator = fs.allocator();
+        let page_size = page_size();
+        let needed = reservation_needed(10, page_size);
+        let reservation = allocator.clone().reserve(Some(store_object_id), needed).unwrap();
+
+        let marked_dirty_pages = DirtyPages { reserved: 10, unreserved: 4 };
+        let mut flush_state = FlushState::new(reservation, marked_dirty_pages, FlushType::Sync);
+
+        let dirty_pages_to_flush = DirtyPages { reserved: 8, unreserved: 2 };
+        let dirty_pages_not_to_flush = DirtyPages { reserved: 2, unreserved: 2 };
+        assert!(
+            flush_state
+                .set_flush_batch_count(dirty_pages_to_flush, dirty_pages_not_to_flush)
+                .is_ok()
+        );
+
+        // First batch flushed and reported clean incrementally.
+        flush_state.did_flush_pages(DirtyPages { reserved: 4, unreserved: 1 });
+        flush_state.did_report_clean(5);
+        // Second batch flushed, not yet reported clean; remaining pages left unflushed.
+        flush_state.did_flush_pages(DirtyPages { reserved: 2, unreserved: 1 });
+
+        let inner = Inner::new(false);
+        let remaining_cleaned = flush_state.finish(&inner, page_size);
+        // Total flushed = 8 (5 + 3), already reported = 5 -> finish() reports only the delta (3).
+        assert_eq!(remaining_cleaned, 3);
+
+        {
+            let mut inner_locked = inner.lock();
+            // Unflushed (2 reserved, 0 unreserved) + not_to_flush (2 reserved, 2 unreserved).
+            assert_eq!(inner_locked.dirty_pages.reserved, 4);
+            assert_eq!(inner_locked.dirty_pages.unreserved, 2);
 
             inner_locked.forget_dirty_pages(allocator, store_object_id, page_size);
         }

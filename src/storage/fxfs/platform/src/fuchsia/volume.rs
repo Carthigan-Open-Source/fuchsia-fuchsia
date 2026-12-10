@@ -18,6 +18,7 @@ use crate::fuchsia::symlink::FxSymlink;
 use crate::fuchsia::volumes_directory::VolumesDirectory;
 use anyhow::{Context as _, Error, bail, ensure};
 use async_trait::async_trait;
+use event_listener::Event;
 use fidl::endpoints::ServerEnd;
 use fidl_fuchsia_fxfs::{
     BytesAndNodes, FileBackedVolumeProviderRequest, FileBackedVolumeProviderRequestStream,
@@ -46,7 +47,7 @@ use fxfs::object_store::{
 use refaults_vmo::PageFaultCounter;
 use scopeguard::ScopeGuard;
 use std::future::Future;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 use storage_profile::MAX_PROFILE_VMO_SIZE;
@@ -74,6 +75,14 @@ pub struct MemoryPressureLevelConfig {
 
     /// The limit of cached nodes.
     pub cache_size_limit: usize,
+
+    /// Global dirty-byte hard ceiling across all volumes; all pager dirty requests wait for
+    /// background writeback above this limit. Background writeback and heavy-writer pacing start
+    /// at half of this limit (the soft ceiling).
+    ///
+    /// Note: at `MemoryPressureLevel::Critical`, `VolumesDirectory::max_dirty_bytes_when_critical`
+    /// (1% of RAM) triggers synchronous flush-all earlier whenever it is lower than this limit.
+    pub dirty_bytes_limit: u64,
 }
 
 impl Default for MemoryPressureLevelConfig {
@@ -81,6 +90,7 @@ impl Default for MemoryPressureLevelConfig {
         Self {
             background_task_period: Duration::from_secs(20),
             cache_size_limit: DIRENT_CACHE_LIMIT,
+            dirty_bytes_limit: default_dirty_bytes_limit(zx::system_get_physmem()),
         }
     }
 }
@@ -109,20 +119,24 @@ impl MemoryPressureConfig {
 
 impl Default for MemoryPressureConfig {
     fn default() -> Self {
+        let limit = default_dirty_bytes_limit(zx::system_get_physmem());
         // TODO(https://fxbug.dev/42061389): investigate a smarter strategy for determining flush
         // frequency.
         Self {
             mem_normal: MemoryPressureLevelConfig {
                 background_task_period: Duration::from_secs(20),
                 cache_size_limit: DIRENT_CACHE_LIMIT,
+                dirty_bytes_limit: limit,
             },
             mem_warning: MemoryPressureLevelConfig {
                 background_task_period: Duration::from_secs(5),
                 cache_size_limit: 100,
+                dirty_bytes_limit: limit / 2,
             },
             mem_critical: MemoryPressureLevelConfig {
                 background_task_period: Duration::from_millis(1500),
                 cache_size_limit: 20,
+                dirty_bytes_limit: limit / 4,
             },
         }
     }
@@ -157,8 +171,94 @@ pub struct FxVolume {
     page_fault_counter: Arc<PageFaultCounter>,
 
     /// The number of dirty bytes in pager backed VMOs that belong to this volume. VolumesDirectory
-    /// holds a count for all volumes. This count is only used for tracing.
+    /// holds the global count across all volumes.
     pager_dirty_byte_count: AtomicU64,
+
+    /// Active global dirty-byte ceiling, background flush latch, and teardown state.
+    dirty_ceiling: DirtyCeiling,
+}
+
+/// Upper bound on the default dirty-byte hard ceiling so writeback cache does not balloon on
+/// large-RAM devices.
+const MAX_DIRTY_BYTES_LIMIT: u64 = 512 * 1024 * 1024;
+/// Hysteresis ratio applied to the soft ceiling when computing the background writeback drain
+/// target (80% of the soft limit).
+const DIRTY_DRAIN_TARGET_NUMERATOR: u64 = 4;
+const DIRTY_DRAIN_TARGET_DENOMINATOR: u64 = 5;
+
+/// Returns the default hard dirty-byte ceiling (20% of physical RAM, capped at 512 MiB).
+fn default_dirty_bytes_limit(physmem_bytes: u64) -> u64 {
+    (physmem_bytes / 5).min(MAX_DIRTY_BYTES_LIMIT)
+}
+
+/// Holds a volume's active dirty-byte ceiling and latched background flush trigger so
+/// dirty-ceiling state stays cohesive and out of `FxVolume`'s top-level fields.
+pub(super) struct DirtyCeiling {
+    /// Active global dirty-byte hard ceiling; background writeback starts at `limit / 2` (soft).
+    limit: AtomicU64,
+    /// Latched flag indicating a background dirty flush has been requested, preventing lost
+    /// wake-ups while the background task is busy flushing.
+    flush_requested: AtomicBool,
+    /// Event paired with `flush_requested` to wake `wait_flush_request()`.
+    flush_event: Event,
+}
+
+impl DirtyCeiling {
+    pub(super) fn new(limit: u64) -> Self {
+        Self {
+            limit: AtomicU64::new(limit),
+            flush_requested: AtomicBool::new(false),
+            flush_event: Event::new(),
+        }
+    }
+
+    pub(super) fn soft_limit(&self) -> u64 {
+        self.limit.load(Ordering::Relaxed) / 2
+    }
+
+    pub(super) fn drain_target(&self) -> u64 {
+        ((self.soft_limit() as u128 * DIRTY_DRAIN_TARGET_NUMERATOR as u128)
+            / DIRTY_DRAIN_TARGET_DENOMINATOR as u128) as u64
+    }
+
+    pub(super) fn set_limit(&self, limit: u64) {
+        self.limit.store(limit, Ordering::Relaxed);
+    }
+
+    /// Requests a global dirty flush if global dirty bytes have reached this volume's soft limit.
+    /// The `SeqCst` fence orders prior stores to `pager_dirty_bytes` or `limit` before loading the
+    /// counterpart so concurrent mark-dirty and memory-pressure transitions cannot both miss
+    /// crossing the soft limit.
+    pub(super) fn maybe_request_flush(&self, parent: &Weak<VolumesDirectory>) {
+        fence(Ordering::SeqCst);
+        if let Some(parent) = parent.upgrade() {
+            if parent.pager_dirty_bytes() >= self.soft_limit() {
+                parent.request_dirty_flush();
+            }
+        }
+    }
+
+    /// Latches a background flush request and wakes the background task if it was not already
+    /// latched.
+    pub(super) fn request_flush(&self) {
+        if !self.flush_requested.swap(true, Ordering::AcqRel) {
+            self.flush_event.notify(1);
+        }
+    }
+
+    /// Waits until a latched background flush request is pending, consuming the latch.
+    pub(super) async fn wait_flush_request(&self) {
+        loop {
+            if self.flush_requested.swap(false, Ordering::AcqRel) {
+                return;
+            }
+            let listener = self.flush_event.listen();
+            if self.flush_requested.swap(false, Ordering::AcqRel) {
+                return;
+            }
+            listener.await;
+        }
+    }
 }
 
 /// Indicates whether an unlinked object must be purged immediately by the caller or has open
@@ -199,6 +299,7 @@ impl FxVolume {
             poisoned: std::sync::atomic::AtomicBool::new(false),
             page_fault_counter,
             pager_dirty_byte_count: AtomicU64::new(0),
+            dirty_ceiling: DirtyCeiling::new(memory_pressure_config.mem_normal.dirty_bytes_limit),
         })
     }
 
@@ -665,6 +766,7 @@ impl FxVolume {
             let prev = this.pager_dirty_byte_count.fetch_add(byte_count, Ordering::Relaxed);
             mark_dirty();
             fxfs_trace::counter!("dirty-bytes", 0, this.name => prev.saturating_add(byte_count));
+            this.dirty_ceiling.maybe_request_flush(&this.parent);
         };
         if let Some(parent) = self.parent.upgrade() {
             parent.report_pager_dirty(byte_count, &self.scope, &self.executor, callback);
@@ -673,12 +775,35 @@ impl FxVolume {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_dirty_bytes_limit_for_test(&self, limit: u64) {
+        self.dirty_ceiling.set_limit(limit);
+    }
+
+    /// Returns the number of dirty pager bytes currently tracked for this volume.
+    pub(crate) fn pager_dirty_bytes(&self) -> u64 {
+        self.pager_dirty_byte_count.load(Ordering::Relaxed)
+    }
+
+    /// Latches a background dirty-flush request on this volume. Called by `VolumesDirectory` when
+    /// global dirty bytes cross the soft ceiling.
+    pub(crate) fn request_dirty_flush(&self) {
+        self.dirty_ceiling.request_flush();
+    }
+
     /// Reports that a certain number of bytes were cleaned in a pager-backed VMO.
     pub fn report_pager_clean(&self, byte_count: u64) {
         if let Some(parent) = self.parent.upgrade() {
             parent.report_pager_clean(byte_count);
         }
-        let prev = self.pager_dirty_byte_count.fetch_sub(byte_count, Ordering::Relaxed);
+        let prev = self
+            .pager_dirty_byte_count
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                Some(cur.saturating_sub(byte_count))
+            })
+            .unwrap_or_else(|prev| prev);
+        // TODO(https://fxbug.dev/452935329): Turn this into a real assert.
+        debug_assert!(prev >= byte_count, "Underflowed volume dirty bytes.");
         fxfs_trace::counter!("dirty-bytes", 0, self.name => prev.saturating_sub(byte_count));
     }
 
@@ -723,6 +848,43 @@ impl FxVolume {
                         error:? = e;
                         "Failed to flush",
                     )
+                }
+            }
+        }
+    }
+
+    /// Flushes files with the most dirty bytes first (to reclaim the most memory per flush) until
+    /// global dirty bytes drop to `drain_target` or no dirty files remain on this volume.
+    #[trace]
+    async fn flush_top_dirty_files(&self, drain_target: u64) {
+        let Some(parent) = self.parent.upgrade() else {
+            return;
+        };
+        if parent.pager_dirty_bytes() <= drain_target {
+            return;
+        }
+        let mut files: Vec<_> = self
+            .cache
+            .files()
+            .filter_map(|file| {
+                let dirty = file.handle().dirty_bytes();
+                (dirty > 0).then_some((dirty, file))
+            })
+            .collect();
+        files.sort_unstable_by_key(|(dirty, _)| std::cmp::Reverse(*dirty));
+
+        for (_, file) in files {
+            if parent.pager_dirty_bytes() <= drain_target {
+                break;
+            }
+            if let Some(node) = file.into_opened_node() {
+                if let Err(e) = node.handle().minimize_memory().await {
+                    warn!(
+                        store_id = self.store.store_object_id(),
+                        oid = node.object_id(),
+                        error:? = e;
+                        "Failed to flush dirty file",
+                    );
                 }
             }
         }
@@ -1000,6 +1162,21 @@ impl BackgroundFlushTarget for FxVolume {
     async fn minimize_memory(&self) {
         self.minimize_memory().await;
     }
+
+    fn set_dirty_bytes_limit(&self, limit: u64) {
+        self.dirty_ceiling.set_limit(limit);
+        self.dirty_ceiling.maybe_request_flush(&self.parent);
+    }
+
+    async fn wait_dirty_flush_request(&self) {
+        self.dirty_ceiling.wait_flush_request().await;
+    }
+
+    async fn flush_dirty_if_needed(&self) {
+        // Drain to 80% of the soft limit for hysteresis; do not precheck `>= soft_limit` here
+        // because a heavy writer crossing the soft limit can park while `current_dirty < soft`.
+        self.flush_top_dirty_files(self.dirty_ceiling.drain_target()).await;
+    }
 }
 
 pub(super) fn get_store_volume_data(
@@ -1169,6 +1346,7 @@ mod tests {
     use super::DIRENT_CACHE_LIMIT;
     use crate::fuchsia::file::FxFile;
     use crate::fuchsia::memory_pressure::MemoryPressureLevel;
+    use crate::fuchsia::paged_object_handle::CALLBACK_BEFORE_RANGE_COLLECTION;
     use crate::fuchsia::pager::PagerBacked;
     use crate::fuchsia::profile::{RECORDED, new_profile_state};
     use crate::fuchsia::testing::{
@@ -1181,7 +1359,7 @@ mod tests {
     use fidl_fuchsia_fxfs::{BytesAndNodes, ProjectIdMarker};
     use fidl_fuchsia_io as fio;
     use fs_inspect::FsInspectVolume;
-    use fuchsia_async::{self as fasync, TimeoutExt as _};
+    use fuchsia_async::{self as fasync, TimeoutExt as _, unblock};
     use fuchsia_component_client::connect_to_protocol_at_dir_svc;
     use fuchsia_fs::file;
     use futures::future::join_all;
@@ -1195,8 +1373,8 @@ mod tests {
     use fxfs_crypto::{Crypt, WrappingKeyId};
     use fxfs_insecure_crypto::new_insecure_crypt;
     use refaults_vmo::PageFaultCounter;
-    use std::sync::atomic::Ordering;
-    use std::sync::{Arc, Weak};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Weak, mpsc};
     use std::time::Duration;
     use storage_device::DeviceHolder;
     use storage_device::fake_device::FakeDevice;
@@ -3216,5 +3394,146 @@ mod tests {
                 .await;
             join_all(tasks).await;
         }
+    }
+
+    #[fuchsia::test(threads = 4)]
+    async fn test_soft_dirty_ceiling_triggers_background_writeback() {
+        let fixture = TestFixture::new().await;
+        let page_size = zx::system_get_page_size() as u64;
+        {
+            let volume = fixture.volume().volume().clone();
+            // Hard = 8 pages -> soft = 4 pages. Crossing 4 pages must wake background writeback
+            // and drain dirty bytes without waiting for the 20 s periodic timer.
+            volume.set_dirty_bytes_limit_for_test(page_size * 8);
+            volume.start_background_task(MemoryPressureConfig::default(), None);
+        }
+
+        let root = fixture.root();
+        let file = open_file_checked(
+            root,
+            "stream",
+            fio::PERM_READABLE | fio::PERM_WRITABLE | fio::Flags::FLAG_MAYBE_CREATE,
+            &Default::default(),
+        )
+        .await;
+        let vmo = file
+            .get_backing_memory(
+                fio::VmoFlags::READ | fio::VmoFlags::WRITE | fio::VmoFlags::SHARED_BUFFER,
+            )
+            .await
+            .expect("FIDL call failed")
+            .map_err(zx::Status::err_from_raw)
+            .expect("get_backing_memory failed");
+
+        file.resize(page_size * 8)
+            .await
+            .expect("FIDL call failed")
+            .map_err(zx::Status::err_from_raw)
+            .expect("resize failed");
+
+        let (flushed_tx, flushed_rx) = mpsc::channel();
+        let notified_once = AtomicBool::new(false);
+        let _cb_guard = CALLBACK_BEFORE_RANGE_COLLECTION.set(move || {
+            if !notified_once.swap(true, Ordering::AcqRel) {
+                let _ = flushed_tx.send(());
+            }
+        });
+
+        let vmo_write = vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
+        let buf = vec![0xab; (page_size * 4) as usize];
+        unblock(move || vmo_write.write(&buf, 0).expect("vmo write failed")).await;
+
+        unblock(move || flushed_rx.recv_timeout(Duration::from_secs(5)))
+            .await
+            .expect("background flusher did not wake at soft dirty ceiling");
+
+        drop(_cb_guard);
+        drop(vmo);
+        close_file_checked(file).await;
+        fixture.close().await;
+    }
+
+    #[fuchsia::test(threads = 4)]
+    async fn test_memory_pressure_transition_triggers_dirty_writeback() {
+        let fixture = TestFixture::new().await;
+        let page_size = zx::system_get_page_size() as u64;
+        {
+            let volume = fixture.volume().volume().clone();
+            // Normal soft limit = 8 pages, Warning soft limit = 4 pages. Long periodic periods
+            // ensure only the dirty-ceiling transition can trigger writeback.
+            let config = MemoryPressureConfig {
+                mem_normal: MemoryPressureLevelConfig {
+                    background_task_period: Duration::from_secs(60),
+                    dirty_bytes_limit: page_size * 16,
+                    ..Default::default()
+                },
+                mem_warning: MemoryPressureLevelConfig {
+                    background_task_period: Duration::from_secs(60),
+                    dirty_bytes_limit: page_size * 8,
+                    ..Default::default()
+                },
+                mem_critical: MemoryPressureLevelConfig {
+                    background_task_period: Duration::from_secs(60),
+                    dirty_bytes_limit: page_size * 4,
+                    ..Default::default()
+                },
+            };
+            volume.set_dirty_bytes_limit_for_test(config.mem_normal.dirty_bytes_limit);
+            volume.start_background_task(
+                config,
+                fixture.volumes_directory().memory_pressure_monitor(),
+            );
+        }
+
+        let root = fixture.root();
+        let file = open_file_checked(
+            root,
+            "pressure_stream",
+            fio::PERM_READABLE | fio::PERM_WRITABLE | fio::Flags::FLAG_MAYBE_CREATE,
+            &Default::default(),
+        )
+        .await;
+        let vmo = file
+            .get_backing_memory(
+                fio::VmoFlags::READ | fio::VmoFlags::WRITE | fio::VmoFlags::SHARED_BUFFER,
+            )
+            .await
+            .expect("FIDL call failed")
+            .map_err(zx::Status::err_from_raw)
+            .expect("get_backing_memory failed");
+
+        file.resize(page_size * 8)
+            .await
+            .expect("FIDL call failed")
+            .map_err(zx::Status::err_from_raw)
+            .expect("resize failed");
+
+        let (flushed_tx, flushed_rx) = mpsc::channel();
+        let notified_once = AtomicBool::new(false);
+        let _cb_guard = CALLBACK_BEFORE_RANGE_COLLECTION.set(move || {
+            if !notified_once.swap(true, Ordering::AcqRel) {
+                let _ = flushed_tx.send(());
+            }
+        });
+
+        // Dirty 4 pages: below Normal soft limit (8 pages), at Warning soft limit (4 pages).
+        let vmo_write = vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
+        let buf = vec![0xcd; (page_size * 4) as usize];
+        unblock(move || vmo_write.write(&buf, 0).expect("vmo write failed")).await;
+
+        fixture
+            .memory_pressure_proxy()
+            .on_level_changed(MemoryPressureLevel::Warning)
+            .await
+            .expect("Failed to send memory pressure level change");
+
+        unblock(move || flushed_rx.recv_timeout(Duration::from_secs(5)))
+            .await
+            .expect("Warning transition did not lower dirty limit and wake background flusher");
+
+        drop(_cb_guard);
+        drop(vmo);
+        close_file_checked(file).await;
+        fixture.close().await;
     }
 }
