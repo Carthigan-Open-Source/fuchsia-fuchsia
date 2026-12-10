@@ -1654,8 +1654,8 @@ TEST_F(EventRingHarness, FidlRequestStallCompletesWithIoRefused) {
   TRB* expected_trb = nullptr;
   {
     fbl::AutoLock _(&state->transaction_lock());
-    state->GetEndpoint(0).Connect(fdf::Dispatcher::GetCurrent()->async_dispatcher(),
-                                  std::move(endpoints.server), state);
+    ASSERT_OK(state->GetEndpoint(0).Connect(fdf::Dispatcher::GetCurrent()->async_dispatcher(),
+                                            std::move(endpoints.server), state));
     expected_trb = state->GetEndpoint(0).transfer_ring().PhysToVirt(kFakeTrb);
   }
 
@@ -1706,8 +1706,8 @@ TEST_F(EventRingHarness, FidlControlRequestStallCompletesWithIoRefused) {
   {
     fbl::AutoLock _(&state->transaction_lock());
     ASSERT_OK(state->GetEndpoint().Init(nullptr, nullptr));
-    state->GetEndpoint().Connect(fdf::Dispatcher::GetCurrent()->async_dispatcher(),
-                                 std::move(endpoints.server), state);
+    ASSERT_OK(state->GetEndpoint().Connect(fdf::Dispatcher::GetCurrent()->async_dispatcher(),
+                                           std::move(endpoints.server), state));
     expected_trb = state->GetEndpoint().transfer_ring().PhysToVirt(kFakeTrb);
   }
 
@@ -1765,8 +1765,8 @@ TEST_F(EventRingHarness, ControlCompletionClampsActualLengthToWLength) {
   {
     fbl::AutoLock _(&state->transaction_lock());
     ASSERT_OK(state->GetEndpoint().Init(nullptr, nullptr));
-    state->GetEndpoint().Connect(fdf::Dispatcher::GetCurrent()->async_dispatcher(),
-                                 std::move(endpoints.server), state);
+    ASSERT_OK(state->GetEndpoint().Connect(fdf::Dispatcher::GetCurrent()->async_dispatcher(),
+                                           std::move(endpoints.server), state));
     expected_trb = state->GetEndpoint().transfer_ring().PhysToVirt(kFakeTrb);
   }
   SetCompletion(expected_trb);

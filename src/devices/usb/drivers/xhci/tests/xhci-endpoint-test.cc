@@ -74,7 +74,7 @@ class EndpointHarness : public ::testing::Test {
 
     // Connect client
     auto endpoints = fidl::Endpoints<fendpoint::Endpoint>::Create();
-    ep_->Connect(loop_.dispatcher(), std::move(endpoints.server));
+    ASSERT_OK(ep_->Connect(loop_.dispatcher(), std::move(endpoints.server)));
     client_.Bind(std::move(endpoints.client));
   }
 
@@ -200,6 +200,7 @@ class EndpointHarness : public ::testing::Test {
   void set_allow_concurrent_hci_calls(bool allow) { allow_concurrent_hci_calls_.store(allow); }
 
   sync_completion_t doorbell_;
+  libsync::Completion* disable_endpoint_completion_ = nullptr;
   std::queue<std::pair<uint32_t, uint8_t>> expected_cancel_all_;
   std::queue<std::pair<uint8_t, uint8_t>> expected_ring_doorbell_;
   std::queue<std::pair<uint32_t, uint8_t>> expected_disable_endpoint_;
@@ -283,6 +284,9 @@ fpromise::promise<void, zx_status_t> UsbXhci::UsbHciDisableEndpoint(uint32_t dev
   EXPECT_EQ(test_harness->expected_disable_endpoint_.front().first, device_id);
   EXPECT_EQ(test_harness->expected_disable_endpoint_.front().second, ep_addr);
   test_harness->expected_disable_endpoint_.pop();
+  if (test_harness->disable_endpoint_completion_ != nullptr) {
+    test_harness->disable_endpoint_completion_->Signal();
+  }
   return fpromise::make_result_promise<void, zx_status_t>(fpromise::ok());
 }
 bool UsbXhci::Running() const { return running_; }
@@ -640,7 +644,7 @@ TEST_F(EndpointHarness, UnbindAfterDeviceStateDropped) {
     auto& ep = state->GetEndpoint(0);
     ep.set_ep_type(fuchsia_hardware_usb_descriptor::EndpointType::kBulk);
     ASSERT_OK(ep.Init(nullptr, nullptr));
-    ep.Connect(loop.dispatcher(), std::move(endpoints.server));
+    ASSERT_OK(ep.Connect(loop.dispatcher(), std::move(endpoints.server)));
   }
 
   fidl::SyncClient<fuchsia_hardware_usb_endpoint::Endpoint> client(std::move(endpoints.client));
@@ -746,7 +750,7 @@ TEST_F(EndpointHarness, ConcurrentResetHciDuringEndpointCalls) {
     auto& ep = state->GetEndpoint(0);
     ep.set_ep_type(fdescriptor::EndpointType::kBulk);
     ASSERT_OK(ep.Init(nullptr, nullptr));
-    ep.Connect(loop.dispatcher(), std::move(endpoints.server), state);
+    ASSERT_OK(ep.Connect(loop.dispatcher(), std::move(endpoints.server), state));
   }
 
   fidl::SyncClient<fendpoint::Endpoint> client(std::move(endpoints.client));
@@ -787,6 +791,94 @@ TEST_F(EndpointHarness, ConcurrentResetHciDuringEndpointCalls) {
   client = {};
   loop.Shutdown();
   set_allow_concurrent_hci_calls(false);
+}
+
+TEST_F(EndpointHarness, ConnectRejectsInvalidAndAlreadyBoundWithoutLeakingState) {
+  async::Loop loop{&kAsyncLoopConfigNeverAttachToThread};
+  loop.StartThread("ep-tryconnect-thread");
+
+  auto run_on_loop = [&](auto task) {
+    libsync::Completion done;
+    ASSERT_OK(async::PostTask(loop.dispatcher(), [&, task = std::move(task)]() mutable {
+      task();
+      done.Signal();
+    }));
+    done.Wait();
+  };
+
+  auto state = driver_test().driver()->GetDeviceState(kDeviceId);
+  ASSERT_TRUE(state);
+  EXPECT_EQ(state->ref_count_debug(), 2);
+
+  auto endpoints1 = fidl::Endpoints<fendpoint::Endpoint>::Create();
+  auto endpoints2 = fidl::Endpoints<fendpoint::Endpoint>::Create();
+  auto endpoints2_fallback = fidl::Endpoints<fendpoint::Endpoint>::Create();
+  auto endpoints3 = fidl::Endpoints<fendpoint::Endpoint>::Create();
+  ASSERT_NO_FATAL_FAILURE(run_on_loop([&] {
+    fbl::AutoLock _(&state->transaction_lock());
+    auto& ep = state->GetEndpoint(0);
+    ep.set_ep_type(fdescriptor::EndpointType::kBulk);
+    ASSERT_OK(ep.Init(nullptr, nullptr));
+
+    // Invalid handle must be rejected without binding or pushing a DeviceState ref.
+    EXPECT_STATUS(ep.Connect(loop.dispatcher(), fidl::ServerEnd<fendpoint::Endpoint>{}, state),
+                  ZX_ERR_INVALID_ARGS);
+    EXPECT_STATUS(ep.Connect(loop.dispatcher(), fidl::ServerEnd<fendpoint::Endpoint>{}),
+                  ZX_ERR_INVALID_ARGS);
+    EXPECT_FALSE(ep.IsBound());
+    EXPECT_EQ(state->ref_count_debug(), 2);
+
+    // First valid Connect succeeds.
+    ASSERT_OK(ep.Connect(loop.dispatcher(), std::move(endpoints1.server), state));
+    EXPECT_TRUE(ep.IsBound());
+    EXPECT_EQ(state->ref_count_debug(), 3);
+
+    // Second overlapping Connect must return ZX_ERR_ALREADY_BOUND on both explicit and fallback
+    // DeviceState paths without modifying binding_refs_.
+    EXPECT_STATUS(ep.Connect(loop.dispatcher(), std::move(endpoints2.server), state),
+                  ZX_ERR_ALREADY_BOUND);
+    EXPECT_STATUS(ep.Connect(loop.dispatcher(), std::move(endpoints2_fallback.server)),
+                  ZX_ERR_ALREADY_BOUND);
+    EXPECT_TRUE(ep.IsBound());
+    EXPECT_EQ(state->ref_count_debug(), 3);
+  }));
+
+  // First client remains functional.
+  fidl::SyncClient<fendpoint::Endpoint> client1(std::move(endpoints1.client));
+  ASSERT_TRUE(client1->GetInfo().is_ok());
+
+  // Close client1 and wait for Endpoint::OnUnbound to disable the endpoint and finish on the loop.
+  libsync::Completion disable_done;
+  disable_endpoint_completion_ = &disable_done;
+  expected_cancel_all_.emplace(kDeviceId, 1);
+  expected_disable_endpoint_.emplace(kDeviceId, 1);
+  client1 = {};
+  disable_done.Wait();
+  disable_endpoint_completion_ = nullptr;
+
+  // Reconnecting via the GetDeviceState fallback path after client1 closes must succeed cleanly.
+  ASSERT_NO_FATAL_FAILURE(run_on_loop([&] {
+    fbl::AutoLock _(&state->transaction_lock());
+    auto& ep = state->GetEndpoint(0);
+    ASSERT_FALSE(ep.IsBound());
+    EXPECT_EQ(state->ref_count_debug(), 2);
+    ASSERT_OK(ep.Connect(loop.dispatcher(), std::move(endpoints3.server)));
+    EXPECT_EQ(state->ref_count_debug(), 3);
+  }));
+  fidl::SyncClient<fendpoint::Endpoint> client3(std::move(endpoints3.client));
+  ASSERT_TRUE(client3->GetInfo().is_ok());
+
+  // Dropping UsbXhci's DeviceState ref and closing client3 must drop the binding ref cleanly.
+  {
+    auto taken_state = driver_test().driver()->TakeDeviceState(kDeviceId);
+    ASSERT_TRUE(taken_state);
+    EXPECT_EQ(taken_state.get(), state.get());
+  }
+  state->ResetHci();
+  EXPECT_EQ(state->ref_count_debug(), 2);
+  client3 = {};
+  loop.Shutdown();
+  EXPECT_EQ(state->ref_count_debug(), 1);
 }
 
 }  // namespace

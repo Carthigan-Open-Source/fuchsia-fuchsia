@@ -54,9 +54,10 @@ class Endpoint : public usb::EndpointServer {
   // Initializes the transfer ring.
   zx_status_t Init(EventRing* event_ring, fdf::MmioBuffer* mmio);
 
-  void Connect(async_dispatcher_t* dispatcher,
-               fidl::ServerEnd<fuchsia_hardware_usb_endpoint::Endpoint> server_end,
-               fbl::RefPtr<DeviceState> state = nullptr);
+  [[nodiscard]] zx_status_t Connect(
+      async_dispatcher_t* dispatcher,
+      fidl::ServerEnd<fuchsia_hardware_usb_endpoint::Endpoint> server_end,
+      fbl::RefPtr<DeviceState> state = nullptr);
 
   // fuchsia_hardware_usb_new.Endpoint protocol implementation. RegisterVmos/UnregisterVmos are
   // defined by usb::EndpointServer.

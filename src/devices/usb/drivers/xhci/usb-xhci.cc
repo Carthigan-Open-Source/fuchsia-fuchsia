@@ -2734,8 +2734,8 @@ void UsbXhci::ConnectToEndpoint(ConnectToEndpointRequest& request,
     return;
   }
   auto& ep = state->GetEndpoint(index - 1);
-  ep.Connect(dispatcher(), std::move(request.ep()), state);
-  completer.Reply(fit::ok());
+  zx_status_t status = ep.Connect(dispatcher(), std::move(request.ep()), state);
+  completer.Reply(zx::make_result(status));
 }
 
 TRBPromise UsbXhci::SubmitCommand(const TRB& command, std::unique_ptr<TRBContext> trb_context) {

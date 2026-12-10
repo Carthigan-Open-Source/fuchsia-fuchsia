@@ -124,17 +124,25 @@ zx_status_t Endpoint::Init(EventRing* event_ring, fdf::MmioBuffer* mmio) {
 
 Endpoint::~Endpoint() { transfer_ring_.DeinitIfActive(); }
 
-void Endpoint::Connect(async_dispatcher_t* dispatcher,
-                       fidl::ServerEnd<fuchsia_hardware_usb_endpoint::Endpoint> server_end,
-                       fbl::RefPtr<DeviceState> state) {
-  if (state) {
-    fbl::AutoLock _(&binding_lock_);
-    binding_refs_.push_back(std::move(state));
-  } else if (auto dev_state = hci_->GetDeviceState(device_id_)) {
-    fbl::AutoLock _(&binding_lock_);
-    binding_refs_.push_back(std::move(dev_state));
+zx_status_t Endpoint::Connect(async_dispatcher_t* dispatcher,
+                              fidl::ServerEnd<fuchsia_hardware_usb_endpoint::Endpoint> server_end,
+                              fbl::RefPtr<DeviceState> state) {
+  if (!server_end.is_valid()) {
+    return ZX_ERR_INVALID_ARGS;
   }
-  usb::EndpointServer::Connect(dispatcher, std::move(server_end));
+  // Keep a stack reference to DeviceState across lock release so DeviceState (which owns
+  // `this->binding_lock_`) cannot be destroyed while `binding_lock_` is held. Hold `binding_lock_`
+  // across `TryConnect` so binding installation and `binding_refs_` tracking stay atomic relative
+  // to asynchronous `OnUnbound`; this cannot deadlock because `fidl::BindServer` does not invoke
+  // the unbound callback synchronously and `usb::EndpointServer` releases its mutex before calling
+  // virtual `OnUnbound`.
+  fbl::RefPtr<DeviceState> state_ref = state ? std::move(state) : hci_->GetDeviceState(device_id_);
+  fbl::AutoLock _(&binding_lock_);
+  zx_status_t status = usb::EndpointServer::TryConnect(dispatcher, std::move(server_end));
+  if (status == ZX_OK && state_ref) {
+    binding_refs_.push_back(std::move(state_ref));
+  }
+  return status;
 }
 
 void Endpoint::OnUnbound(fidl::UnbindInfo info,

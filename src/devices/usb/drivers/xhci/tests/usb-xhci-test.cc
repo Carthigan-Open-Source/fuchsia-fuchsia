@@ -3478,6 +3478,41 @@ TEST_F(XhciMmioHarness, ConnectToEndpointBoundsCheck) {
   }));
 }
 
+TEST_F(XhciMmioHarness, ConnectToEndpointRejectsAlreadyBound) {
+  auto doorbell = InstallCommandDoorbellListener();
+  ConnectDevice(1, USB_SPEED_HIGH);
+  EnableEndpoint(0, 1, true);
+
+  zx::result hci_client_end =
+      driver_test().Connect<fuchsia_hardware_usb_hci::UsbHciService::Device>();
+  ASSERT_OK(hci_client_end);
+  auto [ep_client_end1, ep_server_end1] =
+      fidl::Endpoints<fuchsia_hardware_usb_endpoint::Endpoint>::Create();
+  auto [ep_client_end2, ep_server_end2] =
+      fidl::Endpoints<fuchsia_hardware_usb_endpoint::Endpoint>::Create();
+
+  EXPECT_OK(driver_test().RunOnBackgroundDispatcherSync([&] {
+    fidl::WireSyncClient<fuchsia_hardware_usb_hci::UsbHci> hci_client(std::move(*hci_client_end));
+
+    auto res1 = hci_client->ConnectToEndpoint(0, 1U | 0x80U, std::move(ep_server_end1));
+    ASSERT_TRUE(res1.ok());
+    ASSERT_TRUE(res1->is_ok());
+
+    auto res2 = hci_client->ConnectToEndpoint(0, 1U | 0x80U, std::move(ep_server_end2));
+    ASSERT_TRUE(res2.ok());
+    ASSERT_TRUE(res2->is_error());
+    EXPECT_EQ(res2->error_value(), ZX_ERR_ALREADY_BOUND);
+  }));
+
+  fidl::SyncClient<fuchsia_hardware_usb_endpoint::Endpoint> ep_client1(std::move(ep_client_end1));
+  EXPECT_OK(driver_test().RunOnBackgroundDispatcherSync(
+      [&] { ASSERT_TRUE(ep_client1->GetInfo().is_ok()); }));
+
+  RunDeviceOffline(1);
+  EXPECT_OK(driver_test().RunOnBackgroundDispatcherSync([&] { ep_client1 = {}; }));
+  driver_test().runtime().RunUntilIdle();
+}
+
 TEST_F(XhciMmioHarness, RequestQueueBoundsCheck) {
   ConnectDevice(1, USB_SPEED_HIGH);
 
