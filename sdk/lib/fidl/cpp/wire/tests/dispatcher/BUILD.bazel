@@ -71,7 +71,6 @@ fx_cc_test_binary(
 fx_unittest_package(
     name = "fidl_cpp_wire_dispatcher_tests",
     unit_tests = [":fidl_cpp_wire_dispatcher_tests_bin"],
-    visibility = ["//sdk/lib:__pkg__"],
 )
 
 fx_cc_test_binary(
@@ -99,7 +98,6 @@ fx_cc_test_binary(
 fx_unittest_package(
     name = "fidl_cpp_wire_private_intrusive_wavl_tree_tests",
     unit_tests = [":fidl_cpp_wire_private_intrusive_wavl_tree_tests_bin"],
-    visibility = ["//sdk/lib:__pkg__"],
 )
 
 fx_cc_test_binary(
@@ -154,5 +152,4 @@ fx_package(
 fx_test(
     name = "fidl_cpp_wire_endpoints_tests_test",
     package = ":fidl_cpp_wire_endpoints_tests",
-    visibility = ["//sdk/lib:__pkg__"],
 )

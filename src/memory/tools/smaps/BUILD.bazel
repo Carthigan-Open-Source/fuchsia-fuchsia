@@ -23,6 +23,5 @@ host_py_test(
     name = "smaps_test",
     srcs = ["smaps_test.py"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//src/memory/tools:__pkg__"],
     deps = [":smaps"],
 )

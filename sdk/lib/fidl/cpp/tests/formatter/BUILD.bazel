@@ -22,8 +22,4 @@ fx_cc_test_binary(
 fx_unittest_package(
     name = "fidl_cpp_formatter_tests",
     unit_tests = [":fidl_cpp_formatter_tests_bin"],
-    visibility = [
-        "//sdk/lib:__pkg__",
-        "//sdk/lib/fidl/cpp/tests:__pkg__",
-    ],
 )

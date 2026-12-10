@@ -574,10 +574,6 @@ fuchsia_unittest_package("carnelian-layout-tests") {
   package_name = "carnelian-layout-tests-gn"
   component_name = "carnelian-layout-tests"
   deps = [ ":layout_gallery_test" ]
-  visibility = [
-    ":*",
-    "//src/lib/ui:*",
-  ]
 }
 
 rustc_binary("png") {

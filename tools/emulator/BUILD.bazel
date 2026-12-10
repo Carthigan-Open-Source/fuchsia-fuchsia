@@ -94,5 +94,4 @@ host_go_test(
     name = "emulator_tests",
     srcs = ["emulator_test.go"],
     embed = [":emulator"],
-    visibility = ["//tools:__pkg__"],
 )

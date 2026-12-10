@@ -141,9 +141,5 @@ if (is_host) {
              "//third_party/rust_crates:difference",
              "//third_party/rust_crates:test-case",
            ]
-    visibility = [
-      ":*",
-      "//tools:*",
-    ]
   }
 }

@@ -51,5 +51,4 @@ fx_unittest_package(
     name = "test-pkg",
     package_name = "fidl_fuchsia_ui_focus_ext-test",
     unit_tests = [":fidl_fuchsia_ui_focus_ext_lib_test"],
-    visibility = ["//src/lib/ui:__pkg__"],
 )

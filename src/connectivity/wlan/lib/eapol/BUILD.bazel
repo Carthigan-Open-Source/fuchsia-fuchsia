@@ -41,5 +41,4 @@ rustc_test(
 fx_unittest_package(
     name = "eapol-tests",
     unit_tests = [":eapol_test"],
-    visibility = ["//src/connectivity/wlan:__pkg__"],
 )

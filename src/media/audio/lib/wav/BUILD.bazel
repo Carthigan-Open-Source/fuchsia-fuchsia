@@ -91,5 +91,4 @@ fx_package(
 fx_test(
     name = "audio_lib_wav_unittests",
     package = ":audio_lib_wav_unittests_package",
-    visibility = ["//src/media:__pkg__"],
 )

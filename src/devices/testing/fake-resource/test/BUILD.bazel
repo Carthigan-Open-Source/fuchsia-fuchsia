@@ -28,8 +28,4 @@ fx_cc_test_binary(
 fx_unittest_package(
     name = "fake-resource-test",
     unit_tests = [":fake-resource-test-bin"],
-    visibility = [
-        "//src/devices:__pkg__",
-        "//src/devices/testing/fake-resource:__pkg__",
-    ],
 )

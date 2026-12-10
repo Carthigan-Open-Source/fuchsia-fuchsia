@@ -40,7 +40,6 @@ rustc_library(
 host_rustc_test(
     name = "ffx_emulator_config_test",
     crate = ":ffx_emulator_config",
-    visibility = ["//src/developer/ffx:__pkg__"],
     deps = [
         "//src/lib/assembly/partitions_config",
         "//third_party/rust_crates/vendor:camino",

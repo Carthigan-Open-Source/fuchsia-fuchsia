@@ -87,7 +87,6 @@ host_rustc_test(
         ":test_data",
         ":triage_bin",
     ],
-    visibility = ["//src/diagnostics:__pkg__"],
     deps = [
         "//src/diagnostics/lib/triage",
         "//src/lib/fuchsia",

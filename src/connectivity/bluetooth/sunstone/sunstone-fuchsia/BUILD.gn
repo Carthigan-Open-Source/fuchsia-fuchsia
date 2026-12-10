@@ -116,18 +116,10 @@ fuchsia_unittest_package("sunstone-fuchsia-tests") {
   package_name = "sunstone-fuchsia-tests-gn"
   component_name = "sunstone-fuchsia-tests"
   deps = [ ":bin_test" ]
-  visibility = [
-    ":*",
-    "//src/connectivity/bluetooth:*",
-  ]
 }
 
 fuchsia_unittest_package("sunstone-bt-host-tests") {
   package_name = "sunstone-bt-host-tests-gn"
   component_name = "sunstone-bt-host-tests"
   deps = [ ":bin_test" ]
-  visibility = [
-    ":*",
-    "//src/connectivity/bluetooth:*",
-  ]
 }

@@ -154,7 +154,6 @@ fx_unittest_package(
         ":fidl_codec_pure_test",
         ":fidl_codec_test",
     ],
-    visibility = ["//src/lib/fidl_codec:__subpackages__"],
 )
 
 # We can't run tests in threads because they assert that handles are closed,
@@ -166,5 +165,4 @@ wrap_host_rust_test(
     name = "fidl_codec_rust_conformance_tests_bin",
     binary_name = "fidl_codec_rust_conformance_tests_unwrapped_bin",
     test_args = ["--test-threads=1"],
-    visibility = ["//src/lib/fidl_codec:__subpackages__"],
 )

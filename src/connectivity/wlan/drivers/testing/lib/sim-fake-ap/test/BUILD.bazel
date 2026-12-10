@@ -84,5 +84,4 @@ fx_unittest_package(
         ":data_unittests",
         ":probe_unittests",
     ],
-    visibility = ["//src/connectivity/wlan:__pkg__"],
 )

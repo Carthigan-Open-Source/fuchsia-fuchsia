@@ -102,8 +102,4 @@ fuchsia_unittest_package("display-tweak-tests") {
   package_name = "display-tweak-tests-gn"
   component_name = "display-tweak-tests"
   deps = [ ":display_tweak_bin_test" ]
-  visibility = [
-    ":*",
-    "//src/graphics:*",
-  ]
 }

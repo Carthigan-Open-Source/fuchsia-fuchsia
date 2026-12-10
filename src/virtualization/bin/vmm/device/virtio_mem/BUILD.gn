@@ -90,10 +90,6 @@ fuchsia_unittest_package("virtio_mem_unittests") {
       max_severity = "ERROR"
     }
   }
-  visibility = [
-    ":*",
-    "//src/virtualization:*",
-  ]
 }
 
 fuchsia_component_manifest("virtio_mem_manifest") {

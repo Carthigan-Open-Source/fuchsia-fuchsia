@@ -38,5 +38,4 @@ rustc_test(
 fx_unittest_package(
     name = "selectors-ext-test",
     unit_tests = [":selectors-ext_test"],
-    visibility = ["//src/lib/diagnostics:__pkg__"],
 )

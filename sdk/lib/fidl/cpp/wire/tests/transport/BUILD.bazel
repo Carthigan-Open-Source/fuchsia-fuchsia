@@ -23,7 +23,6 @@ fx_cc_test_binary(
 fx_unittest_package(
     name = "fidl_cpp_wire_transport_tests",
     unit_tests = [":fidl_cpp_wire_transport_tests_bin"],
-    visibility = ["//sdk/lib:__pkg__"],
 )
 
 fx_cc_test_binary(
@@ -42,7 +41,6 @@ fx_cc_test_binary(
 fx_unittest_package(
     name = "fidl_cpp_wire_channel_transport_tests",
     unit_tests = [":fidl_cpp_wire_channel_transport_tests_bin"],
-    visibility = ["//sdk/lib:__pkg__"],
 )
 
 fx_cc_test_binary(
@@ -65,5 +63,4 @@ fx_cc_test_binary(
 fx_unittest_package(
     name = "fidl_cpp_wire_transport_integration_tests",
     unit_tests = [":fidl_cpp_wire_transport_integration_tests_bin"],
-    visibility = ["//sdk/lib:__pkg__"],
 )

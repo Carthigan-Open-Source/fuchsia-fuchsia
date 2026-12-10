@@ -73,7 +73,6 @@ host_go_test(
     embed = [":lib"],
     embedsrcs = ["check-configs.yaml"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//tools:__pkg__"],
     deps = [
         "//third_party/golibs:github.com/google/go-cmp/cmp",
         "//third_party/golibs:github.com/google/go-cmp/cmp/cmpopts",

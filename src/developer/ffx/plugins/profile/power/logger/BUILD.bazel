@@ -31,7 +31,6 @@ ffx_plugin(
 host_rustc_test(
     name = "ffx_power_logger_test",
     crate = ":ffx_power_logger",
-    visibility = ["//src/developer/ffx:__pkg__"],
     deps = [
         "//src/lib/fdomain/local",
         "//src/lib/fuchsia",

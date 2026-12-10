@@ -84,5 +84,4 @@ fx_cc_test_binary(
 fx_unittest_package(
     name = "radarutil-test",
     unit_tests = [":radarutil-test-bin"],
-    visibility = ["//src/devices:__pkg__"],
 )

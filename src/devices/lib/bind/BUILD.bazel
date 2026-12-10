@@ -114,5 +114,4 @@ fx_unittest_package(
     # `fx_unittest_package`; the generated GN `fuchsia_unittest_package` already defaults to Emu.
     environments = ["//build/testing/environments:emu_env"],  # @bazel2gn:skip
     unit_tests = [":lib_test"],
-    visibility = ["//src/devices:__pkg__"],
 )

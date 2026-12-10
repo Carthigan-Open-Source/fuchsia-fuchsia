@@ -40,7 +40,6 @@ host_rustc_test(
     # Tests assert on exact `anyhow::Error` output, which includes a stack
     # backtrace when `RUST_BACKTRACE=1` is set for host tests.
     test_args = ["env RUST_LIB_BACKTRACE=0"],
-    visibility = ["//src/developer/ffx:__pkg__"],
     deps = [
         "//src/lib/fuchsia",
         "//third_party/rust_crates/vendor:assert_matches",

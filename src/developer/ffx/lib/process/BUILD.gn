@@ -58,9 +58,5 @@ if (is_host) {
     edition = "2024"
     deps = [ "//third_party/rust_crates:nix" ] + [ "//src/lib/fuchsia" ]
     output_name = "ffx_process_lib_test"
-    visibility = [
-      ":*",
-      "//src/developer/ffx:*",
-    ]
   }
 }

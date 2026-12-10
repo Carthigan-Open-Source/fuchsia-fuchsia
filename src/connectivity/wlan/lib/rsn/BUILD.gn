@@ -166,8 +166,4 @@ fuchsia_unittest_package("wlan-rsn-tests") {
   package_name = "wlan-rsn-tests-gn"
   component_name = "wlan-rsn-tests"
   deps = [ ":wlan-rsn_test" ]
-  visibility = [
-    ":*",
-    "//src/connectivity/wlan:*",
-  ]
 }

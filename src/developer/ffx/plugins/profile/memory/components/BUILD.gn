@@ -121,9 +121,5 @@ if (is_host) {
              "//third_party/rust_crates:pretty_assertions",
              "//third_party/rust_crates:rustc-hash",
            ]
-    visibility = [
-      ":*",
-      "//src/developer/ffx:*",
-    ]
   }
 }

@@ -126,8 +126,4 @@ fuchsia_unittest_package("storage-benchmarks-framework-tests") {
   package_name = "storage-benchmarks-framework-tests-gn"
   component_name = "storage-benchmarks-framework-tests"
   deps = [ ":framework_test" ]
-  visibility = [
-    ":*",
-    "//src/storage:*",
-  ]
 }

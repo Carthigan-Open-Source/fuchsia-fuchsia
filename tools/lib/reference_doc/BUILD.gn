@@ -48,9 +48,5 @@ if (is_host) {
     sources = [ "src/lib.rs" ]
     edition = "2024"
     proc_macro_deps = [ "//tools/lib/reference_doc/macro" ]
-    visibility = [
-      ":*",
-      "//tools:*",
-    ]
   }
 }

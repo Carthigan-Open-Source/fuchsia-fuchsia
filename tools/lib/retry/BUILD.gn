@@ -56,9 +56,5 @@ if (is_host) {
       "retry_test.go",
     ]
     embed = [ ":retry" ]
-    visibility = [
-      ":*",
-      "//tools:*",
-    ]
   }
 }

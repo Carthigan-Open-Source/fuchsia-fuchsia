@@ -198,5 +198,4 @@ fx_package(
 fx_test(
     name = "namespace-capabilities-integration-test",
     package = ":package",
-    visibility = ["//src/sys/component_manager:__pkg__"],
 )

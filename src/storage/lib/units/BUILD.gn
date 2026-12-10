@@ -70,8 +70,4 @@ fuchsia_unittest_package("storage-units-tests") {
       max_severity = "ERROR"
     }
   }
-  visibility = [
-    ":*",
-    "//src/storage:*",
-  ]
 }

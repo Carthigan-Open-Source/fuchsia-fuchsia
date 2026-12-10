@@ -109,5 +109,4 @@ fx_package(
 fx_test(
     name = "fuzz-registry-unittests",
     package = ":unittests-pkg",
-    visibility = ["//src/sys:__pkg__"],
 )

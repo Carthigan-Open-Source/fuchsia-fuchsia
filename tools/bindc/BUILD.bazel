@@ -47,6 +47,5 @@ host_rustc_test(
         "//src/devices/bind/fuchsia:fuchsia.bind",
     ],
     crate = ":bin",
-    visibility = ["//tools:__pkg__"],
     deps = ["//third_party/rust_crates/vendor:tempfile"],
 )

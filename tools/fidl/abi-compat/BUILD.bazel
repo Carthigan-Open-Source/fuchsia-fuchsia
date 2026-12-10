@@ -63,7 +63,6 @@ host_rustc_test(
     target_compatible_with = HOST_OS_CONSTRAINTS,
     # @bazel2gn:skip
     test_data = [":abi_compat_test_data"],
-    visibility = ["//tools:__pkg__"],
     deps = abi_compat_deps + [
         "//third_party/rust_crates/vendor:tempfile",
     ],

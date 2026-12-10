@@ -41,5 +41,4 @@ fx_unittest_package(
     name = "vmo-blob-tests",
     max_log_severity = "ERROR",
     unit_tests = [":vmo-blob_test"],
-    visibility = ["//visibility:public"],
 )

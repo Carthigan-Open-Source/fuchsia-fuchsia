@@ -48,7 +48,6 @@ rustc_library(
 host_rustc_test(
     name = "update_package_test",
     crate = ":update_package",
-    visibility = ["//src/lib/assembly:__pkg__"],
     deps = [
         "//src/lib/assembly/release_info",
         "//src/lib/assembly/test_util",

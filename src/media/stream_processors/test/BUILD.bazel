@@ -62,5 +62,4 @@ rustc_test(
 fx_unittest_package(
     name = "stream_processor_lib_test",
     unit_tests = [":stream_processor_test_lib_test"],
-    visibility = ["//src/media:__pkg__"],
 )

@@ -32,7 +32,6 @@ rustc_library(
 host_rustc_test(
     name = "sdk_test",
     crate = ":sdk",
-    visibility = ["//src/lib/assembly:__pkg__"],
     deps = [
         "//src/lib/assembly/test_util",
         "//third_party/rust_crates/vendor:tempfile",

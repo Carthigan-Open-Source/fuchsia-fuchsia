@@ -78,9 +78,6 @@ host_rustc_test(
     crate = ":lib",
     crate_name = "ffx_fastboot_lib_test",
     edition = "2024",
-    visibility = [
-        "//src/developer/ffx:__subpackages__",
-    ],
     deps = [
         "//src/lib/assembly/partitions_config",
         "//src/lib/fuchsia",

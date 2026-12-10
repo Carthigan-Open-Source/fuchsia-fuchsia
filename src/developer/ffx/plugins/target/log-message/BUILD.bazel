@@ -30,7 +30,6 @@ ffx_plugin(
 host_rustc_test(
     name = "ffx_target_log_message_test",
     crate = ":ffx_target_log_message",
-    visibility = ["//src/developer/ffx:__pkg__"],
     deps = [
         "//sdk/fidl/fuchsia.developer.remotecontrol:fuchsia.developer.remotecontrol_rust_fdomain",
         "//src/lib/diagnostics/log/types",

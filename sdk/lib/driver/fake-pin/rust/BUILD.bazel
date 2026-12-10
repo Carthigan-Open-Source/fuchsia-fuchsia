@@ -37,5 +37,4 @@ rustc_test(
 fx_unittest_package(
     name = "fake_pin_tests",
     unit_tests = [":fake_pin_lib_test"],
-    visibility = ["//sdk/lib:__pkg__"],
 )

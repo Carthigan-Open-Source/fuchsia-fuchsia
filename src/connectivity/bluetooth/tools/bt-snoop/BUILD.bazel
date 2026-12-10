@@ -116,5 +116,4 @@ rustc_test(
 fx_unittest_package(
     name = "bt-snoop-unittests",
     unit_tests = [":bt_snoop_bin_test"],
-    visibility = ["//src/connectivity/bluetooth:__pkg__"],
 )

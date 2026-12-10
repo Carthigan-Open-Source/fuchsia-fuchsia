@@ -86,9 +86,5 @@ if (is_host) {
              "//src/lib/fuchsia-async",
              "//third_party/rust_crates:futures",
            ]
-    visibility = [
-      ":*",
-      "//src/developer/ffx:*",
-    ]
   }
 }

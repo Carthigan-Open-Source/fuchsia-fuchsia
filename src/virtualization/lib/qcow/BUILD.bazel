@@ -85,6 +85,5 @@ fx_unittest_package(
     name = "qcow_unittests",
     resources = [":test_images"],
     unit_tests = [":qcow_test"],
-    visibility = ["//src/virtualization:__pkg__"],
 )
 # LINT.ThenChange(BUILD.gn)

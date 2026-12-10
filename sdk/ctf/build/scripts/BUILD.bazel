@@ -34,6 +34,5 @@ host_py_test(
     imports = ["."],
     main = "fidl_api_compatibility_test_test.py",
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//sdk:__pkg__"],
     deps = [":fidl_api_compatibility_test_lib"],
 )

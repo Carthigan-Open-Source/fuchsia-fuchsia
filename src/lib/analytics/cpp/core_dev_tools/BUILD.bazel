@@ -107,7 +107,6 @@ host_cc_test(
         ":gen_agent_session_id_environments",
     ],
     test_args = ["env HOME=/tmp"],
-    visibility = ["//src/lib/analytics:__pkg__"],
     deps = [
         ":core_dev_tools",
         ":testable_internals",

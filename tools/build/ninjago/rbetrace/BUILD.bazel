@@ -26,7 +26,6 @@ host_go_test(
     srcs = ["rbetrace_test.go"],
     embed = [":rbetrace"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//tools:__pkg__"],
     deps = [
         "//third_party/golibs:github.com/google/go-cmp/cmp",
     ],

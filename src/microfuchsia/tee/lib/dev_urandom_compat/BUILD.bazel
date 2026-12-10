@@ -38,5 +38,4 @@ fx_unittest_package(
     name = "dev_urandom_compat_test_package",
     package_name = "dev_urandom_compat_test",
     unit_tests = [":dev_urandom_compat_test"],
-    visibility = ["//src/microfuchsia:__pkg__"],
 )

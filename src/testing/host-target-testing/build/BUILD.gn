@@ -71,10 +71,6 @@ if (is_host) {
       "snapshot_test.go",
     ]
     embed = [ ":build" ]
-    visibility = [
-      ":*",
-      "//src/testing/host-target-testing:*",
-    ]
     deps = [ "//third_party/golibs:github.com/google/go-cmp" ]
   }
 }

@@ -687,13 +687,6 @@
             "bug": "https://fxbug.dev/570203009"
         },
         {
-            "path": "src/lib/cobalt/rust/builders/BUILD.bazel",
-            "targets": [
-                "fuchsia_cobalt_builders_lib_test"
-            ],
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
             "path": "src/lib/collections/packed/BUILD.bazel",
             "targets": [
                 "packed"
@@ -710,7 +703,6 @@
         {
             "path": "src/lib/diagnostics/data/rust/BUILD.bazel",
             "targets": [
-                "diagnostics-data-tests",
                 "lib",
                 "rust"
             ],
@@ -811,30 +803,9 @@
             "bug": "https://fxbug.dev/570203009"
         },
         {
-            "path": "src/lib/mapped-clock/BUILD.bazel",
-            "targets": [
-                "mapped-clock-tests"
-            ],
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/lib/mapped-vmo/BUILD.bazel",
-            "targets": [
-                "mapped-vmo-tests"
-            ],
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
             "path": "src/lib/mundane/BUILD.bazel",
             "targets": [
                 "mundane"
-            ],
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/lib/network/fidl_fuchsia_net_ext/BUILD.bazel",
-            "targets": [
-                "fidl-fuchsia-net-ext-tests"
             ],
             "bug": "https://fxbug.dev/570203009"
         },
@@ -936,13 +907,6 @@
             "bug": "https://fxbug.dev/570203009"
         },
         {
-            "path": "src/storage/lib/vmo-blob/BUILD.bazel",
-            "targets": [
-                "vmo-blob-tests"
-            ],
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
             "path": "src/storage/lib/vmo-fifo/BUILD.bazel",
             "targets": [
                 "vmo-fifo-tests"
@@ -950,24 +914,9 @@
             "bug": "https://fxbug.dev/570203009"
         },
         {
-            "path": "src/sys/lib/fidl-connector/BUILD.bazel",
-            "targets": [
-                "fidl-connector-tests"
-            ],
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
             "path": "src/sys/lib/fidl-fuchsia-pkg-ext/BUILD.bazel",
             "targets": [
                 "fidl-fuchsia-pkg-ext_host_test"
-            ],
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/sys/lib/fidl-fuchsia-pkg-rewrite-ext/BUILD.bazel",
-            "targets": [
-                "fidl-fuchsia-pkg-rewrite-ext-tests",
-                "fidl-fuchsia-pkg-rewrite-ext_fdomain_test"
             ],
             "bug": "https://fxbug.dev/570203009"
         },
@@ -986,25 +935,11 @@
             "bug": "https://fxbug.dev/570203009"
         },
         {
-            "path": "src/sys/pkg/lib/tuf/BUILD.bazel",
-            "targets": [
-                "rust-tuf-tests"
-            ],
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
             "path": "src/sys/test_runners/gtest/BUILD.bazel",
             "bug": "https://fxbug.dev/570203009"
         },
         {
             "path": "src/sys/test_runners/rust/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/sys/time/timekeeper/pretty/BUILD.bazel",
-            "targets": [
-                "time_pretty_test_package"
-            ],
             "bug": "https://fxbug.dev/570203009"
         },
         {

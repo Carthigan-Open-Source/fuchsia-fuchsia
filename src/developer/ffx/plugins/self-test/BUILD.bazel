@@ -62,5 +62,4 @@ ffx_tool(
 host_rustc_test(
     name = "ffx_selftest_test",
     crate = ":ffx_selftest",
-    visibility = ["//src/developer/ffx:__pkg__"],
 )

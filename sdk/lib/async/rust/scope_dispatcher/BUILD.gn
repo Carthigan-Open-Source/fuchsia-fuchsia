@@ -94,8 +94,4 @@ fuchsia_unittest_package("libasync_scope_dispatcher_tests") {
   package_name = "libasync_scope_dispatcher_tests-gn"
   component_name = "libasync_scope_dispatcher_tests"
   deps = [ ":libasync_scope_dispatcher_lib_test" ]
-  visibility = [
-    ":*",
-    "//sdk/lib:*",
-  ]
 }

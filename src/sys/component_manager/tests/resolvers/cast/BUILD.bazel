@@ -53,5 +53,4 @@ fx_package(
 fx_test(
     name = "cast_resolver_test",
     package = ":cast_resolver_test_package",
-    visibility = ["//src/sys/component_manager:__pkg__"],
 )

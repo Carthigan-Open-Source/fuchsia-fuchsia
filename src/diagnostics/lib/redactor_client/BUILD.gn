@@ -72,8 +72,4 @@ fuchsia_unittest_package("redactor-client-tests") {
   package_name = "redactor-client-tests-gn"
   component_name = "redactor-client-tests"
   deps = [ ":redactor_client_test" ]
-  visibility = [
-    ":*",
-    "//src/diagnostics/*",
-  ]
 }

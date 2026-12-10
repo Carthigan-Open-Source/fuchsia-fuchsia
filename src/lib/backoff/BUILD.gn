@@ -66,8 +66,4 @@ fuchsia_unittest_package("backoff_tests") {
   package_name = "backoff_tests-gn"
   component_name = "backoff_tests"
   deps = [ ":backoff_unittests" ]
-  visibility = [
-    ":*",
-    "//src/lib:*",
-  ]
 }

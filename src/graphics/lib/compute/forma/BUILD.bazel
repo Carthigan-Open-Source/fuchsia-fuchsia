@@ -79,8 +79,4 @@ rustc_test(
 fx_unittest_package(
     name = "forma-tests",
     unit_tests = [":forma_test"],
-    visibility = [
-        "//src/graphics:__pkg__",
-        "//src/graphics/lib/compute:__pkg__",
-    ],
 )

@@ -34,5 +34,4 @@ host_rustc_test(
     name = "validate_package_test",
     crate = ":validate_package",
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//src/lib/assembly:__pkg__"],
 )

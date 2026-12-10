@@ -59,7 +59,6 @@ ffx_plugin(
 host_rustc_test(
     name = "ffx_profile_memory_components_test",
     crate = ":ffx_profile_memory_components",
-    visibility = ["//src/developer/ffx:__pkg__"],
     deps = [
         "//third_party/rust_crates/vendor:pretty_assertions",
         "//third_party/rust_crates/vendor:rustc-hash",

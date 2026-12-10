@@ -43,7 +43,6 @@ host_rustc_test(
     crate = ":bin",
     edition = "2024",
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//tools:__pkg__"],
     deps = [
         "//src/lib/test_util",
         "//third_party/rust_crates/vendor:assert_matches",

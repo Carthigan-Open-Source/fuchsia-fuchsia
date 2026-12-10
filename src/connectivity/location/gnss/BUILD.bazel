@@ -99,5 +99,4 @@ fx_cc_binary(
 fx_unittest_package(
     name = "gnss-unittests",
     unit_tests = [":unittests"],
-    visibility = ["//src/connectivity/location:__pkg__"],
 )

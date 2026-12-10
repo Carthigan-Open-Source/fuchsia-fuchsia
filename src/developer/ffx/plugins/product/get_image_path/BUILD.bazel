@@ -39,10 +39,6 @@ host_rustc_test(
     crate = ":lib",
     crate_name = "ffx_product_get_image_path_lib_test",
     edition = "2024",
-    visibility = [
-        "//src/developer/ffx:__pkg__",
-        "//src/developer/ffx/plugins/product:__pkg__",
-    ],
     deps = [
         "//src/lib/assembly/container",
         "//src/lib/assembly/partitions_config",

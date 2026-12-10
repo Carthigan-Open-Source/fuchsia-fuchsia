@@ -42,5 +42,4 @@ rustc_test(
 fx_unittest_package(
     name = "virtio-device-tests",
     unit_tests = [":virtio-device_test"],
-    visibility = ["//src/virtualization:__pkg__"],
 )

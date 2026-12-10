@@ -27,7 +27,6 @@ host_py_test(
     ],
     main = "merge_bootfs_files_packages_test.py",
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//build/bazel/rules/tests:__pkg__"],
 )
 
 # Runs the ELF and structured config validations of `build_fuchsia_package()`.

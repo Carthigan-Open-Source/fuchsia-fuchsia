@@ -82,8 +82,4 @@ fuchsia_unittest_package("fidl_test_util_target_test") {
   package_name = "fidl_test_util_target_test-gn"
   component_name = "fidl_test_util_target_test"
   deps = [ ":fidl_test_util_test" ]
-  visibility = [
-    ":*",
-    "//src/lib:*",
-  ]
 }

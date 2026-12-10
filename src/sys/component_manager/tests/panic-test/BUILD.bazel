@@ -99,5 +99,4 @@ fx_test(
     name = "component_manager_panic_test",
     max_log_severity = "ERROR",
     package = ":component_manager_panic_test_package",
-    visibility = ["//src/sys/component_manager:__pkg__"],
 )

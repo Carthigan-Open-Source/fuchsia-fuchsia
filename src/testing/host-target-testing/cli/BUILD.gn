@@ -63,9 +63,5 @@ if (is_host) {
   go_test("host-target-testing-cli-test") {
     sources = [ "build_test.go" ]
     embed = [ ":cli" ]
-    visibility = [
-      ":*",
-      "//src/testing/host-target-testing:*",
-    ]
   }
 }

@@ -48,8 +48,4 @@ fuchsia_unittest_package("starnix-expando-tests") {
   package_name = "starnix-expando-tests-gn"
   component_name = "starnix-expando-tests"
   deps = [ ":expando_test" ]
-  visibility = [
-    ":*",
-    "//src/starnix/lib:*",
-  ]
 }

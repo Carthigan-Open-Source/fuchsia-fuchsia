@@ -69,7 +69,6 @@ fx_cc_binary(
 fx_unittest_package(
     name = "fidl-walker-tests",
     unit_tests = [":walker_tests_bin"],
-    visibility = ["//src/lib:__pkg__"],
 )
 
 # this must match the requested binary in run_with_handle_policy_tests.cc
@@ -153,7 +152,6 @@ fx_package(
 fx_test(
     name = "fidl-handle-closing-tests_test",
     package = ":fidl-handle-closing-tests",
-    visibility = ["//src/lib:__pkg__"],
 )
 
 fx_cc_library(
@@ -189,7 +187,6 @@ host_test(
     binary = ":fidl-walker-host-tests",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     test_label = "//src/lib/fidl/c/walker_tests:fidl-walker-host-tests",
-    visibility = ["//src/lib:__pkg__"],
 )
 
 fidl_library(

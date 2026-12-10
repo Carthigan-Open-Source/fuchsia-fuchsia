@@ -34,6 +34,5 @@ rustc_library(
 host_rustc_test(
     name = "shell_commands_test",
     crate = ":shell_commands",
-    visibility = ["//src/lib/assembly:__pkg__"],
     deps = ["//third_party/rust_crates/vendor:tempfile"],
 )

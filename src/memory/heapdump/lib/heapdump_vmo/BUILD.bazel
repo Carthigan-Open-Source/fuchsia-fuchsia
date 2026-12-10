@@ -47,5 +47,4 @@ fx_unittest_package(
     name = "tests",
     package_name = "heapdump-vmo-tests",
     unit_tests = [":heapdump_vmo_test"],
-    visibility = ["//src/memory:__subpackages__"],
 )

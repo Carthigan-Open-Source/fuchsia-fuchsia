@@ -178,7 +178,6 @@ fx_package(
 fx_test(
     name = "test-manager-unittests",
     package = ":test-manager-unittests_package",
-    visibility = ["//src/sys:__pkg__"],
 )
 
 rustc_binary(

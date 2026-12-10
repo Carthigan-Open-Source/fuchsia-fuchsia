@@ -142,5 +142,4 @@ fx_package(
 fx_test(
     name = "elf-runner-test",
     package = ":elf-runner-test-package",
-    visibility = ["//src/sys/component_manager:__pkg__"],
 )

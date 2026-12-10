@@ -81,9 +81,5 @@ if (is_host) {
   go_test("expectation_test") {
     sources = [ "expectation_test.go" ]
     embed = [ ":expectation" ]
-    visibility = [
-      ":*",
-      "//src/connectivity/network:*",
-    ]
   }
 }

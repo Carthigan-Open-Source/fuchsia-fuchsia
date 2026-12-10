@@ -52,5 +52,4 @@ fx_unittest_package(
     name = "driver-manager-shutdown-unittests",
     max_log_severity = "ERROR",
     unit_tests = [":driver_manager_shutdown_test"],
-    visibility = ["//src/devices/bin/driver_manager_rust:__pkg__"],
 )

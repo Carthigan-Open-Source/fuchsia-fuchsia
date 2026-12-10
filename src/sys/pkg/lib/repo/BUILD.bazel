@@ -39,9 +39,4 @@ host_go_test(
     ],
     embed = [":repo"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = [
-        "//src/sys/pkg/lib:__pkg__",
-        "//src/testing/host-target-testing/packages:__pkg__",
-        "//tools/botanist:__pkg__",
-    ],
 )

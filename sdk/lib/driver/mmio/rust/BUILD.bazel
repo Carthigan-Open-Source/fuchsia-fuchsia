@@ -58,5 +58,4 @@ fx_unittest_package(
     name = "unittests",
     package_name = "mmio-rust-unittests",
     unit_tests = [":mmio_test"],
-    visibility = ["//sdk/lib:__pkg__"],
 )

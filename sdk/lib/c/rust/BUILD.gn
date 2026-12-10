@@ -73,8 +73,4 @@ fuchsia_unittest_package("zx-libc-unittests") {
   package_name = "zx-libc-unittests-gn"
   component_name = "zx-libc-unittests"
   deps = [ ":zx-libc_test" ]
-  visibility = [
-    ":*",
-    "//sdk/lib:*",
-  ]
 }

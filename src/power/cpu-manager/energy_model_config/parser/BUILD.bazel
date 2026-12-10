@@ -40,11 +40,9 @@ rustc_test(
 wrap_host_rust_test(
     name = "parser_host_test",
     binary_name = "parser_test",
-    visibility = ["//src/power:__pkg__"],
 )
 
 fx_unittest_package(
     name = "energy-model-config-parser-tests",
     unit_tests = [":parser_test"],
-    visibility = ["//src/power:__pkg__"],
 )

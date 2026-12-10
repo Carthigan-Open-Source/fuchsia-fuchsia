@@ -76,9 +76,5 @@ if (is_host) {
       "//third_party/rust_crates:serde_json",
       "//third_party/rust_crates:strum",
     ]
-    visibility = [
-      ":*",
-      "//src/lib/assembly:*",
-    ]
   }
 }

@@ -23,12 +23,10 @@ fx_cc_test_binary(
 fx_unittest_package(
     name = "fidl_cpp_conversion_tests",
     unit_tests = [":fidl_cpp_conversion_tests_bin"],
-    visibility = ["//sdk/lib:__pkg__"],
 )
 
 host_test(
     name = "fidl_cpp_conversion_tests_host_test",
     binary = ":fidl_cpp_conversion_tests_bin",
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//sdk/lib:__pkg__"],
 )

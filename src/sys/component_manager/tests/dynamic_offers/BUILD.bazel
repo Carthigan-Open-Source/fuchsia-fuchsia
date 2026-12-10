@@ -56,5 +56,4 @@ fx_package(
 fx_test(
     name = "dyn_offers_test",
     package = ":dyn_offers_test_package",
-    visibility = ["//src/sys/component_manager:__pkg__"],
 )

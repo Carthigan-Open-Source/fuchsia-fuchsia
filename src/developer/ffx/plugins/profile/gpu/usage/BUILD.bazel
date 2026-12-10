@@ -31,7 +31,6 @@ ffx_plugin(
 host_rustc_test(
     name = "ffx_gpu_usage_test",
     crate = ":ffx_gpu_usage",
-    visibility = ["//src/developer/ffx:__pkg__"],
     deps = [
         "//src/lib/fdomain/local",
         "//src/lib/fuchsia",
@@ -43,5 +42,4 @@ host_rustc_test(
 host_rustc_test(
     name = "ffx_gpu_usage_args_test",
     crate = ":ffx_gpu_usage_args",
-    visibility = ["//src/developer/ffx:__pkg__"],
 )

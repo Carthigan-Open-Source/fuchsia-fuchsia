@@ -63,9 +63,5 @@ if (is_host) {
   go_test("host-target-testing-device-test") {
     sources = [ "device_test.go" ]
     embed = [ ":device" ]
-    visibility = [
-      ":*",
-      "//src/testing/host-target-testing:*",
-    ]
   }
 }

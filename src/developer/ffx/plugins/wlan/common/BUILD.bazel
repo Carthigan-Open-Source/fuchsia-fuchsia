@@ -37,11 +37,9 @@ rustc_test(
 wrap_host_rust_test(
     name = "ffx-wlan-common_host_test",
     binary_name = "ffx-wlan-common_test",
-    visibility = ["//src/developer/ffx:__pkg__"],
 )
 
 fx_unittest_package(
     name = "ffx-wlan-common-tests",
     unit_tests = [":ffx-wlan-common_test"],
-    visibility = ["//src/developer/ffx:__pkg__"],
 )

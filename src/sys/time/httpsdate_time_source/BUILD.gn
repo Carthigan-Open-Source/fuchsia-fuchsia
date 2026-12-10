@@ -153,10 +153,6 @@ fuchsia_unittest_package("httpsdate-time-source-tests") {
       max_severity = "ERROR"
     }
   }
-  visibility = [
-    ":*",
-    "//src/sys:*",
-  ]
 }
 
 fuchsia_component_manifest("manifest") {

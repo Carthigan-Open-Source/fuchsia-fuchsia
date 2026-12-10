@@ -242,13 +242,11 @@ fx_package(
 fx_test(
     name = "fidl-hlcpp-conformance-tests-latest",
     package = ":fidl-hlcpp-conformance-tests-latest_package",
-    visibility = ["//sdk/ctf/tests/pkg/fidl:__subpackages__"],
 )
 
 host_cc_test(
     name = "fidl-hlcpp-conformance-tests-host",
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//sdk/ctf/tests/pkg/fidl:__subpackages__"],
     deps = ["//zircon/system/ulib/zxtest"] + _GIDL_DEPS,
 )
 

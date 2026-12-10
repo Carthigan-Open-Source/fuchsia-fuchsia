@@ -28,6 +28,5 @@ host_py_test(
     main = "tests/test_inspect.py",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     test_args = ["-v"],
-    visibility = ["//src/lib/diagnostics:__pkg__"],
     deps = [":fuchsia_inspect"],
 )

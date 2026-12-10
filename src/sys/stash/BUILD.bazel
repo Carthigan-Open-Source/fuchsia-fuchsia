@@ -186,5 +186,4 @@ fx_package(
 fx_test(
     name = "stash-tests",
     package = ":stash-tests-package",
-    visibility = ["//src/sys:__pkg__"],
 )

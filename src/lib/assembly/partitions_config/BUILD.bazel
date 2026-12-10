@@ -46,7 +46,6 @@ rustc_library(
 host_rustc_test(
     name = "partitions_config_test",
     crate = ":partitions_config",
-    visibility = ["//src/lib/assembly:__pkg__"],
     deps = [
         "//src/lib/assembly/release_info",
         "//third_party/rust_crates/vendor:pretty_assertions",

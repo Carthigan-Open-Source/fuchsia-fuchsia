@@ -125,5 +125,4 @@ fx_package(
 fx_test(
     name = "fidl_example_tester_rust_tests",
     package = ":fidl_example_tester_rust_tests_pkg",
-    visibility = ["//tools/fidl/example-tester:__pkg__"],
 )

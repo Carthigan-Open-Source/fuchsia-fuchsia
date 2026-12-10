@@ -207,10 +207,6 @@ if (is_host) {
               ]
     source_root = "src/main.rs"
     edition = "2024"
-    visibility = [
-      ":*",
-      "//tools:*",
-    ]
     deps = abi_compat_deps + [ "//third_party/rust_crates:tempfile" ]
     data_deps = [ ":abi_compat_test_data" ]
   }

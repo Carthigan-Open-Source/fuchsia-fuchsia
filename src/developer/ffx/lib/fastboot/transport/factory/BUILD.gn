@@ -104,9 +104,5 @@ if (is_host) {
              "//third_party/rust_crates:tempfile",
            ]
     output_name = "ffx_fastboot_transport_factory_lib_test"
-    visibility = [
-      ":*",
-      "//src/developer/ffx/*",
-    ]
   }
 }

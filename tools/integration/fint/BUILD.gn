@@ -162,10 +162,6 @@ if (is_host) {
       "should_build_test.go",
     ]
     embed = [ ":fint_lib" ]
-    visibility = [
-      ":*",
-      "//tools:*",
-    ]
     deps = [
       "//third_party/golibs:github.com/google/go-cmp/cmp/cmpopts",
       "//third_party/golibs:google.golang.org/protobuf",

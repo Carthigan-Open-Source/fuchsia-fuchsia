@@ -125,5 +125,4 @@ fx_package(
 fx_test(
     name = "fidl_example_tester_cpp_wire_tests",
     package = ":fidl_example_tester_cpp_wire_tests_pkg",
-    visibility = ["//tools/fidl/example-tester:__pkg__"],
 )

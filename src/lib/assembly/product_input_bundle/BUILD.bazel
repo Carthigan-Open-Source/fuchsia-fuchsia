@@ -35,5 +35,4 @@ host_rustc_test(
     name = "product_input_bundle_test",
     crate = ":product_input_bundle",
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//src/lib/assembly:__pkg__"],
 )

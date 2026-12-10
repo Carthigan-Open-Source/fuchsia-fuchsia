@@ -68,9 +68,5 @@ if (is_host) {
            ]
     source_root = "src/main.rs"
     output_name = "component_id_index_lib_test"
-    visibility = [
-      ":*",
-      "//tools:*",
-    ]
   }
 }

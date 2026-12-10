@@ -45,9 +45,5 @@ if (is_host) {
   go_test("hostplatform_tests") {
     sources = [ "platform_test.go" ]
     embed = [ ":hostplatform" ]
-    visibility = [
-      ":*",
-      "//tools:*",
-    ]
   }
 }

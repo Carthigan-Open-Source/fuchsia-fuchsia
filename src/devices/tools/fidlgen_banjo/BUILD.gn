@@ -151,9 +151,5 @@ if (is_host) {
       "//third_party/rust_crates:anyhow",
       "//third_party/rust_crates:heck",
     ]
-    visibility = [
-      ":*",
-      "//src/devices:*",
-    ]
   }
 }

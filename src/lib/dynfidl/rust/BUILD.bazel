@@ -61,8 +61,4 @@ rustc_test(
 fx_unittest_package(
     name = "fidl_dynfidl_conformance_tests",
     unit_tests = [":fidl_dynfidl_conformance_tests_bin"],
-    visibility = [
-        "//src/lib:__pkg__",
-        "//src/lib/dynfidl:__subpackages__",
-    ],
 )

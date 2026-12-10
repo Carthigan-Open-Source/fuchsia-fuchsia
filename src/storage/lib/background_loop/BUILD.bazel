@@ -47,5 +47,4 @@ fx_cc_test_binary(
 fx_unittest_package(
     name = "background-loop-tests",
     unit_tests = [":background_loop_test"],
-    visibility = ["//src/storage:__pkg__"],
 )

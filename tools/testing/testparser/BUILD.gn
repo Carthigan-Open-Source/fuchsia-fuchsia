@@ -62,10 +62,6 @@ if (is_host) {
   go_test("testparser_tests") {
     sources = [ "testparser_test.go" ]
     embed = [ ":testparser" ]
-    visibility = [
-      ":*",
-      "//tools:*",
-    ]
     deps = [
       "//third_party/golibs:github.com/google/go-cmp/cmp",
       "//third_party/golibs:github.com/google/go-cmp/cmp/cmpopts",

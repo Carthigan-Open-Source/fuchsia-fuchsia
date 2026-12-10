@@ -76,7 +76,6 @@ rustc_test(
 fx_unittest_package(
     name = "virtio_gpu_unittests",
     unit_tests = [":virtio_gpu_bin_test"],
-    visibility = ["//src/virtualization:__pkg__"],
 )
 
 fx_packaged_binary(

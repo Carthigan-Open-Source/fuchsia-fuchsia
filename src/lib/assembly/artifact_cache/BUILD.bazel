@@ -44,7 +44,6 @@ rustc_library(
 host_rustc_test(
     name = "artifact_cache_test",
     crate = ":artifact_cache",
-    visibility = ["//src/lib/assembly:__pkg__"],
     deps = [
         "//src/lib/fuchsia-async",
         "//third_party/rust_crates/vendor:pretty_assertions",

@@ -72,9 +72,5 @@ if (is_host) {
              "//third_party/rust_crates:serde",
              "//third_party/rust_crates:serde_json5",
            ] + [ "//third_party/rust_crates:serde_json" ]
-    visibility = [
-      ":*",
-      "//src/lib/assembly:*",
-    ]
   }
 }

@@ -73,7 +73,6 @@ fx_unittest_package(
     name = "tests",
     package_name = "stacktrack-instrumentation-tests",
     unit_tests = [":core_test"],
-    visibility = ["//src/memory/stacktrack:__pkg__"],
 )
 
 # Note: Fuchsia-only target matching Zircon syscall headers via target_compatible_with.

@@ -76,8 +76,4 @@ fuchsia_unittest_package("tests") {
   package_name = "heapdump-vmo-tests-gn"
   component_name = "heapdump-vmo-tests"
   deps = [ ":heapdump_vmo_test" ]
-  visibility = [
-    ":*",
-    "//src/memory/*",
-  ]
 }

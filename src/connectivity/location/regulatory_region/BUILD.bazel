@@ -167,5 +167,4 @@ fx_package(
 fx_test(
     name = "regulatory-region-tests",
     package = ":regulatory-region-tests-package",
-    visibility = ["//src/connectivity/location:__pkg__"],
 )

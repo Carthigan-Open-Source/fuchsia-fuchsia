@@ -31,5 +31,4 @@ rustc_library(
 host_rustc_test(
     name = "ffx_bluetooth_common_test",
     crate = ":ffx_bluetooth_common",
-    visibility = ["//src/developer/ffx:__pkg__"],
 )

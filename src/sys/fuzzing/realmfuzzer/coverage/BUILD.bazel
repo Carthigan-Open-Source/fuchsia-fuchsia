@@ -127,5 +127,4 @@ fx_package(
 fx_test(
     name = "realmfuzzer-coverage-unittests",
     package = ":unittests-pkg",
-    visibility = ["//src/sys:__pkg__"],
 )

@@ -45,7 +45,6 @@ host_rustc_test(
     crate = ":config_client",
     edition = "2024",
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//tools:__pkg__"],
     deps = [
         "//src/sys/lib/fidl_fuchsia_component_config_ext",
         "//third_party/rust_crates/vendor:pretty_assertions",

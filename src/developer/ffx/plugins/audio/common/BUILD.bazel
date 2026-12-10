@@ -40,5 +40,4 @@ host_rustc_test(
     name = "ffx_audio_common_test",
     crate = ":ffx_audio_common",
     edition = "2024",
-    visibility = ["//src/developer/ffx:__pkg__"],
 )

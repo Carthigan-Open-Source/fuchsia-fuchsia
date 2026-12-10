@@ -89,9 +89,5 @@ if (is_host) {
              "//third_party/rust_crates:tempfile",
            ]
     output_name = "uart_driver_api_lib_test"
-    visibility = [
-      ":*",
-      "//src/developer/ffx:*",
-    ]
   }
 }

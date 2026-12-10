@@ -42,5 +42,4 @@ host_rustc_test(
     crate = ":lib",
     # Only used by bazel2gn to set GN output_name and avoid host_x64/lib_test collisions.
     crate_name = "testing_lib_lib_test",
-    visibility = ["//src/developer/ffx:__pkg__"],
 )

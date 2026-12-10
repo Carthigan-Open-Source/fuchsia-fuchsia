@@ -59,10 +59,6 @@ if (is_host) {
       "qemu_test.go",
     ]
     embed = [ ":virtual_device" ]
-    visibility = [
-      ":*",
-      "//tools:*",
-    ]
   }
 }
 if (is_host) {

@@ -38,13 +38,11 @@ host_rustc_test(
     name = "stdbind-rs_test",
     crate = ":stdbind-rs",
     edition = "2024",
-    visibility = ["//src/lib:__pkg__"],
 )
 
 host_cc_test(
     name = "stdbind-cpp-unittests",
     srcs = ["optional-test.cc"],
-    visibility = ["//src/lib:__pkg__"],
     deps = [
         ":stdbind",
         "//zircon/system/ulib/zxtest",

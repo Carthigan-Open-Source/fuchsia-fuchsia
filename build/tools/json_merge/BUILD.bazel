@@ -43,9 +43,6 @@ host_cc_test(
     test_data = [
         "//build/tools/json_merge/example:merged.json",
     ],
-    visibility = [
-        "//build/tools:__pkg__",
-    ],
     deps = [
         ":srcs",
         "//src/lib/fxl/test:gtest_main",

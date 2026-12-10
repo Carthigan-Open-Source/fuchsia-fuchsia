@@ -53,8 +53,4 @@ fuchsia_unittest_package("fxfs-trace-tests-package") {
   package_name = "fxfs-trace-tests-gn"
   component_name = "fxfs-trace-tests"
   deps = [ ":fxfs-trace-tests" ]
-  visibility = [
-    ":*",
-    "//src/storage:*",
-  ]
 }

@@ -34,5 +34,4 @@ ffx_plugin(
 host_rustc_test(
     name = "ffx_bluetooth_pairable_test",
     crate = ":ffx_bluetooth_pairable",
-    visibility = ["//src/developer/ffx:__pkg__"],
 )

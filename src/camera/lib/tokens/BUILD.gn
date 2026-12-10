@@ -62,8 +62,4 @@ fuchsia_unittest_package("tokens-unittest") {
   package_name = "tokens-unittest-gn"
   component_name = "tokens-unittest"
   deps = [ ":tokens-unittest-bin" ]
-  visibility = [
-    ":*",
-    "//src/camera:*",
-  ]
 }

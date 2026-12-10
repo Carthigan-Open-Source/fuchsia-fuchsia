@@ -46,9 +46,5 @@ if (is_host) {
   go_test("flagmisc_tests") {
     sources = [ "flagmisc_test.go" ]
     embed = [ ":flagmisc" ]
-    visibility = [
-      ":*",
-      "//tools:*",
-    ]
   }
 }

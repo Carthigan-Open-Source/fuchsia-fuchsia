@@ -130,10 +130,6 @@ if (is_host) {
              "//third_party/rust_crates:test-case",
            ]
     features = [ "fdomain" ]
-    visibility = [
-      ":*",
-      "//src/memory:*",
-    ]
   }
 }
 
@@ -141,8 +137,4 @@ fuchsia_unittest_package("stacktrack-snapshot-tests") {
   package_name = "stacktrack-snapshot-tests-gn"
   component_name = "stacktrack-snapshot-tests"
   deps = [ ":stacktrack_snapshot_test" ]
-  visibility = [
-    ":*",
-    "//src/memory:*",
-  ]
 }

@@ -69,9 +69,5 @@ if (is_host) {
              "//third_party/rust_crates:thiserror",
            ] + [ "//src/lib/fuchsia" ]
     output_name = "auth_lib_test"
-    visibility = [
-      ":*",
-      "//src/developer/ffx:*",
-    ]
   }
 }

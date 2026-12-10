@@ -43,5 +43,4 @@ rustc_test(
 fx_unittest_package(
     name = "fuchsia-image-format-tests",
     unit_tests = [":fuchsia-image-format_test"],
-    visibility = ["//src/lib:__pkg__"],
 )

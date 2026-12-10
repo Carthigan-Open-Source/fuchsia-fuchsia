@@ -85,8 +85,4 @@ fuchsia_unittest_package("key-bag-tests") {
     ":key-bag_test",
     ":testdata",
   ]
-  visibility = [
-    ":*",
-    "//src/storage:*",
-  ]
 }

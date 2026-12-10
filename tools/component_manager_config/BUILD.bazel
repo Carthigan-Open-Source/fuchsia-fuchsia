@@ -30,5 +30,4 @@ host_rustc_test(
     crate = ":generate_config_bin",
     edition = "2024",
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//tools:__pkg__"],
 )

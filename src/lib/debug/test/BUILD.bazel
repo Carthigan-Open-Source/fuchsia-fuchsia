@@ -23,7 +23,6 @@ fx_unittest_package(
     name = "backtrace-request-test-pkg",
     package_name = "backtrace-request-test",
     unit_tests = [":backtrace-request-test"],
-    visibility = ["//src/lib:__pkg__"],
 )
 
 # Integration test for requesting a backtrace.
@@ -44,5 +43,4 @@ fx_unittest_package(
     name = "backtrace-request-integration-test-pkg",
     package_name = "backtrace-request-integration-test",
     unit_tests = [":backtrace-request-integration-test"],
-    visibility = ["//src/lib:__pkg__"],
 )

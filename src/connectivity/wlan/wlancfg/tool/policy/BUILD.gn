@@ -128,8 +128,4 @@ fuchsia_unittest_package("donut-lib-tests") {
       max_severity = "ERROR"
     }
   }
-  visibility = [
-    ":*",
-    "//src/connectivity/wlan:*",
-  ]
 }

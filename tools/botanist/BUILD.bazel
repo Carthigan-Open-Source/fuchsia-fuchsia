@@ -157,7 +157,6 @@ host_go_test(
     srcs = ["cmd/run_test.go"],
     embed = [":main"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//tools:__pkg__"],
 )
 
 host_go_test(
@@ -169,7 +168,6 @@ host_go_test(
     ],
     embed = [":botanist_lib"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//tools:__pkg__"],
 )
 
 host_go_test(
@@ -179,7 +177,6 @@ host_go_test(
     ],
     embed = [":repo"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//tools:__pkg__"],
 )
 
 host_go_test(
@@ -196,6 +193,5 @@ host_go_test(
     ],
     embed = [":targets"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//tools:__pkg__"],
     deps = ["//third_party/golibs:github.com/google/go-cmp/cmp"],
 )

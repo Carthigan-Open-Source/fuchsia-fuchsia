@@ -84,5 +84,4 @@ fx_package(
 fx_test(
     name = "atomic-storage-tests",
     package = ":atomic-storage-tests-package",
-    visibility = ["//src/lib:__pkg__"],
 )

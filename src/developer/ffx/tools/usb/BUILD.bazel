@@ -56,7 +56,6 @@ host_rustc_test(
     crate = ":lib",
     # Used by bazel2gn to set GN output_name and avoid binary name collisions.
     crate_name = "ffx_usb_lib_test",
-    visibility = ["//src/developer/ffx:__pkg__"],
     deps = [
         "//src/lib/fuchsia",
     ],

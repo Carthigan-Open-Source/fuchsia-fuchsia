@@ -74,8 +74,4 @@ fuchsia_unittest_package("i2c-channel-test") {
   package_name = "i2c-channel-test-gn"
   component_name = "i2c-channel-test"
   deps = [ ":i2c-channel-test-bin" ]
-  visibility = [
-    ":*",
-    "//src/devices:*",
-  ]
 }

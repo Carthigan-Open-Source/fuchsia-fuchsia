@@ -90,5 +90,4 @@ fx_test(
     name = "fake_camera_unittest_test",
     package = ":fake_camera_unittest",
     test_type = "system",
-    visibility = ["//src/camera:__pkg__"],
 )

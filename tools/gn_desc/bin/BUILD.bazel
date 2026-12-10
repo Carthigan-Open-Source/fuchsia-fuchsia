@@ -46,6 +46,5 @@ host_rustc_test(
     name = "gn_desc_test",
     crate = ":gn_desc",
     edition = "2024",
-    visibility = ["//tools/gn_desc:__pkg__"],
     deps = ["//third_party/rust_crates/vendor:pretty_assertions"],
 )

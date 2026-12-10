@@ -46,10 +46,6 @@ if (is_host) {
   go_test("jsonutil_tests") {
     sources = [ "jsonutil_test.go" ]
     embed = [ ":jsonutil" ]
-    visibility = [
-      ":*",
-      "//tools:*",
-    ]
     deps = [ "//third_party/golibs:github.com/google/go-cmp/cmp" ]
   }
 }

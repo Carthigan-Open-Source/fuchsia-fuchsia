@@ -417,5 +417,5 @@ fx_package(
 fx_test(
     name = "starnix-ebpf-tests",
     package = ":starnix-ebpf-tests-package",
-    visibility = ["//src/starnix/lib:__pkg__"],
+    visibility = ["//visibility:private"],
 )

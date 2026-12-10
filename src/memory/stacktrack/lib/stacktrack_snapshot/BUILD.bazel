@@ -71,7 +71,6 @@ host_rustc_test(
     name = "stacktrack_snapshot_fdomain_test",
     crate = ":stacktrack_snapshot_fdomain",
     crate_features = ["fdomain"],
-    visibility = ["//src/memory:__pkg__"],
     deps = [
         "//src/lib/fdomain/local",
         "//src/lib/fuchsia",
@@ -83,5 +82,4 @@ host_rustc_test(
 fx_unittest_package(
     name = "stacktrack-snapshot-tests",
     unit_tests = [":stacktrack_snapshot_test"],
-    visibility = ["//src/memory:__pkg__"],
 )

@@ -114,8 +114,4 @@ fuchsia_unittest_package("packet-formats-benchmarks-test") {
   package_name = "packet-formats-benchmarks-test-gn"
   component_name = "packet-formats-benchmarks-test"
   deps = [ ":packet-formats-benchmarks_test" ]
-  visibility = [
-    ":*",
-    "//src/connectivity/lib/packet-formats:*",
-  ]
 }

@@ -66,5 +66,4 @@ fx_test(
     name = "log_return_value_tests",
     max_log_severity = "ERROR",
     package = ":log_return_value_test_package",
-    visibility = ["//src/lib:__pkg__"],
 )

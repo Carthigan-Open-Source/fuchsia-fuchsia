@@ -33,5 +33,4 @@ fx_cc_binary(
 fx_unittest_package(
     name = "audio-proto-utils-tests",
     unit_tests = [":audio-proto-utils-unit-tests"],
-    visibility = ["//src/media:__pkg__"],
 )

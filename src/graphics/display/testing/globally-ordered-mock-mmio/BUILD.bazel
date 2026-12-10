@@ -48,7 +48,6 @@ fx_unittest_package(
     name = "globally-ordered-mock-mmio-unittests",
     max_log_severity = "ERROR",
     unit_tests = [":globally_ordered_mock_mmio_lib_test"],
-    visibility = ["//src/graphics/display:__pkg__"],
 )
 
 rustc_test(

@@ -278,11 +278,9 @@ fx_package(
 fx_test(
     name = "test-runner-unit-tests",
     package = ":test-runner-unit-tests_package",
-    visibility = ["//src/sys:__pkg__"],
 )
 
 fx_unittest_package(
     name = "test-runner-test-lib-unit-tests",
     unit_tests = [":test_lib_test"],
-    visibility = ["//src/sys:__pkg__"],
 )

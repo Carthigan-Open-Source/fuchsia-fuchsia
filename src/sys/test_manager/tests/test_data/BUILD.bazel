@@ -665,7 +665,6 @@ fx_test(
         "//build/bazel/config/select/is_profile:true": ["@platforms//:incompatible"],
         "//conditions:default": [],
     }),
-    visibility = ["//src/sys:__pkg__"],
 )
 
 rustc_test(

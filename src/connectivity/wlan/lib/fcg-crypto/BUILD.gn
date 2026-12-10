@@ -95,8 +95,4 @@ fuchsia_unittest_package("wlan-fcg-crypto-tests") {
   package_name = "wlan-fcg-crypto-tests-gn"
   component_name = "wlan-fcg-crypto-tests"
   deps = [ ":wlan-fcg-crypto_test" ]
-  visibility = [
-    ":*",
-    "//src/connectivity/wlan:*",
-  ]
 }

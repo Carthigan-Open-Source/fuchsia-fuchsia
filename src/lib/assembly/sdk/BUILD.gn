@@ -65,9 +65,5 @@ if (is_host) {
              "//src/lib/assembly/test_util",
              "//third_party/rust_crates:tempfile",
            ]
-    visibility = [
-      ":*",
-      "//src/lib/assembly:*",
-    ]
   }
 }

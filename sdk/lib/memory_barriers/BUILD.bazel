@@ -44,5 +44,4 @@ fx_cc_test_binary(
 fx_unittest_package(
     name = "memory_barriers_test_package",
     unit_tests = [":memory_barriers_tests"],
-    visibility = ["//sdk/lib:__pkg__"],
 )

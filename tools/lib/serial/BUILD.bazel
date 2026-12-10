@@ -47,7 +47,6 @@ host_go_test(
     ],
     embed = [":serial"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//tools:__pkg__"],
     deps = [
         "//third_party/golibs:github.com/creack/pty",
         "//third_party/golibs:github.com/google/go-cmp/cmp",

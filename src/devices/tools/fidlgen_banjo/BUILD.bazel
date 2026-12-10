@@ -82,5 +82,4 @@ host_rustc_test(
     name = "fidlgen_banjo_lib_test",
     crate = ":lib",
     edition = "2024",
-    visibility = ["//src/devices:__pkg__"],
 )

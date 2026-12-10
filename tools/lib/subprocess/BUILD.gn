@@ -52,10 +52,6 @@ if (is_host) {
   go_test("subprocess_tests") {
     sources = [ "subprocess_test.go" ]
     embed = [ ":subprocess" ]
-    visibility = [
-      ":*",
-      "//tools:*",
-    ]
     deps = [
       "//third_party/golibs:github.com/google/go-cmp/cmp",
       "//tools/lib/color",

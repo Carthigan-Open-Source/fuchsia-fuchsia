@@ -33,5 +33,4 @@ rustc_library(
 fx_unittest_package(
     name = "starnix_registers_tests",
     unit_tests = [":starnix_registers_test"],
-    visibility = ["//src/starnix/lib:__pkg__"],
 )

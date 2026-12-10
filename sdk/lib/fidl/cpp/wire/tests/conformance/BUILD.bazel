@@ -59,12 +59,10 @@ fx_cc_binary(
 fx_unittest_package(
     name = "fidl_cpp_wire_conformance_tests",
     unit_tests = [":fidl_cpp_wire_conformance_tests_device_bin"],
-    visibility = ["//sdk/lib:__pkg__"],
 )
 
 host_cc_test(
     name = "fidl_cpp_wire_conformance_tests_bin",
-    visibility = ["//sdk/lib:__pkg__"],
     deps = [
         ":conformance_utils",
         "//src/lib/fxl/test:gtest_main",
@@ -110,7 +108,6 @@ fx_cc_binary(
 fx_unittest_package(
     name = "fidl_cpp_wire_manual_conformance_tests",
     unit_tests = [":fidl_cpp_wire_manual_conformance_tests_bin"],
-    visibility = ["//sdk/lib:__pkg__"],
 )
 
 fx_cc_binary(
@@ -129,7 +126,6 @@ fx_cc_binary(
 fx_unittest_package(
     name = "fidl_cpp_wire_request_response_tests",
     unit_tests = [":fidl_cpp_wire_request_response_tests_bin"],
-    visibility = ["//sdk/lib:__pkg__"],
 )
 
 cc_library(

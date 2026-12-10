@@ -68,8 +68,4 @@ fuchsia_unittest_package("driver_fake_clock_tests") {
   package_name = "driver_fake_clock_tests-gn"
   component_name = "driver_fake_clock_tests"
   deps = [ ":driver_fake_clock_lib_test" ]
-  visibility = [
-    ":*",
-    "//sdk/lib:*",
-  ]
 }

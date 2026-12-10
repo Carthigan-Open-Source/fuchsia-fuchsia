@@ -36,5 +36,4 @@ fx_cc_test_binary(
 fx_unittest_package(
     name = "tokens-unittest",
     unit_tests = [":tokens-unittest-bin"],
-    visibility = ["//src/camera:__pkg__"],
 )

@@ -46,9 +46,6 @@ host_rustc_test(
     crate = ":lib",
     crate_name = "ffx_fastboot_transport_factory_lib_test",
     edition = "2024",
-    visibility = [
-        "//src/developer/ffx:__subpackages__",
-    ],
     deps = [
         "//src/lib/analytics/rust:lib",
         "//src/lib/fuchsia",

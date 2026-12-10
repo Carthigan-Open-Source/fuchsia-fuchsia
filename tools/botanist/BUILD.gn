@@ -133,20 +133,12 @@ if (is_host) {
       "pkg_test.go",
     ]
     embed = [ ":botanist_lib" ]
-    visibility = [
-      ":*",
-      "//tools:*",
-    ]
   }
 }
 if (is_host) {
   go_test("botanist_repo_tests") {
     sources = [ "repo/config_test.go" ]
     embed = [ ":repo" ]
-    visibility = [
-      ":*",
-      "//tools:*",
-    ]
   }
 }
 if (is_host) {
@@ -162,10 +154,6 @@ if (is_host) {
       "targets/target_test.go",
     ]
     embed = [ ":targets" ]
-    visibility = [
-      ":*",
-      "//tools:*",
-    ]
     deps = [ "//third_party/golibs:github.com/google/go-cmp/cmp" ]
   }
 }

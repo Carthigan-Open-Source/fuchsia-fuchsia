@@ -116,8 +116,4 @@ fuchsia_unittest_package("fake-hrtimer-unittests") {
   package_name = "fake-hrtimer-unittests-gn"
   component_name = "fake-hrtimer-unittests"
   deps = [ ":bin_test" ]
-  visibility = [
-    ":*",
-    "//src/sys:*",
-  ]
 }

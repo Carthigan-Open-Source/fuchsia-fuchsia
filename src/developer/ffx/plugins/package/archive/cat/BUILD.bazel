@@ -29,6 +29,5 @@ ffx_plugin(
 host_rustc_test(
     name = "ffx_package_archive_cat_test",
     crate = ":ffx_package_archive_cat",
-    visibility = ["//src/developer/ffx:__pkg__"],
     deps = ["//third_party/rust_crates/vendor:serde_json"],
 )

@@ -23,6 +23,5 @@ host_go_test(
     srcs = ["environment_test.go"],
     embed = [":environment"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//tools:__pkg__"],
     deps = ["//third_party/golibs:github.com/google/go-cmp/cmp"],
 )

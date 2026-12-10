@@ -54,7 +54,6 @@ host_go_test(
     ],
     embed = [":ffxutil"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//tools:__pkg__"],
     deps = [
         "//tools/lib/clock",
     ],

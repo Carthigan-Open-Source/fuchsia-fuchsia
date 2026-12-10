@@ -144,10 +144,6 @@ if (is_host) {
              "//third_party/rust_crates:test-case",
            ]
     features = [ "fdomain" ]
-    visibility = [
-      ":*",
-      "//src/memory:*",
-    ]
   }
 }
 
@@ -155,8 +151,4 @@ fuchsia_unittest_package("heapdump-snapshot-tests") {
   package_name = "heapdump-snapshot-tests-gn"
   component_name = "heapdump-snapshot-tests"
   deps = [ ":heapdump_snapshot_test" ]
-  visibility = [
-    ":*",
-    "//src/memory:*",
-  ]
 }

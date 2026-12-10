@@ -32,12 +32,10 @@ rustc_test(
 wrap_host_rust_test(
     name = "fxfs-trace-host-tests",
     binary_name = "fxfs-trace-tests",
-    visibility = ["//src/storage:__pkg__"],
 )
 
 fx_unittest_package(
     name = "fxfs-trace-tests-package",
     package_name = "fxfs-trace-tests",
     unit_tests = [":fxfs-trace-tests"],
-    visibility = ["//src/storage:__pkg__"],
 )

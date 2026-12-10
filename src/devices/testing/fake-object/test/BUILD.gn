@@ -47,9 +47,4 @@ fuchsia_unittest_package("fake-object-test") {
   package_name = "fake-object-test-gn"
   component_name = "fake-object-test"
   deps = [ ":fake-object-test-bin" ]
-  visibility = [
-    ":*",
-    "//src/devices:*",
-    "//src/devices/testing/fake-object:*",
-  ]
 }

@@ -38,10 +38,6 @@ if (is_host) {
     source_root = "src/main.rs"
     edition = "2024"
     lint_config = "//build/config/rust/lints:clippy_warn_all"
-    visibility = [
-      ":*",
-      "//src/diagnostics:*",
-    ]
     deps = [
       "//src/diagnostics/lib/triage",
       "//src/diagnostics/triage:triage_app_lib",

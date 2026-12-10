@@ -51,5 +51,4 @@ fx_unittest_package(
     name = "starnix-paged-ring-buffer-tests",
     max_log_severity = "ERROR",
     unit_tests = [":paged_ring_buffer_lib_test"],
-    visibility = ["//src/starnix/lib:__pkg__"],
 )

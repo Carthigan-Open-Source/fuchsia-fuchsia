@@ -50,10 +50,6 @@ host_rustc_test(
     name = "ffx_component_test",
     crate = ":ffx_component",
     edition = "2024",
-    visibility = [
-        "//src/developer/ffx:__pkg__",
-        "//src/developer/ffx/plugins/component:__pkg__",
-    ],
     deps = [
         "//src/developer/ffx/lib/target/holders:lib",
         "//src/lib/fdomain/local",

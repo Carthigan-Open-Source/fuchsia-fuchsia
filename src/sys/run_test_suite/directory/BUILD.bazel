@@ -55,7 +55,6 @@ rustc_test(
 wrap_host_rust_test(
     name = "directory_host_test",
     binary_name = "test_output_directory_lib_test",
-    visibility = ["//src/sys:__pkg__"],
 )
 
 fx_packaged_binary(
@@ -93,5 +92,4 @@ fx_test(
     name = "test-output-directory-unit-tests",
     max_log_severity = "ERROR",
     package = ":test-output-directory-unit-tests-package",
-    visibility = ["//src/sys:__pkg__"],
 )

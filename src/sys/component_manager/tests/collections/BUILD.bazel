@@ -173,5 +173,4 @@ fx_package(
 fx_test(
     name = "collections_integration_test",
     package = ":collections_integration_test_package",
-    visibility = ["//src/sys/component_manager:__pkg__"],
 )

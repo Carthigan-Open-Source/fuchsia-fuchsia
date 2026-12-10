@@ -31,6 +31,5 @@ host_go_test(
     srcs = ["parser_test.go"],
     embed = [":parser"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//tools:__pkg__"],
     deps = ["//third_party/golibs:github.com/google/go-cmp/cmp"],
 )

@@ -64,9 +64,5 @@ if (is_host) {
       "//src/developer/ffx/lib/writer:lib",
       "//third_party/rust_crates:anyhow",
     ]
-    visibility = [
-      ":*",
-      "//src/developer/ffx:*",
-    ]
   }
 }

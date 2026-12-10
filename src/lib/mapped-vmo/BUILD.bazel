@@ -52,5 +52,4 @@ rustc_test(
 fx_unittest_package(
     name = "mapped-vmo-tests",
     unit_tests = [":mapped-vmo_test"],
-    visibility = ["//visibility:public"],
 )

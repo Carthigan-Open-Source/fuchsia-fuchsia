@@ -86,10 +86,6 @@ host_rustc_test(
         "//src/diagnostics/triage/test_data:snapshot/inspect.json",
     ],
     crate = ":ffx_triage_lib",
-    visibility = [
-        "//src/developer/ffx:__pkg__",
-        "//src/diagnostics:__pkg__",
-    ],
     deps = [
         "//src/lib/fdomain/local",
         "//src/lib/fuchsia",

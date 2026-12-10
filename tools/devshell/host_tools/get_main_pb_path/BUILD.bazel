@@ -21,5 +21,4 @@ host_py_test(
     data = [":get-main-pb-path"],
     imports = ["."],
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//tools:__subpackages__"],
 )

@@ -72,8 +72,4 @@ fuchsia_unittest_package("memory_barriers_test_package") {
   package_name = "memory_barriers_test_package-gn"
   component_name = "memory_barriers_test_package"
   deps = [ ":memory_barriers_tests" ]
-  visibility = [
-    ":*",
-    "//sdk/lib:*",
-  ]
 }

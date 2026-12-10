@@ -249,5 +249,4 @@ fx_test(
     }),
     max_log_severity = "FATAL",
     package = ":reboot_on_terminate_test_package",
-    visibility = ["//src/sys/component_manager:__pkg__"],
 )

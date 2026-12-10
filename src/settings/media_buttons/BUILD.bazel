@@ -68,5 +68,4 @@ fx_test(
     name = "settings_media_buttons_tests",
     max_log_severity = "ERROR",
     package = ":settings_media_buttons_tests-package",
-    visibility = ["//src/settings:__pkg__"],
 )

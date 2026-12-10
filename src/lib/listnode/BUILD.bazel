@@ -47,7 +47,6 @@ host_test(
     name = "listnode_host_tests",
     binary = ":listnode-tests",
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//src/lib:__pkg__"],
 )
 
 # TODO(https://fxbug.dev/574121341): Run in GN too.
@@ -55,5 +54,4 @@ host_test(
 fx_unittest_package(
     name = "listnode-package",
     unit_tests = [":listnode-tests"],
-    visibility = ["//src/lib:__pkg__"],
 )

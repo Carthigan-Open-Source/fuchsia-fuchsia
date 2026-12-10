@@ -65,9 +65,5 @@ if (is_host) {
       "//third_party/rust_crates:camino",
       "//third_party/rust_crates:serde",
     ]
-    visibility = [
-      ":*",
-      "//src/lib/assembly:*",
-    ]
   }
 }

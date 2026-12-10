@@ -25,5 +25,4 @@ fx_cc_test_binary(
 fx_unittest_package(
     name = "tts-tests-package",
     unit_tests = [":tts_manager_tests"],
-    visibility = ["//src/ui/a11y/lib:__pkg__"],
 )

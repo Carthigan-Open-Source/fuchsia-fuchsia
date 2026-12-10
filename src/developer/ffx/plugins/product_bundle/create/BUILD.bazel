@@ -54,5 +54,4 @@ ffx_plugin(
 host_rustc_test(
     name = "ffx_product_bundle_create_test",
     crate = ":ffx_product_bundle_create",
-    visibility = ["//src/developer/ffx:__pkg__"],
 )

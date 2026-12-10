@@ -68,5 +68,4 @@ fx_package(
 fx_test(
     name = "rust-tuf-tests",
     package = ":rust-tuf-tests_pkg",
-    visibility = ["//visibility:public"],
 )

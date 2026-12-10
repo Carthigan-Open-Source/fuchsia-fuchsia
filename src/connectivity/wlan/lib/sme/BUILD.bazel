@@ -85,5 +85,4 @@ rustc_test(
 fx_unittest_package(
     name = "wlan-sme-tests",
     unit_tests = [":wlan-sme_test"],
-    visibility = ["//src/connectivity/wlan:__pkg__"],
 )

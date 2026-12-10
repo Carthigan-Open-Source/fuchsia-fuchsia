@@ -45,7 +45,6 @@ fx_cc_test_binary(
 fx_unittest_package(
     name = "fidl_cpp_binding_group_tests",
     unit_tests = [":fidl_cpp_binding_group_tests_bin"],
-    visibility = ["//sdk/lib:__pkg__"],
 )
 
 fx_cc_test_binary(
@@ -63,7 +62,6 @@ fx_cc_test_binary(
 fx_unittest_package(
     name = "fidl_cpp_wire_interop_tests",
     unit_tests = [":fidl_cpp_wire_interop_tests_bin"],
-    visibility = ["//sdk/lib:__pkg__"],
 )
 
 fx_cc_test_binary(
@@ -90,7 +88,6 @@ fx_cc_test_binary(
 fx_unittest_package(
     name = "fidl_cpp_gen_api_tests",
     unit_tests = [":fidl_cpp_gen_api_tests_bin"],
-    visibility = ["//sdk/lib:__pkg__"],
 )
 
 fx_cc_test_binary(
@@ -110,5 +107,4 @@ fx_cc_test_binary(
 fx_unittest_package(
     name = "fidl_cpp_unknown_interactions_tests",
     unit_tests = [":fidl_cpp_unknown_interactions_tests_bin"],
-    visibility = ["//sdk/lib:__pkg__"],
 )

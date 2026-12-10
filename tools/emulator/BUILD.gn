@@ -108,9 +108,5 @@ if (is_host) {
   go_test("emulator_tests") {
     sources = [ "emulator_test.go" ]
     embed = [ ":emulator" ]
-    visibility = [
-      ":*",
-      "//tools:*",
-    ]
   }
 }

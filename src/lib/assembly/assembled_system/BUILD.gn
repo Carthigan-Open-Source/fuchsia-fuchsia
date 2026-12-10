@@ -141,9 +141,5 @@ if (is_host) {
              "//third_party/rust_crates:tempfile",
            ]
     lint_config = "//build/config/rust/lints:clippy_warn_all"
-    visibility = [
-      ":*",
-      "//src/lib/assembly:*",
-    ]
   }
 }

@@ -134,8 +134,4 @@ fuchsia_test_package("wlan-sim-fake-ap-test") {
     ":wlan-sim-fake-ap-test.data_unittests.component",
     ":wlan-sim-fake-ap-test.probe_unittests.component",
   ]
-  visibility = [
-    ":*",
-    "//src/connectivity/wlan:*",
-  ]
 }

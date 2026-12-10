@@ -79,9 +79,5 @@ if (is_host) {
              "//src/sys/pkg/lib/fuchsia-repo",
              "//third_party/rust_crates:camino",
            ]
-    visibility = [
-      ":*",
-      "//src/developer/ffx:*",
-    ]
   }
 }

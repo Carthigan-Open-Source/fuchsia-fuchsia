@@ -33,7 +33,6 @@ ffx_plugin(
 host_rustc_test(
     name = "ffx_package_file_hash_test",
     crate = ":ffx_package_file_hash",
-    visibility = ["//src/developer/ffx:__pkg__"],
     deps = [
         "//src/lib/fuchsia",
         "//third_party/rust_crates/vendor:tempfile",

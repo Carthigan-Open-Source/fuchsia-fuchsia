@@ -62,9 +62,6 @@ host_rustc_test(
     crate = ":lib",
     crate_name = "ffx_diagnostics_checks_lib_test",
     edition = "2024",
-    visibility = [
-        "//src/developer/ffx:__subpackages__",
-    ],
     deps = [
         "//sdk/fidl/fuchsia.io:fuchsia.io_rust_fdomain",
         "//src/developer/ffx/lib/usb_vsock_host",

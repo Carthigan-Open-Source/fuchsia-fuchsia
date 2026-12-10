@@ -20,5 +20,4 @@ host_go_test(
     srcs = ["results_test.go"],
     embed = [":go-benchmarking"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//src/lib:__pkg__"],
 )

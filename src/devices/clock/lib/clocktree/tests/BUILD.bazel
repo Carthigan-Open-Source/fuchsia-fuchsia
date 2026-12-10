@@ -31,8 +31,4 @@ fx_cc_test_binary(
 fx_unittest_package(
     name = "clocktree_test",
     unit_tests = [":test"],
-    visibility = [
-        "//src/devices:__pkg__",
-        "//src/devices/clock/lib:__pkg__",
-    ],
 )

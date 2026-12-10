@@ -76,5 +76,4 @@ rustc_test(
 fx_unittest_package(
     name = "tee_internal_tests",
     unit_tests = [":tee_internal_test"],
-    visibility = ["//src/microfuchsia:__pkg__"],
 )

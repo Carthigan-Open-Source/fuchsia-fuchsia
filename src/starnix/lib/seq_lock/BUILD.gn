@@ -54,8 +54,4 @@ fuchsia_unittest_package("seq_lock_tests") {
   package_name = "seq_lock_tests-gn"
   component_name = "seq_lock_tests"
   deps = [ ":seq_lock_test" ]
-  visibility = [
-    ":*",
-    "//src/starnix/lib:*",
-  ]
 }

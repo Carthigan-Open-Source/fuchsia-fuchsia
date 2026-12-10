@@ -128,5 +128,4 @@ golden_test(
         "goldens/config.rs.golden": ":rust_config_lib",
         "goldens/dumped_values.json.golden": ":dump_example_values",
     },
-    visibility = ["//tools:__pkg__"],
 )

@@ -153,8 +153,4 @@ fuchsia_unittest_package("wlan-sme-tests") {
   package_name = "wlan-sme-tests-gn"
   component_name = "wlan-sme-tests"
   deps = [ ":wlan-sme_test" ]
-  visibility = [
-    ":*",
-    "//src/connectivity/wlan:*",
-  ]
 }

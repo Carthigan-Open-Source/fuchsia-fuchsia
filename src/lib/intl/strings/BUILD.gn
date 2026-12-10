@@ -84,9 +84,5 @@ if (is_host) {
       "//third_party/rust_crates:xml",
     ]
     output_name = "intl_strings_lib_test"
-    visibility = [
-      ":*",
-      "//src/lib:*",
-    ]
   }
 }

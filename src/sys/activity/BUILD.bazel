@@ -115,5 +115,4 @@ fx_unittest_package(
     name = "activity-test",
     max_log_severity = "ERROR",
     unit_tests = [":activity_test_bin"],
-    visibility = ["//src/sys:__pkg__"],
 )

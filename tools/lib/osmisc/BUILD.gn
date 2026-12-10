@@ -52,9 +52,5 @@ if (is_host) {
       "file_test.go",
     ]
     embed = [ ":osmisc" ]
-    visibility = [
-      ":*",
-      "//tools:*",
-    ]
   }
 }

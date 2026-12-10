@@ -78,5 +78,4 @@ fx_test(
     name = "settings_inspect_utils_tests",
     max_log_severity = "ERROR",
     package = ":settings_inspect_utils_tests-package",
-    visibility = ["//src/settings:__pkg__"],
 )

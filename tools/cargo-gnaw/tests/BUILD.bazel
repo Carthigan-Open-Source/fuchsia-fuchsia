@@ -340,5 +340,4 @@ host_test(
         "--lib-path",
         "tools/lib",
     ],
-    visibility = ["//tools:__pkg__"],
 )

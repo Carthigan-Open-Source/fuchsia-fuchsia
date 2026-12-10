@@ -106,5 +106,4 @@ fx_package(
 fx_test(
     name = "fxfs-remote-volume-tests",
     package = ":fxfs-remote-volume-tests-package",
-    visibility = ["//src/storage:__pkg__"],
 )

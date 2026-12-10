@@ -66,8 +66,4 @@ fuchsia_unittest_package("vmo-manager-test") {
   package_name = "radar-vmo-manager-test-gn"
   component_name = "radar-vmo-manager-test"
   deps = [ ":vmo-manager-test-bin" ]
-  visibility = [
-    ":*",
-    "//src/devices:*",
-  ]
 }

@@ -30,5 +30,4 @@ fx_cc_binary(
 fx_unittest_package(
     name = "reverser_library_unittest",
     unit_tests = [":reverser_library_test"],
-    visibility = ["//examples:__pkg__"],
 )

@@ -36,7 +36,6 @@ host_go_test(
         "qemu_test.go",
     ],
     embed = [":virtual_device"],
-    visibility = ["//tools:__pkg__"],
 )
 
 # @bazel2gn:raw_attribute:non_go_deps = [ "proto:lib" ]

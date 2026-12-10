@@ -30,7 +30,6 @@ rustc_library(
 host_rustc_test(
     name = "config_data_test",
     crate = ":config_data",
-    visibility = ["//src/lib/assembly:__pkg__"],
     deps = [
         "//src/sys/pkg/lib/far/rust:fuchsia-archive",
         "//third_party/rust_crates/vendor:tempfile",

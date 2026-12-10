@@ -57,7 +57,6 @@ host_py_test(
     ],
     data = [":registry"],
     imports = ["."],
-    visibility = ["//tools:__subpackages__"],
 )
 
 host_py_test(
@@ -69,7 +68,6 @@ host_py_test(
         "registry.py",
     ],
     imports = ["."],
-    visibility = ["//tools:__subpackages__"],
 )
 
 host_py_test(
@@ -85,7 +83,6 @@ host_py_test(
     ],
     data = ["//tools/devshell/lib:platform.sh"],
     imports = ["."],
-    visibility = ["//tools:__subpackages__"],
     deps = ["//build/scripts:lock_utils"],
 )
 
@@ -104,7 +101,6 @@ host_py_test(
         "//tools/devshell/lib:fx-optional-features.sh",
     ],
     imports = ["."],
-    visibility = ["//tools:__subpackages__"],
 )
 
 host_py_test(
@@ -125,7 +121,6 @@ host_py_test(
         "//tools/devshell/lib:platform.sh",
     ],
     imports = ["."],
-    visibility = ["//tools:__subpackages__"],
     deps = ["//build/scripts:lock_utils"],
 )
 
@@ -189,6 +184,5 @@ host_py_test(
         "//tools/devshell/lib:platform.sh",
     ],
     imports = ["."],
-    visibility = ["//tools:__subpackages__"],
     deps = ["//build/scripts:lock_utils"],
 )

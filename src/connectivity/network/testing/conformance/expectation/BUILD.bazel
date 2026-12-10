@@ -56,5 +56,4 @@ host_go_test(
     name = "expectation_test",
     srcs = ["expectation_test.go"],
     embed = [":expectation"],
-    visibility = ["//src/connectivity/network:__pkg__"],
 )

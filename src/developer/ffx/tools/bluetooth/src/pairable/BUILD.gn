@@ -70,9 +70,5 @@ if (is_host) {
       "//src/lib/fdomain/client",
       "//third_party/rust_crates:anyhow",
     ]
-    visibility = [
-      ":*",
-      "//src/developer/ffx:*",
-    ]
   }
 }

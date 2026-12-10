@@ -27,5 +27,4 @@ host_go_test(
     srcs = ["util_test.go"],
     embed = [":util"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//src/testing/host-target-testing:__pkg__"],
 )

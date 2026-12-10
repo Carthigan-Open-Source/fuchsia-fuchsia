@@ -94,5 +94,4 @@ fx_package(
 fx_test(
     name = "power_state_recorder_rust_unittests",
     package = ":power_state_recorder_rust_unittests-package",
-    visibility = ["//sdk/lib:__pkg__"],
 )

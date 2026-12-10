@@ -20,5 +20,4 @@ host_go_test(
     srcs = ["expect_test.go"],
     embed = [":expect"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//src/connectivity/network:__pkg__"],
 )

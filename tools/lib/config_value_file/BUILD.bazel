@@ -41,7 +41,6 @@ rustc_test(
 wrap_host_rust_test(
     name = "config_value_file_host_test",
     binary_name = "config_value_file_test",
-    visibility = ["//tools:__pkg__"],
 )
 
 fx_unittest_package(

@@ -51,10 +51,6 @@ fuchsia_unittest_package("backtrace-request-test-pkg") {
   package_name = "backtrace-request-test-gn"
   component_name = "backtrace-request-test"
   deps = [ ":backtrace-request-test" ]
-  visibility = [
-    ":*",
-    "//src/lib:*",
-  ]
 }
 
 cc_test_executable("backtrace-request-integration-test") {
@@ -71,8 +67,4 @@ fuchsia_unittest_package("backtrace-request-integration-test-pkg") {
   package_name = "backtrace-request-integration-test-gn"
   component_name = "backtrace-request-integration-test"
   deps = [ ":backtrace-request-integration-test" ]
-  visibility = [
-    ":*",
-    "//src/lib:*",
-  ]
 }

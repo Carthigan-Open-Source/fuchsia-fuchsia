@@ -63,10 +63,5 @@ if (is_host) {
              "//third_party/rust_crates:log",
            ] + [ "//third_party/rust_crates:pretty_assertions" ]
     output_name = "ffx_diagnostics_analytics_lib_test"
-    visibility = [
-      ":*",
-      "//src/developer/ffx:*",
-      "//src/developer/ffx/lib/diagnostics:*",
-    ]
   }
 }

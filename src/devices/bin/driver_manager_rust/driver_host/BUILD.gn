@@ -102,8 +102,4 @@ fuchsia_unittest_package("driver-manager-driver-host-unittests") {
   package_name = "driver-manager-driver-host-unittests-gn"
   component_name = "driver-manager-driver-host-unittests"
   deps = [ ":driver_manager_driver_host_test" ]
-  visibility = [
-    ":*",
-    "//src/devices/bin/driver_manager_rust:*",
-  ]
 }

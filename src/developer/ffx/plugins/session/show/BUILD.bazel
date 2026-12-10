@@ -33,5 +33,4 @@ ffx_plugin(
 host_rustc_test(
     name = "ffx_session_show_test",
     crate = ":ffx_session_show",
-    visibility = ["//src/developer/ffx:__pkg__"],
 )

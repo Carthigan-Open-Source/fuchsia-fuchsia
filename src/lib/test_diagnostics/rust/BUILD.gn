@@ -146,10 +146,6 @@ fuchsia_unittest_package("test_diagnostics_unittests") {
   package_name = "test_diagnostics_unittests-gn"
   component_name = "test_diagnostics_unittests"
   deps = [ ":test_diagnostics_test" ]
-  visibility = [
-    ":*",
-    "//src/lib:*",
-  ]
 }
 if (is_host) {
   rustc_test("test_diagnostics_host_unittests") {
@@ -166,9 +162,5 @@ if (is_host) {
              "//src/lib/fidl/rust/fidl",
            ]
     features = [ "fdomain" ]
-    visibility = [
-      ":*",
-      "//src/lib:*",
-    ]
   }
 }

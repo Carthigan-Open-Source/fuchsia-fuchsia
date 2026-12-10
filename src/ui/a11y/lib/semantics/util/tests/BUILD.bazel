@@ -24,5 +24,4 @@ fx_cc_test_binary(
 fx_unittest_package(
     name = "semantics-util-tests-package",
     unit_tests = [":semantics_util_tests"],
-    visibility = ["//src/ui/a11y/lib:__pkg__"],
 )

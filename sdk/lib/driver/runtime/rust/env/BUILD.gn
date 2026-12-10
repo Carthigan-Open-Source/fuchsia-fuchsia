@@ -81,8 +81,4 @@ fuchsia_unittest_package("fdf_rust_env_tests") {
   package_name = "fdf_rust_env_tests-gn"
   component_name = "fdf_rust_env_tests"
   deps = [ ":env_test" ]
-  visibility = [
-    ":*",
-    "//sdk/lib/driver/runtime/rust:*",
-  ]
 }

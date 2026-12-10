@@ -109,5 +109,4 @@ fx_package(
 fx_test(
     name = "registry-integration-tests",
     package = ":registry-integration-tests-package",
-    visibility = ["//src/sys:__pkg__"],
 )

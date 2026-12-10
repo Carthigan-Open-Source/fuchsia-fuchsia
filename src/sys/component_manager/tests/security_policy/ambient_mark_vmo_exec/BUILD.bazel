@@ -169,5 +169,4 @@ fx_test(
     name = "security-policy-vmex-integration-test",
     package = ":security-policy-vmex-integration-test-package",
     test_type = "system",
-    visibility = ["//src/sys/component_manager:__pkg__"],
 )

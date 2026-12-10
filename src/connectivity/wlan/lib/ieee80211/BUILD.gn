@@ -99,8 +99,4 @@ fuchsia_test_package("ieee80211-tests") {
     ":ieee80211-tests.ieee80211_test.component",
     ":ieee80211-tests.ieee80211-redaction_test.component",
   ]
-  visibility = [
-    ":*",
-    "//src/connectivity/wlan:*",
-  ]
 }

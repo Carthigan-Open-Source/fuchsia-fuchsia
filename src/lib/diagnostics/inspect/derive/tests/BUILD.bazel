@@ -105,5 +105,4 @@ fx_package(
 fx_test(
     name = "fuchsia-inspect-derive-tests",
     package = ":fuchsia-inspect-derive-tests-package",
-    visibility = ["//src/lib/diagnostics:__pkg__"],
 )

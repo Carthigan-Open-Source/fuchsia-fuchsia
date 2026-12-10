@@ -71,5 +71,4 @@ fx_package(
 fx_test(
     name = "haptics_system_test",
     package = ":haptics_system_test_package",
-    visibility = ["//src/media:__pkg__"],
 )

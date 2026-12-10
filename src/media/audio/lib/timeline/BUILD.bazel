@@ -42,5 +42,4 @@ fx_cc_test_binary(
 fx_unittest_package(
     name = "audio_lib_timeline_unittests",
     unit_tests = [":unittest_bin"],
-    visibility = ["//src/media:__pkg__"],
 )

@@ -32,5 +32,4 @@ rustc_test(
 fx_unittest_package(
     name = "fable-lib-unit-tests",
     unit_tests = [":fable-lib_test"],
-    visibility = ["//src/lib:__pkg__"],
 )

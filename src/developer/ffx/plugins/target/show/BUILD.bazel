@@ -53,7 +53,6 @@ ffx_plugin(
 host_rustc_test(
     name = "ffx_target_show_test",
     crate = ":ffx_target_show",
-    visibility = ["//src/developer/ffx:__pkg__"],
     deps = [
         "//sdk/fidl/fuchsia.intl:fuchsia.intl_rust_fdomain",
         "//src/developer/ffx/config:lib",

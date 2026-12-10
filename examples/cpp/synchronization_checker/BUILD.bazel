@@ -22,5 +22,4 @@ fx_cc_test_binary(
 fx_unittest_package(
     name = "cpp-examples-synchronization-checker-test",
     unit_tests = [":test"],
-    visibility = ["//examples:__pkg__"],
 )

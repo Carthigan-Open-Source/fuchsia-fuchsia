@@ -121,5 +121,4 @@ fx_package(
 fx_test(
     name = "dictionaries_route_to_all_test_root",
     package = ":package",
-    visibility = ["//src/sys/component_manager:__pkg__"],
 )

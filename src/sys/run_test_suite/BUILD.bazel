@@ -281,5 +281,4 @@ fx_package(
 fx_test(
     name = "run-test-suite-unit-tests",
     package = ":run-test-suite-unit-tests-package",
-    visibility = ["//src/sys:__pkg__"],
 )

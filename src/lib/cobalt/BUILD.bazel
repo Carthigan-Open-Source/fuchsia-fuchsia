@@ -61,5 +61,4 @@ fx_test(
     name = "cobalt_lib_tests",
     max_log_severity = "FATAL",
     package = ":cobalt_lib_tests_package",
-    visibility = ["//src/lib:__pkg__"],
 )

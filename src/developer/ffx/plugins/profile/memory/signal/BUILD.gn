@@ -66,9 +66,5 @@ if (is_host) {
              "//src/developer/ffx/core:lib",
              "//third_party/rust_crates:argh",
            ] + [ "//third_party/rust_crates:assert_matches" ]
-    visibility = [
-      ":*",
-      "//src/developer/ffx:*",
-    ]
   }
 }

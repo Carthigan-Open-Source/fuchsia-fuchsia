@@ -116,7 +116,6 @@ host_py_test(
     name = "compile_fx_python_stdlib_zip_test",
     srcs = ["compile_fx_python_stdlib_zip_test.py"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//build:__subpackages__"],
     deps = [":compile_fx_python_stdlib_zip"],
 )
 
@@ -131,7 +130,6 @@ host_py_test(
     name = "generate_fx_host_tool_test",
     srcs = ["generate_fx_host_tool_test.py"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//build:__subpackages__"],
     deps = [":generate_fx_host_tool"],
 )
 
@@ -303,7 +301,6 @@ host_py_test(
     name = "fetch_cipd_prebuilt_test",
     srcs = ["fetch_cipd_prebuilt_test.py"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//build:__subpackages__"],
     deps = [":fetch_cipd_prebuilt"],
 )
 
@@ -332,7 +329,6 @@ host_py_test(
     name = "strip_host_tool_test",
     srcs = ["strip_host_tool_test.py"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//build:__subpackages__"],
     deps = [":strip_host_tool"],
 )
 

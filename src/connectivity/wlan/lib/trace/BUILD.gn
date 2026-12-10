@@ -59,8 +59,4 @@ fuchsia_unittest_package("wlan-trace-tests") {
   package_name = "wlan-trace-tests-gn"
   component_name = "wlan-trace-tests"
   deps = [ ":wlan-trace_test" ]
-  visibility = [
-    ":*",
-    "//src/connectivity/wlan:*",
-  ]
 }

@@ -29,5 +29,4 @@ rustc_library(
 fx_unittest_package(
     name = "crash-throttling-tests",
     unit_tests = [":crash_throttling_test"],
-    visibility = ["//src/starnix/lib:__pkg__"],
 )

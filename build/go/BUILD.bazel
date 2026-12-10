@@ -15,7 +15,6 @@ host_py_test(
         "verify_golden_go_proto_file_test.py",
     ],
     imports = ["."],
-    visibility = ["//build:__pkg__"],
 )
 
 # LINT.ThenChange(BUILD.gn)

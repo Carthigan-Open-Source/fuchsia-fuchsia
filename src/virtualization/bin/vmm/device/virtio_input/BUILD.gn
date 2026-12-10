@@ -93,10 +93,6 @@ fuchsia_unittest_package("virtio_input_unittests") {
   package_name = "virtio_input_unittests-gn"
   component_name = "virtio_input_unittests"
   deps = [ ":virtio_input_bin_test" ]
-  visibility = [
-    ":*",
-    "//src/virtualization:*",
-  ]
 }
 
 fuchsia_component_manifest("virtio_input_manifest") {

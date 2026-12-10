@@ -55,7 +55,6 @@ host_go_test(
     srcs = ["testparser_test.go"],
     embed = [":testparser"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//tools:__pkg__"],
     deps = [
         "//third_party/golibs:github.com/google/go-cmp/cmp",
         "//third_party/golibs:github.com/google/go-cmp/cmp/cmpopts",
@@ -69,6 +68,5 @@ host_go_test(
     srcs = ["cmd/main_test.go"],
     embed = [":main"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//tools:__pkg__"],
     deps = ["//third_party/golibs:github.com/google/go-cmp/cmp"],
 )

@@ -53,9 +53,5 @@ if (is_host) {
   go_test("color_tests") {
     sources = [ "color_test.go" ]
     embed = [ ":color" ]
-    visibility = [
-      ":*",
-      "//tools:*",
-    ]
   }
 }

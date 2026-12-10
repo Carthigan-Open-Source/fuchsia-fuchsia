@@ -277,8 +277,4 @@ fuchsia_unittest_package("starnix-selinux-unit-tests") {
   package_name = "starnix-selinux-unit-tests-gn"
   component_name = "starnix-selinux-unit-tests"
   deps = [ ":selinux_lib_test" ]
-  visibility = [
-    ":*",
-    "//src/starnix/lib:*",
-  ]
 }

@@ -56,5 +56,4 @@ fx_unittest_package(
         ":ieee80211_test",
         ":ieee80211-redaction_test",
     ],
-    visibility = ["//src/connectivity/wlan:__pkg__"],
 )

@@ -76,8 +76,4 @@ fuchsia_unittest_package("push-source-tests") {
   package_name = "push-source-tests-gn"
   component_name = "push-source-tests"
   deps = [ ":push-source_test" ]
-  visibility = [
-    ":*",
-    "//src/sys:*",
-  ]
 }

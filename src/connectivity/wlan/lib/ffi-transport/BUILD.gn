@@ -81,8 +81,4 @@ fuchsia_unittest_package("wlan-ffi-transport-tests") {
   package_name = "wlan-ffi-transport-tests-gn"
   component_name = "wlan-ffi-transport-tests"
   deps = [ ":wlan-ffi-transport_test" ]
-  visibility = [
-    ":*",
-    "//src/connectivity/wlan:*",
-  ]
 }

@@ -133,5 +133,4 @@ fx_package(
 fx_test(
     name = "cache_manager_tests",
     package = ":cache_manager_tests_package",
-    visibility = ["//src/sys:__pkg__"],
 )

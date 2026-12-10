@@ -26,7 +26,6 @@ host_rustc_test(
     name = "inspect_hierarchy_analyzer_bin_test",
     crate = ":inspect-hierarchy-analyzer",
     edition = "2024",
-    visibility = ["//src/diagnostics:__pkg__"],
     deps = [
         "//src/lib/diagnostics/hierarchy/rust:diagnostics-hierarchy",
         "//src/lib/diagnostics/testing/diagnostics-assertions/rust:diagnostics-assertions",

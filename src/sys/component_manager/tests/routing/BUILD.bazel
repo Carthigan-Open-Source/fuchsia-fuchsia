@@ -101,5 +101,4 @@ fx_package(
 fx_test(
     name = "routing_integration_test",
     package = ":routing_integration_test_package",
-    visibility = ["//src/sys/component_manager:__pkg__"],
 )

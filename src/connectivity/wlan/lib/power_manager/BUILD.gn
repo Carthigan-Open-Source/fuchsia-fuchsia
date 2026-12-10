@@ -90,8 +90,4 @@ fuchsia_unittest_package("wlan-power-manager-tests") {
   package_name = "wlan-power-manager-tests-gn"
   component_name = "wlan-power-manager-tests"
   deps = [ ":power_manager_test" ]
-  visibility = [
-    ":*",
-    "//src/connectivity/wlan:*",
-  ]
 }

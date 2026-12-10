@@ -194,9 +194,5 @@ if (is_host) {
       "--skip=list::test::test_merge_target_usb_with_serial_and_mdns_without_serial_no_bootid",
       "--skip=vsock_connector::tests::test_do_connect_unconnected_cid_does_not_succeed_prematurely",
     ]
-    visibility = [
-      ":*",
-      "//src/developer/ffx:*",
-    ]
   }
 }

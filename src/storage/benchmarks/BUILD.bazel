@@ -60,5 +60,4 @@ rustc_test(
 fx_unittest_package(
     name = "storage-benchmarks-framework-tests",
     unit_tests = [":framework_test"],
-    visibility = ["//src/storage:__pkg__"],
 )

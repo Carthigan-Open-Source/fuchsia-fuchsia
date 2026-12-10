@@ -26,7 +26,6 @@ rustc_library(
 host_rustc_test(
     name = "test_list_test",
     crate = ":test_list",
-    visibility = ["//src/lib/testing:__pkg__"],
     deps = [
         "//third_party/rust_crates/vendor:serde_json",
     ],

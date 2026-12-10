@@ -38,6 +38,5 @@ host_rustc_test(
     name = "blob_size_test",
     crate = ":blob_size",
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//src/lib/assembly:__pkg__"],
     deps = ["//third_party/rust_crates/vendor:serde_json"],
 )

@@ -118,7 +118,6 @@ host_rustc_test(
         ":empty-repo-keys",
         ":empty-repo-metadata",
     ],
-    visibility = ["//src/developer/ffx:__pkg__"],
     deps = [
         "//src/lib/fuchsia",
         "//third_party/rust_crates/vendor:tempfile",

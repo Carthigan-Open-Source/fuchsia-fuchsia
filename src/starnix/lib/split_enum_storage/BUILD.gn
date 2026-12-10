@@ -72,8 +72,4 @@ fuchsia_unittest_package("split_enum_storage_unittests") {
   package_name = "split_enum_storage_unittests-gn"
   component_name = "split_enum_storage_unittests"
   deps = [ ":split_enum_storage_test" ]
-  visibility = [
-    ":*",
-    "//src/starnix/lib:*",
-  ]
 }

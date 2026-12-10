@@ -36,7 +36,6 @@ rustc_test(
 wrap_host_rust_test(
     name = "units_host_test",
     binary_name = "units_test",
-    visibility = ["//src/storage:__pkg__"],
 )
 
 fx_unittest_package(
@@ -44,5 +43,4 @@ fx_unittest_package(
     # The multiplication overflow panic tests produce ERROR logs.
     max_log_severity = "ERROR",
     unit_tests = [":units_test"],
-    visibility = ["//src/storage:__pkg__"],
 )

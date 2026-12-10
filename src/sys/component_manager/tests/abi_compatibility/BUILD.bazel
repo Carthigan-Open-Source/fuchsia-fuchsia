@@ -113,5 +113,4 @@ fx_package(
 fx_test(
     name = "abi_compatibility_tests",
     package = ":abi_compatibility_tests_package",
-    visibility = ["//src/sys/component_manager:__pkg__"],
 )

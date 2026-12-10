@@ -105,9 +105,5 @@ if (is_host) {
              "//third_party/rust_crates:serde_json",
            ] + [ "//src/lib/fuchsia" ]
     output_name = "ffx_usb_lib_test"
-    visibility = [
-      ":*",
-      "//src/developer/ffx:*",
-    ]
   }
 }

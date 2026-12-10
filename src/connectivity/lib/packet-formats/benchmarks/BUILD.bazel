@@ -52,5 +52,4 @@ rustc_test(
 fx_unittest_package(
     name = "packet-formats-benchmarks-test",
     unit_tests = [":packet-formats-benchmarks_test"],
-    visibility = ["//src/connectivity/lib/packet-formats:__pkg__"],
 )

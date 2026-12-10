@@ -100,7 +100,6 @@ host_go_test(
         ":covargs_lib",
     ],
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//tools:__pkg__"],
 )
 
 # @bazel2gn:skip
@@ -113,7 +112,6 @@ host_go_test(
         ":main",
     ],
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//tools:__pkg__"],
     deps = [
         "//third_party/golibs:github.com/google/go-cmp/cmp",
     ],

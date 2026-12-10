@@ -32,7 +32,6 @@ host_py_test(
     imports = ["."],
     main = "anneal_verify_test.py",
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//build:__pkg__"],
 )
 
 host_py_test(
@@ -44,7 +43,6 @@ host_py_test(
     imports = ["."],
     main = "lean_source_audit_test.py",
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//build:__pkg__"],
 )
 
 py_binary(
@@ -69,7 +67,6 @@ host_py_test(
     imports = ["."],
     main = "lean_source_audit_cli_test.py",
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//build:__pkg__"],
 )
 
 # Legacy Charon/Aeneas verification runner and tests. Retained alongside the
@@ -98,7 +95,6 @@ host_py_test(
     imports = ["."],
     main = "extraction_test.py",
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//build:__pkg__"],
 )
 
 host_py_test(
@@ -112,7 +108,6 @@ host_py_test(
     imports = ["."],
     main = "lake_audit_test.py",
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//build:__pkg__"],
 )
 
 host_py_test(
@@ -127,5 +122,4 @@ host_py_test(
     imports = ["."],
     main = "verify_test.py",
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//build:__pkg__"],
 )

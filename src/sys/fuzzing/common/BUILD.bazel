@@ -246,7 +246,6 @@ fx_package(
 fx_test(
     name = "fuzzing-common-tests",
     package = ":unittests-pkg",
-    visibility = ["//src/sys:__pkg__"],
 )
 
 fx_test(
@@ -254,5 +253,4 @@ fx_test(
     # Some tests involve handling intentional crashes.
     max_log_severity = "ERROR",
     package = ":error-unittests-pkg",
-    visibility = ["//src/sys:__pkg__"],
 )

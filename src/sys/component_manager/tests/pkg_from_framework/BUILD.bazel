@@ -56,5 +56,4 @@ fx_package(
 fx_test(
     name = "pkg_from_framework_test",
     package = ":pkg_from_framework_test_package",
-    visibility = ["//src/sys/component_manager:__pkg__"],
 )

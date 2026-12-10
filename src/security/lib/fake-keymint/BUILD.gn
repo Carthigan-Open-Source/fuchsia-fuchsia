@@ -70,8 +70,4 @@ fuchsia_unittest_package("fake-keymint-tests") {
   package_name = "fake-keymint-tests-gn"
   component_name = "fake-keymint-tests"
   deps = [ ":fake_keymint_lib_test" ]
-  visibility = [
-    ":*",
-    "//src/security:*",
-  ]
 }

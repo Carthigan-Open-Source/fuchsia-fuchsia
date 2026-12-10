@@ -80,8 +80,4 @@ fuchsia_unittest_package("virtio-device-tests") {
   package_name = "virtio-device-tests-gn"
   component_name = "virtio-device-tests"
   deps = [ ":virtio-device_test" ]
-  visibility = [
-    ":*",
-    "//src/virtualization:*",
-  ]
 }

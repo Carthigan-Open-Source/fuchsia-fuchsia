@@ -28,6 +28,5 @@ host_py_test(
     name = "debug_json_test",
     srcs = ["debug_json_test.py"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//src/memory/tools:__pkg__"],
     deps = [":debug_json"],
 )

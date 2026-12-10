@@ -33,6 +33,5 @@ ffx_plugin(
 host_rustc_test(
     name = "ffx_profile_memory_signal_args_test",
     crate = ":ffx_profile_memory_signal_args",
-    visibility = ["//src/developer/ffx:__pkg__"],
     deps = ["//third_party/rust_crates/vendor:assert_matches"],
 )

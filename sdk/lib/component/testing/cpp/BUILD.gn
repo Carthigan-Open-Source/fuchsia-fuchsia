@@ -74,8 +74,4 @@ fuchsia_unittest_package("component_testing_cpp_tests") {
   package_name = "component_testing_cpp_tests-gn"
   component_name = "component_testing_cpp_tests"
   deps = [ ":service_directory_provider_test_bin" ]
-  visibility = [
-    ":*",
-    "//sdk/lib:*",
-  ]
 }

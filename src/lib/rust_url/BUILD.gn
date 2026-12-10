@@ -89,8 +89,4 @@ fuchsia_unittest_package("rust_url_unittests") {
   package_name = "rust_url_unittests-gn"
   component_name = "rust_url_unittests"
   deps = [ ":rust_url_unittests_bin" ]
-  visibility = [
-    ":*",
-    "//src/lib:*",
-  ]
 }

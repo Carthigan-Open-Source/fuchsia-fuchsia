@@ -149,10 +149,6 @@ fuchsia_unittest_package("rust-tests") {
   package_name = "heapdump-instrumentation-rust-tests-gn"
   component_name = "heapdump-instrumentation-rust-tests"
   deps = [ ":core_test" ]
-  visibility = [
-    ":*",
-    "//src/memory:*",
-  ]
 }
 if (is_fuchsia) {
   sdk_shared_library("instrumentation") {

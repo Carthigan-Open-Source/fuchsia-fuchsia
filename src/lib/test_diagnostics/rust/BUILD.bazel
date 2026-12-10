@@ -93,7 +93,6 @@ rustc_test(
 fx_unittest_package(
     name = "test_diagnostics_unittests",
     unit_tests = [":test_diagnostics_test"],
-    visibility = ["//src/lib:__pkg__"],
 )
 
 # In GN, `test_diagnostics_host_unittests` compiled `lib_sources` with
@@ -105,7 +104,6 @@ host_rustc_test(
     crate = ":test_diagnostics_fdomain",
     crate_features = ["fdomain"],
     edition = "2024",
-    visibility = ["//src/lib:__pkg__"],
     deps = shared_test_deps + [
         "//src/lib/fdomain/local",
         "//src/lib/fidl/rust/fidl",

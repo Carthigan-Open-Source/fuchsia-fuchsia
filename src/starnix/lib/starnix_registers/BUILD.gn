@@ -63,8 +63,4 @@ fuchsia_unittest_package("starnix_registers_tests") {
   package_name = "starnix_registers_tests-gn"
   component_name = "starnix_registers_tests"
   deps = [ ":starnix_registers_test" ]
-  visibility = [
-    ":*",
-    "//src/starnix/lib:*",
-  ]
 }

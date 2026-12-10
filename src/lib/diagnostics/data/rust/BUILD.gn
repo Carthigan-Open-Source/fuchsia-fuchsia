@@ -96,5 +96,4 @@ fuchsia_unittest_package("diagnostics-data-tests") {
   package_name = "diagnostics-data-tests-gn"
   component_name = "diagnostics-data-tests"
   deps = [ ":lib_test" ]
-  visibility = [ "*" ]
 }

@@ -86,8 +86,4 @@ fuchsia_unittest_package("test-pkg") {
   package_name = "fidl_fuchsia_ui_focus_ext-test-gn"
   component_name = "fidl_fuchsia_ui_focus_ext-test"
   deps = [ ":fidl_fuchsia_ui_focus_ext_lib_test" ]
-  visibility = [
-    ":*",
-    "//src/lib/ui:*",
-  ]
 }

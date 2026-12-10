@@ -106,5 +106,4 @@ fx_package(
 fx_test(
     name = "elf_runner_environ_test",
     package = ":elf_runner_environ_test-package",
-    visibility = ["//src/sys:__pkg__"],
 )

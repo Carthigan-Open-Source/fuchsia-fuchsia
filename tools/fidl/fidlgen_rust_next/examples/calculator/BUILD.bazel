@@ -74,12 +74,10 @@ rustc_test(
 fx_unittest_package(
     name = "rust_next_calculator_unittests",
     unit_tests = [":calculator_bin_test"],
-    visibility = ["//tools:__pkg__"],
 )
 
 # Host unit tests.
 host_rustc_test(
     name = "calculator_bin_host_test",
     crate = ":bin",
-    visibility = ["//tools:__pkg__"],
 )

@@ -55,9 +55,5 @@ if (is_host) {
       "netboot_test.go",
     ]
     embed = [ ":netboot" ]
-    visibility = [
-      ":*",
-      "//tools:*",
-    ]
   }
 }

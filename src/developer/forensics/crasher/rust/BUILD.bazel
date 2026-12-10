@@ -83,5 +83,4 @@ fx_test(
     # don't run it on any bots
     build_only = True,
     package = ":rust_crasher_tests_package",
-    visibility = ["//src/developer:__pkg__"],
 )

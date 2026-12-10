@@ -51,9 +51,5 @@ if (is_host) {
       "filecache_test.go",
     ]
     embed = [ ":cache" ]
-    visibility = [
-      ":*",
-      "//tools:*",
-    ]
   }
 }

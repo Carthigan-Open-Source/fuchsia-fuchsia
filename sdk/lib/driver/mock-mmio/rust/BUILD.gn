@@ -59,8 +59,4 @@ fuchsia_unittest_package("unittests") {
   package_name = "mock-mmio-rust-unittests-gn"
   component_name = "mock-mmio-rust-unittests"
   deps = [ ":mock-mmio_test" ]
-  visibility = [
-    ":*",
-    "//sdk/lib:*",
-  ]
 }

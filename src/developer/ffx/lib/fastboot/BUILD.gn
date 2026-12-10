@@ -169,9 +169,5 @@ if (is_host) {
              "//third_party/rust_crates:serde_json",
            ]
     output_name = "ffx_fastboot_lib_test"
-    visibility = [
-      ":*",
-      "//src/developer/ffx/*",
-    ]
   }
 }

@@ -46,7 +46,6 @@ host_rustc_test(
         "//src/developer/ffx/lib/pkg:empty-repo-keys",
         "//src/developer/ffx/lib/pkg:empty-repo-metadata",
     ],
-    visibility = ["//tools:__pkg__"],
     deps = [
         "//src/lib/assembly/container",
         "//src/lib/assembly/partitions_config",

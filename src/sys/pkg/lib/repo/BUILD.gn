@@ -61,11 +61,5 @@ if (is_host) {
       "config_test.go",
     ]
     embed = [ ":repo" ]
-    visibility = [
-      ":*",
-      "//src/sys/pkg/lib:*",
-      "//src/testing/host-target-testing/packages:*",
-      "//tools/botanist:*",
-    ]
   }
 }

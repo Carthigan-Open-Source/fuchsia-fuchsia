@@ -29,7 +29,6 @@ ffx_plugin(
 host_rustc_test(
     name = "ffx_wm_setorder_test",
     crate = ":ffx_wm_setorder",
-    visibility = ["//src/developer/ffx:__pkg__"],
     deps = [
         "//src/lib/fdomain/local",
         "//src/lib/fuchsia",

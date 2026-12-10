@@ -140,5 +140,4 @@ fx_package(
 fx_test(
     name = "component-manager-test-resolver",
     package = ":package",
-    visibility = ["//src/sys/component_manager:__pkg__"],
 )

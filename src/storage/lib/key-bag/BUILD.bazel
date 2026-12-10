@@ -52,5 +52,4 @@ fx_unittest_package(
     name = "key-bag-tests",
     resources = [":testdata"],
     unit_tests = [":key-bag_test"],
-    visibility = ["//src/storage:__pkg__"],
 )

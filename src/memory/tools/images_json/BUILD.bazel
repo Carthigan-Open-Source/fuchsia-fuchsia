@@ -25,6 +25,5 @@ host_py_test(
     name = "images_json_test",
     srcs = ["images_json_test.py"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//src/memory/tools:__pkg__"],
     deps = [":images_json"],
 )

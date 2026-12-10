@@ -67,7 +67,6 @@ fx_unittest_package(
     name = "rust-tests",
     package_name = "heapdump-instrumentation-rust-tests",
     unit_tests = [":core_test"],
-    visibility = ["//src/memory:__pkg__"],
 )
 
 # bazel2gn does not translate genrule; GN keeps the hand-written generated_file("exported_symbols.ld") above the sentinel.

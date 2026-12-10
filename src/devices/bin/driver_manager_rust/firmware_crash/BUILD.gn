@@ -71,8 +71,4 @@ fuchsia_unittest_package("driver-manager-firmware-crash-unittests") {
   package_name = "driver-manager-firmware-crash-unittests-gn"
   component_name = "driver-manager-firmware-crash-unittests"
   deps = [ ":driver_manager_firmware_crash_test" ]
-  visibility = [
-    ":*",
-    "//src/devices/bin/driver_manager_rust:*",
-  ]
 }

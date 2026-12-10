@@ -20,5 +20,4 @@ host_py_test(
     data = [":get-src-dir"],
     imports = ["."],
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//tools:__subpackages__"],
 )

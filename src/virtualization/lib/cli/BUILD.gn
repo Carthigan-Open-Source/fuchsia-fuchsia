@@ -130,8 +130,4 @@ fuchsia_unittest_package("guest_cli_tests") {
   package_name = "guest_cli_tests-gn"
   component_name = "guest_cli_tests"
   deps = [ ":guest_cli_test" ]
-  visibility = [
-    ":*",
-    "//src/virtualization:*",
-  ]
 }

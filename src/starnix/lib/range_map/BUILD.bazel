@@ -39,7 +39,6 @@ rustc_test(
 wrap_host_rust_test(
     name = "range_map_host_test",
     binary_name = "starnix_range_map_test",
-    visibility = ["//src/starnix/lib:__pkg__"],
 )
 
 fx_unittest_component(
@@ -56,5 +55,4 @@ fx_package(
 fx_test(
     name = "range_map_unittests",
     package = ":starnix_range_map_unittests",
-    visibility = ["//src/starnix/lib:__pkg__"],
 )

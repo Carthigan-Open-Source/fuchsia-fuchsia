@@ -74,7 +74,6 @@ host_test(
     name = "json_parser_unittests_host_test",
     binary = ":json_parser_unittests_bin",
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//src/lib:__pkg__"],
 )
 
 fx_packaged_binary(
@@ -115,5 +114,4 @@ fx_test(
     name = "json_parser_unittests",
     environments = ["//build/testing/environments:emu_env"],
     package = ":json_parser_unittests_package",
-    visibility = ["//src/lib:__pkg__"],
 )

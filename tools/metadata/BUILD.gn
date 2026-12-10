@@ -53,9 +53,5 @@ if (is_host) {
   go_test("metadata_tests") {
     sources = [ "metadata_test.go" ]
     embed = [ ":metadata" ]
-    visibility = [
-      ":*",
-      "//tools:*",
-    ]
   }
 }

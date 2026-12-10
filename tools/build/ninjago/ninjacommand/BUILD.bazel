@@ -27,7 +27,6 @@ host_go_test(
     srcs = ["ninjacommand_test.go"],
     embed = [":ninjacommand"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//tools:__pkg__"],
     deps = [
         "//third_party/golibs:github.com/google/go-cmp/cmp",
     ],

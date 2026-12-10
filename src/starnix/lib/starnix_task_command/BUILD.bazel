@@ -25,5 +25,4 @@ rustc_library(
 fx_unittest_package(
     name = "starnix_task_command_tests",
     unit_tests = [":starnix_task_command_test"],
-    visibility = ["//src/starnix/lib:__pkg__"],
 )

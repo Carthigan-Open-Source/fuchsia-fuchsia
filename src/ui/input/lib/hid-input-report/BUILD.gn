@@ -110,8 +110,4 @@ fuchsia_unittest_package("test") {
   package_name = "lib-hid-input-report-test-gn"
   component_name = "lib-hid-input-report-test"
   deps = [ ":lib-hid-input-report-test" ]
-  visibility = [
-    ":*",
-    "//src/ui/input/lib:*",
-  ]
 }
