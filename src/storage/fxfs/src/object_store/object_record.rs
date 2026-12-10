@@ -1491,13 +1491,13 @@ mod tests {
         // as part of a LATEST_VERSION bump, regenerate the expected hashes below.
         assert_eq!(
             &ObjectKey::object(100).fuzzy_hash().collect::<Vec<_>>()[..],
-            &[11885326717398844384]
+            &[5931462324302496567]
         );
         assert_eq!(
             &ObjectKey::extent(1, AttributeId::DATA, 0..2 * 1024 * 1024)
                 .fuzzy_hash()
                 .collect::<Vec<_>>()[..],
-            &[11090579907097549012, 2814892992701560424]
+            &[5251403548286073836, 9248183239202234216]
         );
     }
 
