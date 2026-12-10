@@ -84,14 +84,28 @@ restart stress tests and also runs unrelated USB stress suites).
 
 ## Record verification evidence
 
-For on-device runs, `--test-remote` runs, and tryjobs, inspect device syslog and
-serial logs against baseline for **any changes** in `WARN`/`ERROR` behavior (not
-just pass/fail and not only newly introduced log lines), checking whether
-existing warnings/errors fire more often, shift signatures or severity, cause
-noisy retry bursts, or accidentally drop a fault log that should remain visible.
-Record the command, log comparison, and outcome on the `Test:` line of the
-commit message (for `--test-remote`, confirm the LUCI build succeeded first and
-include the Buildbucket URL):
+For ADB unit or E2E suites run on CQ or tryjobs, `Multiply:` footers satisfy the
+requirement to list automated test runs in place of duplicating them on a
+`Test:` line; qualify Honeydew E2E selectors (for example,
+`functional_tests/adb_test.sh`, not bare `adb_test`), pair any E2E `Multiply:`
+footer with `Cq-Include-Trybots:` (or a Buildbucket URL on `Test:` for **Choose
+Tryjobs**), and follow the shared `Multiply:` rules (including shard validation
+and the 24-hour CQ dry-run caveat) in
+[usb-change-verification](/src/devices/usb/.agents/skills/usb-change-verification/SKILL.md#record-verification-evidence).
+
+For on-device runs, `--test-remote` runs, and hardware tryjobs (including
+hardware tryjobs triggered via `Cq-Include-Trybots:` with or without
+`Multiply:`), inspect device syslog and serial logs against baseline for **any
+changes** in `WARN`/`ERROR` behavior (not just pass/fail and not only newly
+introduced log lines), checking whether existing warnings/errors fire more
+often, shift signatures or severity, cause noisy retry bursts, or accidentally
+drop a fault log that should remain visible. Even when `Multiply:` +
+`Cq-Include-Trybots:` exercises the ADB E2E suite in infra, still use the
+`Test:` line for details `Multiply:` cannot carry: the syslog/serial log
+comparison and (on bulk TX/RX paths) the before/after `--adb -p` throughput
+comparison; for at-desk runs, also record the command and outcome, and for
+`--test-remote` or **Choose Tryjobs** runs, confirm the LUCI build succeeded
+first and record the Buildbucket URL and outcome:
 
 ```text
 # Infra (--test-remote):

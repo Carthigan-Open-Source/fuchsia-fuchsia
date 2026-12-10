@@ -51,6 +51,28 @@ E2E fixtures such as
 Look in the commit message for evidence covering **all applicable suites**
 (including any cross-domain overlap below), via at least one of:
 
+- `Multiply:` footers (see [Commit message
+  options](/docs/development/source_code/commit_message_options.md#multiply))
+  using unambiguous `tests.json` test names (qualifying Honeydew E2E selectors
+  such as `functional_tests/usb_test.sh` or `functional_tests/adb_test.sh` so
+  unanchored regex matching does not match host unit tests):
+  - For unit and `usb-virtual-bus` suites that run on default CQ (or on builders
+    listed in `Cq-Include-Trybots:`), `Multiply:` footers satisfy the
+    requirement to record those automated test runs in place of a `Test:`
+    footer; do not require an additional `Test:` line duplicating tests already
+    listed under `Multiply:`.
+  - For E2E suites (because not all USB/ADB E2E suites run on default CQ,
+    `Multiply:` silently ignores tests absent from running builders per
+    [validation](/docs/development/testing/testing_for_flakiness_in_cq.md#validation),
+    and this check only inspects the commit message and diff), require
+    `Cq-Include-Trybots:` or a LUCI Buildbucket URL on `Test:` alongside any E2E
+    `Multiply:` selector; reviewers with Gerrit access should also confirm
+    Gerrit's `"A builder created multiplier shards"` comment.
+  - For on-device or hardware tryjob runs (including hardware tryjobs triggered
+    via `Cq-Include-Trybots:` with or without `Multiply:`), still require a
+    `Test:` note for details `Multiply:` cannot carry: device syslog/serial
+    `WARN`/`ERROR` baseline comparisons and, on ADB bulk TX/RX paths,
+    before/after `--adb -p` throughput measurements.
 - A `Test:` line showing on-device or remote E2E verification
   (`run_all_usb_tests_at_desk.sh` with or without `--test-remote`, `fx
   test-remote`, `fx test --e2e`, or named USB/ADB/FFX-over-USB E2E tests),
@@ -59,16 +81,19 @@ Look in the commit message for evidence covering **all applicable suites**
   for any changes in `WARN`/`ERROR` behavior (increased frequency, shifted
   signatures or severity, noisy retry bursts, or dropped fault logs that should
   still be visible), not only pass/fail or newly introduced log lines.
-- For host-mode-only changes, `Test:` evidence matching the host-mode
-  requirements in
+- For host-mode-only changes, `Multiply:` footers or `Test:` evidence matching
+  the host-mode requirements in
   [usb-change-verification](/src/devices/usb/.agents/skills/usb-change-verification/SKILL.md#verify-host-mode-changes).
-- A brief, concrete explanation of why on-device E2E testing is not needed.
+- A brief, concrete explanation of why on-device E2E testing is not needed, or
+  an explicit deferral to a linked follow-up CL (or tracking `Bug:`).
 
 In addition, for high-risk core controller, bus, or lifecycle refactors that
 affect sanitizer or hardware builders outside default CQ, check for
 `Cq-Include-Trybots:` (see [Commit message
-options](/docs/development/source_code/commit_message_options.md#cq-include-trybots))
-or tryjob LUCI URLs recorded under `Test:`.
+options](/docs/development/source_code/commit_message_options.md#cq-include-trybots)),
+tryjob LUCI URLs recorded under `Test:`, a concrete explanation of why hardware
+tryjob verification is unnecessary, or an explicit deferral to a linked
+follow-up CL (or tracking `Bug:`).
 
 Check cross-domain and throughput requirements against the canonical
 path-to-test matrices:
@@ -97,8 +122,8 @@ path-to-test matrices:
   verification](/src/devices/usb/.agents/skills/usb-change-verification/SKILL.md#verify-host-mode-changes)
   for host-only changes) and
   [adb-change-verification](/src/developer/adb/.agents/skills/adb-change-verification/SKILL.md#run-tests-on-infra-or-at-desk),
-  and record the result on `Test:` (or note why on-device testing is
-  unnecessary).
+  and record the result on `Test:` or via `Multiply:` footers where applicable
+  (or note why on-device testing is unnecessary).
 - **Contradicted test claims (`blocking`, category `tests`):** Escalate to
   `blocking` only if the commit message makes a materially false or contradicted
   claim about tests or claims "no behavior change" on a functional diff.
@@ -109,6 +134,13 @@ path-to-test matrices:
   and `adb-guidelines`).
 - Pure documentation, comment-only edits, `OWNERS`, formatting, mechanical build
   migrations, or unit-test-only CLs.
+- Missing `Test:` footers when `Multiply:` footers already cover the applicable
+  unit or `usb-virtual-bus` tests running on default CQ or on builders listed in
+  `Cq-Include-Trybots:` (provided any required on-device or hardware tryjob
+  verification that was skipped is concretely explained as unnecessary or
+  deferred to a linked follow-up CL or tracking `Bug:`, and no `--adb -p`
+  throughput comparison, hardware syslog/serial baseline comparison, or **Choose
+  Tryjobs** LUCI URL is still required on `Test:`).
 - Speculative claims that tests would fail; only ask for missing verification
   evidence.
 
