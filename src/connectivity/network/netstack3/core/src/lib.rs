@@ -80,8 +80,8 @@ pub mod device {
         DeviceConfigurationUpdateError, DeviceCounters, DeviceId, DeviceIdAndNameMatcher,
         DeviceLayerEventDispatcher, DeviceLayerStateTypes, DeviceProvider, DeviceSendFrameError,
         GroBufferDestination, GroBufferStorage, GroFrameType, GroInputItem, GroIter,
-        GroOutputBuffers, GroOutputItem, MaybeContiguousBuffer, NdpConfiguration,
-        NdpConfigurationUpdate, WeakDeviceId,
+        GroOutputBuffers, GroOutputItem, GroTransportProtocolConfig, MaybeContiguousBuffer,
+        NdpConfiguration, NdpConfigurationUpdate, WeakDeviceId,
     };
 }
 

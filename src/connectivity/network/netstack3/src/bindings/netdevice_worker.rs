@@ -21,8 +21,8 @@ use net_types::{MulticastAddr, UnicastAddr};
 use netstack3_core::device::{
     BufferSlice, EthernetCreationProperties, EthernetDeviceId, EthernetLinkDevice,
     EthernetWeakDeviceId, GroBufferDestination, GroBufferStorage, GroFrameType, GroInputItem,
-    GroOutputItem, MaxEthernetFrameSize, MaybeContiguousBuffer, PureIpDevice,
-    PureIpDeviceCreationProperties, PureIpDeviceId, PureIpDeviceReceiveFrameMetadata,
+    GroOutputItem, GroTransportProtocolConfig, MaxEthernetFrameSize, MaybeContiguousBuffer,
+    PureIpDevice, PureIpDeviceCreationProperties, PureIpDeviceId, PureIpDeviceReceiveFrameMetadata,
     PureIpWeakDeviceId, RecvEthernetFrameMeta,
 };
 use netstack3_core::routes::RawMetric;
@@ -110,7 +110,7 @@ pub(crate) struct NetdeviceWorker {
     task: netdevice_client::Task,
     inner: Inner,
     watch_rx_leases: bool,
-    tcp_gro_enabled: bool,
+    enabled_gro_protocols: GroTransportProtocolConfig,
 }
 
 #[derive(Error, Debug)]
@@ -184,7 +184,7 @@ impl NetdeviceWorker {
             tcp_gso_enabled: _,
         } = &ctx.bindings_ctx().config;
         let watch_rx_leases = *suspend_enabled;
-        let tcp_gro_enabled = *tcp_gro_enabled;
+        let enabled_gro_protocols = GroTransportProtocolConfig { tcp: *tcp_gro_enabled };
         let (session, task) = device
             .new_session_with_derivable_config(
                 "netstack3",
@@ -202,7 +202,7 @@ impl NetdeviceWorker {
             inner: Inner { device, session, state: Default::default() },
             task,
             watch_rx_leases,
-            tcp_gro_enabled,
+            enabled_gro_protocols,
         })
     }
 
@@ -216,7 +216,7 @@ impl NetdeviceWorker {
             inner: Inner { device: _, session, state },
             task,
             watch_rx_leases,
-            tcp_gro_enabled,
+            enabled_gro_protocols,
         } = self;
         // Allow buffer shuttling to happen in other threads.
         let mut task = fasync::Scope::current().compute(task).fuse();
@@ -269,7 +269,8 @@ impl NetdeviceWorker {
             // significant problem since ports are seldom added or removed.
             let state = state.lock().await;
             let mut rx_buffers = ShortCircuit::new(rx_buffers.map(build_gro_input));
-            let mut gro = gro_storage.coalesce(&mut rx_buffers, tcp_gro_enabled, gro_counters);
+            let mut gro =
+                gro_storage.coalesce(&mut rx_buffers, enabled_gro_protocols, gro_counters);
             while let Some(item) = gro.next() {
                 let GroOutputItem {
                     target: GroPortTarget { port, frame_type },

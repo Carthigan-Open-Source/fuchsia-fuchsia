@@ -139,7 +139,7 @@ pub use internal::config::{
 };
 pub use internal::gro::{
     BufferSlice, GroBufferDestination, GroBufferStorage, GroCounters, GroFrameType, GroInputItem,
-    GroIter, GroOutputBuffers, GroOutputItem, MaybeContiguousBuffer,
+    GroIter, GroOutputBuffers, GroOutputItem, GroTransportProtocolConfig, MaybeContiguousBuffer,
 };
 pub use internal::id::{BaseDeviceId, DeviceId, DeviceProvider, WeakDeviceId};
 pub use internal::state::{

@@ -344,32 +344,32 @@ enum TransportPacket<'a> {
 }
 
 impl<'a> TransportPacket<'a> {
-    fn parse<A: IpAddress>(
+    fn parse_gro_eligible<A: IpAddress>(
         transport_view: &mut &'a [u8],
         proto: IpProto,
         src_ip: A,
         dst_ip: A,
+        protocols: GroTransportProtocolConfig,
         context: &mut NetworkParsingContext,
     ) -> Option<TransportPacket<'a>> {
+        let GroTransportProtocolConfig { tcp } = protocols;
         match proto {
-            IpProto::Tcp => TcpSegment::parse(
-                transport_view,
-                TcpParseArgs::with_context(src_ip, dst_ip, context),
-            )
-            .ok()
-            .map(TransportPacket::Tcp),
+            IpProto::Tcp => tcp
+                .then(|| {
+                    TcpSegment::parse(
+                        transport_view,
+                        TcpParseArgs::with_context(src_ip, dst_ip, context),
+                    )
+                    .ok()
+                    .map(TransportPacket::Tcp)
+                })
+                .flatten(),
             // TODO(https://fxbug.dev/555942793): Implement GRO for UDP.
             IpProto::Udp
             | IpProto::Ipv4Encap
             | IpProto::Ipv6Encap
             | IpProto::Esp
             | IpProto::Reserved => None,
-        }
-    }
-
-    fn is_eligible_for_gro(&self) -> bool {
-        match self {
-            Self::Tcp(_) => true,
         }
     }
 
@@ -471,6 +471,7 @@ impl<'a> GroPacket<'a> {
     fn parse<T: GroBufferDestination>(
         slice: &'a [u8],
         target: &T,
+        protocols: GroTransportProtocolConfig,
         context: &mut NetworkParsingContext,
     ) -> Option<GroPacket<'a>> {
         let total_len = slice.len();
@@ -497,8 +498,9 @@ impl<'a> GroPacket<'a> {
             // the number of trailing bytes. Derive the offset from the IP
             // header length instead.
             let transport_offset = ip_offset + ip.header_len();
-            let transport = TransportPacket::parse(&mut view, proto, src, dst, context)
-                .filter(|p| p.is_eligible_for_gro())?;
+            let transport = TransportPacket::parse_gro_eligible(
+                &mut view, proto, src, dst, protocols, context,
+            )?;
 
             (IpPacket::from(ip), flow_id, transport_offset, transport)
         });
@@ -1031,6 +1033,20 @@ impl<T: Eq> GroFlow<T> {
     }
 }
 
+/// The transport protocols for which GRO is enabled.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GroTransportProtocolConfig {
+    /// Whether TCP segments may be coalesced.
+    pub tcp: bool,
+}
+
+impl GroTransportProtocolConfig {
+    /// Returns a configuration with GRO disabled for all protocols.
+    pub const fn none() -> Self {
+        Self { tcp: false }
+    }
+}
+
 /// An input buffer item for GRO processing.
 #[derive(Debug, PartialEq, Eq)]
 pub struct GroInputItem<B, T> {
@@ -1207,18 +1223,18 @@ impl<B: MaybeContiguousBuffer> GroBufferStorage<B> {
     pub fn coalesce<'a, I, T>(
         &'a mut self,
         iter: I,
-        enable_tcp_gro: bool,
+        protocols: GroTransportProtocolConfig,
         counters: &'a GroCounters,
     ) -> GroIter<'a, I, B, T>
     where
         I: Iterator<Item = GroInputItem<B, T>>,
         T: GroBufferDestination,
     {
-        let enable_tcp_gro = match iter.size_hint() {
-            (_, Some(1)) => false,
-            _ => enable_tcp_gro,
+        let protocols = match iter.size_hint() {
+            (_, Some(1)) => GroTransportProtocolConfig::none(),
+            _ => protocols,
         };
-        GroIter::new(iter, self, counters, enable_tcp_gro)
+        GroIter::new(iter, self, counters, protocols)
     }
 }
 
@@ -1383,7 +1399,7 @@ pub struct GroIter<'a, I, B, T> {
     next_flow_seq: usize,
     /// Item pending processing on next iteration.
     pending_item: Option<PendingItem<B, T>>,
-    enable_tcp_gro: bool,
+    protocols: GroTransportProtocolConfig,
 }
 
 impl<'a, I, B, T> GroIter<'a, I, B, T>
@@ -1394,7 +1410,7 @@ where
         iter: I,
         storage: &'a mut GroBufferStorage<B>,
         counters: &'a GroCounters,
-        enable_tcp_gro: bool,
+        protocols: GroTransportProtocolConfig,
     ) -> Self {
         counters.batches.increment();
         Self {
@@ -1404,7 +1420,7 @@ where
             active_flows: core::array::from_fn(|_| None),
             next_flow_seq: 0,
             pending_item: None,
-            enable_tcp_gro,
+            protocols,
         }
     }
 
@@ -1559,13 +1575,7 @@ where
         item: GroInputItem<B, T>,
     ) -> ProcessingResult<'b, B, T, alloc::vec::Drain<'b, B>> {
         let Self {
-            storage,
-            counters,
-            active_flows,
-            next_flow_seq,
-            pending_item,
-            enable_tcp_gro,
-            ..
+            storage, counters, active_flows, next_flow_seq, pending_item, protocols, ..
         } = self;
         let GroBufferStorage { flow_buffers, linearization_vec } = &mut **storage;
         let GroInputItem { mut buffer, target, checksum_offload } = item;
@@ -1602,12 +1612,12 @@ where
             }};
         }
 
-        if !*enable_tcp_gro {
+        if *protocols == GroTransportProtocolConfig::none() {
             return_single_buffer!(checksum_offload);
         }
 
         let mut context = NetworkParsingContext::new(checksum_offload);
-        let parsed = GroPacket::parse(buffer_slice.as_slice(), &target, &mut context);
+        let parsed = GroPacket::parse(buffer_slice.as_slice(), &target, *protocols, &mut context);
         // Note: even if `parse` failed to produce a GRO-eligible packet, it may
         // still have verified the transport checksum so we build the output
         // offloading indication prior to checking the parse result.
@@ -1801,6 +1811,13 @@ mod tests {
         }
     }
 
+    /// GRO disabled for all protocols.
+    const NO_GRO: GroTransportProtocolConfig = GroTransportProtocolConfig::none();
+    /// GRO enabled for TCP only.
+    const TCP_GRO: GroTransportProtocolConfig = GroTransportProtocolConfig { tcp: true };
+    /// GRO enabled for all supported protocols.
+    const ALL_GRO: GroTransportProtocolConfig = GroTransportProtocolConfig { tcp: true };
+
     /// Wraps `buffer` in an Ethernet GRO input item.
     fn input_item(buffer: TrackedBuffer) -> GroInputItem<TrackedBuffer, GroFrameType> {
         GroInputItem {
@@ -1828,7 +1845,7 @@ mod tests {
         let counters = GroCounters::default();
         let mut storage = GroBufferStorage::new();
         let mut output = Vec::new();
-        let mut gro = storage.coalesce(items.into_iter(), false, &counters);
+        let mut gro = storage.coalesce(items.into_iter(), NO_GRO, &counters);
         while let Some(mut item) = gro.next() {
             output.push(item.buffers.slice_mut().to_vec());
         }
@@ -2074,7 +2091,10 @@ mod tests {
 
     /// Runs GRO over `frames` and returns the frames it emits along with their
     /// GSO metadata.
-    fn run_gro(frames: &[FrameSpec], enable_tcp_gro: bool) -> Vec<(Vec<u8>, Option<GsoInfo>)> {
+    fn run_gro(
+        frames: &[FrameSpec],
+        protocols: GroTransportProtocolConfig,
+    ) -> Vec<(Vec<u8>, Option<GsoInfo>)> {
         let items: Vec<GroInputItem<TrackedBuffer, GroFrameType>> = frames
             .iter()
             .map(|spec| input_item(TrackedBuffer::new(spec.build(), spec.contiguous)))
@@ -2083,7 +2103,7 @@ mod tests {
         let counters = GroCounters::default();
         let mut storage = GroBufferStorage::new();
         let mut output = Vec::new();
-        let mut gro = storage.coalesce(items.into_iter(), enable_tcp_gro, &counters);
+        let mut gro = storage.coalesce(items.into_iter(), protocols, &counters);
         while let Some(mut item) = gro.next() {
             output.push((item.buffers.slice_mut().to_vec(), item.gso_info));
         }
@@ -2125,7 +2145,7 @@ mod tests {
         let mut storage = GroBufferStorage::new();
         // A single-frame batch is counted even though GRO is skipped for it.
         for batch in [to_items(&frames), to_items(&[tcp_v4(106, b"a4")])] {
-            let mut gro = storage.coalesce(batch.into_iter(), true, &counters);
+            let mut gro = storage.coalesce(batch.into_iter(), TCP_GRO, &counters);
             while let Some(_item) = gro.next() {}
         }
 
@@ -2176,7 +2196,7 @@ mod tests {
         let counters = GroCounters::default();
         let mut storage = GroBufferStorage::new();
         let mut output = Vec::new();
-        let mut gro = storage.coalesce(items.into_iter(), true, &counters);
+        let mut gro = storage.coalesce(items.into_iter(), TCP_GRO, &counters);
         while let Some(mut item) = gro.next() {
             let parsed = parse_frame(item.buffers.slice_mut());
             let IpFlowId::Ipv6(Ipv6FlowId { flowlabel, .. }) = parsed.flow_id.ip else {
@@ -2228,7 +2248,7 @@ mod tests {
         let counters = GroCounters::default();
         let mut storage = GroBufferStorage::new();
         let mut output = Vec::new();
-        let mut gro = storage.coalesce(items.into_iter(), true, &counters);
+        let mut gro = storage.coalesce(items.into_iter(), TCP_GRO, &counters);
         while let Some(mut item) = gro.next() {
             let parsed = parse_frame(item.buffers.slice_mut());
             let IpFlowId::Ipv6(Ipv6FlowId { flowlabel, .. }) = parsed.flow_id.ip else {
@@ -2258,6 +2278,7 @@ mod tests {
         GroPacket::parse(
             frame,
             &GroFrameType::Ethernet,
+            ALL_GRO,
             &mut NetworkParsingContext::new(ChecksumRxOffloading::Offloaded(None)),
         )
         .expect("frame is a valid GRO packet")
@@ -2468,7 +2489,7 @@ mod tests {
         vec![tcp_v6_hbh(200, 7, b"ext "), tcp_v6(204, b"none"), tcp_v6_hbh(204, 7, b"more")],
         vec![b"ext more", b"none"]; "ipv6_ext_hdrs_presence_mismatch_is_separate_flow")]
     fn gro_coalescing(frames: Vec<FrameSpec>, expected: Vec<&'static [u8]>) {
-        let output = run_gro(&frames, true);
+        let output = run_gro(&frames, TCP_GRO);
         assert_eq!(output.len(), expected.len(), "wrong number of frames emitted");
 
         for (index, ((frame, _), payload)) in output.iter().zip(expected.iter()).enumerate() {
@@ -2495,7 +2516,7 @@ mod tests {
         let counters = GroCounters::default();
         let mut storage = GroBufferStorage::new();
         let mut output = Vec::new();
-        let mut gro = storage.coalesce(items.into_iter(), true, &counters);
+        let mut gro = storage.coalesce(items.into_iter(), TCP_GRO, &counters);
         while let Some(mut item) = gro.next() {
             output.push(item.buffers.slice_mut().to_vec());
         }
@@ -2517,7 +2538,7 @@ mod tests {
     fn gro_coalesced_ipv6_frame_keeps_ext_hdrs() {
         let frames = vec![tcp_v6_hbh(200, 7, b"hello "), tcp_v6_hbh(206, 7, b"world")];
         let seed = frames[0].build();
-        let output = run_gro(&frames, true);
+        let output = run_gro(&frames, TCP_GRO);
         let output = assert_matches!(&output[..], [(output, _)] => output);
 
         // The coalesced frame carries the seed frame's headers, including its
@@ -2538,7 +2559,7 @@ mod tests {
     #[test]
     fn gro_disabled_emits_every_frame_unchanged() {
         let frames = vec![tcp_v4(100, b"hello "), tcp_v4(106, b"world")];
-        let output = run_gro(&frames, false);
+        let output = run_gro(&frames, NO_GRO);
         assert_eq!(output, vec![(frames[0].build(), None), (frames[1].build(), None)]);
     }
 
@@ -2557,7 +2578,7 @@ mod tests {
                 ..frame_spec(v4(), TcpSegmentSpec { urg: true, ..tcp(106) }, b"world")
             },
         ];
-        let output = run_gro(&frames, true);
+        let output = run_gro(&frames, TCP_GRO);
         assert_eq!(output.len(), frames.len(), "wrong number of frames emitted");
 
         for (index, ((frame, _), spec)) in output.iter().zip(frames.iter()).enumerate() {
@@ -2577,7 +2598,7 @@ mod tests {
             tcp_v4(100, b"hello "),
             frame_spec(v4(), TcpSegmentSpec { psh: true, ..tcp(106) }, b"world"),
         ];
-        let output = run_gro(&frames, true);
+        let output = run_gro(&frames, TCP_GRO);
         let output = assert_matches!(&output[..], [(output, _)] => output);
 
         let parsed = parse_frame(output);
@@ -2595,7 +2616,7 @@ mod tests {
             tcp_v4(100, b"data "),
             frame_spec(v4(), TcpSegmentSpec { fin: true, ..tcp(105) }, b"fin"),
         ];
-        let output = run_gro(&frames, true);
+        let output = run_gro(&frames, TCP_GRO);
         let output = assert_matches!(&output[..], [(output, _)] => output);
 
         let parsed = parse_frame(output);
@@ -2620,7 +2641,7 @@ mod tests {
                 true,
             )),
         ];
-        let mut gro = storage.coalesce(items.into_iter(), true, &counters);
+        let mut gro = storage.coalesce(items.into_iter(), TCP_GRO, &counters);
         let item = gro.next().unwrap();
         assert_eq!(
             item.gso_info,
@@ -2645,7 +2666,7 @@ mod tests {
                 true,
             )),
         ];
-        let mut gro = storage.coalesce(items.into_iter(), true, &counters);
+        let mut gro = storage.coalesce(items.into_iter(), TCP_GRO, &counters);
         let item = gro.next().unwrap();
         assert_eq!(
             item.gso_info,
@@ -2664,7 +2685,7 @@ mod tests {
             input_item(TrackedBuffer::new(tcp_v6(100, b"first ").build(), true)),
             input_item(TrackedBuffer::new(tcp_v6(106, b"second").build(), true)),
         ];
-        let mut gro = storage.coalesce(items.into_iter(), true, &counters);
+        let mut gro = storage.coalesce(items.into_iter(), TCP_GRO, &counters);
         let item = gro.next().unwrap();
         assert_eq!(
             item.gso_info,
@@ -2691,7 +2712,7 @@ mod tests {
 
         let counters = GroCounters::default();
         let mut gro_state = GroBufferStorage::new();
-        let mut gro = gro_state.coalesce(items.into_iter(), true, &counters);
+        let mut gro = gro_state.coalesce(items.into_iter(), TCP_GRO, &counters);
 
         let item = gro.next();
         assert!(item.is_some());
@@ -2728,7 +2749,7 @@ mod tests {
 
         let counters = GroCounters::default();
         let mut gro_state = GroBufferStorage::new();
-        let mut gro = gro_state.coalesce(items.into_iter(), true, &counters);
+        let mut gro = gro_state.coalesce(items.into_iter(), TCP_GRO, &counters);
 
         for expected in [first, second] {
             let mut item = gro.next().expect("emits a frame");
@@ -2758,7 +2779,7 @@ mod tests {
         let counters = GroCounters::default();
         let mut gro_state = GroBufferStorage::new();
         {
-            let mut gro = gro_state.coalesce(items.into_iter(), true, &counters);
+            let mut gro = gro_state.coalesce(items.into_iter(), TCP_GRO, &counters);
             let item = gro.next().expect("emits non-GRO frame");
             drop(item);
             for dropped in &dropped_handles {
@@ -2798,7 +2819,7 @@ mod tests {
         let counters = GroCounters::default();
         let mut gro_state = GroBufferStorage::new();
         let mut output_frames = Vec::new();
-        let mut gro = gro_state.coalesce(items.into_iter(), true, &counters);
+        let mut gro = gro_state.coalesce(items.into_iter(), TCP_GRO, &counters);
         while let Some(mut item) = gro.next() {
             output_frames.push(item.buffers.slice_mut().to_vec());
         }
@@ -2822,7 +2843,7 @@ mod tests {
         let counters = GroCounters::default();
         let mut gro_state = GroBufferStorage::new();
         let mut output_frames = Vec::new();
-        let mut gro = gro_state.coalesce(items.into_iter(), true, &counters);
+        let mut gro = gro_state.coalesce(items.into_iter(), TCP_GRO, &counters);
         while let Some(mut item) = gro.next() {
             output_frames.push(item.buffers.slice_mut().to_vec());
         }
@@ -2845,7 +2866,7 @@ mod tests {
         assert!(pkt_padded.len() > pkt.len(), "packet should have been padded");
 
         let mut context = NetworkParsingContext::new(ChecksumRxOffloading::FullyOffloaded);
-        let parsed = GroPacket::parse(&pkt_padded, &GroFrameType::Ethernet, &mut context)
+        let parsed = GroPacket::parse(&pkt_padded, &GroFrameType::Ethernet, ALL_GRO, &mut context)
             .expect("should parse padded packet");
         // The IP packet ends where the unpadded frame ends; the padding beyond
         // it is not part of the packet.
@@ -2853,7 +2874,7 @@ mod tests {
         let padded_offset = parsed.offsets.transport_offset;
 
         let mut context = NetworkParsingContext::new(ChecksumRxOffloading::FullyOffloaded);
-        let parsed = GroPacket::parse(&pkt, &GroFrameType::Ethernet, &mut context)
+        let parsed = GroPacket::parse(&pkt, &GroFrameType::Ethernet, ALL_GRO, &mut context)
             .expect("should parse unpadded packet");
         assert_eq!(parsed.offsets.ip_offset + parsed.ip.total_len(), pkt.len());
         assert_eq!(padded_offset, parsed.offsets.transport_offset);
@@ -2873,7 +2894,7 @@ mod tests {
 
         let counters = GroCounters::default();
         let mut storage = GroBufferStorage::new();
-        let mut gro = storage.coalesce(items.into_iter(), false, &counters);
+        let mut gro = storage.coalesce(items.into_iter(), NO_GRO, &counters);
 
         let mut item1 = gro.next().unwrap();
         assert_eq!(item1.buffers.slice_mut(), &[1, 2, 3]);
@@ -3040,7 +3061,7 @@ mod tests {
         expected_flow_id: GroFlowId,
     ) {
         let mut context = NetworkParsingContext::default();
-        let parsed = GroPacket::parse(&packet_bytes, &target, &mut context)
+        let parsed = GroPacket::parse(&packet_bytes, &target, ALL_GRO, &mut context)
             .expect("GroPacket::parse should succeed");
         assert_eq!(parsed.offsets, expected_offsets);
         assert_eq!(parsed.flow_id, expected_flow_id);
@@ -3059,7 +3080,9 @@ mod tests {
             .as_ref()
             .to_vec();
         let mut context = NetworkParsingContext::new(ChecksumRxOffloading::FullyOffloaded);
-        assert!(GroPacket::parse(&arp_bytes, &GroFrameType::Ethernet, &mut context).is_none());
+        assert!(
+            GroPacket::parse(&arp_bytes, &GroFrameType::Ethernet, ALL_GRO, &mut context).is_none()
+        );
     }
 
     #[test]
@@ -3079,7 +3102,9 @@ mod tests {
             .as_ref()
             .to_vec();
         let mut context = NetworkParsingContext::new(ChecksumRxOffloading::FullyOffloaded);
-        assert!(GroPacket::parse(&packet, &GroFrameType::Ethernet, &mut context).is_none());
+        assert!(
+            GroPacket::parse(&packet, &GroFrameType::Ethernet, ALL_GRO, &mut context).is_none()
+        );
     }
 
     #[test]
@@ -3096,7 +3121,9 @@ mod tests {
             .as_ref()
             .to_vec();
         let mut context = NetworkParsingContext::new(ChecksumRxOffloading::FullyOffloaded);
-        assert!(GroPacket::parse(&packet, &GroFrameType::Ethernet, &mut context).is_none());
+        assert!(
+            GroPacket::parse(&packet, &GroFrameType::Ethernet, ALL_GRO, &mut context).is_none()
+        );
     }
 
     #[test]
@@ -3113,7 +3140,9 @@ mod tests {
             .as_ref()
             .to_vec();
         let mut context = NetworkParsingContext::new(ChecksumRxOffloading::FullyOffloaded);
-        assert!(GroPacket::parse(&packet, &GroFrameType::Ethernet, &mut context).is_none());
+        assert!(
+            GroPacket::parse(&packet, &GroFrameType::Ethernet, ALL_GRO, &mut context).is_none()
+        );
     }
 
     #[test]
@@ -3135,7 +3164,7 @@ mod tests {
             .as_ref()
             .to_vec();
         let mut context = NetworkParsingContext::new(ChecksumRxOffloading::FullyOffloaded);
-        let parsed = GroPacket::parse(&packet, &GroFrameType::Ethernet, &mut context)
+        let parsed = GroPacket::parse(&packet, &GroFrameType::Ethernet, ALL_GRO, &mut context)
             .expect("packets with extension headers are eligible");
         // 14-byte Ethernet + 40-byte fixed header + 8-byte HBH (Router Alert).
         assert_eq!(parsed.offsets, HeaderOffsets { ip_offset: 14, transport_offset: 62 });
@@ -3162,7 +3191,9 @@ mod tests {
             .as_ref()
             .to_vec();
         let mut context = NetworkParsingContext::new(ChecksumRxOffloading::FullyOffloaded);
-        assert!(GroPacket::parse(&packet, &GroFrameType::Ethernet, &mut context).is_none());
+        assert!(
+            GroPacket::parse(&packet, &GroFrameType::Ethernet, ALL_GRO, &mut context).is_none()
+        );
     }
 
     #[test]
@@ -3179,14 +3210,16 @@ mod tests {
             .as_ref()
             .to_vec();
         let mut context = NetworkParsingContext::new(ChecksumRxOffloading::FullyOffloaded);
-        assert!(GroPacket::parse(&packet, &GroFrameType::Ethernet, &mut context).is_none());
+        assert!(
+            GroPacket::parse(&packet, &GroFrameType::Ethernet, ALL_GRO, &mut context).is_none()
+        );
     }
 
     #[test]
     fn gro_corrupt_tcp_checksum() {
         let mut packet = build_ethernet_tcp_packet::<Ipv4>();
         let mut context = NetworkParsingContext::new(ChecksumRxOffloading::FullyOffloaded);
-        let parsed = GroPacket::parse(&packet, &GroFrameType::Ethernet, &mut context)
+        let parsed = GroPacket::parse(&packet, &GroFrameType::Ethernet, ALL_GRO, &mut context)
             .expect("should parse valid packet");
         let checksum_offset =
             parsed.offsets.transport_offset + packet_formats::tcp::CHECKSUM_OFFSET;
@@ -3194,11 +3227,15 @@ mod tests {
 
         // Fails when checksum verification is not offloaded.
         let mut context = NetworkParsingContext::default();
-        assert!(GroPacket::parse(&packet, &GroFrameType::Ethernet, &mut context).is_none());
+        assert!(
+            GroPacket::parse(&packet, &GroFrameType::Ethernet, ALL_GRO, &mut context).is_none()
+        );
 
         // Succeeds when checksum verification is offloaded.
         let mut context = NetworkParsingContext::new(ChecksumRxOffloading::FullyOffloaded);
-        assert!(GroPacket::parse(&packet, &GroFrameType::Ethernet, &mut context).is_some());
+        assert!(
+            GroPacket::parse(&packet, &GroFrameType::Ethernet, ALL_GRO, &mut context).is_some()
+        );
     }
 
     #[test]
@@ -3206,14 +3243,14 @@ mod tests {
         let pure_v4 = build_pure_ip_tcp_packet::<Ipv4>();
         let mut context = NetworkParsingContext::new(ChecksumRxOffloading::FullyOffloaded);
         assert!(
-            GroPacket::parse(&pure_v4, &GroFrameType::PureIp(IpVersion::V6), &mut context)
+            GroPacket::parse(&pure_v4, &GroFrameType::PureIp(IpVersion::V6), ALL_GRO, &mut context)
                 .is_none()
         );
 
         let pure_v6 = build_pure_ip_tcp_packet::<Ipv6>();
         let mut context = NetworkParsingContext::new(ChecksumRxOffloading::FullyOffloaded);
         assert!(
-            GroPacket::parse(&pure_v6, &GroFrameType::PureIp(IpVersion::V4), &mut context)
+            GroPacket::parse(&pure_v6, &GroFrameType::PureIp(IpVersion::V4), ALL_GRO, &mut context)
                 .is_none()
         );
     }
@@ -3229,7 +3266,7 @@ mod tests {
 
         let counters = GroCounters::default();
         let mut storage = GroBufferStorage::new();
-        let mut gro = GroIter::new(items.into_iter(), &mut storage, &counters, true);
+        let mut gro = GroIter::new(items.into_iter(), &mut storage, &counters, TCP_GRO);
         let item = gro.next().unwrap();
         assert_eq!(
             item.checksum_offload,
@@ -3264,7 +3301,7 @@ mod tests {
 
         let counters = GroCounters::default();
         let mut storage = GroBufferStorage::new();
-        let mut gro = GroIter::new(items.into_iter(), &mut storage, &counters, true);
+        let mut gro = GroIter::new(items.into_iter(), &mut storage, &counters, TCP_GRO);
         let item = gro.next().unwrap();
         assert_eq!(item.checksum_offload, ChecksumRxOffloading::default());
     }
@@ -3273,7 +3310,7 @@ mod tests {
     fn preserves_input_csum_offload_on_corrupt_csum() {
         let mut packet = build_ethernet_tcp_packet::<Ipv4>();
         let mut context = NetworkParsingContext::new(ChecksumRxOffloading::FullyOffloaded);
-        let parsed = GroPacket::parse(&packet, &GroFrameType::Ethernet, &mut context)
+        let parsed = GroPacket::parse(&packet, &GroFrameType::Ethernet, ALL_GRO, &mut context)
             .expect("should parse valid packet");
         let checksum_offset =
             parsed.offsets.transport_offset + packet_formats::tcp::CHECKSUM_OFFSET;
@@ -3287,7 +3324,7 @@ mod tests {
 
         let counters = GroCounters::default();
         let mut storage = GroBufferStorage::new();
-        let mut gro = GroIter::new(items.into_iter(), &mut storage, &counters, true);
+        let mut gro = GroIter::new(items.into_iter(), &mut storage, &counters, TCP_GRO);
         let item = gro.next().unwrap();
         assert_eq!(item.checksum_offload, ChecksumRxOffloading::default());
     }

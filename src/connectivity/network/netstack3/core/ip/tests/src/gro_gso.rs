@@ -23,7 +23,7 @@ use netstack3_base::{ChecksumRxOffloading, Ipv4IdMode, NetworkSerializationConte
 use netstack3_device::testutil::GRO_MAX_ACTIVE_FLOWS;
 use netstack3_device::{
     BufferSlice, GroBufferDestination, GroBufferStorage, GroCounters, GroFrameType, GroInputItem,
-    MaybeContiguousBuffer,
+    GroTransportProtocolConfig, MaybeContiguousBuffer,
 };
 use netstack3_ip::GsoIpExt;
 use netstack3_ip::testutil::segment_packet_bytes;
@@ -685,7 +685,8 @@ fn gro_then_gso_is_identity<I: GsoIpExt>() {
                     })
                     .collect();
 
-                let mut gro = storage.coalesce(items.into_iter(), true, &counters);
+                let mut gro =
+                    storage.coalesce(items.into_iter(), GroTransportProtocolConfig { tcp: true }, &counters);
                 while let Some(mut item) = gro.next() {
                     let frame = item.buffers.slice_mut().to_vec();
                     let packets = match item.gso_info {
