@@ -108,11 +108,6 @@
 	url = https://fuchsia.googlesource.com/third_party/github.com/intel/intel-linux-processor-microcode-data-files
 	name = third_party/github.com/intel/intel-linux-processor-microcode-data-files
 	ignore = all
-[submodule "third_party/glfw"]
-	path = third_party/glfw
-	url = https://fuchsia.googlesource.com/third_party/glfw
-	name = third_party/glfw
-	ignore = all
 [submodule "third_party/glm"]
 	path = third_party/glm
 	url = https://chromium.googlesource.com/external/github.com/g-truc/glm
@@ -727,4 +722,9 @@
 	path = third_party/freetype2/src
 	url = https://fuchsia.googlesource.com/third_party/freetype2
 	name = third_party/freetype2
+	ignore = all
+[submodule "third_party/glfw/src"]
+	path = third_party/glfw/src
+	url = https://fuchsia.googlesource.com/third_party/glfw
+	name = third_party/glfw
 	ignore = all
