@@ -2,11 +2,11 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+import("//build/bazel/bazel_fuchsia_package.gni")
 import("//build/components.gni")
 
 # This test package stays in GN: Bazel test packages can't express
-# `package_deps` yet, and `allow_non_hermetic_packages` has no Bazel
-# allowlist.
+# `package_deps` yet.
 fuchsia_test_component("echo_test_specific_package") {
   restricted_features = [ "allow_non_hermetic_packages" ]
   deps = [ ":echo_test_bin" ]
@@ -18,9 +18,11 @@ fuchsia_test_package("nonhermetic_packaged_test") {
   package_deps = [ ":echo_server_for_test" ]
 }
 
-fuchsia_package("echo_server_for_test") {
+# Bridged from `fx_package("echo_server_for_test")` in BUILD.bazel because
+# `:nonhermetic_packaged_test` still references it via GN `package_deps`.
+bazel_fuchsia_package("echo_server_for_test") {
   testonly = true
-  deps = [ "//src/sys/component_manager/testing/echo_server" ]
+  bazel_config = "fuchsia_platform"
 }
 
 group("tests") {
