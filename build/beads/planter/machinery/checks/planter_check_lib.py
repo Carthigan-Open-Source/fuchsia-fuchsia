@@ -2712,7 +2712,7 @@ def expand_gn_foreach_or_var_dep_items(
 
 
 _SHAC_BAZEL_LINT_ALLOWLIST_RE = re.compile(
-    r"^scripts/shac/bazel_lint/allowlists/[^/]+\.json$"
+    r"^build/bazel/shac/allowlists/[^/]+\.json$"
 )
 
 

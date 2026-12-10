@@ -22,7 +22,7 @@ Before writing code, read these files in `//scripts/shac/bazel_lint/`:
   Step-by-step registration checklist, `BazelCheck` attributes, `FileContext`
   methods, and AST hook points (`check_module`, `check_load`, `check_call`,
   `check_string`).
-* [`//scripts/shac/bazel_lint/allowlists/README.md`](../../../allowlists/README.md):
+* [`//build/bazel/shac/allowlists/README.md`](/build/bazel/shac/allowlists/README.md):
   JSON allowlist schema and field rules.
 
 Inspect existing checks in `//scripts/shac/bazel_lint/checks/` (such as
@@ -138,16 +138,18 @@ examples.
         to the check, such as to unblock work where the check cannot be
         reasonably resolved, or whether the check is non-negotiable:
         * Set `supports_allowlist = True` when there are reasonable use cases
-          for temporary, bug-tracked exceptions in `allowlists/<name>.json` (for
-          example, during migrations or to unblock work where the check cannot
-          be reasonably resolved), **regardless of whether an allowlist `.json`
-          file is currently needed on disk**.
+          for temporary, bug-tracked exceptions in
+          `build/bazel/shac/allowlists/<name>.json` (for example, during
+          migrations or to unblock work where the check cannot be reasonably
+          resolved), **regardless of whether an allowlist `.json` file is
+          currently needed on disk**.
         * Leave `supports_allowlist = False` for non-negotiable checks where
           violations must never be committed or allowlisted (for example,
           `bazel_vendor_paths`, where vendor subpaths must never be referenced
           in public Fuchsia code). When `False`, no allowlist is loaded and the
-          linter fails if `allowlists/<name>.json` exists on disk. If you are
-          unsure whether a new check should allow exceptions, ask the user.
+          linter fails if `build/bazel/shac/allowlists/<name>.json` exists on
+          disk. If you are unsure whether a new check should allow exceptions,
+          ask the user.
       * Set `supports_targets_allowlist = True` (which also requires
         `supports_allowlist = True`) on the `BazelCheck` subclass when findings
         can be associated with named targets in `BUILD.bazel` files. When
@@ -171,7 +173,7 @@ examples.
         or `package()`-only checks where findings never belong to a specific
         target.
 
-3.  **Distinguish `policy_exempt_globs` vs. `allowlists/`**:
+3.  **Distinguish `policy_exempt_globs` vs. `build/bazel/shac/allowlists/`**:
     * **`policy_exempt_globs`**: Use only for paths that are permanently exempt
       by design (e.g., `"build/bazel_sdk/bazel_rules_fuchsia/**"` or
       `"build/bazel_sdk/fuchsia_rules_common/**"`). Patterns use
@@ -234,10 +236,11 @@ fx host-tool shac check --only bazel_<check_name> --all --fail-level warning
 (`--fail-level error`), exiting `0` even when warnings exist. Always pass
 `--fail-level warning` and inspect the command output to verify zero findings --
 including zero warnings and zero notices -- are reported. While
-`allowlists/README.md` prohibits AI agents from adding allowlist entries to
-bypass an existing check when editing Bazel files, authoring a **new** check
-requires ensuring `shac check --only bazel_<check_name> --all --fail-level
-warning` passes with zero findings before landing.)*
+`build/bazel/shac/allowlists/README.md` prohibits AI agents from adding
+allowlist entries to bypass an existing check when editing Bazel files,
+authoring a **new** check requires ensuring `shac check --only
+bazel_<check_name> --all --fail-level warning` passes with zero findings before
+landing.)*
 
 If existing files in the repository trigger findings:
 
@@ -255,7 +258,7 @@ If existing files in the repository trigger findings:
       subdirectory/ies to `policy_exempt_globs` (with a comment explaining why);
       otherwise, add the files (and `"targets"`, as appropriate) to the
       allowlist.
-2.  **Create `scripts/shac/bazel_lint/allowlists/bazel_<check_name>.json`** for
+2.  **Create `build/bazel/shac/allowlists/bazel_<check_name>.json`** for
     remaining pre-existing violations that cannot be fixed trivially in advance:
     * Format with 4-space indentation and keep `"entries"` sorted strictly
       alphabetically by `"path"` or `"path_prefix"`.
@@ -303,7 +306,7 @@ If existing files in the repository trigger findings:
     ```sh
     python3 -c '
     import json
-    entries = json.load(open("scripts/shac/bazel_lint/allowlists/bazel_<check_name>.json"))["entries"]
+    entries = json.load(open("build/bazel/shac/allowlists/bazel_<check_name>.json"))["entries"]
     paths = [e.get("path") or e.get("path_prefix") for e in entries]
     assert paths == sorted(paths), "Entries not sorted"
     assert all(next(iter(e)) in ("path", "path_prefix") for e in entries), "path/path_prefix must be first key"
@@ -337,9 +340,9 @@ Follow these conventions when writing
 
     * Always call `_run_<check_name>_test({...})` in test functions. Never call
       `testing.run()` directly. `run_lint_test` automatically removes
-      `scripts/shac/bazel_lint/allowlists/bazel_<check_name>.json` in the
-      virtual test root so virtual test paths are never suppressed by the
-      check's real allowlist on disk.
+      `build/bazel/shac/allowlists/bazel_<check_name>.json` in the virtual test
+      root so virtual test paths are never suppressed by the check's real
+      allowlist on disk.
 
 2.  **Separate passing and failing test functions**:
     * Never mix passing cases into a test function that expects findings (unless
@@ -409,7 +412,7 @@ and `scripts/fx` for `fx` commands):
     ```
 
 2.  **Framework Python unit tests** (only necessary if `bazel_lint` files
-    outside `checks/` and `allowlists/` were modified):
+    outside `checks/` and `//build/bazel/shac/allowlists/` were modified):
 
     ```sh
     fx test --host //scripts/shac/tests:bazel_lint_test

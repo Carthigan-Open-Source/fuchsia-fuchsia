@@ -104,10 +104,10 @@ When adding a new Fuchsia wrapper macro or rule equivalent for an upstream
      the repository.
    * Migrate existing in-tree uses to the new wrapper where feasible, or add
      remaining pre-existing violations to
-     [`//scripts/shac/bazel_lint/allowlists/bazel_fuchsia_wrappers.json`](/scripts/shac/bazel_lint/allowlists/bazel_fuchsia_wrappers.json)
+     [`//build/bazel/shac/allowlists/bazel_fuchsia_wrappers.json`](/build/bazel/shac/allowlists/bazel_fuchsia_wrappers.json)
      under `https://fxbug.dev/570203009`, following the sorting and formatting
      rules in
-     [`//scripts/shac/bazel_lint/allowlists/README.md`](/scripts/shac/bazel_lint/allowlists/README.md).
+     [`//build/bazel/shac/allowlists/README.md`](/build/bazel/shac/allowlists/README.md).
 5. **Update documentation**:
    * Update [`//docs/development/languages/bazel/style/common.md`](/docs/development/languages/bazel/style/common.md#use-fuchsia-specific-wrappers)
      if the new wrapper introduces a new naming pattern or module path.

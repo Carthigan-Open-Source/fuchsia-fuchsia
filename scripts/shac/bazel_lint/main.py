@@ -20,7 +20,13 @@ from framework import (
     run_check_on_contents,
 )
 
-_DEFAULT_ALLOWLISTS_DIR = Path(__file__).resolve().parent / "allowlists"
+_DEFAULT_ALLOWLISTS_DIR = (
+    Path(__file__).resolve().parents[3]
+    / "build"
+    / "bazel"
+    / "shac"
+    / "allowlists"
+)
 
 # LINT.IfChange(exit_codes)
 EXIT_OK = 0
@@ -37,23 +43,13 @@ def _resolve_allowlist_path(
     *,
     root: Path | None,
     allowlists_dir: Path | None,
-    subrepo_prefix: str = "",
-) -> Path | None:
+) -> Path:
     """Resolves the allowlist JSON file path for `check_name`."""
     filename = f"{check_name}.json"
     if allowlists_dir is not None:
         return allowlists_dir / filename
-    # TODO(https://fxbug.dev/590557050): Support default allowlist discovery
-    # for sub-repositories (for example, via a non-symlinked directory). Until
-    # then, skip default allowlists when `subrepo_prefix` is set because
-    # `scripts/shac` in sub-repositories like `vendor/google` symlinks back to
-    # `fuchsia.git`.
-    if subrepo_prefix:
-        return None
     if root is not None:
-        return (
-            root / "scripts" / "shac" / "bazel_lint" / "allowlists" / filename
-        )
+        return root / "build" / "bazel" / "shac" / "allowlists" / filename
     return _DEFAULT_ALLOWLISTS_DIR / filename
 
 
@@ -202,11 +198,8 @@ def main(argv: list[str] | None = None) -> int:
             check.name,
             root=root,
             allowlists_dir=args.allowlists_dir,
-            subrepo_prefix=subrepo_prefix,
         )
-        if allowlist_path is None:
-            allowlist: Allowlist | None = None
-        elif check.supports_allowlist:
+        if check.supports_allowlist:
             allowlist = load_allowlist(
                 allowlist_path,
                 supports_targets_allowlist=check.supports_targets_allowlist,

@@ -1780,10 +1780,31 @@ filegroup(name = "target_two", deps = [_shared])
             build_file.parent.mkdir(parents=True)
             build_file.write_text('filegroup(name = "x")\n')
 
-            # Default allowlist inside subrepo_root (simulating symlinked
-            # scripts/shac) is skipped when --allowlists-dir is omitted.
-            default_allowlists = (
+            # Default allowlist inside subrepo_root at
+            # build/bazel/shac/allowlists/ is loaded when --allowlists-dir is
+            # omitted, while legacy scripts/shac/bazel_lint/allowlists/ is
+            # ignored.
+            legacy_file = subrepo_root / "legacy" / "BUILD.bazel"
+            legacy_file.parent.mkdir(parents=True)
+            legacy_file.write_text('filegroup(name = "y")\n')
+            legacy_allowlists = (
                 subrepo_root / "scripts" / "shac" / "bazel_lint" / "allowlists"
+            )
+            legacy_allowlists.mkdir(parents=True)
+            (legacy_allowlists / "allowlistable_subrepo_check.json").write_text(
+                json.dumps(
+                    {
+                        "entries": [
+                            {
+                                "bug": "https://fxbug.dev/590557050",
+                                "path": "legacy/BUILD.bazel",
+                            }
+                        ]
+                    }
+                )
+            )
+            default_allowlists = (
+                subrepo_root / "build" / "bazel" / "shac" / "allowlists"
             )
             default_allowlists.mkdir(parents=True)
             (
@@ -1814,14 +1835,17 @@ filegroup(name = "target_two", deps = [_shared])
                         str(ws_root),
                         "--json",
                         "pkg/BUILD.bazel",
+                        "legacy/BUILD.bazel",
                     ]
                 )
                 self.assertEqual(ret, main.EXIT_FINDINGS)
                 data = json.loads(mock_stdout.getvalue())
                 self.assertEqual(len(data), 1)
-                self.assertEqual(data[0]["filepath"], "pkg/BUILD.bazel")
+                self.assertEqual(data[0]["filepath"], "legacy/BUILD.bazel")
 
-            # Explicit --allowlists-dir still loads allowlists in a subrepo.
+            # Explicit --allowlists-dir replaces (does not merge with) the
+            # default allowlist: legacy/BUILD.bazel is suppressed and
+            # pkg/BUILD.bazel is flagged again.
             explicit_allowlists = subrepo_root / "custom_allowlists"
             explicit_allowlists.mkdir(parents=True)
             (
@@ -1832,7 +1856,7 @@ filegroup(name = "target_two", deps = [_shared])
                         "entries": [
                             {
                                 "bug": "https://fxbug.dev/590557050",
-                                "path": "pkg/BUILD.bazel",
+                                "path": "legacy/BUILD.bazel",
                             }
                         ]
                     }
@@ -1853,10 +1877,79 @@ filegroup(name = "target_two", deps = [_shared])
                         str(explicit_allowlists),
                         "--json",
                         "pkg/BUILD.bazel",
+                        "legacy/BUILD.bazel",
                     ]
                 )
-                self.assertEqual(ret, main.EXIT_OK)
-                self.assertEqual(json.loads(mock_stdout.getvalue()), [])
+                self.assertEqual(ret, main.EXIT_FINDINGS)
+                data = json.loads(mock_stdout.getvalue())
+                self.assertEqual(len(data), 1)
+                self.assertEqual(data[0]["filepath"], "pkg/BUILD.bazel")
+
+    def test_cli_subrepo_ignores_fuchsia_root_allowlist(self) -> None:
+        class AllowlistableCheck(framework.BazelCheck):
+            name = "allowlistable_root_only_check"
+            file_kinds = frozenset({framework.FileKind.BUILD})
+            supports_allowlist = True
+
+            def check_module(self, fc: framework.FileContext) -> None:
+                fc.report("Flagged target.", level="error", url=None)
+
+        with mock.patch.object(
+            main, "importlib", autospec=True, spec_set=True
+        ), mock.patch.dict(
+            framework.REGISTRY,
+            {"allowlistable_root_only_check": AllowlistableCheck()},
+            clear=True,
+        ), tempfile.TemporaryDirectory() as tmpdir:
+            ws_root = Path(tmpdir).resolve()
+            subrepo_root = ws_root / "vendor" / "acme"
+            root_only_file = subrepo_root / "root_only" / "BUILD.bazel"
+            root_only_file.parent.mkdir(parents=True)
+            root_only_file.write_text('filegroup(name = "z")\n')
+
+            # Allowed only in the Fuchsia root (//) allowlist (neither
+            # workspace-relative nor subrepo-relative entries should apply when
+            # linting inside a subrepo).
+            root_allowlists = (
+                ws_root / "build" / "bazel" / "shac" / "allowlists"
+            )
+            root_allowlists.mkdir(parents=True)
+            (root_allowlists / "allowlistable_root_only_check.json").write_text(
+                json.dumps(
+                    {
+                        "entries": [
+                            {
+                                "bug": "https://fxbug.dev/590557050",
+                                "path": "vendor/acme/root_only/BUILD.bazel",
+                            },
+                            {
+                                "bug": "https://fxbug.dev/590557050",
+                                "path": "root_only/BUILD.bazel",
+                            },
+                        ]
+                    }
+                )
+            )
+
+            with io.StringIO() as mock_stdout, mock.patch.object(
+                sys, "stdout", mock_stdout
+            ):
+                ret = main.main(
+                    [
+                        "--check",
+                        "allowlistable_root_only_check",
+                        "--root",
+                        str(subrepo_root),
+                        "--fuchsia-dir",
+                        str(ws_root),
+                        "--json",
+                        "root_only/BUILD.bazel",
+                    ]
+                )
+                self.assertEqual(ret, main.EXIT_FINDINGS)
+                data = json.loads(mock_stdout.getvalue())
+                self.assertEqual(len(data), 1)
+                self.assertEqual(data[0]["filepath"], "root_only/BUILD.bazel")
 
 
 if __name__ == "__main__":

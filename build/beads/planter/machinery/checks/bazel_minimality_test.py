@@ -6019,7 +6019,9 @@ class PythonRulesAndDataPackageTest(unittest.TestCase):
             self.assertNotIn("`item.txt`", findings[0]["message"])
 
     def test_shac_bazel_lint_allowlist_removal_allowed_in_scope(self):
-        allow_rel = "scripts/shac/bazel_lint/allowlists/bazel_package_default_visibility.json"
+        allow_rel = (
+            "build/bazel/shac/allowlists/bazel_package_default_visibility.json"
+        )
         with tempfile.TemporaryDirectory() as tmpdir:
             base = _init_repo(
                 tmpdir,
@@ -6082,13 +6084,17 @@ class PythonRulesAndDataPackageTest(unittest.TestCase):
                 [
                     h
                     for h in findings_ok
-                    if h["category"] == "out_of_scope_package_modified"
+                    if h["category"]
+                    in (
+                        "out_of_scope_package_modified",
+                        "build_directory_modification_forbidden",
+                    )
                 ],
                 [],
                 findings_ok,
             )
 
-            # Removing the out-of-scope entry must still trigger out_of_scope_package_modified.
+            # Removing an out-of-scope entry under build/ must still be rejected.
             with open(allow_abs, "w", encoding="utf-8") as f:
                 f.write(json.dumps({"entries": []}, indent=4) + "\n")
             findings_bad = _run_minimality(
@@ -6099,7 +6105,7 @@ class PythonRulesAndDataPackageTest(unittest.TestCase):
             )
             self.assertTrue(
                 any(
-                    h["category"] == "out_of_scope_package_modified"
+                    h["category"] == "build_directory_modification_forbidden"
                     for h in findings_bad
                 ),
                 findings_bad,

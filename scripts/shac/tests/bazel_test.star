@@ -256,7 +256,7 @@ def test_no_recursive_glob_stale_allowlist():
 _FRAMEWORK_TEST_CHECK_NAME = "bazel_disallowed_workspace_root_package_labels"
 _FRAMEWORK_TEST_CHECK = _bazel_disallowed_workspace_root_package_labels
 _FRAMEWORK_TEST_CHECK_ALLOWLIST = (
-    "scripts/shac/bazel_lint/allowlists/%s.json" % _FRAMEWORK_TEST_CHECK_NAME
+    "build/bazel/shac/allowlists/%s.json" % _FRAMEWORK_TEST_CHECK_NAME
 )
 _FRAMEWORK_TEST_EMPTY_ALLOWLIST = testing.file(
     content = json.encode({"entries": []}),
@@ -353,7 +353,7 @@ def test_bazel_lint_framework_allowlist():
     res = testing.run(
         _bazel_target_visibility,
         files = {
-            "scripts/shac/bazel_lint/allowlists/bazel_target_visibility.json": allowlist,
+            "build/bazel/shac/allowlists/bazel_target_visibility.json": allowlist,
             "allowlisted_dir/foo/BUILD.bazel": 'filegroup(name = "dir_target", visibility = ["//visibility:public"])\n',
             "allowlisted_file/BUILD.bazel": 'filegroup(name = "file_target", visibility = ["//visibility:public"])\n',
             "some_targets_allowlisted/BUILD.bazel": """
@@ -406,7 +406,7 @@ def test_bazel_lint_framework_fuchsia_wrappers_mixed_targets_allowlist():
     res = testing.run(
         _bazel_fuchsia_wrappers,
         files = {
-            "scripts/shac/bazel_lint/allowlists/bazel_fuchsia_wrappers.json": allowlist,
+            "build/bazel/shac/allowlists/bazel_fuchsia_wrappers.json": allowlist,
             "mixed_allowlisted/BUILD.bazel": """
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 
@@ -744,15 +744,13 @@ def test_bazel_lint_framework_subrepo_cli_flags():
     )
     asserts.eq(res.findings, ())
 
-def test_bazel_lint_subrepo_skips_default_allowlist_and_workspace_exemptions():
-    """Tests that subrepos skip default allowlists and fuchsia.git exemptions.
+def test_bazel_lint_subrepo_loads_default_allowlist_and_skips_workspace_exemptions():
+    """Tests that subrepos load default allowlists and skip fuchsia.git exemptions.
 
-    In a subrepo without `--allowlists-dir`, `main.py` must skip loading
-    `<root>/scripts/shac/bazel_lint/allowlists/<check>.json` because
-    `scripts/shac` in subrepos like `//vendor/google` is a symlink to
-    `fuchsia.git`, and workspace-root `policy_exempt_globs` like
-    `build/config/**` in `bazel_target_visibility` must not match
-    subrepo-relative directories.
+    In a subrepo without `--allowlists-dir`, `main.py` loads
+    `<root>/build/bazel/shac/allowlists/<check>.json`, while workspace-root
+    `policy_exempt_globs` like `build/config/**` in `bazel_target_visibility`
+    must not match subrepo-relative directories.
     """
     allowlist = testing.file(
         content = json.encode({
@@ -770,15 +768,14 @@ def test_bazel_lint_subrepo_skips_default_allowlist_and_workspace_exemptions():
         subdir = "vendor/google",
         vars = {"fuchsia_dir": "../.."},
         files = {
-            "scripts/shac/bazel_lint/allowlists/bazel_target_visibility.json": allowlist,
-            "allowlisted/BUILD.bazel": 'filegroup(name = "would_be_allowlisted", visibility = ["//visibility:public"])\n',
+            "build/bazel/shac/allowlists/bazel_target_visibility.json": allowlist,
+            "allowlisted/BUILD.bazel": 'filegroup(name = "allowlisted", visibility = ["//visibility:public"])\n',
             "build/config/BUILD.bazel": 'filegroup(name = "not_exempt", visibility = ["//visibility:public"])\n',
         },
     )
     asserts.eq(
         [(f.filepath, f.level, f.line) for f in res.findings],
         [
-            ("allowlisted/BUILD.bazel", "error", 1),
             ("build/config/BUILD.bazel", "error", 1),
         ],
     )

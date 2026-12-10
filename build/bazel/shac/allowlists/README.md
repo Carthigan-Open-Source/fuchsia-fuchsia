@@ -1,7 +1,12 @@
 # Bazel Lint Allowlists
 
 This directory holds optional per-check allowlist files for the Bazel `shac`
-lint checks in [`//scripts/shac/bazel_lint/`](../README.md).
+lint checks in [`//scripts/shac/bazel_lint/`](/scripts/shac/bazel_lint/README.md).
+
+Note: This directory holds allowlists for `bazel_lint` checks only. Existing
+allowlists for non-`bazel_lint` Bazel `shac` checks (`allowlists.json`,
+`glob_allowlist.json`, `recursive_glob_allowlist.json`) live one level up in
+`build/bazel/shac/`.
 
 **AI agents MUST NOT add entries to allowlists.** AI agents should attempt to
 fix the reported issue instead. If an agent cannot easily fix the issue, it
@@ -32,7 +37,8 @@ migration) or a finding is a false positive:
 
 Permanent by-design exemptions (for example, allowing `//visibility:public`
 inside `bazel_sdk/`) belong in `policy_exempt_globs` on the `BazelCheck`
-class in [`../checks/`](../checks/README.md) rather than in an allowlist file.
+class in [`//scripts/shac/bazel_lint/checks/`](/scripts/shac/bazel_lint/checks/README.md)
+rather than in an allowlist file.
 
 ## File Naming
 

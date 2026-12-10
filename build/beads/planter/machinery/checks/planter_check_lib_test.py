@@ -657,7 +657,9 @@ rustc_library(
             git("init", "-q")
             git("config", "user.email", "test-user")
             git("config", "user.name", "Test")
-            allow_rel = "scripts/shac/bazel_lint/allowlists/bazel_target_visibility.json"
+            allow_rel = (
+                "build/bazel/shac/allowlists/bazel_target_visibility.json"
+            )
             write(
                 allow_rel,
                 json.dumps(

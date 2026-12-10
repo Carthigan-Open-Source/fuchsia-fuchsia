@@ -755,11 +755,12 @@ class BazelCheck:
     # `"vendor/**"`) for paths that are permanently exempt by policy (no
     # tracking bug required). Matched against `workspace_path`
     # (`f"{subrepo_prefix}/{rel_path}"` when running inside a sub-repository).
-    # Use `allowlists/<name>.json` instead for temporary exceptions that require
-    # a tracking bug.
+    # Use `build/bazel/shac/allowlists/<name>.json` instead for temporary
+    # exceptions that require a tracking bug.
     policy_exempt_globs: tuple[str, ...] = ()
     # Controls whether temporary bug-tracked exemptions in
-    # `allowlists/<name>.json` are permitted for this check. Defaults to `False`.
+    # `build/bazel/shac/allowlists/<name>.json` are permitted for this check.
+    # Defaults to `False`.
     # Authors should determine whether there are reasonable use cases for
     # allowing exceptions to the check, such as to unblock work where the check
     # cannot be reasonably resolved, or whether the check is non-negotiable

@@ -107,7 +107,7 @@ Each check is implemented as a small module in this directory that subclasses
      across the entire workspace before landing so that developers modifying an
      existing file do not encounter unrelated failures. Any existing violations
      in the tree must either be fixed first or added to
-     [`allowlists/bazel_<check_name>.json`](../allowlists/README.md) with a
+     [`//build/bazel/shac/allowlists/bazel_<check_name>.json`](/build/bazel/shac/allowlists/README.md) with a
      tracking bug.
 6. **Configure rollout enforcement**:
    Before uploading the CL, update the `_make_bazel_lint_check(...)` declaration
@@ -139,14 +139,15 @@ Each check is implemented as a small module in this directory that subclasses
      fx host-tool shac check --all --only bazel_<check_name> --fail-level warning
      ```
    * If new violations are found, fix them or update
-     [`allowlists/bazel_<check_name>.json`](../allowlists/README.md).
+     [`//build/bazel/shac/allowlists/bazel_<check_name>.json`](/build/bazel/shac/allowlists/README.md).
    * Land the change. Multiple checks can be updated at once.
 
 ## `BazelCheck` Attributes {:#bazelcheck-attributes}
 
 * `name: str` - Must match the `shac` check name in `bazel.star` (e.g.
   `"bazel_target_visibility"`). Also determines the optional allowlist filename
-  (`allowlists/<name>.json`).
+  (`build/bazel/shac/allowlists/<name>.json`, relative to the linted repository
+  root).
 * `file_kinds: frozenset[FileKind]` - The file kinds this check applies to
   (`FileKind.BUILD`, `FileKind.BZL`, `FileKind.MODULE`, `FileKind.WORKSPACE`,
   `FileKind.REPO`, `FileKind.PYTHON`). **Important**: Files matching each declared `FileKind`
@@ -162,11 +163,11 @@ Each check is implemented as a small module in this directory that subclasses
   `"build/bazel_sdk/fuchsia_rules_common/**"`; patterns must not end with `"/"`)
   for paths that are permanently exempt by policy (no tracking bug required).
   Authors should clearly document the reason for each exemption in comments. Use
-  [`allowlists/`](../allowlists/README.md) instead for temporary exceptions that
-  require a tracking bug.
+  [`//build/bazel/shac/allowlists/`](/build/bazel/shac/allowlists/README.md)
+  instead for temporary exceptions that require a tracking bug.
 * `supports_allowlist: bool` - Controls whether temporary bug-tracked exemptions
-  in [`allowlists/<name>.json`](../allowlists/README.md) are permitted for this
-  check:
+  in [`//build/bazel/shac/allowlists/<name>.json`](/build/bazel/shac/allowlists/README.md)
+  are permitted for this check:
   * Defaults to `False`. Authors should determine whether there are reasonable
     use cases for allowing exceptions to the check, such as to unblock work
     where the check cannot be reasonably resolved, or whether the check is
@@ -174,18 +175,20 @@ Each check is implemented as a small module in this directory that subclasses
   * Set to `True` when there are reasonable use cases for temporary, bug-tracked
     exceptions (for example, while migrating existing targets or to unblock work
     where the check cannot be reasonably resolved), **even if there are
-    currently zero violations and no `allowlists/<name>.json` file on disk**.
-    When `True`, `allowlists/<name>.json` is optional (if no file exists on
-    disk, the allowlist is empty).
+    currently zero violations and no `build/bazel/shac/allowlists/<name>.json`
+    file on disk**. When `True`, the repo-relative
+    `build/bazel/shac/allowlists/<name>.json` is optional (if no file exists on
+    disk in the linted repository, the allowlist is empty).
   * Leave as `False` when a check is **non-negotiable** and violations must
     never be committed or allowlisted (for example, `bazel_vendor_paths`, where
     vendor subpaths must never be referenced in public Fuchsia code). When
-    `False`, no allowlist is loaded and the linter fails if
-    `allowlists/<name>.json` exists on disk.
-* `supports_targets_allowlist: bool` - Controls whether entries in
-  `allowlists/<name>.json` that specify a single file `"path"` may also specify
-  a `"targets"` list to exempt only specific rule/macro targets in that file
-  rather than the entire file (requires `supports_allowlist = True`):
+    `False`, no allowlist is loaded and the linter fails if the repo-relative
+    `build/bazel/shac/allowlists/<name>.json` exists on disk.
+* `supports_targets_allowlist: bool` - Controls whether entries in the
+  repo-relative `build/bazel/shac/allowlists/<name>.json` that specify a single
+  file `"path"`
+  may also specify a `"targets"` list to exempt only specific rule/macro targets
+  in that file rather than the entire file (requires `supports_allowlist = True`):
   * Set to `True` when a check's findings can be associated with named targets
     in `BUILD.bazel` files. When `True` and `node` is passed to `fc.report()`
     or `fc.report_string()`, `FileContext` automatically infers which target(s)
