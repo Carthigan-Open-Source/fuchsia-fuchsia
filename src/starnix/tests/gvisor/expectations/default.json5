@@ -764,9 +764,6 @@
                 // TODO(https://fxbug.dev/572923325): Report PF_EXITING in /proc/[pid]/stat flags for zombie tasks.
                 "ProcPidStatTest.ZombieIsExiting",
 
-                // TODO(https://fxbug.dev/590202840): Enforce ptrace read access on fdinfo files and return EACCES on write access.
-                "ProcPidFdInfo.DifferentUser",
-
                 // TODO(https://fxbug.dev/572922747): Implement /proc/sys/fs/file-nr and /proc/sys/fs/file-max.
                 "ProcSysFsFileNr.TracksOpenFiles",
                 "ProcSysFsFileNr.MaxMatchesFileMax",

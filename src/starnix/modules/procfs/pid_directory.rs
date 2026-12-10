@@ -1202,7 +1202,11 @@ struct FdInfoFile {
 
 impl FdInfoFile {
     fn new_node(target: TaskContainer, fd: FdNumber) -> impl FsNodeOps {
-        DynamicFile::new_node(Self { target, fd })
+        SimpleFileNode::new(move |current_task: &CurrentTask| {
+            let task = target.get_task()?;
+            check_ptrace_read_access(current_task, &task)?;
+            Ok(DynamicFile::new(Self { target: target.clone(), fd }))
+        })
     }
 }
 
@@ -2388,7 +2392,7 @@ mod tests {
         DirEntryChildrenRecursiveLevel, FsNodeInfoRecursiveLevel, LockDepRwLock, OverlayFsStateLock,
     };
     use starnix_types::ownership::Releasable;
-    use starnix_uapi::auth::{CAP_DAC_OVERRIDE, Credentials};
+    use starnix_uapi::auth::{CAP_DAC_OVERRIDE, CAP_SYS_PTRACE, Credentials};
     use starnix_uapi::mount_flags::FileSystemFlags;
     use starnix_uapi::seal_flags::SealFlags;
     use starnix_uapi::signals::SIGCHLD;
@@ -4638,6 +4642,55 @@ mod tests {
 
             parent.thread_group().kill(ExitStatus::Exit(0), None);
             drop(parent);
+        })
+        .await;
+    }
+
+    #[test_case(1001, false, DumpPolicy::User, Err(errno!(EACCES)); "different_user_denied")]
+    #[test_case(1001, true, DumpPolicy::User, Ok(()); "different_user_with_cap_sys_ptrace")]
+    #[test_case(1000, false, DumpPolicy::User, Ok(()); "same_user_dumpable")]
+    #[test_case(1000, false, DumpPolicy::Disable, Err(errno!(EACCES)); "same_user_nondumpable")]
+    #[::fuchsia::test]
+    async fn test_fdinfo_file_ptrace_access(
+        caller_uid: uid_t,
+        has_cap_sys_ptrace: bool,
+        dumpable: DumpPolicy,
+        expected: Result<(), Errno>,
+    ) {
+        spawn_kernel_with_cached_procfs(async move |current_task| {
+            let target_task = create_task(current_task.kernel(), "fdinfo_target");
+            target_task.set_creds(Credentials::with_ids(1000, 1000));
+            target_task.mm().expect("mm").dumpable.store(dumpable);
+            let fd = add_test_fd(&target_task, OpenFlags::RDONLY);
+            let path = format!("/proc/{}/fdinfo/{}", target_task.get_pid(), fd.raw());
+
+            // Cache the fdinfo DirEntry via a privileged lookup first.
+            assert_cached_lookup(current_task, &path);
+
+            let mut creds = Credentials::with_ids(caller_uid, caller_uid);
+            if has_cap_sys_ptrace {
+                creds.cap_permitted |= CAP_SYS_PTRACE;
+                creds.cap_effective |= CAP_SYS_PTRACE;
+            }
+            current_task.set_creds(creds);
+            assert_eq!(
+                current_task.open_file(path.as_str().into(), OpenFlags::RDONLY).map(|_| ()),
+                expected
+            );
+
+            target_task.write().set_exiting(ExitStatus::Exit(0));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_fdinfo_file_nondumpable_self_allowed() {
+        spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
+            current_task.set_creds(Credentials::with_ids(1000, 1000));
+            current_task.mm().expect("mm").dumpable.store(DumpPolicy::Disable);
+            let fd = add_test_fd(current_task, OpenFlags::RDONLY);
+            let path = format!("/proc/self/fdinfo/{}", fd.raw());
+            assert_matches!(current_task.open_file(path.as_str().into(), OpenFlags::RDONLY), Ok(_));
         })
         .await;
     }

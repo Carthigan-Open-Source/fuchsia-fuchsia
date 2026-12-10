@@ -4482,4 +4482,112 @@ TEST_F(ProcTaskDirTest, OomScoreAdjMinFloorAndCapSysResource) {
   ASSERT_TRUE(helper.WaitForChildren());
 }
 
+TEST_F(ProcfsTest, FdInfoFileRequiresPtraceReadAccess) {
+  if (!test_helper::IsStarnix() &&
+      (!test_helper::HasCapability(CAP_SETUID) || !test_helper::HasCapability(CAP_SETGID) ||
+       !test_helper::HasCapability(CAP_SYS_PTRACE))) {
+    GTEST_SKIP() << "Requires CAP_SETUID, CAP_SETGID, and CAP_SYS_PTRACE.";
+  }
+
+  constexpr uid_t kTargetUid = 1000;
+  constexpr uid_t kOtherUid = 1001;
+
+  test_helper::ScopedPipe target_pipe;
+  ASSERT_TRUE(target_pipe.ReadSide().is_valid());
+  const int target_fd = target_pipe.ReadSide().get();
+
+  test_helper::Rendezvous target_ready = test_helper::MakeRendezvous();
+  test_helper::Rendezvous make_nondumpable = test_helper::MakeRendezvous();
+  test_helper::Rendezvous target_nondumpable = test_helper::MakeRendezvous();
+  test_helper::Rendezvous target_exit = test_helper::MakeRendezvous();
+
+  test_helper::ForkHelper helper;
+  helper.OnlyWaitForForkedChildren();
+  helper.KillChildrenOnDestroy();
+  pid_t target_pid = helper.RunInForkedProcess([&] {
+    target_ready.holder = {};
+    make_nondumpable.poker = {};
+    target_nondumpable.holder = {};
+    target_exit.poker = {};
+
+    ASSERT_TRUE(test_helper::SwitchToUnprivilegedUser(kTargetUid, kTargetUid));
+    ASSERT_THAT(prctl(PR_SET_DUMPABLE, 1), SyscallSucceeds());
+    target_ready.poker.poke();
+
+    make_nondumpable.holder.hold();
+    ASSERT_THAT(prctl(PR_SET_DUMPABLE, 0), SyscallSucceeds());
+    const std::string self_fdinfo_file =
+        fxl::StringPrintf("%s/self/fdinfo/%d", proc_path().c_str(), target_fd);
+    EXPECT_THAT(fbl::unique_fd(open(self_fdinfo_file.c_str(), O_RDONLY)).get(), SyscallSucceeds());
+    target_nondumpable.poker.poke();
+
+    target_exit.holder.hold();
+  });
+  ASSERT_GT(target_pid, 0);
+  target_ready.poker = {};
+  make_nondumpable.holder = {};
+  target_nondumpable.poker = {};
+  target_exit.holder = {};
+
+  target_ready.holder.hold();
+  ASSERT_FALSE(HasFailure());
+
+  const std::string fdinfo_dir = fxl::StringPrintf("%s/%d/fdinfo", proc_path().c_str(), target_pid);
+  const std::string fdinfo_file = fxl::StringPrintf("%s/%d", fdinfo_dir.c_str(), target_fd);
+
+  // Prime the dentry cache with a privileged stat before unprivileged checks.
+  struct stat st{};
+  ASSERT_THAT(stat(fdinfo_file.c_str(), &st), SyscallSucceeds());
+
+  auto run_check = [&](uid_t uid, fit::function<void()> action, bool keep_caps = false) {
+    test_helper::ForkHelper check_helper;
+    check_helper.OnlyWaitForForkedChildren();
+    check_helper.RunInForkedProcess([&] {
+      ASSERT_TRUE(test_helper::SwitchToUnprivilegedUser(uid, uid, keep_caps));
+      action();
+    });
+    ASSERT_TRUE(check_helper.WaitForChildren());
+  };
+
+  // Different UID without CAP_SYS_PTRACE is denied on both fdinfo dir and file.
+  ASSERT_NO_FATAL_FAILURE(run_check(kOtherUid, [&] {
+    EXPECT_THAT(fbl::unique_fd(open(fdinfo_dir.c_str(), O_RDONLY | O_DIRECTORY)).get(),
+                SyscallFailsWithErrno(EACCES));
+    EXPECT_THAT(fbl::unique_fd(open(fdinfo_file.c_str(), O_RDONLY)).get(),
+                SyscallFailsWithErrno(EACCES));
+  }));
+
+  // Different UID with CAP_SYS_PTRACE can open and read the fdinfo file.
+  ASSERT_NO_FATAL_FAILURE(run_check(
+      kOtherUid,
+      [&] {
+        test_helper::SetCapabilityEffective(CAP_SYS_PTRACE);
+
+        std::string contents;
+        ASSERT_TRUE(files::ReadFileToString(fdinfo_file, &contents)) << strerror(errno);
+        EXPECT_THAT(contents, testing::HasSubstr("pos:\t0\n"));
+      },
+      /*keep_caps=*/true));
+
+  // Same UID can read a dumpable target's fdinfo file.
+  ASSERT_NO_FATAL_FAILURE(run_check(kTargetUid, [&] {
+    std::string contents;
+    ASSERT_TRUE(files::ReadFileToString(fdinfo_file, &contents)) << strerror(errno);
+    EXPECT_THAT(contents, testing::HasSubstr("pos:\t0\n"));
+  }));
+
+  // Once the target becomes non-dumpable, a different same-UID process without CAP_SYS_PTRACE
+  // cannot open its fdinfo file.
+  make_nondumpable.poker.poke();
+  target_nondumpable.holder.hold();
+  ASSERT_FALSE(HasFailure());
+  ASSERT_NO_FATAL_FAILURE(run_check(kTargetUid, [&] {
+    EXPECT_THAT(fbl::unique_fd(open(fdinfo_file.c_str(), O_RDONLY)).get(),
+                SyscallFailsWithErrno(EACCES));
+  }));
+
+  target_exit.poker.poke();
+  EXPECT_TRUE(helper.WaitForChildren());
+}
+
 }  // namespace
