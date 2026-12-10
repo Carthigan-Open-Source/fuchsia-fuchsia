@@ -11,18 +11,22 @@ load(
 )
 load(
     ":utils.bzl",
-    "select_single_file",
+    "find_single_file",
 )
 
 def _fuchsia_prebuilt_assembly_developer_overrides_impl(ctx):
-    manifest = select_single_file(ctx.files.overrides_path, "product_assembly_overrides.json")
-    if not manifest:
-        fail("Unable to locate 'product_assembly_overrides.json' in Assembly Developer Overrides input.")
+    manifest, error_outputs = find_single_file(
+        ctx,
+        ctx.files.overrides_path,
+        "product_assembly_overrides.json",
+    )
 
     return [
+        OutputGroupInfo(_validation = depset(error_outputs)),
+        DefaultInfo(files = depset(ctx.files.overrides_path + error_outputs)),
         FuchsiaAssemblyDeveloperOverridesInfo(
             manifest = manifest,
-            inputs = ctx.files.overrides_path,
+            inputs = ctx.files.overrides_path + error_outputs,
         ),
     ]
 
@@ -37,17 +41,19 @@ _fuchsia_prebuilt_assembly_developer_overrides = rule(
     },
 )
 
-def fuchsia_prebuilt_assembly_developer_overrides(name, overrides_path):
+def fuchsia_prebuilt_assembly_developer_overrides(name, overrides_path, **kwargs):
     """Record information about a set of prebuilt (from GN?) assembly developer overrides.
 
     Args:
         name: target name.
         overrides_path: A file glob to the folder that contains the manifest
             and all resources that are referred to by the manifest.
+        **kwargs: Common Bazel rule attributes (e.g. `tags`, `visibility`).
     """
     _fuchsia_prebuilt_assembly_developer_overrides(
         name = name,
         overrides_path = overrides_path,
+        **kwargs
     )
 
 def _fuchsia_assembly_developer_overrides_list_impl(ctx):
