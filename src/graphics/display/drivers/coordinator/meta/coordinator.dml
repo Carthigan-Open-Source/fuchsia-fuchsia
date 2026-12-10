@@ -11,6 +11,9 @@
         memory_priority_role: "fuchsia.display.driver.memory",
         bind: { service: "fuchsia.hardware.display.engine.Service" },
     },
+    capabilities: [
+        { devfs_class: "display-coordinator" },
+    ],
     use: [
         { service: "fuchsia.driver.compat.Service" },
         {
