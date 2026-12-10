@@ -17,7 +17,7 @@ pub struct RelativeComponentUrl {
 }
 
 impl RelativeComponentUrl {
-    pub(crate) fn from_parts(mut parts: UrlParts) -> Result<Self, ParseError> {
+    pub(crate) fn from_parts(mut parts: UrlParts<'_>) -> Result<Self, ParseError> {
         let resource = parts.resource.take();
         let package = RelativePackageUrl::from_parts(parts)?;
         let resource = resource.ok_or(ParseError::MissingResource)?;

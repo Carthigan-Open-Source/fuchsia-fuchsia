@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 use crate::errors::ParseError;
-use crate::{Host, Scheme, UrlParts};
+use crate::{Host, UrlParts};
 
 pub const SCHEME: &str = "fuchsia-pkg";
 
@@ -39,8 +39,8 @@ impl RepositoryUrl {
         Self::new(scheme, host)
     }
 
-    pub(crate) fn new(scheme: Scheme, host: Host) -> Result<Self, ParseError> {
-        if scheme != Scheme::FuchsiaPkg {
+    pub(crate) fn new(scheme: &str, host: Host) -> Result<Self, ParseError> {
+        if scheme != SCHEME {
             return Err(ParseError::InvalidScheme);
         }
 

@@ -9,7 +9,8 @@ use std::fmt::Display as _;
 /// ['Scheme`](crate::Scheme).
 #[allow(private_bounds)]
 pub trait SchemeTrait: Sized + std::fmt::Display + std::clone::Clone + crate::Sealer {
-    fn try_from_part(scheme: crate::Scheme) -> Result<Self, crate::ParseError>;
+    /// Converts a scheme slice already validated by `Scheme::validate` into `Self`.
+    fn try_from_part(scheme: &str) -> Result<Self, crate::ParseError>;
 }
 
 /// Sealed trait for URL hosts.
@@ -130,7 +131,7 @@ where
         Self { scheme, host, path, hash, resource }
     }
 
-    fn try_from_parts(parts: crate::UrlParts) -> Result<Self, crate::ParseError> {
+    fn try_from_parts(parts: crate::UrlParts<'_>) -> Result<Self, crate::ParseError> {
         let crate::UrlParts { scheme, host, path, hash, resource, .. } = parts;
         let scheme = SCHEME::try_from_part(scheme.ok_or(crate::ParseError::MissingScheme)?)?;
         let host = HOST::try_from_part(host)?;
@@ -249,7 +250,7 @@ where
         Self::try_from_parts(parts)
     }
 
-    fn try_from_parts(parts: crate::UrlParts) -> Result<Self, crate::ParseError> {
+    fn try_from_parts(parts: crate::UrlParts<'_>) -> Result<Self, crate::ParseError> {
         let crate::UrlParts { scheme, host, path, hash, resource, .. } = parts;
         let scheme = SCHEME::try_from_part(scheme.ok_or(crate::ParseError::MissingScheme)?)?;
         let host = HOST::try_from_part(host)?;
@@ -291,8 +292,9 @@ where
 /// Type for URLs that do not have any additional constraints on their scheme.
 impl crate::Sealer for crate::Scheme {}
 impl SchemeTrait for crate::Scheme {
-    fn try_from_part(scheme: crate::Scheme) -> Result<Self, crate::ParseError> {
-        Ok(scheme)
+    fn try_from_part(scheme: &str) -> Result<Self, crate::ParseError> {
+        debug_assert!(crate::Scheme::validate(scheme).is_ok());
+        Ok(Self(scheme.to_owned()))
     }
 }
 

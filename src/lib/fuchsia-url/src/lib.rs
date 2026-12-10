@@ -64,21 +64,20 @@ const FRAGMENT: &AsciiSet =
 /// must also be percent-encoded.
 const FRAGMENT_MUST_PERCENT_ENCODE: &[u8] = b" \"#%<>`";
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Scheme {
-    Builtin,
-    FuchsiaPkg,
-    FuchsiaBoot,
-}
+/// A URL scheme: a canonical (lowercase) RFC 3986 scheme (`^[a-z][a-z0-9+.-]*$`) that is not a
+/// WHATWG special scheme (`ftp`, `file`, `http`, `https`, `ws`, `wss`).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Scheme(String);
 
 impl std::fmt::Display for Scheme {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Builtin => builtin_url::SCHEME,
-            Self::FuchsiaPkg => repository_url::SCHEME,
-            Self::FuchsiaBoot => boot::SCHEME_STR,
-        }
-        .fmt(f)
+        self.0.fmt(f)
+    }
+}
+
+impl AsRef<str> for Scheme {
+    fn as_ref(&self) -> &str {
+        &self.0
     }
 }
 
@@ -103,8 +102,9 @@ impl Scheme {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct UrlParts {
-    scheme: Option<Scheme>,
+struct UrlParts<'a> {
+    /// A scheme already validated by [`Scheme::validate`].
+    scheme: Option<&'a str>,
     host: Option<Host>,
     path: Option<Path>,
     hash: Option<Hash>,
@@ -117,8 +117,8 @@ struct UrlParts {
     relative_dot_segment: bool,
 }
 
-impl UrlParts {
-    fn parse(input: &str) -> Result<Self, ParseError> {
+impl<'a> UrlParts<'a> {
+    fn parse(input: &'a str) -> Result<Self, ParseError> {
         // Validate the raw `#<fragment>` and `?<query>` of `input` rather than the `url` crate's
         // view of them, since the `url` crate strips trailing C0 control and space characters and
         // ASCII tab and newline characters from them, and percent-encodes characters that must
@@ -196,12 +196,12 @@ impl UrlParts {
 }
 
 /// Parses and validates the raw (not yet lowercased) scheme of a URL, given `before_query`, the
-/// part of the URL before any `?<query>` or `#<fragment>`, and returns the [`Scheme`] and the rest
-/// of `before_query` after `<scheme>://`, or `None` if the URL has no scheme.
+/// part of the URL before any `?<query>` or `#<fragment>`, and returns the validated scheme slice
+/// and the rest of `before_query` after `<scheme>://`, or `None` if the URL has no scheme.
 ///
 /// A URL has a scheme if a `:` comes before any `/`, in which case the scheme must be valid (see
-/// [`Scheme::validate`]), followed by `://`, and a known [`Scheme`].
-fn split_scheme_prefix(before_query: &str) -> Result<Option<(Scheme, &str)>, ParseError> {
+/// [`Scheme::validate`]) and followed by `://`.
+fn split_scheme_prefix(before_query: &str) -> Result<Option<(&str, &str)>, ParseError> {
     let Some((scheme, after_scheme)) = before_query.split_once(':') else {
         return Ok(None);
     };
@@ -210,12 +210,6 @@ fn split_scheme_prefix(before_query: &str) -> Result<Option<(Scheme, &str)>, Par
     }
     let () = Scheme::validate(scheme)?;
     let after_slashes = after_scheme.strip_prefix("//").ok_or(ParseError::InvalidScheme)?;
-    let scheme = match scheme {
-        builtin_url::SCHEME => Scheme::Builtin,
-        repository_url::SCHEME => Scheme::FuchsiaPkg,
-        boot::SCHEME_STR => Scheme::FuchsiaBoot,
-        _ => return Err(ParseError::InvalidScheme),
-    };
     Ok(Some((scheme, after_slashes)))
 }
 
@@ -377,14 +371,6 @@ mod test_url_parts {
     }
 
     test_parse_err! {
-        err_invalid_scheme => {
-            url = "bad-scheme://example.org",
-            err = ParseError::InvalidScheme,
-        }
-        err_invalid_scheme_malformed_authority => {
-            url = "bad-scheme://[::1",
-            err = ParseError::InvalidScheme,
-        }
         err_uppercase_scheme => {
             url = "FUCHSIA-PKG://example.org",
             err = ParseError::InvalidScheme,
@@ -676,7 +662,7 @@ mod test_url_parts {
     test_parse_ok! {
         ok_fuchsia_pkg_scheme => {
             url =  "fuchsia-pkg://",
-            scheme = Some(Scheme::FuchsiaPkg),
+            scheme = Some("fuchsia-pkg"),
             host = None,
             path = Option::<&str>::None,
             hash = None,
@@ -684,15 +670,23 @@ mod test_url_parts {
         }
         ok_fuchsia_boot_scheme => {
             url =  "fuchsia-boot://",
-            scheme = Some(Scheme::FuchsiaBoot),
+            scheme = Some("fuchsia-boot"),
             host = None,
+            path = Option::<&str>::None,
+            hash = None,
+            resource = None,
+        }
+        ok_custom_scheme => {
+            url =  "custom-scheme://example.org",
+            scheme = Some("custom-scheme"),
+            host = Some(Host::parse("example.org".into()).unwrap()),
             path = Option::<&str>::None,
             hash = None,
             resource = None,
         }
         ok_host => {
             url =  "fuchsia-pkg://example.org",
-            scheme = Some(Scheme::FuchsiaPkg),
+            scheme = Some("fuchsia-pkg"),
             host = Some(Host::parse("example.org".into()).unwrap()),
             path = Option::<&str>::None,
             hash = None,
@@ -700,7 +694,7 @@ mod test_url_parts {
         }
         ok_path_single_segment => {
             url =  "fuchsia-pkg:///name",
-            scheme = Some(Scheme::FuchsiaPkg),
+            scheme = Some("fuchsia-pkg"),
             host = None,
             path = Some("name"),
             hash = None,
@@ -708,7 +702,7 @@ mod test_url_parts {
         }
         ok_path_multiple_segment => {
             url =  "fuchsia-pkg:///name/variant/other",
-            scheme = Some(Scheme::FuchsiaPkg),
+            scheme = Some("fuchsia-pkg"),
             host = None,
             path = Some("name/variant/other"),
             hash = None,
@@ -716,7 +710,7 @@ mod test_url_parts {
         }
         ok_hash => {
             url =  "fuchsia-pkg://?hash=0000000000000000000000000000000000000000000000000000000000000000",
-            scheme = Some(Scheme::FuchsiaPkg),
+            scheme = Some("fuchsia-pkg"),
             host = None,
             path = Option::<&str>::None,
             hash = Some(
@@ -726,7 +720,7 @@ mod test_url_parts {
         }
         ok_resource_single_segment => {
             url =  "fuchsia-pkg://#resource",
-            scheme = Some(Scheme::FuchsiaPkg),
+            scheme = Some("fuchsia-pkg"),
             host = None,
             path = Option::<&str>::None,
             hash = None,
@@ -734,7 +728,7 @@ mod test_url_parts {
         }
         ok_resource_multiple_segment => {
             url =  "fuchsia-pkg://#resource/again/third",
-            scheme = Some(Scheme::FuchsiaPkg),
+            scheme = Some("fuchsia-pkg"),
             host = None,
             path = Option::<&str>::None,
             hash = None,
@@ -742,7 +736,7 @@ mod test_url_parts {
         }
         ok_resource_encoded_control_character => {
             url =  "fuchsia-pkg://#reso%09urce",
-            scheme = Some(Scheme::FuchsiaPkg),
+            scheme = Some("fuchsia-pkg"),
             host = None,
             path = Option::<&str>::None,
             hash = None,
@@ -750,7 +744,7 @@ mod test_url_parts {
         }
         ok_resource_encoded_reserved_characters => {
             url =  "fuchsia-pkg://#reso%20%22%23%25%3C%3E%60urce",
-            scheme = Some(Scheme::FuchsiaPkg),
+            scheme = Some("fuchsia-pkg"),
             host = None,
             path = Option::<&str>::None,
             hash = None,
@@ -758,7 +752,7 @@ mod test_url_parts {
         }
         ok_resource_encoded_non_ascii => {
             url =  "fuchsia-pkg://#reso%E2%98%BAurce",
-            scheme = Some(Scheme::FuchsiaPkg),
+            scheme = Some("fuchsia-pkg"),
             host = None,
             path = Option::<&str>::None,
             hash = None,
@@ -768,7 +762,7 @@ mod test_url_parts {
             url =  "fuchsia-pkg://example.org/name\
             ?hash=0000000000000000000000000000000000000000000000000000000000000000\
             #resource",
-            scheme = Some(Scheme::FuchsiaPkg),
+            scheme = Some("fuchsia-pkg"),
             host = Some(Host::parse("example.org".into()).unwrap()),
             path = Some("name"),
             hash = Some(
@@ -858,18 +852,24 @@ mod test_scheme {
     fn split_prefix() {
         assert_matches!(
             split_scheme_prefix("fuchsia-pkg://example.org/name"),
-            Ok(Some((Scheme::FuchsiaPkg, "example.org/name")))
+            Ok(Some(("fuchsia-pkg", "example.org/name")))
         );
         assert_matches!(
             split_scheme_prefix("fuchsia-boot:///pkg"),
-            Ok(Some((Scheme::FuchsiaBoot, "/pkg")))
+            Ok(Some(("fuchsia-boot", "/pkg")))
         );
-        assert_matches!(split_scheme_prefix("fuchsia-builtin://"), Ok(Some((Scheme::Builtin, ""))));
+        assert_matches!(
+            split_scheme_prefix("fuchsia-builtin://"),
+            Ok(Some(("fuchsia-builtin", "")))
+        );
+        assert_matches!(
+            split_scheme_prefix("custom+scheme-1.0://"),
+            Ok(Some(("custom+scheme-1.0", "")))
+        );
         for scheme_less in ["", "name", "pkg/name:tag", "/name:tag", "//example.org:1"] {
             assert_matches!(split_scheme_prefix(scheme_less), Ok(None), "input: {scheme_less:?}");
         }
         for invalid in [
-            "bad-scheme://example.org",
             "FUCHSIA-PKG://example.org",
             "fuchsia-pkg:/name",
             "fuchsia-pkg:name",
@@ -979,6 +979,52 @@ mod test_scheme {
         assert_matches!(
             FuchsiaPkgAbsolutePackageUrl::parse("fuchsia-pkg://xn--/name"),
             Err(ParseError::InvalidHost)
+        );
+    }
+
+    #[test]
+    fn generic_url_types_accept_any_valid_scheme() {
+        for url in [
+            "custom-scheme://example.org/name#meta/a.cm",
+            "custom+scheme-1.0://example.org/pkg#meta/c.cm",
+            "fuchsia-test://name#meta/a.cm",
+            "fuchsia-boot:///my/path#meta/boot.cm",
+        ] {
+            assert_eq!(AbsoluteComponentUrl::parse(url).unwrap().to_string(), url);
+            assert_eq!(ComponentUrl::parse(url).unwrap().to_string(), url);
+        }
+        let custom =
+            AbsoluteComponentUrl::parse("custom+scheme-1.0://example.org/pkg#meta/c.cm").unwrap();
+        assert_eq!(custom.path().as_ref().map(|path| path.as_ref()), Some("pkg"));
+        assert_eq!(custom.resource().as_ref(), "meta/c.cm");
+        for url in [
+            "custom+scheme-1.0://example.org/pkg?hash=0000000000000000000000000000000000000000000000000000000000000000",
+            "custom-scheme://",
+        ] {
+            assert_eq!(AbsolutePackageUrl::parse(url).unwrap().to_string(), url);
+            assert_eq!(PackageUrl::parse(url).unwrap().to_string(), url);
+        }
+
+        // URL types that require a particular scheme still reject other schemes.
+        assert_matches!(
+            FuchsiaPkgAbsolutePackageUrl::parse("custom-scheme://example.org/name"),
+            Err(ParseError::InvalidScheme)
+        );
+        assert_matches!(
+            RepositoryUrl::parse("custom-scheme://example.org"),
+            Err(ParseError::InvalidScheme)
+        );
+        assert_matches!(
+            boot::AbsoluteComponentUrl::parse("custom-scheme:///name#meta/a.cm"),
+            Err(ParseError::InvalidScheme)
+        );
+        assert_matches!(
+            builtin_url::BuiltinUrl::parse("custom-scheme://#elf_runner.cm"),
+            Err(ParseError::InvalidScheme)
+        );
+        assert_matches!(
+            ComponentUrl::parse("http://example.org/name#resource").map(|_| ()),
+            Err(ParseError::InvalidScheme)
         );
     }
 }
@@ -1817,6 +1863,7 @@ mod test_fragment {
                     format!("name#{fragment}"),
                     format!("fuchsia-boot:///path#{fragment}"),
                     format!("fuchsia-builtin://#{fragment}"),
+                    format!("custom-scheme://example.org/path#{fragment}"),
                 ] {
                     assert_matches!(
                         UrlParts::parse(&raw_url),
@@ -1880,7 +1927,7 @@ mod test_fragment {
             ))
         );
         assert_matches!(
-            AbsoluteComponentUrl::parse("fuchsia-pkg://example.org/path#100%"),
+            AbsoluteComponentUrl::parse("custom-scheme://example.org/path#100%"),
             Err(ParseError::InvalidResourcePath(
                 ResourcePathError::UrlCannotContainUnencodedCharacter { character: '%' }
             ))

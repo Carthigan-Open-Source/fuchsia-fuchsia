@@ -16,7 +16,7 @@ pub struct RelativePackageUrl {
 }
 
 impl RelativePackageUrl {
-    pub(crate) fn from_parts(parts: UrlParts) -> Result<Self, ParseError> {
+    pub(crate) fn from_parts(parts: UrlParts<'_>) -> Result<Self, ParseError> {
         let UrlParts {
             scheme,
             host,
