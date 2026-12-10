@@ -62,7 +62,6 @@ _ALLOWED_PACKAGES = {
     "src/developer/ffx/lib/fastboot/interface": True,
     "src/developer/ffx/lib/fastboot/transport/interface": True,
     "src/developer/ffx/lib/fastboot_file_discovery": True,
-    "src/developer/ffx/lib/fho": True,
     "src/developer/ffx/lib/fho/macro": True,
     "src/developer/ffx/lib/fho/metadata": True,
     "src/developer/ffx/lib/isolate": True,
