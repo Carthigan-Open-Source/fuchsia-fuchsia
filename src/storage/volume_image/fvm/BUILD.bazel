@@ -1,0 +1,38 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "fvm-metadata",
+    srcs = ["fvm_metadata.cc"],
+    hdrs = ["fvm_metadata.h"],
+    implementation_deps = ["//zircon/system/ulib/fbl"],
+    deps = [
+        "//sdk/lib/fit-promise",
+        "//src/storage/fvm",
+        "//src/storage/volume_image/utils:io-interfaces",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "fvm-unpack",
+    srcs = ["fvm_unpack.cc"],
+    hdrs = ["fvm_unpack.h"],
+    implementation_deps = [
+        "//src/storage/volume_image/utils:fd-io",
+        "//zircon/system/ulib/fbl",
+    ],
+    visibility = ["//src/storage/bin/fvm:__pkg__"],
+    deps = [
+        ":fvm-metadata",
+        "//sdk/lib/fit-promise",
+        "//src/storage/fvm",
+        "//src/storage/volume_image/utils:io-interfaces",
+    ],
+    alwayslink = True,
+)
