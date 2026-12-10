@@ -594,7 +594,11 @@ if has_head_commit_to_validate and not is_premature_git_commit:
         if (env_changed and env_base_rev and env_base_rev == base_rev)
         else [f for f in git("diff", "--name-only", base_rev, head).splitlines() if f]
     )
-    changed_dirs = [
+    # Prefer target directories with direct file edits over untouched ancestor dirs.
+    direct_changed_dirs = [
+        d for d in dirs if any(os.path.dirname(f) == d for f in changed)
+    ]
+    changed_dirs = direct_changed_dirs or [
         d for d in dirs if any(f == d or f.startswith(d + "/") for f in changed)
     ]
     first = (changed_dirs[0] if changed_dirs else dirs[0]) if dirs else "<dir>"
@@ -1088,15 +1092,23 @@ if has_head_commit_to_validate and not is_premature_git_commit:
             rem_text,
             severity="info",
         )
+    # Keep missing subsystem tag advisory: a valid untagged `[bazel_migration] //<dir>` subject
+    # conforms to commit format, and Planter's post-coder commit-amender can restore an
+    # existing CL's untagged subject across rounds, which would loop endlessly if blocking.
     elif (
         m_none
         and preferred_tags
         and len(f"[bazel_migration][{preferred_tags[0]}] //{first}") <= 65
         and len(subject) + len(f"[{preferred_tags[0]}]") <= 65
     ):
-        add("commit_subject_missing_tag", 1,
+        add(
+            "commit_subject_missing_tag",
+            1,
             "Commit subject has no subsystem tag although the directory's git log uses one.",
-            f"Use '{pref_subj}'{alt_note}. {hint}")
+            f"Optionally add a subsystem tag (e.g. '{pref_subj}'{alt_note}) when not "
+            f"preserved untagged across rounds. {hint}",
+            severity="info",
+        )
 
     test_lines = [(i + 1, l) for i, l in enumerate(lines) if l.startswith("Test:")]
     valid_fx_lint_cmds = (
