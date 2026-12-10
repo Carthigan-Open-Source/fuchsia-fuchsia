@@ -3,10 +3,12 @@
 // found in the LICENSE file.
 {
     name: "usb-hub",
-    include: [ "driver/dml/usb.constants.dml" ],
+    include: [
+        "driver/dml/usb.constants.dml",
+        "driver_component/driver.shard.cml",
+    ],
     program: {
         colocate: "true",
-        compat: "driver/usb-hub.so",
         default_dispatcher_opts: [ "allow_sync_calls" ],
         bind: {
             protocol: "fuchsia.usb.BIND_PROTOCOL.DEVICE",

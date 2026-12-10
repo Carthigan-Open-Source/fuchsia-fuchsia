@@ -5,10 +5,10 @@
 #include "src/devices/usb/drivers/usb-hub/usb-hub.h"
 
 #include <fidl/fuchsia.hardware.usb.descriptor/cpp/fidl.h>
-#include <lib/ddk/binding_driver.h>
+#include <lib/driver/compat/cpp/banjo_client.h>
+#include <lib/driver/component/cpp/driver_export2.h>
 #include <lib/zx/time.h>
 #include <stdlib.h>
-#include <threads.h>
 #include <unistd.h>
 #include <zircon/assert.h>
 #include <zircon/listnode.h>
@@ -25,9 +25,6 @@
 namespace fdescriptor = fuchsia_hardware_usb_descriptor;
 
 namespace usb_hub {
-
-// A timeout guarding DDK routines from blocking their thread indefinitely.
-static constexpr auto kSafetyTimeout = ZX_TIME_INFINITE;
 
 usb_speed_t PortStatus::GetSpeed(usb_speed_t hub_speed) const {
   usb_speed_t speed;
@@ -49,13 +46,7 @@ void PortStatus::Reset() {
   link_active = false;
 }
 
-zx_status_t UsbHubDevice::Init() {
-  usb_ = ddk::UsbProtocolClient(parent());
-  bus_ = ddk::UsbBusProtocolClient(parent());
-  zx_status_t status =
-      DdkAdd(ddk::DeviceAddArgs("usb-hub").set_inspect_vmo(inspector_.DuplicateVmo()));
-  return status;
-}
+UsbHubDevice::~UsbHubDevice() { Shutdown(); }
 
 zx_status_t UsbHubDevice::UsbHubInterfaceResetPort(uint32_t port) {
   return SetFeature(kClassPortOut, USB_FEATURE_PORT_RESET, static_cast<uint8_t>(port));
@@ -80,21 +71,34 @@ zx_status_t UsbHubDevice::GetPortStatus() {
   return ZX_OK;
 }
 
-void UsbHubDevice::DdkInit(ddk::InitTxn txn) {
-  txn_ = std::move(txn);
-  // First -- configure all endpoints and initialize the hub interface
-  zx_status_t status = loop_.StartThread();
-  if (status != ZX_OK) {
-    txn_->Reply(status);
-    return;
-  }
-  executor_ = std::make_unique<async::Executor>(loop_.dispatcher());
+zx::result<> UsbHubDevice::Start(fdf::DriverContext context) {
+  std::shared_ptr<fdf::Namespace> incoming(context.take_incoming());
 
+  zx::result usb = compat::ConnectBanjo<ddk::UsbProtocolClient>(incoming);
+  if (usb.is_error()) {
+    fdf::error("Failed to connect to parent USB protocol: {}", usb);
+    return usb.take_error();
+  }
+  usb_ = *usb;
+  if (!usb_.is_valid()) {
+    return zx::error(ZX_ERR_NOT_SUPPORTED);
+  }
+
+  zx::result bus = compat::ConnectBanjo<ddk::UsbBusProtocolClient>(incoming);
+  if (bus.is_error()) {
+    fdf::error("Failed to connect to parent USB bus protocol: {}", bus);
+    return bus.take_error();
+  }
+  bus_ = *bus;
+  if (!bus_.is_valid()) {
+    return zx::error(ZX_ERR_NOT_SUPPORTED);
+  }
+
+  // First -- configure all endpoints and initialize the hub interface
   std::optional<usb::InterfaceList> interfaces;
-  status = usb::InterfaceList::Create(usb_, false, &interfaces);
+  zx_status_t status = usb::InterfaceList::Create(usb_, false, &interfaces);
   if (status != ZX_OK) {
-    txn_->Reply(status);
-    return;
+    return zx::error(status);
   }
   bool found_ep = false;
   // According to USB 2.0 Specification section 11.12.1 a hub should have exactly one
@@ -115,14 +119,12 @@ void UsbHubDevice::DdkInit(ddk::InitTxn txn) {
     }
   }
   if (!found_ep) {
-    zxlogf(ERROR, "Initialization failed: no interrupt endpoint found");
-    txn_->Reply(ZX_ERR_IO);
-    return;
+    fdf::error("Initialization failed: no interrupt endpoint found");
+    return zx::error(ZX_ERR_IO);
   }
   if (status != ZX_OK) {
-    zxlogf(ERROR, "Initialization failed due to %s", zx_status_get_string(status));
-    txn_->Reply(status);
-    return;
+    fdf::error("Initialization failed due to {}", zx_status_get_string(status));
+    return zx::error(status);
   }
   interrupt_endpoint_enabled_ = true;
   speed_ = usb_.GetSpeed();
@@ -132,9 +134,8 @@ void UsbHubDevice::DdkInit(ddk::InitTxn txn) {
 
   auto result = GetUsbHubDescriptor(desc_type);
   if (result.is_error()) {
-    zxlogf(ERROR, "Could not create usb hub descriptor");
-    txn_->Reply(result.error_value());
-    return;
+    fdf::error("Could not create usb hub descriptor");
+    return result.take_error();
   }
   usb_hub_descriptor_t descriptor = result.value();
   fbl::AutoLock l(&async_execution_context_);
@@ -148,58 +149,45 @@ void UsbHubDevice::DdkInit(ddk::InitTxn txn) {
   // Config bus
   status = bus_.SetHubInterface(this, &usb_hub_interface_protocol_ops_);
   if (status != ZX_OK) {
-    zxlogf(ERROR, "Could not set hub interface");
-    txn_->Reply(status);
-    return;
+    fdf::error("Could not set hub interface");
+    return zx::error(status);
   }
   // TODO(https://fxbug.dev/42133694): Support multi-TT hubs properly. Currently, we
   // operate in single-TT mode even if the hub supports multiple TTs.
   status = bus_.ConfigureHub(speed_, &raw_desc, false);
   if (status != ZX_OK) {
-    zxlogf(ERROR, "Could not configure hub");
-    txn_->Reply(status);
-    return;
+    fdf::error("Could not configure hub");
+    return zx::error(status);
   }
 
   // Once the hub is initialized, power on the ports and wait as per spec
 
   status = PowerOnPorts();
   if (status != ZX_OK) {
-    zxlogf(ERROR, "Could not power on all ports");
-    txn_->Reply(status);
-    return;
+    fdf::error("Could not power on all ports");
+    return zx::error(status);
   }
 
   status = zx::nanosleep(zx::deadline_after(zx::msec(2 * hub_descriptor_.b_power_on2_pwr_good)));
   if (status != ZX_OK) {
-    zxlogf(ERROR, "Failed to sleep");
-    txn_->Reply(status);
-    return;
+    fdf::error("Failed to sleep");
+    return zx::error(status);
   }
 
   // Next -- we retrieve the port status
   status = GetPortStatus();
   if (status != ZX_OK) {
-    zxlogf(ERROR, "Could not get port status\n");
-    txn_->Reply(status);
-    return;
+    fdf::error("Could not get port status");
+    return zx::error(status);
   }
 
   // Finally -- we can start the interrupt loop
   // and bringup our initial set of devices
   status = StartInterruptLoop();
   if (status != ZX_OK) {
-    txn_->Reply(status);
-    return;
+    return zx::error(status);
   }
-  status = sync_completion_wait(
-      &thread_start_, kSafetyTimeout);  // Make sure thread is running before replying to txn_
-  if (status != ZX_OK) {
-    zxlogf(ERROR, "Thread start timed out!");
-    txn_->Reply(status);
-    return;
-  }
-  txn_->Reply(ZX_OK);
+  return zx::ok();
 }
 
 void UsbHubDevice::HandlePortStatusChanged(PortNumber port) {
@@ -219,14 +207,14 @@ void UsbHubDevice::HandlePortStatusChanged(PortNumber port) {
   }
 }
 
-void UsbHubDevice::InterruptCallback() {
-  sync_completion_signal(&thread_start_);  // Signal completion. Thread is running.
-  {
-    // Process any pre-attached ports
-    fbl::AutoLock l(&async_execution_context_);
-    for (size_t i = 0; i < port_status_.size(); i++) {
-      HandlePortStatusChanged(IndexToPortNumber(PortArrayIndex(static_cast<uint8_t>(i))));
-    }
+void UsbHubDevice::HandleInterrupt(Request request) {
+  if (shutting_down_) {
+    return;
+  }
+
+  if (request.request()->response.status != ZX_OK) {
+    DisconnectAllPorts();
+    return;
   }
 
   // Data to be extracted from the request
@@ -235,124 +223,120 @@ void UsbHubDevice::InterruptCallback() {
   size_t byte_padding =
       ((hub_bit_count - 1) / sizeof(uint8_t)) + 1;  // byte padding for handling response
   auto data = std::make_unique<uint8_t[]>(hub_bit_count + byte_padding);
-  const size_t parent_req_size = usb_.GetRequestSize();
-  std::optional<Request> request;
-  zx_status_t alloc_status =
-      Request::Alloc(&request, usb_ep_max_packet(&interrupt_endpoint_),
-                     interrupt_endpoint_.b_endpoint_address, parent_req_size);
-  ZX_ASSERT(alloc_status == ZX_OK && request.has_value());
-  // Run until device unbinds. Each pass queues one request and waits for it
-  // before handling ports, so no completion can overwrite data while read.
-  while (true) {
-    auto attempt = fbl::MakeRefCounted<InterruptAttempt>(parent_req_size);
-    usb_request_complete_callback_t completion = {};
-    completion.callback = [](void* ctx, usb_request_t* req) {
-      fbl::RefPtr<InterruptAttempt> completed =
-          fbl::ImportFromRawPtr(static_cast<InterruptAttempt*>(ctx));
-      {
-        fbl::AutoLock l(&completed->lock);
-        completed->request.emplace(req, completed->parent_req_size);
-      }
-      sync_completion_signal(&completed->done);
-    };
-    {
-      fbl::AutoLock l(&interrupt_queue_lock_);
-      if (shutting_down_) {
-        break;
-      }
-      interrupt_attempt_ = attempt;
-      // Adopted by callback; leaked with the request if the parent drops
-      // completions after a failed CancelAll().
-      fbl::RefPtr<InterruptAttempt> callback_ref = attempt;
-      completion.ctx = fbl::ExportToRawPtr(&callback_ref);
-      // Hold interrupt_queue_lock_ across RequestQueue() to serialize against
-      // Shutdown()'s CancelAll(); the completion callback never acquires it.
-      usb_request_t* raw_req = request->take();
-      request.reset();
-      usb_.RequestQueue(raw_req, &completion);
-    }
-    sync_completion_wait(&attempt->done, ZX_TIME_INFINITE);
-    {
-      fbl::AutoLock l(&attempt->lock);
-      request = std::exchange(attempt->request, std::nullopt);
-    }
-    // Shutdown() wakes this thread even if CancelAll() did not complete the
-    // request.
-    if (shutting_down_) {
-      break;
-    }
-    ZX_ASSERT(request.has_value());
-    if (request->request()->response.status != ZX_OK) {
-      break;
-    }
-    size_t data_length = request->request()->response.actual;
-    if (data_length > hub_bit_count) {
-      zxlogf(ERROR, "Data received from request is more than number of ports");
-      break;
-    }
-    std::fill_n(data.get(), hub_bit_count + byte_padding, 0);
-    size_t val = request->CopyFrom(data.get(), data_length, 0);
-    if (val != data_length) {
-      zxlogf(ERROR, "Could not copy data correctly");
-      break;
-    }
 
-    // bit zero is hub status
-    if (data[0] & hubStatusBit) {
-      // TODO(https://fxbug.dev/42136073) what to do here?
-      zxlogf(ERROR, "usb_hub_interrupt_complete hub status changed");
-    }
-    // Iterate through the bitmap (bitmap length and port count is the same)
-    bool port_status_error = false;
-    for (uint8_t port = 1; port <= hub_descriptor_.b_nbr_ports; port++) {
-      uint8_t bit = port % 8;
-      uint8_t byte = port / 8;
-      if (data[byte] & (1 << bit)) {
-        auto port_result = GetPortStatus(PortNumber(static_cast<uint8_t>(port)));
-        if (port_result.is_error()) {
-          zxlogf(ERROR, "Could not get port status");
-          port_status_error = true;
-          break;
-        }
-        auto port_number = PortNumber(static_cast<uint8_t>(port));
-        fbl::AutoLock l(&async_execution_context_);
-        port_status_[PortNumberToIndex(port_number).value()].status = port_result.value();
-        HandlePortStatusChanged(port_number);
-      }
-    }
-    if (port_status_error) {
-      break;
-    }
+  size_t data_length = request.request()->response.actual;
+  if (data_length > hub_bit_count) {
+    fdf::error("Data received from request is more than number of ports");
+    DisconnectAllPorts();
+    return;
+  }
+  std::fill_n(data.get(), hub_bit_count + byte_padding, 0);
+  size_t val = request.CopyFrom(data.get(), data_length, 0);
+  if (val != data_length) {
+    fdf::error("Could not copy data correctly");
+    DisconnectAllPorts();
+    return;
   }
 
-  // At this point, we are no longer handling interrupts (either because there was an error during a
-  // transaction or because the device is being unbound).
-  // Tell the rest of the system that any devices connected to this hub are no longer present.
+  // bit zero is hub status
+  if (data[0] & hubStatusBit) {
+    // TODO(https://fxbug.dev/42136073) what to do here?
+    fdf::error("usb_hub_interrupt_complete hub status changed");
+  }
+  // Iterate through the bitmap (bitmap length and port count is the same)
   for (uint8_t port = 1; port <= hub_descriptor_.b_nbr_ports; port++) {
-    auto index = PortNumberToIndex(PortNumber(port)).value();
-    fbl::AutoLock l(&async_execution_context_);
-    if (port_status_[index].connected) {
-      port_status_[index].connected = false;
-      port_status_[index].status.w_port_status &= ~USB_C_PORT_CONNECTION;
-      HandleDeviceDisconnected(PortNumber(port));
+    uint8_t bit = port % 8;
+    uint8_t byte = port / 8;
+    if (data[byte] & (1 << bit)) {
+      auto port_number = PortNumber(port);
+      auto port_result = GetPortStatus(port_number);
+      if (port_result.is_error()) {
+        fdf::error("Could not get port status");
+        DisconnectAllPorts();
+        return;
+      }
+      fbl::AutoLock l(&async_execution_context_);
+      port_status_[PortNumberToIndex(port_number).value()].status = port_result.value();
+      HandlePortStatusChanged(port_number);
     }
   }
+
+  QueueInterruptRequest(std::move(request));
+}
+
+void UsbHubDevice::QueueInterruptRequest(Request request) {
+  fbl::AutoLock l(&interrupt_queue_lock_);
+  if (shutting_down_ || !interrupt_state_) {
+    return;
+  }
+  usb_request_complete_callback_t completion = {};
+  completion.callback = [](void* ctx, usb_request_t* req) {
+    fbl::RefPtr<InterruptState> state = fbl::ImportFromRawPtr(static_cast<InterruptState*>(ctx));
+    Request completed(req, state->parent_req_size);
+    fbl::AutoLock l(&state->lock);
+    if (state->device == nullptr) {
+      return;
+    }
+    async::PostTask(state->dispatcher, [state, req = std::move(completed)]() mutable {
+      UsbHubDevice* dev = nullptr;
+      {
+        fbl::AutoLock l(&state->lock);
+        dev = state->device;
+      }
+      if (dev != nullptr) {
+        dev->HandleInterrupt(std::move(req));
+      }
+    });
+  };
+  // Adopted by callback; leaked with the request if the parent drops
+  // completions after a failed CancelAll().
+  fbl::RefPtr<InterruptState> callback_ref = interrupt_state_;
+  completion.ctx = fbl::ExportToRawPtr(&callback_ref);
+  // Hold interrupt_queue_lock_ across RequestQueue() to serialize against
+  // Shutdown()'s CancelAll(); the completion callback never acquires it.
+  usb_request_t* raw_req = request.take();
+  usb_.RequestQueue(raw_req, &completion);
 }
 
 zx_status_t UsbHubDevice::StartInterruptLoop() {
-  auto callback_func = [](void* ctx) {
-    static_cast<UsbHubDevice*>(ctx)->InterruptCallback();
-    return 0;
-  };
-  thrd_t callback_thread;
-  int thread_status =
-      thrd_create_with_name(&callback_thread, callback_func, this, "usb-hub-interrupt");
-  if (thread_status != thrd_success) {
-    zxlogf(ERROR, "Could not create thread to handle port changes");
-    return ZX_ERR_BAD_STATE;
+  const size_t parent_req_size = usb_.GetRequestSize();
+  std::optional<Request> request;
+  zx_status_t status = Request::Alloc(&request, usb_ep_max_packet(&interrupt_endpoint_),
+                                      interrupt_endpoint_.b_endpoint_address, parent_req_size);
+  if (status != ZX_OK || !request.has_value()) {
+    fdf::error("Could not allocate interrupt request: {}", zx_status_get_string(status));
+    return status == ZX_OK ? ZX_ERR_NO_MEMORY : status;
   }
-  callback_thread_ = callback_thread;
-  return ZX_OK;
+  {
+    fbl::AutoLock l(&interrupt_queue_lock_);
+    interrupt_state_ = fbl::MakeRefCounted<InterruptState>(this, dispatcher(), parent_req_size);
+  }
+
+  return async::PostTask(dispatcher(), [this, req = std::move(*request)]() mutable {
+    if (shutting_down_) {
+      return;
+    }
+    // Process any pre-attached ports
+    {
+      fbl::AutoLock l(&async_execution_context_);
+      for (size_t i = 0; i < port_status_.size(); i++) {
+        HandlePortStatusChanged(IndexToPortNumber(PortArrayIndex(static_cast<uint8_t>(i))));
+      }
+    }
+    QueueInterruptRequest(std::move(req));
+  });
+}
+
+void UsbHubDevice::DisconnectAllPorts() {
+  // Tell the rest of the system that any devices connected to this hub are no longer present.
+  fbl::AutoLock l(&async_execution_context_);
+  for (size_t i = 0; i < port_status_.size(); i++) {
+    if (port_status_[i].connected) {
+      port_status_[i].connected = false;
+      port_status_[i].status.w_port_status &= ~USB_C_PORT_CONNECTION;
+      HandleDeviceDisconnected(IndexToPortNumber(PortArrayIndex(static_cast<uint8_t>(i))));
+    }
+  }
 }
 
 zx_status_t UsbHubDevice::ResetPort(PortNumber port) {
@@ -385,10 +369,10 @@ void UsbHubDevice::BeginEnumeration(PortNumber port) {
   }
   if (!shutting_down_) {
     if (status == ZX_ERR_IO_NOT_PRESENT) {
-      zxlogf(DEBUG, "Hub disconnected while resetting port %u: %s", port.value(),
-             zx_status_get_string(status));
+      fdf::debug("Hub disconnected while resetting port {}: {}", port.value(),
+                 zx_status_get_string(status));
     } else {
-      zxlogf(ERROR, "Failed to reset port %u: %s", port.value(), zx_status_get_string(status));
+      fdf::error("Failed to reset port {}: {}", port.value(), zx_status_get_string(status));
     }
   }
   // Port reset failed -- remove the port and advance unless shutting down or
@@ -433,8 +417,7 @@ void UsbHubDevice::HandleResetComplete(PortNumber port) {
   auto speed = port_status_[PortNumberToIndex(port).value()].GetSpeed(speed_);
   zx_status_t status = bus_.DeviceAdded(port.value(), speed);
   if (status != ZX_OK && !shutting_down_) {
-    zxlogf(ERROR, "Failed to add device on port %u: %s", port.value(),
-           zx_status_get_string(status));
+    fdf::error("Failed to add device on port {}: {}", port.value(), zx_status_get_string(status));
     // On USB 2.0 hubs, disable the downstream port so the unenumerated device does not remain
     // active at Default Address 0 (USB 2.0 section 11.24.2.2; per USB 3.2 section 10.16.2.4,
     // ClearPortFeature(PORT_ENABLE) is not supported on Enhanced SuperSpeed hubs), and clear the
@@ -445,8 +428,8 @@ void UsbHubDevice::HandleResetComplete(PortNumber port) {
       zx_status_t disable_status =
           ClearFeature(kClassPortOut, USB_FEATURE_PORT_ENABLE, port.value());
       if (disable_status != ZX_OK && disable_status != ZX_ERR_IO_NOT_PRESENT) {
-        zxlogf(ERROR, "Failed to disable port %u after DeviceAdded error: %s", port.value(),
-               zx_status_get_string(disable_status));
+        fdf::error("Failed to disable port {} after DeviceAdded error: {}", port.value(),
+                   zx_status_get_string(disable_status));
       }
     }
     if (speed_ == fdescriptor::UsbSpeed::kHigh &&
@@ -460,8 +443,8 @@ void UsbHubDevice::HandleResetComplete(PortNumber port) {
       for (uint16_t tt_value : {kClearTtEp0Addr0Out, kClearTtEp0Addr0In}) {
         zx_status_t tt_status = ControlOut(kClassPortOut, kClearTtBuffer, tt_value, 1, nullptr, 0);
         if (tt_status != ZX_OK && tt_status != ZX_ERR_IO_NOT_PRESENT) {
-          zxlogf(ERROR, "Failed to clear TT buffer (0x%04x) for port %u: %s", tt_value,
-                 port.value(), zx_status_get_string(tt_status));
+          fdf::error("Failed to clear TT buffer ({:#06x}) for port {}: {}", tt_value, port.value(),
+                     zx_status_get_string(tt_status));
         }
       }
     }
@@ -496,7 +479,7 @@ zx::result<usb_port_status_t> UsbHubDevice::GetPortStatus(PortNumber port) {
   }
   auto data = result.value();
   if (data.size() != sizeof(usb_port_status_t)) {
-    zxlogf(ERROR, "ERROR: Request response size does not match port_status size");
+    fdf::error("ERROR: Request response size does not match port_status size");
     return zx::error(ZX_ERR_BAD_STATE);
   }
   usb_port_status_t status;
@@ -504,42 +487,42 @@ zx::result<usb_port_status_t> UsbHubDevice::GetPortStatus(PortNumber port) {
   uint16_t port_change = status.w_port_change;
   std::vector<zx_status_t> pending_operations;
   if (port_change & USB_C_PORT_CONNECTION) {
-    zxlogf(DEBUG, "USB_C_PORT_CONNECTION ");
+    fdf::debug("USB_C_PORT_CONNECTION ");
     pending_operations.push_back(
         ClearFeature(kClassPortOut, USB_FEATURE_C_PORT_CONNECTION, port.value()));
   }
   if (port_change & USB_C_PORT_ENABLE) {
-    zxlogf(DEBUG, "USB_C_PORT_ENABLE ");
+    fdf::debug("USB_C_PORT_ENABLE ");
     pending_operations.push_back(
         ClearFeature(kClassPortOut, USB_FEATURE_C_PORT_ENABLE, port.value()));
   }
   if (port_change & USB_C_PORT_SUSPEND) {
-    zxlogf(DEBUG, "USB_C_PORT_SUSPEND ");
+    fdf::debug("USB_C_PORT_SUSPEND ");
     pending_operations.push_back(
         ClearFeature(kClassPortOut, USB_FEATURE_C_PORT_SUSPEND, port.value()));
   }
   if (port_change & USB_C_PORT_OVER_CURRENT) {
-    zxlogf(DEBUG, "USB_C_PORT_OVER_CURRENT ");
+    fdf::debug("USB_C_PORT_OVER_CURRENT ");
     pending_operations.push_back(
         ClearFeature(kClassPortOut, USB_FEATURE_C_PORT_OVER_CURRENT, port.value()));
   }
   if (port_change & USB_C_PORT_RESET) {
-    zxlogf(DEBUG, "USB_C_PORT_RESET");
+    fdf::debug("USB_C_PORT_RESET");
     pending_operations.push_back(
         ClearFeature(kClassPortOut, USB_FEATURE_C_PORT_RESET, port.value()));
   }
   if (port_change & USB_C_BH_PORT_RESET) {
-    zxlogf(DEBUG, "USB_C_BH_PORT_RESET");
+    fdf::debug("USB_C_BH_PORT_RESET");
     pending_operations.push_back(
         ClearFeature(kClassPortOut, USB_FEATURE_C_BH_PORT_RESET, port.value()));
   }
   if (port_change & USB_C_PORT_LINK_STATE) {
-    zxlogf(DEBUG, "USB_C_PORT_LINK_STATE");
+    fdf::debug("USB_C_PORT_LINK_STATE");
     pending_operations.push_back(
         ClearFeature(kClassPortOut, USB_FEATURE_C_PORT_LINK_STATE, port.value()));
   }
   if (port_change & USB_C_PORT_CONFIG_ERROR) {
-    zxlogf(DEBUG, "USB_C_PORT_CONFIG_ERROR");
+    fdf::debug("USB_C_PORT_CONFIG_ERROR");
     pending_operations.push_back(
         ClearFeature(kClassPortOut, USB_FEATURE_C_PORT_CONFIG_ERROR, port.value()));
   }
@@ -551,56 +534,48 @@ zx::result<usb_port_status_t> UsbHubDevice::GetPortStatus(PortNumber port) {
   return zx::ok(status);
 }
 
-void UsbHubDevice::DdkUnbind(ddk::UnbindTxn txn) {
+void UsbHubDevice::Stop(fdf::StopCompleter completer) {
   zx_status_t status = Shutdown();
   if (status != ZX_OK) {
-    zxlogf(ERROR, "Shutdown() failed during unbind: %s", zx_status_get_string(status));
+    fdf::error("Shutdown() failed during stop: {}", zx_status_get_string(status));
   }
-  if (callback_thread_) {
-    int thread_status = 0;
-    if (thrd_join(*callback_thread_, &thread_status) != thrd_success || thread_status != ZX_OK) {
-      zxlogf(ERROR, "Could not join interrupt thread");
-    }
-  }
-  txn.Reply();
+  DisconnectAllPorts();
+  completer(zx::ok());
 }
 
 zx_status_t UsbHubDevice::Shutdown() {
   if (shutting_down_.exchange(true)) {
     return ZX_OK;
   }
-  fbl::RefPtr<InterruptAttempt> attempt;
+  fbl::RefPtr<InterruptState> state;
   {
     // shutting_down_ is set, so no request is queued once this lock releases.
     fbl::AutoLock l(&interrupt_queue_lock_);
-    attempt = std::move(interrupt_attempt_);
+    state = std::move(interrupt_state_);
+  }
+  if (state) {
+    fbl::AutoLock l(&state->lock);
+    state->device = nullptr;
   }
   zx_status_t cancel_status = ZX_OK;
   if (interrupt_endpoint_enabled_) {
     zx_status_t status = usb_.CancelAll(interrupt_endpoint_.b_endpoint_address);
     if (status == ZX_ERR_IO_NOT_PRESENT) {
-      zxlogf(DEBUG, "CancelAll() for endpoint of disconnected device");
+      fdf::debug("CancelAll() for endpoint of disconnected device");
     } else if (status != ZX_OK) {
-      zxlogf(ERROR, "CancelAll() error: %s", zx_status_get_string(status));
+      fdf::error("CancelAll() error: {}", zx_status_get_string(status));
       cancel_status = status;
     }
   }
   // TODO(https://fxbug.dev/42163107): Cancel Control endpoint when supported
-  if (attempt) {
-    // Wake InterruptCallback() even if CancelAll() left the request pending.
-    sync_completion_signal(&attempt->done);
+  if (dispatcher() == nullptr ||
+      (fdf::Dispatcher::GetCurrent()->get() != nullptr &&
+       fdf::Dispatcher::GetCurrent()->async_dispatcher() == dispatcher())) {
+    DisconnectAllPorts();
+  } else {
+    async::PostTask(dispatcher(), [this]() { DisconnectAllPorts(); });
   }
   return cancel_status;
-}
-
-zx_status_t UsbHubDevice::Bind(std::unique_ptr<fpromise::executor> executor, zx_device_t* parent) {
-  auto dev = std::make_unique<UsbHubDevice>(parent, std::move(executor));
-  zx_status_t status = dev->Init();
-  if (status == ZX_OK) {
-    // DDK now owns this pointer.
-    [[maybe_unused]] auto ref = dev.release();
-  }
-  return status;
 }
 
 zx_status_t UsbHubDevice::SetFeature(uint8_t request_type, uint16_t feature, uint16_t index) {
@@ -629,29 +604,32 @@ zx::result<std::vector<uint8_t>> UsbHubDevice::ControlIn(uint8_t request_type, u
   usb_request->request()->setup.w_value = value;
   usb_request->request()->setup.w_length = static_cast<uint16_t>(read_size);
 
+  struct Context {
+    sync_completion_t completion;
+    usb_request_t* request = nullptr;
+  } ctx;
+  usb_request_complete_callback_t cb = {
+      .callback = [](void* ctx_ptr, usb_request_t* req) {
+        auto* context = static_cast<Context*>(ctx_ptr);
+        context->request = req;
+        sync_completion_signal(&context->completion);
+      },
+      .ctx = &ctx,
+  };
+  usb_.RequestQueue(usb_request->take(), &cb);
+  sync_completion_wait(&ctx.completion, ZX_TIME_INFINITE);
+
+  Request completed(ctx.request, usb_.GetRequestSize());
+  zx_status_t request_status = completed.request()->response.status;
   std::vector<uint8_t> data;
-  std::atomic<zx_status_t> status = ZX_OK;
-  sync_completion_t completion;
-  executor_->schedule_task(
-      RequestQueue(*std::move(usb_request)).then([&](fpromise::result<Request, void>& value) {
-        auto request = std::move(value.take_ok_result().value);
-        auto request_status = request.request()->response.status;
-        if (request_status != ZX_OK) {
-          request_pool_.Add(std::move(request));
-          status = request_status;
-        } else {
-          if (read_size != 0) {
-            data.resize(request.request()->response.actual);
-            size_t copied = request.CopyFrom(data.data(), data.size(), 0);
-            ZX_ASSERT(copied == data.size());
-          }
-          request_pool_.Add(std::move(request));
-        }
-        sync_completion_signal(&completion);
-      }));
-  sync_completion_wait(&completion, ZX_TIME_INFINITE);
-  if (status != ZX_OK) {
-    return zx::error(status.load());
+  if (request_status == ZX_OK && read_size != 0) {
+    data.resize(completed.request()->response.actual);
+    size_t copied = completed.CopyFrom(data.data(), data.size(), 0);
+    ZX_ASSERT(copied == data.size());
+  }
+  request_pool_.Add(std::move(completed));
+  if (request_status != ZX_OK) {
+    return zx::error(request_status);
   }
   return zx::ok(data);
 }
@@ -671,23 +649,26 @@ zx_status_t UsbHubDevice::ControlOut(uint8_t request_type, uint8_t request, uint
   usb_request->request()->setup.w_length = static_cast<uint16_t>(write_size);
   size_t result = usb_request->CopyTo(write_buffer, write_size, 0);
   ZX_ASSERT(result == write_size);
-  std::atomic<zx_status_t> status = ZX_OK;
-  sync_completion_t completion;
-  executor_->schedule_task(
-      RequestQueue(*std::move(usb_request)).then([&](fpromise::result<Request, void>& value) {
-        auto request = std::move(value.take_ok_result().value);
-        auto request_status = request.request()->response.status;
-        if (request_status != ZX_OK) {
-          request_pool_.Add(std::move(request));
-          status = request_status;
-          sync_completion_signal(&completion);
-          return;
-        }
-        request_pool_.Add(std::move(request));
-        sync_completion_signal(&completion);
-      }));
-  sync_completion_wait(&completion, ZX_TIME_INFINITE);
-  return status;
+
+  struct Context {
+    sync_completion_t completion;
+    usb_request_t* request = nullptr;
+  } ctx;
+  usb_request_complete_callback_t cb = {
+      .callback = [](void* ctx_ptr, usb_request_t* req) {
+        auto* context = static_cast<Context*>(ctx_ptr);
+        context->request = req;
+        sync_completion_signal(&context->completion);
+      },
+      .ctx = &ctx,
+  };
+  usb_.RequestQueue(usb_request->take(), &cb);
+  sync_completion_wait(&ctx.completion, ZX_TIME_INFINITE);
+
+  Request completed(ctx.request, usb_.GetRequestSize());
+  zx_status_t request_status = completed.request()->response.status;
+  request_pool_.Add(std::move(completed));
+  return request_status;
 }
 
 std::optional<Request> UsbHubDevice::AllocRequest() {
@@ -700,35 +681,6 @@ std::optional<Request> UsbHubDevice::AllocRequest() {
   return request;
 }
 
-fpromise::promise<Request, void> UsbHubDevice::RequestQueue(Request request) {
-  fpromise::bridge<Request, void> bridge;
-  usb_request_complete_callback_t completion;
-  completion.callback = [](void* ctx, usb_request_t* req) {
-    std::unique_ptr<fpromise::completer<Request, void>> completer(
-        static_cast<fpromise::completer<Request, void>*>(ctx));
-    if (req->response.status != ZX_ERR_CANCELED) {
-      completer->complete_ok(Request(req, sizeof(usb_request_t)));
-    }
-  };
-  completion.ctx = new fpromise::completer<Request, void>(std::move(bridge.completer));
-  usb_.RequestQueue(request.take(), &completion);
-  return bridge.consumer.promise().box();
-}
-
-zx_status_t UsbHubDevice::Bind(void* ctx, zx_device_t* parent) {
-  auto dev = std::make_unique<UsbHubDevice>(parent);
-  zx_status_t status = dev->Init();
-  if (status == ZX_OK) {
-    // DDK now owns this pointer.
-    [[maybe_unused]] auto ref = dev.release();
-  }
-  return status;
-}
-
 }  // namespace usb_hub
-static zx_driver_ops_t usb_hub_driver_ops = {
-    .version = DRIVER_OPS_VERSION,
-    .bind = usb_hub::UsbHubDevice::Bind,
-};
 
-ZIRCON_DRIVER(usb_hub, usb_hub_driver_ops, "fuchsia", "0.1");
+FUCHSIA_DRIVER_EXPORT2(usb_hub::UsbHubDevice);

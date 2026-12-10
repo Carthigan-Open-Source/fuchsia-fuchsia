@@ -7,9 +7,12 @@
 #include <fidl/fuchsia.hardware.usb.descriptor/cpp/fidl.h>
 #include <fuchsia/hardware/usb/hub/c/banjo.h>
 #include <fuchsia/hardware/usb/request/c/banjo.h>
+#include <lib/async-loop/cpp/loop.h>
+#include <lib/driver/compat/cpp/device_server.h>
+#include <lib/driver/testing/cpp/driver_test.h>
+#include <lib/driver/testing/cpp/scoped_global_logger.h>
 #include <lib/fit/defer.h>
 #include <lib/stdcompat/span.h>
-#include <lib/synchronous-executor/executor.h>
 #include <lib/zx/clock.h>
 #include <lib/zx/thread.h>
 #include <lib/zx/time.h>
@@ -32,37 +35,71 @@
 #include <usb/descriptors.h>
 #include <zxtest/zxtest.h>
 
-#include "lib/fpromise/promise.h"
-#include "src/devices/testing/mock-ddk/mock-device.h"
 #include "src/devices/usb/drivers/usb-hub/fake-device.h"
 
 namespace fdescriptor = fuchsia_hardware_usb_descriptor;
 
 namespace {
 template <EmulationMode mode>
-class UsbHarness : public zxtest::Test {
+class UsbHubEnvironment : public fdf_testing::Environment {
  public:
-  void SetUp() override {
-    parent_ = MockDevice::FakeRootParent();
-    device_.emplace(mode);
-    ConfigureFake();
+  UsbHubEnvironment() : device_(mode) {}
+
+  zx::result<> Serve(fdf::OutgoingDirectory& to_driver_vfs) override {
+    async_dispatcher_t* dispatcher = fdf::Dispatcher::GetCurrent()->async_dispatcher();
 
     usb_protocol_t usb_proto;
     usb_bus_protocol_t bus_proto;
-    ASSERT_OK(device_->GetProtocol(ZX_PROTOCOL_USB, &usb_proto));
-    ASSERT_OK(device_->GetProtocol(ZX_PROTOCOL_USB_BUS, &bus_proto));
-    parent_->AddProtocol(ZX_PROTOCOL_USB, usb_proto.ops, usb_proto.ctx);
-    parent_->AddProtocol(ZX_PROTOCOL_USB_BUS, bus_proto.ops, bus_proto.ctx);
+    if (zx_status_t status = device_.GetProtocol(ZX_PROTOCOL_USB, &usb_proto); status != ZX_OK) {
+      return zx::error(status);
+    }
+    if (zx_status_t status = device_.GetProtocol(ZX_PROTOCOL_USB_BUS, &bus_proto);
+        status != ZX_OK) {
+      return zx::error(status);
+    }
 
-    usb_hub::UsbHubDevice::Bind(nullptr, reinterpret_cast<zx_device_t*>(parent_.get()));
+    compat::DeviceServer::BanjoConfig config{ZX_PROTOCOL_USB};
+    config.callbacks[ZX_PROTOCOL_USB] = [usb_proto]() {
+      return compat::DeviceServer::GenericProtocol{
+          .ops = usb_proto.ops,
+          .ctx = usb_proto.ctx,
+      };
+    };
+    config.callbacks[ZX_PROTOCOL_USB_BUS] = [bus_proto]() {
+      return compat::DeviceServer::GenericProtocol{
+          .ops = bus_proto.ops,
+          .ctx = bus_proto.ctx,
+      };
+    };
+    device_server_.Initialize(component::kDefaultInstance, std::nullopt, std::move(config));
+    return zx::make_result(device_server_.Serve(dispatcher, &to_driver_vfs));
+  }
 
-    device_->SetChildContext(parent_->GetLatestChild()->GetDeviceContext<usb_hub::UsbHubDevice>());
-    device()->DdkInit(ddk::InitTxn(device()->zxdev()));
-    parent_->GetLatestChild()->WaitUntilInitReplyCalled();
-    device_->InitComplete();
-    ASSERT_TRUE(device_->HasOps());
+  FakeDevice& fake_device() { return device_; }
 
-    auto& queue = device_->GetStateChangeQueue();
+ private:
+  FakeDevice device_;
+  compat::DeviceServer device_server_;
+};
+
+template <EmulationMode mode>
+class UsbHubTestConfig final {
+ public:
+  using DriverType = usb_hub::UsbHubDevice;
+  using EnvironmentType = UsbHubEnvironment<mode>;
+};
+
+template <EmulationMode mode>
+class UsbHarness : public zxtest::Test {
+ public:
+  void SetUp() override {
+    ConfigureFake();
+    ASSERT_OK(driver_test_.StartDriver());
+    driver_test_.RunInDriverContext(
+        [this](usb_hub::UsbHubDevice& driver) { hub_device_ = &driver; });
+    fake_device()->InitComplete();
+
+    auto& queue = fake_device()->GetStateChangeQueue();
     bool powered_on = false;
     bool initialized = false;
     while (!(powered_on && initialized)) {
@@ -82,7 +119,8 @@ class UsbHarness : public zxtest::Test {
 
   fit::deferred_callback StartDispatching() {
     dispatching_ = true;
-    device_->GetStateChangeQueue().StartThread(fit::bind_member(this, &UsbHarness::DispatchThread));
+    fake_device()->GetStateChangeQueue().StartThread(
+        fit::bind_member(this, &UsbHarness::DispatchThread));
     return fit::defer_callback([this] { StopDispatching(); });
   }
 
@@ -92,7 +130,7 @@ class UsbHarness : public zxtest::Test {
 
   void DispatchThread() {
     while (dispatching_) {
-      auto entry = device_->GetStateChangeQueue().Wait();
+      auto entry = fake_device()->GetStateChangeQueue().Wait();
       switch (entry->type) {
         case OperationType::kUsbBusDeviceAdded:
           entry->status = connect_callback_(entry->port, entry->speed);
@@ -110,15 +148,15 @@ class UsbHarness : public zxtest::Test {
     }
   }
 
-  void ConnectDevice(uint8_t port, usb_speed_t speed) { device_->ConnectDevice(port, speed); }
+  void ConnectDevice(uint8_t port, usb_speed_t speed) { fake_device()->ConnectDevice(port, speed); }
 
-  void DisconnectDevice(uint8_t port) { device_->DisconnectDevice(port); }
+  void DisconnectDevice(uint8_t port) { fake_device()->DisconnectDevice(port); }
 
-  zx_status_t ResetPort(uint8_t port) { return device_->ResetPort(port); }
+  zx_status_t ResetPort(uint8_t port) { return fake_device()->ResetPort(port); }
 
-  bool ResetPending(uint8_t port) { return device_->ResetPending(port); }
+  bool ResetPending(uint8_t port) { return fake_device()->ResetPending(port); }
 
-  void Interrupt() { device_->Interrupt(); }
+  void Interrupt() { fake_device()->Interrupt(); }
 
   // Triggers an interrupt and waits until the next interrupt request parks,
   // returning the new observed park count.
@@ -128,23 +166,29 @@ class UsbHarness : public zxtest::Test {
     return fake_device()->WaitForInterruptParked(parked_before + 1);
   }
 
-  usb_hub::UsbHubDevice* device() { return device_->device(); }
-  FakeDevice* fake_device() { return &*device_; }
+  usb_hub::UsbHubDevice* device() { return hub_device_; }
+
+  zx_status_t ShutdownDriver() { return hub_device_->Shutdown(); }
+
+  FakeDevice* fake_device() {
+    FakeDevice* ptr = nullptr;
+    driver_test_.RunInEnvironmentTypeContext(
+        [&ptr](UsbHubEnvironment<mode>& env) { ptr = &env.fake_device(); });
+    return ptr;
+  }
 
   void UnbindDevice() {
-    if (unbound_ || !device_.has_value()) {
+    if (unbound_) {
       return;
     }
     unbound_ = true;
-    FakeDevice& fake = *device_;
-    fake.device()->DdkUnbind(ddk::UnbindTxn(fake.device()->zxdev()));
-    parent_->GetLatestChild()->WaitUntilUnbindReplyCalled();
-    EXPECT_EQ(fake.cancel_all_count(), 1u);
-    // Release the hub first so a still-pending interrupt request completes
+    ASSERT_OK(driver_test_.StopDriver());
+    EXPECT_EQ(fake_device()->cancel_all_count(), 1u);
+    hub_device_ = nullptr;
+    // Destroy the hub first so a still-pending interrupt request completes
     // after UsbHubDevice has been destroyed.
-    parent_->GetLatestChild()->ReleaseOp();
-    fake.SetChildContext(nullptr);
-    fake.Unplug();
+    driver_test_.ShutdownAndDestroyDriver();
+    fake_device()->Unplug();
   }
 
   void TearDown() override { UnbindDevice(); }
@@ -154,45 +198,29 @@ class UsbHarness : public zxtest::Test {
   virtual void ConfigureFake() {}
 
  private:
-  std::shared_ptr<MockDevice> parent_;
-
   void StopDispatching() {
     dispatching_ = false;
-    device_->GetStateChangeQueue().Insert(MakeSyncEntry(OperationType::kExitEventLoop));
-    device_->GetStateChangeQueue().Join();
+    fake_device()->GetStateChangeQueue().Insert(MakeSyncEntry(OperationType::kExitEventLoop));
+    fake_device()->GetStateChangeQueue().Join();
   }
   bool unbound_ = false;
+  usb_hub::UsbHubDevice* hub_device_ = nullptr;
+  fdf_testing::BackgroundDriverTest<UsbHubTestConfig<mode>> driver_test_;
   std::atomic_bool dispatching_ = false;
-  std::optional<FakeDevice> device_;
   fit::function<zx_status_t(uint32_t port, usb_speed_t speed)> connect_callback_;
 };
 
-// The SyntheticHarness tests currently assume DdkInit() has not been invoked.
+// The SyntheticHarness tests currently assume Start() has not been invoked.
 class SyntheticHarness : public zxtest::Test {
  public:
-  SyntheticHarness() : loop_(&kAsyncLoopConfigNeverAttachToThread) {}
   void SetUp() override {
-    zx_status_t status = loop_.StartThread();
-    if (status != ZX_OK) {
-      return;
-    }
-    auto executor = std::make_unique<async::Executor>(loop_.dispatcher());
-    executor_ = executor.get();
-
-    parent_ = MockDevice::FakeRootParent();
     device_.emplace(EmulationMode::Smays);
     device_->SetSynthetic(true);
 
     usb_protocol_t usb_proto;
-    usb_bus_protocol_t bus_proto;
     ASSERT_OK(device_->GetProtocol(ZX_PROTOCOL_USB, &usb_proto));
-    ASSERT_OK(device_->GetProtocol(ZX_PROTOCOL_USB_BUS, &bus_proto));
-    parent_->AddProtocol(ZX_PROTOCOL_USB, usb_proto.ops, usb_proto.ctx);
-    parent_->AddProtocol(ZX_PROTOCOL_USB_BUS, bus_proto.ops, bus_proto.ctx);
 
-    usb_hub::UsbHubDevice::Bind(std::move(executor), reinterpret_cast<zx_device_t*>(parent_.get()));
-    device_->SetChildContext(parent_->GetLatestChild()->GetDeviceContext<usb_hub::UsbHubDevice>());
-    ASSERT_TRUE(device_->HasOps());
+    hub_device_ = std::make_unique<usb_hub::UsbHubDevice>(ddk::UsbProtocolClient(&usb_proto));
   }
 
   void SetRequestCallback(
@@ -200,19 +228,14 @@ class SyntheticHarness : public zxtest::Test {
     device_->SetRequestCallback(std::move(callback));
   }
 
-  usb_hub::UsbHubDevice* device() { return device_->device(); }
+  usb_hub::UsbHubDevice* device() { return hub_device_.get(); }
 
-  void TearDown() override {
-    device()->DdkUnbind(ddk::UnbindTxn(device()->zxdev()));
-    parent_->GetLatestChild()->WaitUntilUnbindReplyCalled();
-    loop_.Shutdown();
-  }
+  void TearDown() override { hub_device_.reset(); }
 
  private:
-  std::shared_ptr<MockDevice> parent_;
+  fdf_testing::ScopedGlobalLogger logger_;
   std::optional<FakeDevice> device_;
-  async::Loop loop_;
-  fpromise::executor* executor_;
+  std::unique_ptr<usb_hub::UsbHubDevice> hub_device_;
 };
 
 class SmaysHarness : public UsbHarness<EmulationMode::Smays> {
@@ -423,7 +446,7 @@ TEST_F(UnbrandedHarness, UnbindHubDisconnects) {
     return ZX_OK;
   });
 
-  ASSERT_OK(device()->Shutdown());
+  ASSERT_OK(ShutdownDriver());
   sync_completion_wait(&disconnect_complete, ZX_TIME_INFINITE);
 }
 
@@ -601,41 +624,28 @@ TEST_F(SyntheticHarness, ControlInErrorPropagationTest) {
 
 class InitErrorHarness : public zxtest::Test {
  public:
-  void SetUp() override {
-    parent_ = MockDevice::FakeRootParent();
-    device_.emplace(EmulationMode::Smays);
-
-    usb_protocol_t usb_proto;
-    usb_bus_protocol_t bus_proto;
-    ASSERT_OK(device_->GetProtocol(ZX_PROTOCOL_USB, &usb_proto));
-    ASSERT_OK(device_->GetProtocol(ZX_PROTOCOL_USB_BUS, &bus_proto));
-    parent_->AddProtocol(ZX_PROTOCOL_USB, usb_proto.ops, usb_proto.ctx);
-    parent_->AddProtocol(ZX_PROTOCOL_USB_BUS, bus_proto.ops, bus_proto.ctx);
-
-    ASSERT_OK(usb_hub::UsbHubDevice::Bind(nullptr, reinterpret_cast<zx_device_t*>(parent_.get())));
-    device_->SetChildContext(parent_->GetLatestChild()->GetDeviceContext<usb_hub::UsbHubDevice>());
-    ASSERT_TRUE(device_->HasOps());
-  }
-
   void TearDown() override {
-    device()->DdkUnbind(ddk::UnbindTxn(device()->zxdev()));
-    parent_->GetLatestChild()->WaitUntilUnbindReplyCalled();
-    ASSERT_EQ(device_->cancel_all_count(), expected_cancel_all_count_);
-    device_->Unplug();
+    driver_test_.ShutdownAndDestroyDriver();
+    ASSERT_EQ(fake_device()->cancel_all_count(), expected_cancel_all_count_);
+    fake_device()->Unplug();
   }
+
+  zx::result<> StartDriver() { return driver_test_.StartDriver(); }
 
   void set_expected_cancel_all_count(uint32_t count) { expected_cancel_all_count_ = count; }
-  MockDevice* child_mock() { return parent_->GetLatestChild(); }
-  usb_hub::UsbHubDevice* device() { return device_->device(); }
-  FakeDevice* fake_device() { return &*device_; }
+  FakeDevice* fake_device() {
+    FakeDevice* ptr = nullptr;
+    driver_test_.RunInEnvironmentTypeContext(
+        [&ptr](UsbHubEnvironment<EmulationMode::Smays>& env) { ptr = &env.fake_device(); });
+    return ptr;
+  }
 
  private:
-  std::shared_ptr<MockDevice> parent_;
-  std::optional<FakeDevice> device_;
+  fdf_testing::BackgroundDriverTest<UsbHubTestConfig<EmulationMode::Smays>> driver_test_;
   uint32_t expected_cancel_all_count_ = 0;
 };
 
-TEST_F(InitErrorHarness, DdkInitFailsWhenNoInterruptEndpoint) {
+TEST_F(InitErrorHarness, StartFailsWhenNoInterruptEndpoint) {
   // Configuration descriptor with three hub interfaces: one with b_num_endpoints == 0, one with a
   // single Bulk IN endpoint (exercising !usb_ep_is_int), and one with a single Interrupt OUT
   // endpoint (exercising !usb_ep_is_in).
@@ -650,42 +660,39 @@ TEST_F(InitErrorHarness, DdkInitFailsWhenNoInterruptEndpoint) {
   fake_device()->SetDescriptorOverride(
       cpp20::span(kNoEndpointHubDescriptor, sizeof(kNoEndpointHubDescriptor)));
 
-  device()->DdkInit(ddk::InitTxn(device()->zxdev()));
-  child_mock()->WaitUntilInitReplyCalled();
-  ASSERT_EQ(child_mock()->InitReplyCallStatus(), ZX_ERR_IO);
+  zx::result result = StartDriver();
+  ASSERT_EQ(result.status_value(), ZX_ERR_IO);
   ASSERT_EQ(fake_device()->configure_hub_seq(), 0u);
   ASSERT_EQ(fake_device()->enable_endpoint_seq(), 0u);
   ASSERT_EQ(fake_device()->power_on_seq(), 0u);
 }
 
-TEST_F(InitErrorHarness, DdkInitFailsWhenConfigureHubFails) {
+TEST_F(InitErrorHarness, StartFailsWhenConfigureHubFails) {
   fake_device()->SetConfigureHubStatus(ZX_ERR_IO);
   set_expected_cancel_all_count(1u);
 
-  device()->DdkInit(ddk::InitTxn(device()->zxdev()));
-  child_mock()->WaitUntilInitReplyCalled();
-  ASSERT_EQ(child_mock()->InitReplyCallStatus(), ZX_ERR_IO);
+  zx::result result = StartDriver();
+  ASSERT_EQ(result.status_value(), ZX_ERR_IO);
   ASSERT_GT(fake_device()->enable_endpoint_seq(), 0u);
   ASSERT_GT(fake_device()->set_hub_interface_seq(), fake_device()->enable_endpoint_seq());
   ASSERT_GT(fake_device()->configure_hub_seq(), fake_device()->set_hub_interface_seq());
   ASSERT_EQ(fake_device()->power_on_seq(), 0u);
 }
 
-TEST_F(InitErrorHarness, DdkInitFailsWhenEnableEndpointFails) {
+TEST_F(InitErrorHarness, StartFailsWhenEnableEndpointFails) {
   fake_device()->SetEnableEndpointStatus(ZX_ERR_IO_REFUSED);
 
-  device()->DdkInit(ddk::InitTxn(device()->zxdev()));
-  child_mock()->WaitUntilInitReplyCalled();
-  ASSERT_EQ(child_mock()->InitReplyCallStatus(), ZX_ERR_IO_REFUSED);
+  zx::result result = StartDriver();
+  ASSERT_EQ(result.status_value(), ZX_ERR_IO_REFUSED);
   ASSERT_GT(fake_device()->enable_endpoint_seq(), 0u);
   ASSERT_EQ(fake_device()->set_hub_interface_seq(), 0u);
   ASSERT_EQ(fake_device()->configure_hub_seq(), 0u);
   ASSERT_EQ(fake_device()->power_on_seq(), 0u);
 }
 
-TEST_F(SmaysHarness, UnbindRepliesWhenCancelAllFails) {
-  // SmaysHarness::TearDown() invokes DdkUnbind() and WaitUntilUnbindReplyCalled(), verifying that
-  // Shutdown() still replies to unbind_txn_ even when CancelAll() returns an error.
+TEST_F(SmaysHarness, StopCompletesWhenCancelAllFails) {
+  // SmaysHarness::TearDown() invokes StopDriver(), verifying that Stop() still completes even when
+  // CancelAll() returns an error.
   fake_device()->SetCancelAllStatus(ZX_ERR_IO);
 }
 
@@ -781,8 +788,8 @@ TEST_F(UnbrandedHarness, SuperSpeedFailedDeviceAddedDoesNotClearPortEnable) {
   ASSERT_TRUE(fake_device()->PortEnabled(1));
   ASSERT_TRUE(fake_device()->GetClearTtBufferCalls().empty());
 
-  // Disconnect both ports before stopping DispatchThread so TearDown's DdkUnbind does not block on
-  // state_change_queue_ when removing Port 2, and verify that DeviceRemoved is only invoked for
+  // Disconnect both ports before stopping DispatchThread so TearDown's StopDriver() does not block
+  // on state_change_queue_ when removing Port 2, and verify that DeviceRemoved is only invoked for
   // Port 2.
   sync_completion_t disconnect_complete;
   uint32_t removed_ports_mask = 0;
