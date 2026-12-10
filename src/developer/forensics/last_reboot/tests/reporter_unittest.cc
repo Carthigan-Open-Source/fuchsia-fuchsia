@@ -436,6 +436,25 @@ TEST_F(GenericReporterTest, Succeed_DoesNothingIfAlreadyReportedOn) {
   EXPECT_THAT(ReceivedCobaltEvents(), IsEmpty());
 }
 
+TEST_F(GenericReporterTest, Succeed_FDR) {
+  WriteZirconRebootLogContents(
+      "HW REBOOT REASON (WARM BOOT)\n\n"
+      "ZIRCON REBOOT REASON (NO CRASH)\n\nUPTIME (ms)\n65487494\nRUNTIME (ms)\n64208920");
+  SetAsFdr();
+
+  SetUpCrashReporter(std::make_unique<stubs::CrashReporterNoFileExpected>());
+  SetUpCobaltServer(std::make_unique<stubs::CobaltLoggerFactory>(dispatcher()));
+
+  ReportOnRebootLog();
+
+  const zx::duration expected_uptime = zx::msec(65487494);
+  EXPECT_THAT(
+      ReceivedCobaltEvents(),
+      UnorderedElementsAreArray({
+          cobalt::Event(cobalt::LastRebootReason::kFactoryDataReset, expected_uptime.to_usecs()),
+      }));
+}
+
 using UngracefulReporterTest = ReporterTest<UngracefulShutdownTestParam>;
 
 INSTANTIATE_TEST_SUITE_P(
@@ -584,25 +603,6 @@ TEST_P(GracefulReporterTest, Succeed) {
               UnorderedElementsAreArray({
                   cobalt::Event(param.output_last_reboot_reason, expected_uptime.to_usecs()),
               }));
-}
-
-TEST_P(GracefulReporterTest, Succeed_FDR) {
-  WriteZirconRebootLogContents(
-      "HW REBOOT REASON (WARM BOOT)\n\n"
-      "ZIRCON REBOOT REASON (NO CRASH)\n\nUPTIME (ms)\n65487494\nRUNTIME (ms)\n64208920");
-  SetAsFdr();
-
-  SetUpCrashReporter(std::make_unique<stubs::CrashReporterNoFileExpected>());
-  SetUpCobaltServer(std::make_unique<stubs::CobaltLoggerFactory>(dispatcher()));
-
-  ReportOnRebootLog();
-
-  const zx::duration expected_uptime = zx::msec(65487494);
-  EXPECT_THAT(
-      ReceivedCobaltEvents(),
-      UnorderedElementsAreArray({
-          cobalt::Event(cobalt::LastRebootReason::kFactoryDataReset, expected_uptime.to_usecs()),
-      }));
 }
 
 using GracefulWithCrashReporterTest = ReporterTest<GracefulShutdownWithCrashTestParam>;
