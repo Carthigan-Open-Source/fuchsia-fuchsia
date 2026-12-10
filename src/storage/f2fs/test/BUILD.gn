@@ -79,6 +79,7 @@ fuchsia_unittest_component("f2fs-unittest") {
 test("f2fs_gc_unit") {
   sources = [
     "unit/gc.cc",
+    "unit/test_env.cc",
     "unit/unit_lib.cc",
   ]
   public = [ "unit/unit_lib.h" ]
