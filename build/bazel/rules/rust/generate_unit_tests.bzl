@@ -72,7 +72,6 @@ _ALLOWED_PACKAGES = {
     "src/developer/ffx/lib/profiler": True,
     "src/developer/ffx/lib/rcs": True,
     "src/developer/ffx/lib/safe_string": True,
-    "src/developer/ffx/lib/sdk": True,
     "src/developer/ffx/lib/ssh": True,
     "src/developer/ffx/lib/symbolize": True,
     "src/developer/ffx/lib/target_errors": True,
