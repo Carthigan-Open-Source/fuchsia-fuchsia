@@ -41,6 +41,7 @@ rustc_library(
         "//src/lib/fuchsia-component",
         "//src/lib/trace/rust:trace",
         "//src/starnix/kernel/core",
+        "//src/starnix/kernel/trace_events",
         "//src/starnix/lib/linux_uapi",
         "//src/starnix/lib/starnix_logging",
         "//src/starnix/lib/starnix_sync",

@@ -32,6 +32,7 @@ group("tests") {
     "nmfs:tests",
     "odpm:tests",
     "overlayfs:tests",
+    "perf:tests",
     "perfetto_consumer:tests",
     "power_residency:tests",
     "procfs:tests",

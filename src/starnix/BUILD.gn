@@ -68,6 +68,7 @@ bazel_test_suite("bazel_tests") {
       "//src/starnix/modules/nmfs/...",
       "//src/starnix/modules/odpm/...",
       "//src/starnix/modules/overlayfs/...",
+      "//src/starnix/modules/perf/...",
       "//src/starnix/modules/power_residency/...",
       "//src/starnix/modules/procfs/...",
       "//src/starnix/modules/selinuxfs/...",

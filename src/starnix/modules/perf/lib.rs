@@ -2,14 +2,14 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use crate::mm::PAGE_SIZE;
-use crate::task::dynamic_thread_spawner::SpawnRequestBuilder;
 use anyhow::Context;
 use fidl_fuchsia_cpu_profiler as profiler;
 use fuchsia_component::client::connect_to_protocol;
 use fuchsia_runtime;
 use futures::StreamExt;
 use futures::channel::mpsc as future_mpsc;
+use starnix_core::mm::PAGE_SIZE;
+use starnix_core::task::dynamic_thread_spawner::SpawnRequestBuilder;
 use std::collections::HashMap;
 use std::error::Error;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -53,9 +53,9 @@ use starnix_uapi::{
     perf_event_type_PERF_RECORD_SAMPLE, tid_t,
 };
 
-use crate::security::{self, PerfEventOpenType, PerfEventTarget, PerfEventType};
-use crate::task::Kernel;
-use crate::task::tracing::{LinuxIdentity, PidKoidSession};
+use starnix_core::security::{self, PerfEventOpenType, PerfEventTarget, PerfEventType};
+use starnix_core::task::Kernel;
+use starnix_core::task::tracing::{LinuxIdentity, PidKoidSession};
 
 static READ_FORMAT_ID_GENERATOR: AtomicU64 = AtomicU64::new(0);
 // Size of the VMO backing each event's metadata page and ring buffer; mmap
@@ -93,9 +93,6 @@ const _: () = {
     assert!(std::mem::offset_of!(zx_restricted_state_t, pc) == AARCH64_REG_PC * 8);
     assert!(REGS_BYTES <= RESTRICTED_STATE_SIZE);
 };
-
-mod event;
-pub use event::{TraceEvent, TraceEventQueue, TraceEventQueueList};
 
 #[repr(C)]
 #[derive(Copy, Clone, IntoBytes, Immutable)]
@@ -1626,19 +1623,19 @@ pub fn sys_perf_event_open(
     }
 }
 
-use crate::mm::memory::MemoryObject;
-use crate::mm::{MemoryAccessorExt, ProtectionFlags};
-use crate::task::CurrentTask;
-use crate::vfs::{
+use starnix_core::mm::memory::MemoryObject;
+use starnix_core::mm::{MemoryAccessorExt, ProtectionFlags};
+use starnix_core::task::CurrentTask;
+use starnix_core::vfs::{
     Anon, FdFlags, FdNumber, FileObject, FileObjectId, FileObjectState, FileOps, InputBuffer,
     OutputBuffer,
 };
-use crate::{fileops_impl_nonseekable, fileops_impl_noop_sync};
+use starnix_core::{fileops_impl_nonseekable, fileops_impl_noop_sync};
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::task::tracing::{TracePerformanceEventManager, ZirconIdentity};
+    use starnix_core::task::tracing::{TracePerformanceEventManager, ZirconIdentity};
 
     #[::fuchsia::test]
     async fn test_process_fxt_record_resolves_pid_tid() {

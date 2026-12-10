@@ -5,11 +5,11 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use crate::task::Kernel;
-use crate::vfs::OutputBuffer;
 use fuchsia_inspect::Property;
 use fuchsia_rcu::RcuDroppableArc;
 use paged_ring_buffer::LocklessRingBuffer;
+use starnix_core::task::Kernel;
+use starnix_core::vfs::OutputBuffer;
 use starnix_logging::log_error;
 use starnix_sync::{LockDepMutex, LockGuarded, PerfTraceEventQueueListLock};
 use starnix_types::PAGE_SIZE;
@@ -445,9 +445,9 @@ mod tests {
         DEFAULT_RING_BUFFER_SIZE_BYTES, LocklessRingBuffer, PrintEvent, TraceEvent,
         TraceEventQueue, TraceEventQueueList,
     };
-    use crate::vfs::OutputBuffer;
-    use crate::vfs::buffers::VecOutputBuffer;
     use diagnostics_assertions::assert_data_tree;
+    use starnix_core::vfs::OutputBuffer;
+    use starnix_core::vfs::buffers::VecOutputBuffer;
     use std::sync::Arc;
 
     use starnix_types::PAGE_SIZE;

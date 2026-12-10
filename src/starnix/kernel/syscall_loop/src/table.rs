@@ -61,7 +61,6 @@ pub fn dispatch_syscall(
         sys_munlock, sys_munlockall, sys_munmap, sys_process_madvise, sys_process_mrelease,
         sys_process_vm_readv, sys_process_vm_writev, sys_set_robust_list,
     };
-    use starnix_core::perf::sys_perf_event_open;
     use starnix_core::signals::syscalls::{
         sys_kill, sys_pidfd_send_signal, sys_restart_syscall, sys_rt_sigaction, sys_rt_sigpending,
         sys_rt_sigprocmask, sys_rt_sigqueueinfo, sys_rt_sigreturn, sys_rt_sigsuspend,
@@ -115,6 +114,7 @@ pub fn dispatch_syscall(
     use starnix_modules_iouring::syscalls::{
         sys_io_uring_enter, sys_io_uring_register, sys_io_uring_setup,
     };
+    use starnix_modules_perf::sys_perf_event_open;
     use starnix_modules_syscalls::misc::{
         sys_delete_module, sys_getrandom, sys_personality, sys_sched_yield, sys_setdomainname,
         sys_sethostname, sys_sysinfo, sys_uname, sys_unknown,

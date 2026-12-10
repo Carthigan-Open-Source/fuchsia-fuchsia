@@ -38,7 +38,7 @@ rustc_library("seq_lock") {
   lint_config = "//src/starnix/build:kernel_library_config"
   visibility = [
     ":*",
-    "//src/starnix/kernel/core:*",
+    "//src/starnix/modules/perf:*",
     "//src/starnix/modules/selinuxfs:*",
   ]
   with_unit_tests = true

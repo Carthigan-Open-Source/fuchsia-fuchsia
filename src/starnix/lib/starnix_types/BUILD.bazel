@@ -32,8 +32,7 @@ rustc_library(
     edition = "2024",
     lint_config = "//src/starnix/build:kernel_library_config",
     visibility = [
-        "//src/starnix/kernel/core:__subpackages__",
-        "//src/starnix/kernel/runner:__pkg__",
+        "//src/starnix/kernel:__subpackages__",
         "//src/starnix/lib:__subpackages__",
         "//src/starnix/modules:__subpackages__",
         "//vendor/google:__subpackages__",

@@ -4,8 +4,8 @@
 
 use crate::ioctl::WakeupTestType;
 use fuchsia_trace::Scope;
-use starnix_core::perf::{TraceEvent, TraceEventQueueList};
 use starnix_logging::{log_error, log_info};
+use starnix_trace_events::{TraceEvent, TraceEventQueueList};
 use std::sync::Arc;
 pub(crate) static POWER_CATEGORY: &str = "power";
 

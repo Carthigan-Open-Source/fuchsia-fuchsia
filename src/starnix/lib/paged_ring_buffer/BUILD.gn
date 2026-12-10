@@ -37,7 +37,7 @@ rustc_library("paged_ring_buffer") {
   lint_config = "//src/starnix/build:kernel_library_config"
   visibility = [
     ":*",
-    "//src/starnix/kernel/core:*",
+    "//src/starnix/kernel/trace_events:*",
   ]
   deps = [
     "//sdk/rust/zx",

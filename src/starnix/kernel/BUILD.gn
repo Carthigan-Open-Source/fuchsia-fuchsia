@@ -22,6 +22,7 @@ group("tests") {
     "core:tests",
     "runner:tests",
     "syscall_loop:tests",
+    "trace_events:tests",
   ]
 }
 
